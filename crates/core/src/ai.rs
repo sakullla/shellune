@@ -10,8 +10,9 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::ids::AiProviderId;
+use crate::ids::{AiProviderId, HostId};
 
 /// The format version this build writes for `ai_providers.json`.
 pub const AI_PROVIDERS_FORMAT_VERSION: u32 = 1;
@@ -25,9 +26,87 @@ pub const MAX_AI_BASE_URL_CHARS: usize = 512;
 /// Maximum length of a model identifier, in characters.
 pub const MAX_AI_MODEL_CHARS: usize = 128;
 
+/// Maximum number of selectable models configured on one provider.
+pub const MAX_AI_MODELS_PER_PROVIDER: usize = 128;
+
+/// Minimum allowed sampling temperature for a provider.
+pub const MIN_AI_TEMPERATURE: f32 = 0.0;
+
+/// Maximum allowed sampling temperature for a provider.
+pub const MAX_AI_TEMPERATURE: f32 = 2.0;
+
+/// Maximum allowed output budget (`max_output_limit`) for a provider.
+pub const MAX_AI_OUTPUT_LIMIT: u32 = 1_000_000;
+
+/// Maximum length of a global or per-host system prompt, in characters.
+pub const MAX_AI_SYSTEM_PROMPT_CHARS: usize = 8_000;
+
+/// Maximum number of per-host system prompt rules in a provider book.
+pub const MAX_AI_HOST_RULES: usize = 256;
+
+/// Maximum number of custom slash command templates in a provider book.
+pub const MAX_AI_SLASH_TEMPLATES: usize = 128;
+
+/// Maximum length of a custom slash command identifier (without leading `/`), in characters.
+pub const MAX_AI_SLASH_COMMAND_CHARS: usize = 64;
+
+/// Maximum length of a custom slash template title, in characters.
+pub const MAX_AI_SLASH_TITLE_CHARS: usize = 120;
+
+/// Maximum length of a custom slash template prompt body, in characters.
+pub const MAX_AI_SLASH_PROMPT_CHARS: usize = 8_000;
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Requested reasoning depth for models supporting configurable reasoning effort (R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiReasoningEffort {
+    /// Lower latency / lighter reasoning budget.
+    Low,
+    /// Balanced reasoning budget.
+    Medium,
+    /// Deeper multi-step reasoning budget.
+    High,
+}
+
+impl AiReasoningEffort {
+    /// Stable wire/config identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Host-specific operational system rule synced inside `ai_providers.json` (R2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiHostRule {
+    /// Bound host identifier.
+    pub host_id: HostId,
+    /// Additional operational instructions applied when chatting about this host.
+    pub prompt: String,
+}
+
+/// User-defined slash command prompt template synced inside `ai_providers.json` (R2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiSlashTemplate {
+    /// Stable unique identifier used for three-way sync merge.
+    pub id: String,
+    /// Command name without leading `/` (e.g. `"triage"`, `"nginx-check"`).
+    pub command: String,
+    /// Human-readable short title shown in the slash command picker.
+    pub title: String,
+    /// Prompt text inserted/expanded when this slash command is invoked.
+    pub prompt: String,
 }
 
 /// Supported LLM wire protocols (R5).
@@ -108,6 +187,102 @@ pub enum AiProviderProblem {
     /// The referenced provider does not exist in the book.
     #[error("the AI provider {id} is not configured")]
     Unknown {
+        /// The missing identifier.
+        id: AiProviderId,
+    },
+}
+
+/// Why an AI provider's extended options, system rules, or custom slash templates
+/// cannot be created or updated (R2).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AiBookProblem {
+    /// One of the provider's model entries is invalid.
+    #[error("{0}")]
+    InvalidModel(#[from] AiProviderProblem),
+    /// Too many models are configured on one provider.
+    #[error("an AI provider can list at most {max} models")]
+    TooManyModels {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// Sampling temperature is NaN, infinite, or outside `0.0..=2.0`.
+    #[error("the AI temperature must be between 0.0 and 2.0")]
+    InvalidTemperature,
+    /// Output limit is zero or exceeds [`MAX_AI_OUTPUT_LIMIT`].
+    #[error("the AI output limit must be between 1 and {max}")]
+    InvalidOutputLimit {
+        /// The limit that applies.
+        max: u32,
+    },
+    /// System prompt exceeds [`MAX_AI_SYSTEM_PROMPT_CHARS`].
+    #[error("the AI system prompt is longer than {max} characters")]
+    SystemPromptTooLong {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// A host-specific system rule has an empty prompt.
+    #[error("a host AI rule needs a non-empty prompt")]
+    EmptyHostRulePrompt,
+    /// Too many per-host rules are configured.
+    #[error("at most {max} host AI rules can be configured")]
+    TooManyHostRules {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// A custom slash command name is empty.
+    #[error("a slash template needs a command name")]
+    EmptySlashCommand,
+    /// A custom slash command name exceeds [`MAX_AI_SLASH_COMMAND_CHARS`].
+    #[error("the slash command name is longer than {max} characters")]
+    SlashCommandTooLong {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// A custom slash command contains unsupported characters.
+    #[error("the slash command name may only contain letters, digits, '-' and '_'")]
+    InvalidSlashCommand,
+    /// Two slash templates use the same command name.
+    #[error("two slash templates share the command \"/{command}\"")]
+    DuplicateSlashCommand {
+        /// The colliding normalized command name.
+        command: String,
+    },
+    /// A custom slash template title is empty.
+    #[error("a slash template needs a title")]
+    EmptySlashTitle,
+    /// A custom slash template title exceeds [`MAX_AI_SLASH_TITLE_CHARS`].
+    #[error("the slash template title is longer than {max} characters")]
+    SlashTitleTooLong {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// A custom slash template title contains a control character.
+    #[error("the slash template title contains a control character")]
+    ControlCharacterInSlashTitle,
+    /// A custom slash template prompt is empty.
+    #[error("a slash template needs a prompt")]
+    EmptySlashPrompt,
+    /// A custom slash template prompt exceeds [`MAX_AI_SLASH_PROMPT_CHARS`].
+    #[error("the slash template prompt is longer than {max} characters")]
+    SlashPromptTooLong {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// Too many slash templates are configured.
+    #[error("at most {max} slash templates can be configured")]
+    TooManySlashTemplates {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// The referenced slash template does not exist in the book.
+    #[error("the slash template \"{id}\" does not exist")]
+    UnknownSlashTemplate {
+        /// The missing template identifier.
+        id: String,
+    },
+    /// The referenced provider does not exist in the book.
+    #[error("the AI provider {id} is not configured")]
+    UnknownProvider {
         /// The missing identifier.
         id: AiProviderId,
     },
@@ -269,8 +444,121 @@ pub fn check_model(model: &str) -> Result<(), AiProviderProblem> {
     Ok(())
 }
 
-/// Non-secret metadata for one configured AI model provider (R5).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Checks an optional sampling temperature (`0.0..=2.0`, finite).
+///
+/// # Errors
+///
+/// Returns [`AiBookProblem::InvalidTemperature`] when out of range or non-finite.
+pub fn check_temperature(temperature: f32) -> Result<(), AiBookProblem> {
+    if !temperature.is_finite() || !(MIN_AI_TEMPERATURE..=MAX_AI_TEMPERATURE).contains(&temperature)
+    {
+        return Err(AiBookProblem::InvalidTemperature);
+    }
+    Ok(())
+}
+
+/// Checks an optional output limit (`1..=MAX_AI_OUTPUT_LIMIT`).
+///
+/// # Errors
+///
+/// Returns [`AiBookProblem::InvalidOutputLimit`] when zero or above [`MAX_AI_OUTPUT_LIMIT`].
+pub fn check_output_limit(limit: u32) -> Result<(), AiBookProblem> {
+    if limit == 0 || limit > MAX_AI_OUTPUT_LIMIT {
+        return Err(AiBookProblem::InvalidOutputLimit {
+            max: MAX_AI_OUTPUT_LIMIT,
+        });
+    }
+    Ok(())
+}
+
+/// Checks a global or host-specific system prompt length.
+///
+/// # Errors
+///
+/// Returns [`AiBookProblem::SystemPromptTooLong`] if it exceeds [`MAX_AI_SYSTEM_PROMPT_CHARS`].
+pub fn check_system_prompt(prompt: &str) -> Result<(), AiBookProblem> {
+    if prompt.chars().count() > MAX_AI_SYSTEM_PROMPT_CHARS {
+        return Err(AiBookProblem::SystemPromptTooLong {
+            max: MAX_AI_SYSTEM_PROMPT_CHARS,
+        });
+    }
+    Ok(())
+}
+
+/// Normalizes and validates a custom slash command name (stripping one optional leading `/`).
+///
+/// # Errors
+///
+/// Returns [`AiBookProblem`] on empty, overlong, or invalid command names.
+pub fn normalize_slash_command(command: &str) -> Result<String, AiBookProblem> {
+    let stripped = command.trim().strip_prefix('/').unwrap_or(command.trim());
+    if stripped.is_empty() {
+        return Err(AiBookProblem::EmptySlashCommand);
+    }
+    if stripped.chars().count() > MAX_AI_SLASH_COMMAND_CHARS {
+        return Err(AiBookProblem::SlashCommandTooLong {
+            max: MAX_AI_SLASH_COMMAND_CHARS,
+        });
+    }
+    if !stripped
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(AiBookProblem::InvalidSlashCommand);
+    }
+    Ok(stripped.to_ascii_lowercase())
+}
+
+fn check_slash_title(title: &str) -> Result<String, AiBookProblem> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err(AiBookProblem::EmptySlashTitle);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AiBookProblem::ControlCharacterInSlashTitle);
+    }
+    if trimmed.chars().count() > MAX_AI_SLASH_TITLE_CHARS {
+        return Err(AiBookProblem::SlashTitleTooLong {
+            max: MAX_AI_SLASH_TITLE_CHARS,
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn check_slash_prompt(prompt: &str) -> Result<String, AiBookProblem> {
+    if prompt.trim().is_empty() {
+        return Err(AiBookProblem::EmptySlashPrompt);
+    }
+    if prompt.chars().count() > MAX_AI_SLASH_PROMPT_CHARS {
+        return Err(AiBookProblem::SlashPromptTooLong {
+            max: MAX_AI_SLASH_PROMPT_CHARS,
+        });
+    }
+    Ok(prompt.to_owned())
+}
+
+fn normalize_models(
+    models: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>, AiBookProblem> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in models {
+        check_model(&raw)?;
+        let trimmed = raw.trim().to_owned();
+        if seen.insert(trimmed.clone()) {
+            out.push(trimmed);
+            if out.len() > MAX_AI_MODELS_PER_PROVIDER {
+                return Err(AiBookProblem::TooManyModels {
+                    max: MAX_AI_MODELS_PER_PROVIDER,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Non-secret metadata for one configured AI model provider (R2, R5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiProviderConfig {
     id: AiProviderId,
@@ -278,6 +566,14 @@ pub struct AiProviderConfig {
     protocol: AiProtocol,
     base_url: String,
     model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_output_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<AiReasoningEffort>,
     #[serde(default, skip_serializing_if = "is_false")]
     allow_insecure_http: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -311,6 +607,10 @@ impl AiProviderConfig {
             protocol,
             base_url: base_url.trim().trim_end_matches('/').to_owned(),
             model: model.trim().to_owned(),
+            models: Vec::new(),
+            temperature: None,
+            max_output_limit: None,
+            reasoning_effort: None,
             allow_insecure_http,
             has_api_key,
         })
@@ -340,10 +640,84 @@ impl AiProviderConfig {
         &self.base_url
     }
 
-    /// Model identifier sent to the provider.
+    /// Default model identifier sent to the provider.
     #[must_use]
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Additional selectable model identifiers configured on this provider.
+    #[must_use]
+    pub fn models(&self) -> &[String] {
+        &self.models
+    }
+
+    /// All selectable models for this provider: the default [`Self::model`] first,
+    /// followed by any distinct additional entries from [`Self::models`].
+    #[must_use]
+    pub fn all_models(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(1 + self.models.len());
+        out.push(self.model.clone());
+        for candidate in &self.models {
+            if !out.iter().any(|existing| existing == candidate) {
+                out.push(candidate.clone());
+            }
+        }
+        out
+    }
+
+    /// Optional sampling temperature (`0.0..=2.0`).
+    #[must_use]
+    pub fn temperature(&self) -> Option<f32> {
+        self.temperature
+    }
+
+    /// Optional output length cap (`1..=MAX_AI_OUTPUT_LIMIT`).
+    #[must_use]
+    pub fn max_output_limit(&self) -> Option<u32> {
+        self.max_output_limit
+    }
+
+    /// Optional reasoning effort hint for reasoning-capable models.
+    #[must_use]
+    pub fn reasoning_effort(&self) -> Option<AiReasoningEffort> {
+        self.reasoning_effort
+    }
+
+    /// Replaces the provider's selectable model list after trimming and deduplicating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem`] if any model is invalid or the list exceeds [`MAX_AI_MODELS_PER_PROVIDER`].
+    pub fn set_models(
+        &mut self,
+        models: impl IntoIterator<Item = String>,
+    ) -> Result<(), AiBookProblem> {
+        self.models = normalize_models(models)?;
+        Ok(())
+    }
+
+    /// Updates optional generation parameters (`temperature`, `max_output_limit`, `reasoning_effort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem`] if `temperature` or `max_output_limit` is out of range.
+    pub fn set_generation_options(
+        &mut self,
+        temperature: Option<f32>,
+        max_output_limit: Option<u32>,
+        reasoning_effort: Option<AiReasoningEffort>,
+    ) -> Result<(), AiBookProblem> {
+        if let Some(temp) = temperature {
+            check_temperature(temp)?;
+        }
+        if let Some(limit) = max_output_limit {
+            check_output_limit(limit)?;
+        }
+        self.temperature = temperature;
+        self.max_output_limit = max_output_limit;
+        self.reasoning_effort = reasoning_effort;
+        Ok(())
     }
 
     /// Whether the user explicitly confirmed plaintext `http://` to a non-loopback host.
@@ -364,21 +738,44 @@ impl AiProviderConfig {
         ai_requires_insecure_http_confirmation(&self.base_url).is_some()
     }
 
-    /// Validates this provider record strictly.
+    /// Validates this provider's core endpoint and model fields strictly.
     ///
     /// # Errors
     ///
-    /// Returns [`AiProviderProblem`] if any field is unusable.
+    /// Returns [`AiProviderProblem`] if name, URL, or any model identifier is unusable.
     pub fn validate(&self) -> Result<(), AiProviderProblem> {
         check_provider_name(&self.name)?;
         check_base_url(&self.base_url, self.allow_insecure_http)?;
         check_model(&self.model)?;
+        for model in &self.models {
+            check_model(model)?;
+        }
+        Ok(())
+    }
+
+    /// Validates extended provider metadata (`models` count, `temperature`, `max_output_limit`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem`] if any extended option is out of bounds.
+    pub fn validate_options(&self) -> Result<(), AiBookProblem> {
+        if self.models.len() > MAX_AI_MODELS_PER_PROVIDER {
+            return Err(AiBookProblem::TooManyModels {
+                max: MAX_AI_MODELS_PER_PROVIDER,
+            });
+        }
+        if let Some(temp) = self.temperature {
+            check_temperature(temp)?;
+        }
+        if let Some(limit) = self.max_output_limit {
+            check_output_limit(limit)?;
+        }
         Ok(())
     }
 }
 
 /// A versioned collection of non-secret AI provider configurations (`ai_providers.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiProviderBook {
     version: u32,
@@ -386,6 +783,12 @@ pub struct AiProviderBook {
     default_provider_id: Option<AiProviderId>,
     #[serde(default)]
     providers: Vec<AiProviderConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global_system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    host_system_prompts: Vec<AiHostRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slash_templates: Vec<AiSlashTemplate>,
 }
 
 impl Default for AiProviderBook {
@@ -402,6 +805,9 @@ impl AiProviderBook {
             version: AI_PROVIDERS_FORMAT_VERSION,
             default_provider_id: None,
             providers: Vec::new(),
+            global_system_prompt: None,
+            host_system_prompts: Vec::new(),
+            slash_templates: Vec::new(),
         }
     }
 
@@ -533,6 +939,228 @@ impl AiProviderBook {
         Ok(())
     }
 
+    /// Updates the selectable models list for an existing provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem`] if `id` is missing or any model fails validation.
+    pub fn set_provider_models(
+        &mut self,
+        id: AiProviderId,
+        models: impl IntoIterator<Item = String>,
+    ) -> Result<(), AiBookProblem> {
+        let normalized = normalize_models(models)?;
+        let Some(provider) = self.providers.iter_mut().find(|provider| provider.id == id) else {
+            return Err(AiBookProblem::UnknownProvider { id });
+        };
+        provider.models = normalized;
+        Ok(())
+    }
+
+    /// Updates generation options (`temperature`, `max_output_limit`, `reasoning_effort`)
+    /// for an existing provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem`] if `id` is missing or any option is invalid.
+    pub fn set_provider_options(
+        &mut self,
+        id: AiProviderId,
+        temperature: Option<f32>,
+        max_output_limit: Option<u32>,
+        reasoning_effort: Option<AiReasoningEffort>,
+    ) -> Result<(), AiBookProblem> {
+        if let Some(temp) = temperature {
+            check_temperature(temp)?;
+        }
+        if let Some(limit) = max_output_limit {
+            check_output_limit(limit)?;
+        }
+        let Some(provider) = self.providers.iter_mut().find(|provider| provider.id == id) else {
+            return Err(AiBookProblem::UnknownProvider { id });
+        };
+        provider.temperature = temperature;
+        provider.max_output_limit = max_output_limit;
+        provider.reasoning_effort = reasoning_effort;
+        Ok(())
+    }
+
+    /// Global operational system rule applied across AI conversations, if configured.
+    #[must_use]
+    pub fn global_system_prompt(&self) -> Option<&str> {
+        self.global_system_prompt.as_deref()
+    }
+
+    /// Sets or clears the global operational system prompt (blank/whitespace clears it).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem::SystemPromptTooLong`] if the text exceeds [`MAX_AI_SYSTEM_PROMPT_CHARS`].
+    pub fn set_global_system_prompt(
+        &mut self,
+        prompt: Option<String>,
+    ) -> Result<(), AiBookProblem> {
+        match prompt {
+            Some(text) if !text.trim().is_empty() => {
+                check_system_prompt(&text)?;
+                self.global_system_prompt = Some(text);
+            }
+            _ => {
+                self.global_system_prompt = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every configured host-specific system rule.
+    #[must_use]
+    pub fn host_system_prompts(&self) -> &[AiHostRule] {
+        &self.host_system_prompts
+    }
+
+    /// Looks up the host-specific system prompt for `host_id`, if any.
+    #[must_use]
+    pub fn host_system_prompt(&self, host_id: HostId) -> Option<&str> {
+        self.host_system_prompts
+            .iter()
+            .find(|rule| rule.host_id == host_id)
+            .map(|rule| rule.prompt.as_str())
+    }
+
+    /// Sets or updates the system rule for `host_id`; a blank prompt removes the rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem`] if the prompt is too long or [`MAX_AI_HOST_RULES`] would be exceeded.
+    pub fn set_host_system_prompt(
+        &mut self,
+        host_id: HostId,
+        prompt: impl Into<String>,
+    ) -> Result<(), AiBookProblem> {
+        let prompt = prompt.into();
+        if prompt.trim().is_empty() {
+            self.remove_host_system_prompt(host_id);
+            return Ok(());
+        }
+        check_system_prompt(&prompt)?;
+        if let Some(existing) = self
+            .host_system_prompts
+            .iter_mut()
+            .find(|rule| rule.host_id == host_id)
+        {
+            existing.prompt = prompt;
+            return Ok(());
+        }
+        if self.host_system_prompts.len() >= MAX_AI_HOST_RULES {
+            return Err(AiBookProblem::TooManyHostRules {
+                max: MAX_AI_HOST_RULES,
+            });
+        }
+        self.host_system_prompts
+            .push(AiHostRule { host_id, prompt });
+        Ok(())
+    }
+
+    /// Removes the host-specific system rule for `host_id`, returning it if present.
+    pub fn remove_host_system_prompt(&mut self, host_id: HostId) -> Option<AiHostRule> {
+        let index = self
+            .host_system_prompts
+            .iter()
+            .position(|rule| rule.host_id == host_id)?;
+        Some(self.host_system_prompts.remove(index))
+    }
+
+    /// Every configured custom slash command template.
+    #[must_use]
+    pub fn slash_templates(&self) -> &[AiSlashTemplate] {
+        &self.slash_templates
+    }
+
+    /// Looks up a custom slash command template by id.
+    #[must_use]
+    pub fn get_slash_template(&self, id: &str) -> Option<&AiSlashTemplate> {
+        self.slash_templates.iter().find(|tpl| tpl.id == id)
+    }
+
+    /// Creates a new custom slash command template and returns its stable id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem`] on invalid fields, duplicate command name, or exceeding [`MAX_AI_SLASH_TEMPLATES`].
+    pub fn create_slash_template(
+        &mut self,
+        command: impl Into<String>,
+        title: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Result<String, AiBookProblem> {
+        if self.slash_templates.len() >= MAX_AI_SLASH_TEMPLATES {
+            return Err(AiBookProblem::TooManySlashTemplates {
+                max: MAX_AI_SLASH_TEMPLATES,
+            });
+        }
+        let command = normalize_slash_command(&command.into())?;
+        let title = check_slash_title(&title.into())?;
+        let prompt = check_slash_prompt(&prompt.into())?;
+        if self.slash_templates.iter().any(|tpl| {
+            normalize_slash_command(&tpl.command).ok().as_deref() == Some(command.as_str())
+        }) {
+            return Err(AiBookProblem::DuplicateSlashCommand { command });
+        }
+        let id = Uuid::new_v4().to_string();
+        self.slash_templates.push(AiSlashTemplate {
+            id: id.clone(),
+            command,
+            title,
+            prompt,
+        });
+        Ok(id)
+    }
+
+    /// Updates an existing custom slash command template in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiBookProblem`] if `id` is missing, any field is invalid, or the command collides.
+    pub fn update_slash_template(
+        &mut self,
+        id: &str,
+        command: impl Into<String>,
+        title: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Result<(), AiBookProblem> {
+        let command = normalize_slash_command(&command.into())?;
+        let title = check_slash_title(&title.into())?;
+        let prompt = check_slash_prompt(&prompt.into())?;
+        if self.slash_templates.iter().any(|tpl| {
+            tpl.id != id
+                && normalize_slash_command(&tpl.command).ok().as_deref() == Some(command.as_str())
+        }) {
+            return Err(AiBookProblem::DuplicateSlashCommand { command });
+        }
+        let Some(existing) = self.slash_templates.iter_mut().find(|tpl| tpl.id == id) else {
+            return Err(AiBookProblem::UnknownSlashTemplate { id: id.to_owned() });
+        };
+        existing.command = command;
+        existing.title = title;
+        existing.prompt = prompt;
+        Ok(())
+    }
+
+    /// Removes a custom slash command template by id.
+    pub fn remove_slash_template(&mut self, id: &str) -> Option<AiSlashTemplate> {
+        let index = self.slash_templates.iter().position(|tpl| tpl.id == id)?;
+        Some(self.slash_templates.remove(index))
+    }
+
+    /// Whether the book has no providers, no system rules, and no slash templates.
+    #[must_use]
+    pub fn is_completely_empty(&self) -> bool {
+        self.providers.is_empty()
+            && self.global_system_prompt.is_none()
+            && self.host_system_prompts.is_empty()
+            && self.slash_templates.is_empty()
+    }
+
     /// Sets or clears the default provider.
     ///
     /// # Errors
@@ -580,6 +1208,9 @@ impl AiProviderBook {
             provider.validate().map_err(|problem| {
                 format!("the AI provider {} is not valid: {problem}", provider.id)
             })?;
+            provider.validate_options().map_err(|problem| {
+                format!("the AI provider {} is not valid: {problem}", provider.id)
+            })?;
             if !seen.insert(provider.id) {
                 return Err(format!(
                     "two AI providers share the id {}; the file was not loaded",
@@ -593,6 +1224,72 @@ impl AiProviderBook {
             return Err(format!(
                 "the default AI provider {default_id} does not exist in the provider list"
             ));
+        }
+        if let Some(global_prompt) = self.global_system_prompt.as_deref() {
+            check_system_prompt(global_prompt).map_err(|problem| {
+                format!("the global AI system prompt is not valid: {problem}")
+            })?;
+        }
+        if self.host_system_prompts.len() > MAX_AI_HOST_RULES {
+            return Err(format!(
+                "the AI provider book has {} host rules, exceeding the {MAX_AI_HOST_RULES} limit",
+                self.host_system_prompts.len()
+            ));
+        }
+        let mut seen_hosts = HashSet::new();
+        for rule in &self.host_system_prompts {
+            if !seen_hosts.insert(rule.host_id) {
+                return Err(format!(
+                    "two AI host rules share the host id {}; the file was not loaded",
+                    rule.host_id
+                ));
+            }
+            if rule.prompt.trim().is_empty() {
+                return Err(format!(
+                    "the AI host rule for {} has an empty prompt",
+                    rule.host_id
+                ));
+            }
+            check_system_prompt(&rule.prompt).map_err(|problem| {
+                format!(
+                    "the AI host rule for {} is not valid: {problem}",
+                    rule.host_id
+                )
+            })?;
+        }
+        if self.slash_templates.len() > MAX_AI_SLASH_TEMPLATES {
+            return Err(format!(
+                "the AI provider book has {} slash templates, exceeding the {MAX_AI_SLASH_TEMPLATES} limit",
+                self.slash_templates.len()
+            ));
+        }
+        let mut seen_tpl_ids = HashSet::new();
+        let mut seen_commands = HashSet::new();
+        for tpl in &self.slash_templates {
+            let trimmed_id = tpl.id.trim();
+            if trimmed_id.is_empty() || trimmed_id.chars().any(char::is_control) {
+                return Err("a slash template has an invalid id".to_owned());
+            }
+            if !seen_tpl_ids.insert(trimmed_id) {
+                return Err(format!(
+                    "two slash templates share the id \"{}\"; the file was not loaded",
+                    tpl.id
+                ));
+            }
+            let normalized_cmd = normalize_slash_command(&tpl.command).map_err(|problem| {
+                format!("the slash template {} is not valid: {problem}", tpl.id)
+            })?;
+            if !seen_commands.insert(normalized_cmd.clone()) {
+                return Err(format!(
+                    "two slash templates share the command \"/{normalized_cmd}\""
+                ));
+            }
+            check_slash_title(&tpl.title).map_err(|problem| {
+                format!("the slash template {} is not valid: {problem}", tpl.id)
+            })?;
+            check_slash_prompt(&tpl.prompt).map_err(|problem| {
+                format!("the slash template {} is not valid: {problem}", tpl.id)
+            })?;
         }
         Ok(())
     }
@@ -756,5 +1453,131 @@ mod tests {
         let future: AiProviderBook =
             serde_json::from_str(r#"{"version":5,"providers":[]}"#).expect("decodes");
         assert!(future.validate().is_err());
+    }
+
+    #[test]
+    fn multi_model_options_rules_and_slash_templates_round_trip_with_v0_6_2_compat() {
+        // Legacy v0.6.2 ai_providers.json deserializes losslessly at version 1.
+        let legacy = r#"{
+            "version": 1,
+            "default_provider_id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+            "providers": [
+                {
+                    "id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+                    "name": "OpenAI",
+                    "protocol": "openai_compatible",
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "gpt-4.1",
+                    "has_api_key": true
+                }
+            ]
+        }"#;
+        let mut book: AiProviderBook = serde_json::from_str(legacy).expect("decodes v0.6.2");
+        assert_eq!(book.validate(), Ok(()));
+        let id = book.providers()[0].id();
+        assert!(book.providers()[0].models().is_empty());
+        assert_eq!(book.providers()[0].all_models(), vec!["gpt-4.1"]);
+        assert_eq!(book.providers()[0].temperature(), None);
+        assert_eq!(book.providers()[0].max_output_limit(), None);
+        assert_eq!(book.providers()[0].reasoning_effort(), None);
+        assert_eq!(book.global_system_prompt(), None);
+        assert!(book.host_system_prompts().is_empty());
+        assert!(book.slash_templates().is_empty());
+
+        // Re-serializing legacy book omits new optional fields.
+        let legacy_reencoded = serde_json::to_string(&book).expect("encodes");
+        for absent in [
+            "models",
+            "temperature",
+            "max_output_limit",
+            "reasoning_effort",
+            "global_system_prompt",
+            "host_system_prompts",
+            "slash_templates",
+        ] {
+            assert!(!legacy_reencoded.contains(absent), "{legacy_reencoded}");
+        }
+
+        // Populate models, generation options, global/host rules, and slash templates.
+        book.set_provider_models(
+            id,
+            [
+                "gpt-4.1-mini".to_owned(),
+                "o3-mini".to_owned(),
+                "gpt-4.1-mini".to_owned(),
+            ],
+        )
+        .expect("models set");
+        assert_eq!(
+            book.get(id).expect("exists").models(),
+            &["gpt-4.1-mini", "o3-mini"]
+        );
+        assert_eq!(
+            book.get(id).expect("exists").all_models(),
+            vec!["gpt-4.1", "gpt-4.1-mini", "o3-mini"]
+        );
+
+        book.set_provider_options(id, Some(0.3), Some(8192), Some(AiReasoningEffort::High))
+            .expect("options set");
+        book.set_global_system_prompt(Some("Always check logs before restarting.".to_owned()))
+            .expect("global rule");
+        let host_id = HostId::new();
+        book.set_host_system_prompt(host_id, "Production DB: read-only checks first.")
+            .expect("host rule");
+        let tpl_id = book
+            .create_slash_template(
+                "/Nginx-Check",
+                "Nginx Triage",
+                "Inspect nginx error logs and upstream timeouts.",
+            )
+            .expect("slash template");
+        assert_eq!(
+            book.get_slash_template(&tpl_id).expect("tpl").command,
+            "nginx-check"
+        );
+
+        // Duplicate command rejected.
+        assert_eq!(
+            book.create_slash_template("nginx-check", "Dup", "prompt"),
+            Err(AiBookProblem::DuplicateSlashCommand {
+                command: "nginx-check".to_owned()
+            })
+        );
+
+        // Invalid temperature / output limit rejected.
+        assert_eq!(
+            book.set_provider_options(id, Some(2.5), None, None),
+            Err(AiBookProblem::InvalidTemperature)
+        );
+        assert_eq!(
+            book.set_provider_options(id, Some(f32::NAN), None, None),
+            Err(AiBookProblem::InvalidTemperature)
+        );
+        assert_eq!(
+            book.set_provider_options(id, None, Some(0), None),
+            Err(AiBookProblem::InvalidOutputLimit {
+                max: MAX_AI_OUTPUT_LIMIT
+            })
+        );
+
+        // Serialized JSON still contains zero forbidden substrings.
+        let json = serde_json::to_string_pretty(&book).expect("encodes");
+        for forbidden in [
+            "password",
+            "passphrase",
+            "secret",
+            "token",
+            "credential",
+            "private_key",
+        ] {
+            assert!(!json.to_ascii_lowercase().contains(forbidden), "{json}");
+        }
+        let decoded: AiProviderBook = serde_json::from_str(&json).expect("decodes");
+        assert_eq!(decoded, book);
+        assert_eq!(decoded.validate(), Ok(()));
+        assert_eq!(
+            decoded.host_system_prompt(host_id),
+            Some("Production DB: read-only checks first.")
+        );
     }
 }

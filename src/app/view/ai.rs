@@ -6927,13 +6927,7 @@ impl ShelluneView {
         self.ai_history.push_message(
             conversation_id.to_owned(),
             None,
-            AiHistoryMessage {
-                role,
-                content: content.to_owned(),
-                created_unix: now_unix(),
-                cancelled: false,
-                context_labels: Vec::new(),
-            },
+            AiHistoryMessage::new(role, content, now_unix()),
         );
         cx.notify();
     }

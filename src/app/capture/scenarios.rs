@@ -514,13 +514,7 @@ fn seed_ai_history(root: &Path) -> Result<(), String> {
         book.push_message(
             "global",
             provider,
-            AiHistoryMessage {
-                role,
-                content: content.to_owned(),
-                created_unix,
-                cancelled: false,
-                context_labels: Vec::new(),
-            },
+            AiHistoryMessage::new(role, content, created_unix),
         );
     }
     AiHistoryStore::at(root)
@@ -577,13 +571,7 @@ fn push_ai_turns(root: &Path, turns: &[(AiMessageRole, &str, u64)]) -> Result<()
         book.push_message(
             "global",
             provider,
-            AiHistoryMessage {
-                role: *role,
-                content: (*content).to_owned(),
-                created_unix: *created_unix,
-                cancelled: false,
-                context_labels: Vec::new(),
-            },
+            AiHistoryMessage::new(*role, *content, *created_unix),
         );
     }
     store

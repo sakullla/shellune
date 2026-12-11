@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use shellune_core::AiProviderId;
+use shellune_core::{AiProviderId, MAX_AI_MODEL_CHARS};
 
 use crate::error::PersistError;
 use crate::store::{load_versioned, save_versioned};
@@ -37,6 +37,21 @@ pub const MAX_AI_CONTEXT_LABELS: usize = 32;
 /// Maximum characters per attached context label.
 pub const MAX_AI_CONTEXT_LABEL_CHARS: usize = 120;
 
+/// Maximum characters for a stored finish reason string.
+pub const MAX_AI_FINISH_REASON_CHARS: usize = 64;
+
+/// Maximum number of stored tool call records per assistant message.
+pub const MAX_AI_TOOL_RECORDS: usize = 32;
+
+/// Maximum characters for a stored tool name or target label.
+pub const MAX_AI_TOOL_LABEL_CHARS: usize = 128;
+
+/// Maximum characters for a stored tool status label.
+pub const MAX_AI_TOOL_STATUS_CHARS: usize = 64;
+
+/// Maximum characters for a stored redacted tool input or result summary.
+pub const MAX_AI_TOOL_SUMMARY_CHARS: usize = 2_000;
+
 const AUTO_TITLE_MAX_CHARS: usize = 60;
 
 const LABEL: &str = "AI conversation history";
@@ -44,6 +59,11 @@ const LABEL: &str = "AI conversation history";
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 fn new_thread_id() -> String {
@@ -95,6 +115,35 @@ fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn clamp_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() > max_chars {
+        raw.chars().take(max_chars).collect()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn normalize_tool_record(mut record: AiStoredToolRecord) -> Option<AiStoredToolRecord> {
+    record.tool_name = sanitize_single_line(&record.tool_name, MAX_AI_TOOL_LABEL_CHARS);
+    record.status = sanitize_single_line(&record.status, MAX_AI_TOOL_STATUS_CHARS);
+    if record.tool_name.is_empty() || record.status.is_empty() {
+        return None;
+    }
+    record.target = record
+        .target
+        .map(|value| sanitize_single_line(&value, MAX_AI_TOOL_LABEL_CHARS))
+        .filter(|value| !value.is_empty());
+    record.input_summary = record
+        .input_summary
+        .map(|value| clamp_chars(&value, MAX_AI_TOOL_SUMMARY_CHARS))
+        .filter(|value| !value.is_empty());
+    record.result_summary = record
+        .result_summary
+        .map(|value| clamp_chars(&value, MAX_AI_TOOL_SUMMARY_CHARS))
+        .filter(|value| !value.is_empty());
+    Some(record)
+}
+
 fn normalize_message(mut message: AiHistoryMessage) -> AiHistoryMessage {
     if message.content.chars().count() > MAX_AI_MESSAGE_CHARS {
         message.content = message.content.chars().take(MAX_AI_MESSAGE_CHARS).collect();
@@ -113,6 +162,22 @@ fn normalize_message(mut message: AiHistoryMessage) -> AiHistoryMessage {
         }
         message.context_labels = cleaned;
     }
+    message.model = message
+        .model
+        .map(|m| sanitize_single_line(&m, MAX_AI_MODEL_CHARS))
+        .filter(|m| !m.is_empty());
+    message.finish_reason = message
+        .finish_reason
+        .map(|r| sanitize_single_line(&r, MAX_AI_FINISH_REASON_CHARS))
+        .filter(|r| !r.is_empty());
+    if !message.tool_records.is_empty() {
+        message.tool_records = message
+            .tool_records
+            .into_iter()
+            .filter_map(normalize_tool_record)
+            .take(MAX_AI_TOOL_RECORDS)
+            .collect();
+    }
     message
 }
 
@@ -126,10 +191,55 @@ pub enum AiMessageRole {
     Assistant,
 }
 
+/// Non-sensitive usage counts stored alongside an assistant reply (R2, R4).
+///
+/// Field names intentionally avoid sensitive key names checked by storage's `SECRET_KEYS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiStoredUsage {
+    /// Prompt / input unit count.
+    #[serde(default)]
+    pub input_units: u64,
+    /// Completion / output unit count.
+    #[serde(default)]
+    pub output_units: u64,
+    /// Total unit count.
+    #[serde(default)]
+    pub total_units: u64,
+}
+
+/// Redacted summary of one internal tool invocation executed during an assistant turn (R3, R4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiStoredToolRecord {
+    /// Invoked internal tool name.
+    pub tool_name: String,
+    /// Optional target description (host name, session label, note title, path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Execution disposition (e.g. `"ok"`, `"denied"`, `"error"`, `"cancelled"`).
+    pub status: String,
+    /// Optional redacted summary of tool arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_summary: Option<String>,
+    /// Optional redacted summary of tool output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+    /// Whether sensitive patterns were scrubbed before persisting.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redacted: bool,
+    /// Optional elapsed wall-clock duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 /// One persisted message inside a local AI conversation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiHistoryMessage {
+    /// Stable monotonic per-conversation message identifier (R4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
     /// Speaker role.
     pub role: AiMessageRole,
     /// Message text (never contains raw API keys).
@@ -143,31 +253,57 @@ pub struct AiHistoryMessage {
     /// Short summary labels of explicit context chips attached to this turn (R4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_labels: Vec<String>,
+    /// Actual generating model identifier stamped onto an assistant reply (R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Provider finish/stop reason for this reply (e.g. `"stop"`, `"length"`, `"tool_calls"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    /// Usage counts reported for this reply, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AiStoredUsage>,
+    /// Redacted summaries of internal tool calls executed during this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_records: Vec<AiStoredToolRecord>,
 }
 
 impl AiHistoryMessage {
-    /// Creates a user turn with no attached context labels.
+    /// Creates a message with the given role, content, and timestamp.
     #[must_use]
-    pub fn user(content: impl Into<String>, created_unix: u64) -> Self {
+    pub fn new(role: AiMessageRole, content: impl Into<String>, created_unix: u64) -> Self {
         Self {
-            role: AiMessageRole::User,
+            id: None,
+            role,
             content: content.into(),
             created_unix,
             cancelled: false,
             context_labels: Vec::new(),
+            model: None,
+            finish_reason: None,
+            usage: None,
+            tool_records: Vec::new(),
         }
+    }
+
+    /// Creates a user turn with no attached context labels.
+    #[must_use]
+    pub fn user(content: impl Into<String>, created_unix: u64) -> Self {
+        Self::new(AiMessageRole::User, content, created_unix)
     }
 
     /// Creates an assistant turn.
     #[must_use]
     pub fn assistant(content: impl Into<String>, created_unix: u64, cancelled: bool) -> Self {
-        Self {
-            role: AiMessageRole::Assistant,
-            content: content.into(),
-            created_unix,
-            cancelled,
-            context_labels: Vec::new(),
-        }
+        let mut msg = Self::new(AiMessageRole::Assistant, content, created_unix);
+        msg.cancelled = cancelled;
+        msg
+    }
+
+    /// Assigns an explicit stable message identifier.
+    #[must_use]
+    pub const fn with_id(mut self, id: u64) -> Self {
+        self.id = Some(id);
+        self
     }
 
     /// Attaches summary labels of explicit context chips sent with this turn.
@@ -177,6 +313,34 @@ impl AiHistoryMessage {
         labels: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         self.context_labels = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Stamps the model identifier that generated this assistant reply.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Stamps the provider finish reason on this assistant reply.
+    #[must_use]
+    pub fn with_finish_reason(mut self, finish_reason: impl Into<String>) -> Self {
+        self.finish_reason = Some(finish_reason.into());
+        self
+    }
+
+    /// Stamps non-sensitive usage counts on this assistant reply.
+    #[must_use]
+    pub const fn with_usage(mut self, usage: AiStoredUsage) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    /// Attaches redacted tool invocation records to this assistant reply.
+    #[must_use]
+    pub fn with_tool_records(mut self, tool_records: Vec<AiStoredToolRecord>) -> Self {
+        self.tool_records = tool_records;
         self
     }
 }
@@ -198,6 +362,15 @@ pub struct AiConversation {
     /// Last used provider id, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<AiProviderId>,
+    /// Last selected model identifier for this conversation (R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Persisted assistant mode (`Some(true)` = Troubleshooting Assistant, `Some(false)` = Pure Chat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_mode: Option<bool>,
+    /// Monotonic generator for stable per-message IDs within this conversation (R4).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_message_id: u64,
     /// Last update timestamp in seconds since the Unix epoch.
     #[serde(default)]
     pub updated_unix: u64,
@@ -212,6 +385,43 @@ impl AiConversation {
     #[must_use]
     pub fn effective_scope(&self) -> &str {
         self.scope.as_deref().unwrap_or(self.id.as_str())
+    }
+
+    /// Next monotonic message id that is strictly greater than all existing message ids
+    /// and at least `self.messages.len()` for legacy v0.6.2 conversations.
+    #[must_use]
+    pub fn effective_next_message_id(&self) -> u64 {
+        let max_existing_next = self
+            .messages
+            .iter()
+            .filter_map(|msg| msg.id)
+            .max()
+            .map_or(0, |id| id.saturating_add(1));
+        self.next_message_id
+            .max(self.messages.len() as u64)
+            .max(max_existing_next)
+    }
+
+    /// Stable message id for the message at `index`, falling back to `index as u64`
+    /// for legacy messages that predate explicit message ids.
+    #[must_use]
+    pub fn message_id_at(&self, index: usize) -> Option<u64> {
+        self.messages
+            .get(index)
+            .map(|msg| msg.id.unwrap_or(index as u64))
+    }
+
+    fn ensure_backfilled_message_ids(&mut self) {
+        let mut cursor = 0u64;
+        for msg in &mut self.messages {
+            if let Some(existing) = msg.id {
+                cursor = cursor.max(existing.saturating_add(1));
+            } else {
+                msg.id = Some(cursor);
+                cursor = cursor.saturating_add(1);
+            }
+        }
+        self.next_message_id = self.next_message_id.max(cursor);
     }
 
     /// Human-readable thread title: the explicit user title when set, otherwise
@@ -333,11 +543,58 @@ impl AiHistoryBook {
             scope: Some(normalized_scope),
             title: None,
             provider_id: None,
+            model: None,
+            assistant_mode: None,
+            next_message_id: 0,
             updated_unix: now_unix,
             messages: Vec::new(),
         });
         self.evict_excess(&id);
         id
+    }
+
+    /// Updates the persisted `(provider_id, model)` selection for conversation `id`.
+    pub fn set_conversation_model(
+        &mut self,
+        id: &str,
+        provider_id: Option<AiProviderId>,
+        model: Option<String>,
+    ) -> bool {
+        let Some(conv) = self.conversations.iter_mut().find(|conv| conv.id == id) else {
+            return false;
+        };
+        conv.provider_id = provider_id;
+        conv.model = model
+            .map(|m| sanitize_single_line(&m, MAX_AI_MODEL_CHARS))
+            .filter(|m| !m.is_empty());
+        true
+    }
+
+    /// Updates the persisted assistant mode (`Some(true)` = Troubleshooting Assistant,
+    /// `Some(false)` = Pure Chat) for conversation `id`.
+    pub fn set_conversation_assistant_mode(
+        &mut self,
+        id: &str,
+        assistant_mode: Option<bool>,
+    ) -> bool {
+        let Some(conv) = self.conversations.iter_mut().find(|conv| conv.id == id) else {
+            return false;
+        };
+        conv.assistant_mode = assistant_mode;
+        true
+    }
+
+    /// Clears all messages inside conversation `id` while keeping the thread,
+    /// its title, scope, selected provider/model, assistant mode, and monotonic
+    /// `next_message_id` intact (R4).
+    pub fn clear_conversation_messages(&mut self, id: &str, now_unix: u64) -> bool {
+        let Some(conv) = self.conversations.iter_mut().find(|conv| conv.id == id) else {
+            return false;
+        };
+        conv.next_message_id = conv.effective_next_message_id();
+        conv.messages.clear();
+        conv.updated_unix = conv.updated_unix.max(now_unix);
+        true
     }
 
     /// Renames a conversation thread; an empty or whitespace-only title clears the
@@ -413,7 +670,7 @@ impl AiHistoryBook {
         if trimmed_id.is_empty() {
             return;
         }
-        let message = normalize_message(message);
+        let mut message = normalize_message(message);
         let updated_unix = message.created_unix;
         let normalized_scope = scope
             .map(|s| s.trim().to_owned())
@@ -430,6 +687,13 @@ impl AiHistoryBook {
             if provider_id.is_some() {
                 conv.provider_id = provider_id;
             }
+            conv.ensure_backfilled_message_ids();
+            let assigned_id = match message.id {
+                Some(explicit) => explicit,
+                None => conv.effective_next_message_id(),
+            };
+            message.id = Some(assigned_id);
+            conv.next_message_id = conv.next_message_id.max(assigned_id.saturating_add(1));
             conv.updated_unix = conv.updated_unix.max(updated_unix);
             conv.messages.push(message);
             if conv.messages.len() > MAX_AI_MESSAGES_PER_CONVERSATION {
@@ -438,11 +702,17 @@ impl AiHistoryBook {
             }
         } else {
             let new_id = trimmed_id.to_owned();
+            let assigned_id = message.id.unwrap_or(0);
+            message.id = Some(assigned_id);
+            let conv_model = message.model.clone();
             self.conversations.push(AiConversation {
                 id: new_id.clone(),
                 scope: normalized_scope,
                 title: None,
                 provider_id,
+                model: conv_model,
+                assistant_mode: None,
+                next_message_id: assigned_id.saturating_add(1),
                 updated_unix,
                 messages: vec![message],
             });
@@ -588,6 +858,16 @@ impl AiHistoryBook {
                     conv.id
                 ));
             }
+            if let Some(model) = conv.model.as_deref()
+                && (model.trim().is_empty()
+                    || model.chars().any(char::is_control)
+                    || model.chars().count() > MAX_AI_MODEL_CHARS)
+            {
+                return Err(format!(
+                    "AI conversation \"{}\" has an unusable model identifier",
+                    conv.id
+                ));
+            }
             if conv.messages.len() > MAX_AI_MESSAGES_PER_CONVERSATION {
                 return Err(format!(
                     "AI conversation \"{}\" has {} messages, exceeding {MAX_AI_MESSAGES_PER_CONVERSATION}",
@@ -595,7 +875,16 @@ impl AiHistoryBook {
                     conv.messages.len()
                 ));
             }
+            let mut seen_msg_ids = HashSet::new();
             for message in &conv.messages {
+                if let Some(mid) = message.id
+                    && !seen_msg_ids.insert(mid)
+                {
+                    return Err(format!(
+                        "AI conversation \"{}\" has duplicate message id {mid}",
+                        conv.id
+                    ));
+                }
                 if message.content.chars().count() > MAX_AI_MESSAGE_CHARS {
                     return Err(format!(
                         "a message in AI conversation \"{}\" exceeds {MAX_AI_MESSAGE_CHARS} characters",
@@ -613,6 +902,77 @@ impl AiHistoryBook {
                     if label.chars().count() > MAX_AI_CONTEXT_LABEL_CHARS {
                         return Err(format!(
                             "a context label in AI conversation \"{}\" exceeds {MAX_AI_CONTEXT_LABEL_CHARS} characters",
+                            conv.id
+                        ));
+                    }
+                }
+                if let Some(model) = message.model.as_deref()
+                    && (model.trim().is_empty()
+                        || model.chars().any(char::is_control)
+                        || model.chars().count() > MAX_AI_MODEL_CHARS)
+                {
+                    return Err(format!(
+                        "a message in AI conversation \"{}\" has an unusable model identifier",
+                        conv.id
+                    ));
+                }
+                if let Some(reason) = message.finish_reason.as_deref()
+                    && (reason.chars().any(char::is_control)
+                        || reason.chars().count() > MAX_AI_FINISH_REASON_CHARS)
+                {
+                    return Err(format!(
+                        "a message in AI conversation \"{}\" has an unusable finish_reason",
+                        conv.id
+                    ));
+                }
+                if message.tool_records.len() > MAX_AI_TOOL_RECORDS {
+                    return Err(format!(
+                        "a message in AI conversation \"{}\" has {} tool records, exceeding {MAX_AI_TOOL_RECORDS}",
+                        conv.id,
+                        message.tool_records.len()
+                    ));
+                }
+                for record in &message.tool_records {
+                    if record.tool_name.trim().is_empty()
+                        || record.tool_name.chars().any(char::is_control)
+                        || record.tool_name.chars().count() > MAX_AI_TOOL_LABEL_CHARS
+                    {
+                        return Err(format!(
+                            "a tool record in AI conversation \"{}\" has an unusable tool_name",
+                            conv.id
+                        ));
+                    }
+                    if record.status.trim().is_empty()
+                        || record.status.chars().any(char::is_control)
+                        || record.status.chars().count() > MAX_AI_TOOL_STATUS_CHARS
+                    {
+                        return Err(format!(
+                            "a tool record in AI conversation \"{}\" has an unusable status",
+                            conv.id
+                        ));
+                    }
+                    if let Some(target) = record.target.as_deref()
+                        && (target.chars().any(char::is_control)
+                            || target.chars().count() > MAX_AI_TOOL_LABEL_CHARS)
+                    {
+                        return Err(format!(
+                            "a tool record in AI conversation \"{}\" has an unusable target",
+                            conv.id
+                        ));
+                    }
+                    if let Some(summary) = record.input_summary.as_deref()
+                        && summary.chars().count() > MAX_AI_TOOL_SUMMARY_CHARS
+                    {
+                        return Err(format!(
+                            "a tool record in AI conversation \"{}\" exceeds input_summary limit",
+                            conv.id
+                        ));
+                    }
+                    if let Some(summary) = record.result_summary.as_deref()
+                        && summary.chars().count() > MAX_AI_TOOL_SUMMARY_CHARS
+                    {
+                        return Err(format!(
+                            "a tool record in AI conversation \"{}\" exceeds result_summary limit",
                             conv.id
                         ));
                     }
@@ -908,5 +1268,103 @@ mod tests {
             "oldest thread should be evicted once cap is exceeded"
         );
         assert_eq!(book.validate(), Ok(()));
+    }
+
+    #[test]
+    fn conversation_model_assistant_mode_stable_ids_usage_tools_and_clear_messages_work() {
+        let dir = scratch("enhanced-history");
+        let store = AiHistoryStore::at(&dir);
+        let provider = AiProviderId::new();
+        let mut book = AiHistoryBook::new();
+        let tid = book.create_thread("host:prod-1", 100);
+        assert!(book.rename_thread(&tid, "502 Triage"));
+        assert!(book.set_conversation_model(&tid, Some(provider), Some("gpt-4.1-mini".to_owned())));
+        assert!(book.set_conversation_assistant_mode(&tid, Some(true)));
+
+        // Push >200 messages and verify stable monotonic IDs survive drain(..excess).
+        for idx in 0..205u64 {
+            book.push_message_in_scope(
+                &tid,
+                Some("host:prod-1".to_owned()),
+                Some(provider),
+                if idx % 2 == 0 {
+                    AiHistoryMessage::user(format!("Q{idx}"), 200 + idx)
+                } else {
+                    AiHistoryMessage::assistant(format!("A{idx}"), 200 + idx, false)
+                        .with_model("gpt-4.1-mini")
+                        .with_finish_reason("stop")
+                        .with_usage(AiStoredUsage {
+                            input_units: 120,
+                            output_units: 45,
+                            total_units: 165,
+                        })
+                        .with_tool_records(vec![AiStoredToolRecord {
+                            tool_name: "read_terminal_output".to_owned(),
+                            target: Some("prod-1".to_owned()),
+                            status: "ok".to_owned(),
+                            input_summary: Some("lines=50".to_owned()),
+                            result_summary: Some("nginx ok <redacted>".to_owned()),
+                            redacted: true,
+                            duration_ms: Some(12),
+                        }])
+                },
+            );
+        }
+
+        let conv = book.get(&tid).expect("thread exists");
+        assert_eq!(conv.messages.len(), MAX_AI_MESSAGES_PER_CONVERSATION);
+        assert_eq!(conv.next_message_id, 205);
+        assert_eq!(conv.messages.first().and_then(|m| m.id), Some(5));
+        assert_eq!(conv.messages.last().and_then(|m| m.id), Some(204));
+        assert_eq!(conv.model.as_deref(), Some("gpt-4.1-mini"));
+        assert_eq!(conv.assistant_mode, Some(true));
+
+        let last_assistant = conv
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == AiMessageRole::Assistant)
+            .expect("assistant message");
+        assert_eq!(last_assistant.model.as_deref(), Some("gpt-4.1-mini"));
+        assert_eq!(last_assistant.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            last_assistant.usage,
+            Some(AiStoredUsage {
+                input_units: 120,
+                output_units: 45,
+                total_units: 165,
+            })
+        );
+        assert_eq!(last_assistant.tool_records.len(), 1);
+        assert!(last_assistant.tool_records[0].redacted);
+
+        // Persisted JSON passes strict SECRET_KEYS load check and round-trips losslessly.
+        store.save(&book).expect("saves");
+        let loaded = store.load().expect("loads");
+        assert_eq!(loaded, book);
+
+        // clear_conversation_messages clears messages WITHOUT deleting the thread or its metadata.
+        assert!(book.clear_conversation_messages(&tid, 999));
+        let cleared = book
+            .get(&tid)
+            .expect("thread preserved after clear_conversation_messages");
+        assert!(cleared.messages.is_empty());
+        assert_eq!(cleared.title.as_deref(), Some("502 Triage"));
+        assert_eq!(cleared.provider_id, Some(provider));
+        assert_eq!(cleared.model.as_deref(), Some("gpt-4.1-mini"));
+        assert_eq!(cleared.assistant_mode, Some(true));
+        assert_eq!(cleared.next_message_id, 205);
+        assert_eq!(cleared.updated_unix, 999);
+
+        // Next message pushed after clearing continues monotonic IDs (205, not 0).
+        book.push_message_in_scope(
+            &tid,
+            Some("host:prod-1".to_owned()),
+            Some(provider),
+            AiHistoryMessage::user("Fresh turn", 1000),
+        );
+        assert_eq!(book.get(&tid).expect("exists").messages[0].id, Some(205));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -383,9 +383,9 @@ pub struct SharedData {
     known_hosts: HostTrust,
     #[serde(default)]
     preferences: SharedPreferences,
-    #[serde(default, skip_serializing_if = "NoteBook::is_empty")]
+    #[serde(default, skip_serializing_if = "NoteBook::is_completely_empty")]
     notes: NoteBook,
-    #[serde(default, skip_serializing_if = "AiProviderBook::is_empty")]
+    #[serde(default, skip_serializing_if = "AiProviderBook::is_completely_empty")]
     ai_providers: AiProviderBook,
 }
 
@@ -1493,8 +1493,8 @@ impl LocalState {
             && self.forwards.rules().is_empty()
             && self.snippets.is_empty()
             && self.known_hosts.is_empty()
-            && self.notes.is_empty()
-            && self.ai_providers.is_empty()
+            && self.notes.is_completely_empty()
+            && self.ai_providers.is_completely_empty()
     }
 }
 

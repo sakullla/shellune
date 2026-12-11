@@ -272,7 +272,7 @@ pub fn rebase_state(
             &base.ai_providers,
             &ours.ai_providers,
             &theirs.ai_providers,
-            |_| {},
+            normalize_ai_providers,
             |merged, ours, theirs| repair_ai_providers(merged, &[ours, theirs]),
             shellune_core::AiProviderBook::validate,
         );
@@ -389,10 +389,19 @@ fn merge(base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> 
     }
 }
 
-/// The `id` of a record, when it has a plain one.
+/// The `id` of a record, when it has a plain one (or `host_id` for `AiHostRule`).
 fn record_id(value: &Value) -> Option<String> {
-    let id = value.as_object()?.get("id")?;
-    (id.is_string() || id.is_number()).then(|| id.to_string())
+    let object = value.as_object()?;
+    if let Some(id) = object.get("id") {
+        return (id.is_string() || id.is_number()).then(|| id.to_string());
+    }
+    if object.contains_key("prompt")
+        && let Some(host_id) = object.get("host_id")
+        && host_id.is_string()
+    {
+        return Some(host_id.to_string());
+    }
+    None
 }
 
 /// The ids of a list of records, when every item has one and no two share it.
@@ -584,23 +593,69 @@ pub(super) fn is_tagged_enum_mismatch(
     )
 }
 
-/// Ensures every note inside a serialized `NoteBook` carries an explicit
-/// `"tags": []` array and `"pinned": false` default before three-way merging so
-/// removing the last tag on one side while adding a tag on the other, or
-/// toggling `pinned` concurrently with other fields (including against v0.4.56
-/// documents that omit `pinned`), merges cleanly.
+/// Ensures every note and custom template inside a serialized `NoteBook` carries
+/// explicit `"tags": []`, `"pinned": false`, and top-level `"templates": []`
+/// defaults before three-way merging so removing the last tag or template on one
+/// side while adding on the other merges cleanly (including against v0.4.56/v0.6.2
+/// documents).
 pub(super) fn normalize_note_tags(book: &mut Value) {
-    let Some(notes) = book.get_mut("notes").and_then(Value::as_array_mut) else {
+    let Some(book_obj) = book.as_object_mut() else {
         return;
     };
-    for note in notes {
-        if let Some(object) = note.as_object_mut() {
-            object
-                .entry("tags".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            object
-                .entry("pinned".to_owned())
-                .or_insert_with(|| Value::Bool(false));
+    book_obj
+        .entry("notes".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    book_obj
+        .entry("templates".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(notes) = book_obj.get_mut("notes").and_then(Value::as_array_mut) {
+        for note in notes {
+            if let Some(object) = note.as_object_mut() {
+                object
+                    .entry("tags".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                object
+                    .entry("pinned".to_owned())
+                    .or_insert_with(|| Value::Bool(false));
+            }
+        }
+    }
+    if let Some(templates) = book_obj.get_mut("templates").and_then(Value::as_array_mut) {
+        for tpl in templates {
+            if let Some(object) = tpl.as_object_mut() {
+                object
+                    .entry("tags".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+            }
+        }
+    }
+}
+
+/// Ensures optional skipped-when-empty arrays inside a serialized `AiProviderBook`
+/// (`providers`, `providers[*].models`, `host_system_prompts`, `slash_templates`)
+/// are materialized as empty arrays before three-way merging so concurrent adds
+/// and removals merge cleanly record-by-record / set-by-set (including against
+/// v0.6.2 documents).
+pub(super) fn normalize_ai_providers(book: &mut Value) {
+    let Some(book_obj) = book.as_object_mut() else {
+        return;
+    };
+    book_obj
+        .entry("providers".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    book_obj
+        .entry("host_system_prompts".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    book_obj
+        .entry("slash_templates".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(providers) = book_obj.get_mut("providers").and_then(Value::as_array_mut) {
+        for provider in providers {
+            if let Some(object) = provider.as_object_mut() {
+                object
+                    .entry("models".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+            }
         }
     }
 }
@@ -682,6 +737,15 @@ pub(super) fn repair_ai_providers(book: &mut Value, sources: &[&Value]) {
         let Some(provider_obj) = provider.as_object_mut() else {
             continue;
         };
+        if let Some(Value::Array(models)) = provider_obj.get_mut("models") {
+            let mut seen_models = HashSet::new();
+            models.retain(|item| {
+                item.as_str()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .is_some_and(|m| seen_models.insert(m.to_owned()))
+            });
+        }
         let Some(resolved_url) = provider_obj
             .get("base_url")
             .and_then(Value::as_str)
@@ -1240,5 +1304,107 @@ mod tests {
                 .accepted_unix(),
             150
         );
+    }
+
+    #[test]
+    fn concurrent_ai_models_host_rules_slash_templates_and_note_templates_rebase_cleanly() {
+        use shellune_core::{AiProtocol, AiProviderBook, HostId, NoteBook};
+
+        let host_a = HostId::new();
+        let host_b = HostId::new();
+        let mut base_ai = AiProviderBook::new();
+        let provider_id = base_ai
+            .create(
+                "OpenAI",
+                AiProtocol::OpenAiCompatible,
+                "https://api.openai.com/v1",
+                "gpt-4.1",
+                false,
+                true,
+            )
+            .expect("provider");
+        base_ai
+            .set_host_system_prompt(host_a, "Original A")
+            .expect("base host A");
+        let base_notes = NoteBook::new();
+
+        let mut ours_ai = base_ai.clone();
+        ours_ai
+            .set_provider_models(provider_id, ["gpt-4.1-mini".to_owned()])
+            .expect("ours models");
+        ours_ai
+            .set_host_system_prompt(host_a, "Updated A locally")
+            .expect("ours host A");
+        let slash_ours = ours_ai
+            .create_slash_template("ours", "Ours", "Local prompt")
+            .expect("slash ours");
+        let mut ours_notes = base_notes.clone();
+        let tpl_ours = ours_notes
+            .create_template("Ours", "", ["a".to_owned()], "body a")
+            .expect("tpl ours");
+
+        let mut theirs_ai = base_ai.clone();
+        theirs_ai
+            .set_provider_models(provider_id, ["o3-mini".to_owned()])
+            .expect("theirs models");
+        theirs_ai
+            .set_host_system_prompt(host_b, "Added B remotely")
+            .expect("theirs host B");
+        let slash_theirs = theirs_ai
+            .create_slash_template("theirs", "Theirs", "Remote prompt")
+            .expect("slash theirs");
+        let mut theirs_notes = base_notes.clone();
+        let tpl_theirs = theirs_notes
+            .create_template("Theirs", "", ["b".to_owned()], "body b")
+            .expect("tpl theirs");
+
+        let (rebased, dropped) = rebase_state(
+            &LocalState {
+                ai_providers: base_ai,
+                notes: base_notes,
+                ..LocalState::default()
+            },
+            &LocalState {
+                ai_providers: ours_ai,
+                notes: ours_notes,
+                ..LocalState::default()
+            },
+            &LocalState {
+                ai_providers: theirs_ai,
+                notes: theirs_notes,
+                ..LocalState::default()
+            },
+            Touched {
+                ai_providers: true,
+                notes: true,
+                ..Touched::default()
+            },
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let p = rebased.ai_providers.get(provider_id).expect("provider");
+        assert!(p.models().contains(&"gpt-4.1-mini".to_owned()));
+        assert!(p.models().contains(&"o3-mini".to_owned()));
+        assert_eq!(
+            rebased.ai_providers.host_system_prompt(host_a),
+            Some("Updated A locally")
+        );
+        assert_eq!(
+            rebased.ai_providers.host_system_prompt(host_b),
+            Some("Added B remotely")
+        );
+        assert!(
+            rebased
+                .ai_providers
+                .get_slash_template(&slash_ours)
+                .is_some()
+        );
+        assert!(
+            rebased
+                .ai_providers
+                .get_slash_template(&slash_theirs)
+                .is_some()
+        );
+        assert!(rebased.notes.get_template(&tpl_ours).is_some());
+        assert!(rebased.notes.get_template(&tpl_theirs).is_some());
     }
 }

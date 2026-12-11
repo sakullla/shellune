@@ -1187,9 +1187,13 @@ fn plan_notes(
         return Ok(incoming.clone());
     }
     let merged = merge_by(local.notes(), incoming.notes(), shellune_core::Note::id);
+    let merged_templates = merge_by(local.templates(), incoming.templates(), |tpl| {
+        tpl.id.clone()
+    });
     let book: NoteBook = serde_json::from_value(serde_json::json!({
         "version": NOTES_FORMAT_VERSION,
         "notes": merged,
+        "templates": merged_templates,
     }))
     .map_err(|error| PortableError::Corrupt {
         reason: format!("the combined runbook notes cannot be stored: {error}"),
@@ -1221,10 +1225,46 @@ fn plan_ai_providers(
                 .filter(|id| merged.iter().any(|p| p.id() == *id))
         })
         .or_else(|| merged.first().map(shellune_core::AiProviderConfig::id));
+    let global_system_prompt = incoming
+        .global_system_prompt()
+        .or_else(|| local.global_system_prompt())
+        .map(str::to_owned);
+    let merged_host_rules = merge_by(
+        local.host_system_prompts(),
+        incoming.host_system_prompts(),
+        |rule| rule.host_id,
+    );
+    let merged_slash_raw = merge_by(local.slash_templates(), incoming.slash_templates(), |tpl| {
+        tpl.id.clone()
+    });
+    let incoming_ids: std::collections::HashSet<&str> = incoming
+        .slash_templates()
+        .iter()
+        .map(|tpl| tpl.id.as_str())
+        .collect();
+    let incoming_cmds: std::collections::HashSet<String> = incoming
+        .slash_templates()
+        .iter()
+        .map(|tpl| tpl.command.trim_start_matches('/').to_ascii_lowercase())
+        .collect();
+    let mut seen_cmds = std::collections::HashSet::new();
+    let mut merged_slash = Vec::with_capacity(merged_slash_raw.len());
+    for tpl in merged_slash_raw {
+        let cmd = tpl.command.trim_start_matches('/').to_ascii_lowercase();
+        if !incoming_ids.contains(tpl.id.as_str()) && incoming_cmds.contains(&cmd) {
+            continue;
+        }
+        if seen_cmds.insert(cmd) {
+            merged_slash.push(tpl);
+        }
+    }
     let book: AiProviderBook = serde_json::from_value(serde_json::json!({
         "version": AI_PROVIDERS_FORMAT_VERSION,
         "default_provider_id": default_provider_id,
         "providers": merged,
+        "global_system_prompt": global_system_prompt,
+        "host_system_prompts": merged_host_rules,
+        "slash_templates": merged_slash,
     }))
     .map_err(|error| PortableError::Corrupt {
         reason: format!("the combined AI providers cannot be stored: {error}"),

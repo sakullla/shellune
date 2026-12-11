@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::group::{GroupBook, GroupPath};
 use crate::ids::{HostId, NoteId};
@@ -27,6 +28,12 @@ pub const MAX_NOTE_TAGS: usize = 16;
 
 /// Maximum length of a single tag, in Unicode scalar values.
 pub const MAX_NOTE_TAG_CHARS: usize = 32;
+
+/// Maximum number of user-defined custom note templates in a [`NoteBook`].
+pub const MAX_NOTE_TEMPLATES: usize = 64;
+
+/// Maximum length of a custom note template display name, in Unicode scalar values.
+pub const MAX_NOTE_TEMPLATE_NAME_CHARS: usize = 64;
 
 /// Why a note cannot be created, edited or read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -73,6 +80,38 @@ pub enum NoteProblem {
         /// The identifier that was asked for.
         id: NoteId,
     },
+}
+
+/// Why a custom note template cannot be created, updated, or loaded (R5).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NoteTemplateProblem {
+    /// A custom note template name is empty or only whitespace.
+    #[error("a note template needs a name")]
+    EmptyName,
+    /// A custom note template name exceeds [`MAX_NOTE_TEMPLATE_NAME_CHARS`].
+    #[error("the note template name is longer than {max} characters")]
+    NameTooLong {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// A custom note template name contains a control character.
+    #[error("the note template name contains a control character")]
+    ControlCharacterInName,
+    /// Too many custom note templates were saved in one library.
+    #[error("at most {max} custom note templates can be saved")]
+    TooManyTemplates {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// The custom note template being edited is not in the book.
+    #[error("the note template \"{id}\" does not exist")]
+    Unknown {
+        /// The missing template identifier.
+        id: String,
+    },
+    /// The template's title skeleton, tags, or body violated standard note limits.
+    #[error("{0}")]
+    InvalidContent(#[from] NoteProblem),
 }
 
 /// Which target a Runbook note belongs to (R2).
@@ -517,14 +556,18 @@ fn is_template_var_byte(byte: u8) -> bool {
 }
 
 /// Parses a `{{name}}` or `{{name:default}}` placeholder starting at `start`
-/// (`&code[start..]` starts with `{{`), returning `(name, default, end_offset)`.
+/// (`&code[start..]` starts with `{{`), tolerating horizontal whitespace around
+/// the name and default, returning `(name, default, end_offset)`.
 fn parse_template_var_spec(code: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
     let bytes = code.as_bytes();
     if bytes.get(start) != Some(&b'{') || bytes.get(start + 1) != Some(&b'{') {
         return None;
     }
-    let name_start = start + 2;
-    let mut cursor = name_start;
+    let mut cursor = start + 2;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    let name_start = cursor;
     while cursor < bytes.len() && is_template_var_byte(bytes[cursor]) {
         cursor += 1;
     }
@@ -532,6 +575,9 @@ fn parse_template_var_spec(code: &str, start: usize) -> Option<(&str, Option<&st
         return None;
     }
     let name = &code[name_start..cursor];
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
     if bytes.get(cursor) == Some(&b'}') && bytes.get(cursor + 1) == Some(&b'}') {
         return Some((name, None, cursor + 2));
     }
@@ -543,7 +589,7 @@ fn parse_template_var_spec(code: &str, start: usize) -> Option<(&str, Option<&st
                 return None;
             }
             if bytes[end] == b'}' && bytes[end + 1] == b'}' {
-                return Some((name, Some(&code[default_start..end]), end + 2));
+                return Some((name, Some(code[default_start..end].trim()), end + 2));
             }
             end += 1;
         }
@@ -554,17 +600,23 @@ fn parse_template_var_spec(code: &str, start: usize) -> Option<(&str, Option<&st
 /// Extracts unique `{{var}}` and `{{var:default}}` placeholders from `code` in
 /// first-appearance order.
 ///
-/// Variable names match `[A-Za-z0-9_-]+`. When the same variable appears multiple
-/// times, the first non-empty default value is kept.
+/// Variable names match `[A-Za-z0-9_-]+`, optional horizontal whitespace inside
+/// `{{ var }}` is accepted, and `\{{` escapes a literal `{{` so Go/Docker/Jinja
+/// templates are never treated as placeholders. When the same variable appears
+/// multiple times, the first non-empty default value is kept.
 #[must_use]
 pub fn extract_template_var_specs(code: &str) -> Vec<TemplateVarSpec> {
     let mut specs: Vec<TemplateVarSpec> = Vec::new();
     let mut indices: HashMap<&str, usize> = HashMap::new();
     let bytes = code.as_bytes();
     let mut i = 0;
-    while i + 4 < bytes.len() {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'{') && bytes.get(i + 2) == Some(&b'{') {
+            i += 3;
+            continue;
+        }
         if bytes[i] == b'{'
-            && bytes[i + 1] == b'{'
+            && bytes.get(i + 1) == Some(&b'{')
             && let Some((name, default, end)) = parse_template_var_spec(code, i)
         {
             let default_owned = default.map(str::to_owned);
@@ -595,7 +647,8 @@ pub fn extract_template_var_specs(code: &str) -> Vec<TemplateVarSpec> {
 /// Extracts unique `{{var}}` / `{{var:default}}` placeholder names from `code` in
 /// first-appearance order.
 ///
-/// Variable names match `[A-Za-z0-9_-]+`.
+/// Variable names match `[A-Za-z0-9_-]+`, whitespace around the name is tolerated,
+/// and `\{{` escapes a literal `{{`.
 #[must_use]
 pub fn extract_template_vars(code: &str) -> Vec<String> {
     extract_template_var_specs(code)
@@ -605,7 +658,7 @@ pub fn extract_template_vars(code: &str) -> Vec<String> {
 }
 
 /// Performs single-pass literal substitution of `{{var}}` and `{{var:default}}`
-/// placeholders in `code`.
+/// placeholders in `code`, unescaping `\{{` into a literal `{{`.
 ///
 /// Placeholders present in `values` are replaced with their literal value without
 /// re-scanning the substituted text; placeholders absent from `values` are left intact.
@@ -615,9 +668,16 @@ pub fn substitute_template_vars(code: &str, values: &HashMap<String, String>) ->
     let mut out = String::with_capacity(code.len());
     let mut last = 0;
     let mut i = 0;
-    while i + 4 < bytes.len() {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'{') && bytes.get(i + 2) == Some(&b'{') {
+            out.push_str(&code[last..i]);
+            out.push_str("{{");
+            i += 3;
+            last = i;
+            continue;
+        }
         if bytes[i] == b'{'
-            && bytes[i + 1] == b'{'
+            && bytes.get(i + 1) == Some(&b'{')
             && let Some((name, _default, end)) = parse_template_var_spec(code, i)
         {
             if let Some(value) = values.get(name) {
@@ -703,70 +763,301 @@ pub fn is_risky_shell_command(code: &str) -> bool {
     false
 }
 
-/// Parses an imported Markdown document into `(title, tags, body)`, recognising
-/// optional simple YAML frontmatter (`title:` and `tags:`) or a leading `# H1`
-/// heading, and falling back to `fallback_title`.
+/// Result of parsing an imported Markdown document with optional YAML frontmatter
+/// (`title`, `tags`, `scope`, `pinned`) (R5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedMarkdownNote {
+    /// Extracted or fallback title, clamped to [`MAX_NOTE_TITLE_CHARS`].
+    pub title: String,
+    /// Deduplicated, sanitized tags from YAML frontmatter.
+    pub tags: Vec<String>,
+    /// Parsed `scope` from YAML frontmatter (`global`, `host:<uuid>`, or `group:<path>`), if present and valid.
+    pub scope: Option<NoteScope>,
+    /// Parsed `pinned` boolean from YAML frontmatter, if present.
+    pub pinned: Option<bool>,
+    /// Markdown body without the frontmatter block, clamped to [`MAX_NOTE_BODY_CHARS`].
+    pub body: String,
+}
+
+fn format_yaml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn unescape_yaml_double_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(h) = chars.next() {
+                        hex.push(h);
+                    }
+                }
+                if let Ok(code) = u32::from_str_radix(&hex, 16)
+                    && let Some(decoded) = char::from_u32(code)
+                {
+                    out.push(decoded);
+                } else {
+                    out.push_str("\\u");
+                    out.push_str(&hex);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn parse_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return unescape_yaml_double_quoted(&trimmed[1..trimmed.len() - 1]);
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_owned()
+}
+
+fn parse_yaml_flow_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => {
+                current.push(ch);
+                if ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                current.push(ch);
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        if let Some(escaped) = chars.next() {
+                            current.push(escaped);
+                        }
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '"' | '\'' if current.trim().is_empty() => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                ',' => {
+                    let parsed = parse_yaml_scalar(&current);
+                    if !parsed.trim().is_empty() {
+                        items.push(parsed);
+                    }
+                    current.clear();
+                }
+                _ => current.push(ch),
+            },
+        }
+    }
+    let parsed = parse_yaml_scalar(&current);
+    if !parsed.trim().is_empty() {
+        items.push(parsed);
+    }
+    items
+}
+
+fn parse_frontmatter_scope(raw: &str) -> Option<NoteScope> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("global") {
+        return Some(NoteScope::Global);
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let rest = rest.trim();
+        if prefix.eq_ignore_ascii_case("host") {
+            let uuid = Uuid::parse_str(rest).ok()?;
+            return Some(NoteScope::Host {
+                host_id: HostId::from_uuid(uuid),
+            });
+        }
+        if prefix.eq_ignore_ascii_case("group") {
+            let group_path = GroupPath::parse(rest).ok()?;
+            return Some(NoteScope::Group { group_path });
+        }
+    }
+    None
+}
+
+/// Formats note metadata and body as Markdown with lossless YAML frontmatter
+/// (`title`, `tags`, `scope`, `pinned`) that round-trips cleanly through
+/// [`parse_imported_markdown_full`].
 #[must_use]
-pub fn parse_imported_markdown(fallback_title: &str, raw: &str) -> (String, Vec<String>, String) {
+pub fn format_note_markdown_parts(
+    title: &str,
+    tags: &[String],
+    scope: &NoteScope,
+    pinned: bool,
+    body: &str,
+) -> String {
+    let formatted_tags = tags
+        .iter()
+        .map(|tag| format_yaml_string(tag))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = String::with_capacity(body.len() + 128);
+    out.push_str("---\n");
+    out.push_str("title: ");
+    out.push_str(&format_yaml_string(title));
+    out.push('\n');
+    out.push_str("tags: [");
+    out.push_str(&formatted_tags);
+    out.push_str("]\n");
+    out.push_str("scope: ");
+    out.push_str(&format_yaml_string(&scope.to_string()));
+    out.push('\n');
+    out.push_str("pinned: ");
+    out.push_str(if pinned { "true" } else { "false" });
+    out.push('\n');
+    out.push_str("---\n");
+    if !body.is_empty() {
+        out.push('\n');
+        out.push_str(body);
+    }
+    out
+}
+
+/// Formats a [`Note`] as Markdown with lossless YAML frontmatter.
+#[must_use]
+pub fn format_note_markdown(note: &Note) -> String {
+    format_note_markdown_parts(
+        note.title(),
+        note.tags(),
+        note.scope(),
+        note.pinned(),
+        note.body(),
+    )
+}
+
+/// Parses an imported Markdown document into an [`ImportedMarkdownNote`],
+/// recognising optional YAML frontmatter (`title`, `tags`, `scope`, `pinned`)
+/// or a leading `# H1` heading, and falling back to `fallback_title`.
+#[must_use]
+pub fn parse_imported_markdown_full(fallback_title: &str, raw: &str) -> ImportedMarkdownNote {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let mut fm_title: Option<String> = None;
     let mut fm_tags: Vec<String> = Vec::new();
+    let mut fm_scope: Option<NoteScope> = None;
+    let mut fm_pinned: Option<bool> = None;
     let mut body = normalized.as_str();
 
     if let Some(after_open) = normalized
         .strip_prefix("---\n")
         .or_else(|| normalized.strip_prefix("--- \n"))
-        && let Some(close_idx) = after_open.find("\n---")
     {
-        let fm_block = &after_open[..close_idx];
-        let rest_after = &after_open[close_idx + 4..];
-        let valid_close = rest_after.is_empty()
-            || rest_after.starts_with('\n')
-            || rest_after.trim_start_matches(' ').starts_with('\n');
-        if valid_close {
-            let mut in_tags_list = false;
-            for line in fm_block.lines() {
-                let trimmed = line.trim();
-                if in_tags_list {
-                    if let Some(item) = trimmed.strip_prefix("- ") {
-                        let tag = item.trim().trim_matches(['"', '\'']).trim();
-                        if !tag.is_empty() {
-                            fm_tags.push(tag.to_owned());
+        let fm_split = if let Some(rest_empty) = after_open.strip_prefix("---") {
+            Some(("", rest_empty))
+        } else {
+            after_open
+                .find("\n---")
+                .map(|close_idx| (&after_open[..close_idx], &after_open[close_idx + 4..]))
+        };
+        if let Some((fm_block, rest_after)) = fm_split {
+            let after_spaces = rest_after.trim_start_matches(' ');
+            let valid_close = after_spaces.is_empty() || after_spaces.starts_with('\n');
+            if valid_close {
+                let mut in_tags_list = false;
+                for line in fm_block.lines() {
+                    let trimmed = line.trim();
+                    if in_tags_list {
+                        if let Some(item) = trimmed.strip_prefix("- ") {
+                            let tag = parse_yaml_scalar(item);
+                            if !tag.trim().is_empty() {
+                                fm_tags.push(tag);
+                            }
+                            continue;
                         }
-                        continue;
+                        in_tags_list = false;
                     }
-                    in_tags_list = false;
-                }
-                if let Some((key, val)) = trimmed.split_once(':') {
-                    let key_lower = key.trim().to_ascii_lowercase();
-                    let val_trim = val.trim();
-                    if key_lower == "title" && !val_trim.is_empty() {
-                        let cleaned = val_trim.trim_matches(['"', '\'']).trim();
-                        if !cleaned.is_empty() {
-                            fm_title = Some(cleaned.to_owned());
-                        }
-                    } else if key_lower == "tags" {
-                        if val_trim.is_empty() {
-                            in_tags_list = true;
-                        } else {
-                            let inner = val_trim
-                                .strip_prefix('[')
-                                .and_then(|s| s.strip_suffix(']'))
-                                .unwrap_or(val_trim);
-                            for part in inner.split(',') {
-                                let tag = part.trim().trim_matches(['"', '\'']).trim();
-                                if !tag.is_empty() {
-                                    fm_tags.push(tag.to_owned());
+                    if let Some((key, val)) = trimmed.split_once(':') {
+                        let key_lower = key.trim().to_ascii_lowercase();
+                        let val_trim = val.trim();
+                        match key_lower.as_str() {
+                            "title" if !val_trim.is_empty() => {
+                                let cleaned = parse_yaml_scalar(val_trim);
+                                if !cleaned.trim().is_empty() {
+                                    fm_title = Some(cleaned);
                                 }
                             }
+                            "tags" => {
+                                if val_trim.is_empty() {
+                                    in_tags_list = true;
+                                } else {
+                                    fm_tags.extend(parse_yaml_flow_list(val_trim));
+                                }
+                            }
+                            "scope" if !val_trim.is_empty() => {
+                                let cleaned = parse_yaml_scalar(val_trim);
+                                fm_scope = parse_frontmatter_scope(&cleaned);
+                            }
+                            "pinned" if !val_trim.is_empty() => {
+                                let cleaned = parse_yaml_scalar(val_trim);
+                                if cleaned.eq_ignore_ascii_case("true") {
+                                    fm_pinned = Some(true);
+                                } else if cleaned.eq_ignore_ascii_case("false") {
+                                    fm_pinned = Some(false);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
+                let after_close_newline = after_spaces.strip_prefix('\n').unwrap_or(after_spaces);
+                body = after_close_newline
+                    .strip_prefix('\n')
+                    .unwrap_or(after_close_newline);
             }
-            body = rest_after
-                .strip_prefix('\n')
-                .unwrap_or(rest_after)
-                .trim_start_matches('\n');
         }
     }
 
@@ -824,7 +1115,22 @@ pub fn parse_imported_markdown(fallback_title: &str, raw: &str) -> (String, Vec<
         body.to_owned()
     };
 
-    (title, clean_tags, body_clamped)
+    ImportedMarkdownNote {
+        title,
+        tags: clean_tags,
+        scope: fm_scope,
+        pinned: fm_pinned,
+        body: body_clamped,
+    }
+}
+
+/// Parses an imported Markdown document into `(title, tags, body)`, recognising
+/// optional YAML frontmatter (`title:` and `tags:`) or a leading `# H1`
+/// heading, and falling back to `fallback_title`.
+#[must_use]
+pub fn parse_imported_markdown(fallback_title: &str, raw: &str) -> (String, Vec<String>, String) {
+    let parsed = parse_imported_markdown_full(fallback_title, raw);
+    (parsed.title, parsed.tags, parsed.body)
 }
 
 /// One saved Runbook note (R2, R3).
@@ -966,6 +1272,62 @@ enum SessionRelevance {
     Global = 2,
 }
 
+/// A user-defined reusable note template synced inside `notes.json` (R5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteTemplate {
+    /// Stable unique identifier used for three-way sync merge.
+    pub id: String,
+    /// Display name shown in the template picker.
+    pub name: String,
+    /// Optional title skeleton inserted when applying this template.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title_template: String,
+    /// Default tags attached when applying this template.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Markdown body inserted when applying this template.
+    #[serde(default)]
+    pub body: String,
+}
+
+/// Checks a custom note template name.
+///
+/// # Errors
+///
+/// Returns [`NoteTemplateProblem`] on blank, control characters, or excessive length.
+pub fn check_template_name(name: &str) -> Result<(), NoteTemplateProblem> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(NoteTemplateProblem::EmptyName);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(NoteTemplateProblem::ControlCharacterInName);
+    }
+    if trimmed.chars().count() > MAX_NOTE_TEMPLATE_NAME_CHARS {
+        return Err(NoteTemplateProblem::NameTooLong {
+            max: MAX_NOTE_TEMPLATE_NAME_CHARS,
+        });
+    }
+    Ok(())
+}
+
+fn check_optional_title_template(title_template: &str) -> Result<String, NoteProblem> {
+    let trimmed = title_template.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(NoteProblem::ControlCharacterInTitle);
+    }
+    if trimmed.chars().count() > MAX_NOTE_TITLE_CHARS {
+        return Err(NoteProblem::TitleTooLong {
+            max: MAX_NOTE_TITLE_CHARS,
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// A versioned library of Runbook notes (`notes.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -973,6 +1335,8 @@ pub struct NoteBook {
     version: u32,
     #[serde(default)]
     notes: Vec<Note>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    templates: Vec<NoteTemplate>,
 }
 
 impl Default for NoteBook {
@@ -998,6 +1362,7 @@ impl NoteBook {
         Self {
             version: NOTES_FORMAT_VERSION,
             notes: Vec::new(),
+            templates: Vec::new(),
         }
     }
 
@@ -1023,6 +1388,95 @@ impl NoteBook {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
+    }
+
+    /// Whether the library holds neither notes nor custom templates.
+    #[must_use]
+    pub fn is_completely_empty(&self) -> bool {
+        self.notes.is_empty() && self.templates.is_empty()
+    }
+
+    /// Every saved custom note template, in stored order.
+    #[must_use]
+    pub fn templates(&self) -> &[NoteTemplate] {
+        &self.templates
+    }
+
+    /// Looks up one custom note template by id.
+    #[must_use]
+    pub fn get_template(&self, id: &str) -> Option<&NoteTemplate> {
+        self.templates.iter().find(|tpl| tpl.id == id)
+    }
+
+    /// Creates a new custom note template and returns its stable id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteTemplateProblem`] if validation fails or [`MAX_NOTE_TEMPLATES`] is exceeded.
+    pub fn create_template(
+        &mut self,
+        name: impl Into<String>,
+        title_template: impl Into<String>,
+        tags: impl IntoIterator<Item = String>,
+        body: impl Into<String>,
+    ) -> Result<String, NoteTemplateProblem> {
+        if self.templates.len() >= MAX_NOTE_TEMPLATES {
+            return Err(NoteTemplateProblem::TooManyTemplates {
+                max: MAX_NOTE_TEMPLATES,
+            });
+        }
+        let name = name.into();
+        let title_template = title_template.into();
+        let body = body.into();
+        check_template_name(&name)?;
+        let title_template = check_optional_title_template(&title_template)?;
+        check_body(&body)?;
+        let tags = normalize_tags(tags)?;
+        let id = Uuid::new_v4().to_string();
+        self.templates.push(NoteTemplate {
+            id: id.clone(),
+            name: name.trim().to_owned(),
+            title_template,
+            tags,
+            body,
+        });
+        Ok(id)
+    }
+
+    /// Updates an existing custom note template in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteTemplateProblem`] if `id` is missing or any field fails validation.
+    pub fn update_template(
+        &mut self,
+        id: &str,
+        name: impl Into<String>,
+        title_template: impl Into<String>,
+        tags: impl IntoIterator<Item = String>,
+        body: impl Into<String>,
+    ) -> Result<(), NoteTemplateProblem> {
+        let name = name.into();
+        let title_template = title_template.into();
+        let body = body.into();
+        check_template_name(&name)?;
+        let title_template = check_optional_title_template(&title_template)?;
+        check_body(&body)?;
+        let tags = normalize_tags(tags)?;
+        let Some(existing) = self.templates.iter_mut().find(|tpl| tpl.id == id) else {
+            return Err(NoteTemplateProblem::Unknown { id: id.to_owned() });
+        };
+        existing.name = name.trim().to_owned();
+        existing.title_template = title_template;
+        existing.tags = tags;
+        existing.body = body;
+        Ok(())
+    }
+
+    /// Removes a custom note template by id.
+    pub fn remove_template(&mut self, id: &str) -> Option<NoteTemplate> {
+        let index = self.templates.iter().position(|tpl| tpl.id == id)?;
+        Some(self.templates.remove(index))
     }
 
     /// Looks up one note by id.
@@ -1334,6 +1788,58 @@ impl NoteBook {
                     "two runbook notes share the id {}; the library was not loaded",
                     note.id
                 ));
+            }
+        }
+        if self.templates.len() > MAX_NOTE_TEMPLATES {
+            return Err(format!(
+                "the notes library has {} templates, more than the {MAX_NOTE_TEMPLATES} limit",
+                self.templates.len()
+            ));
+        }
+        let mut seen_templates = HashSet::new();
+        for tpl in &self.templates {
+            let trimmed_id = tpl.id.trim();
+            if trimmed_id.is_empty() || trimmed_id.chars().any(char::is_control) {
+                return Err("a note template has an invalid id".to_owned());
+            }
+            if !seen_templates.insert(trimmed_id) {
+                return Err(format!(
+                    "two note templates share the id \"{}\"; the library was not loaded",
+                    tpl.id
+                ));
+            }
+            check_template_name(&tpl.name).map_err(|problem| {
+                format!(
+                    "the note template {} has an unusable name: {problem}",
+                    tpl.id
+                )
+            })?;
+            check_optional_title_template(&tpl.title_template).map_err(|problem| {
+                format!(
+                    "the note template {} has an unusable title template: {problem}",
+                    tpl.id
+                )
+            })?;
+            check_body(&tpl.body).map_err(|problem| {
+                format!(
+                    "the note template {} has an unusable body: {problem}",
+                    tpl.id
+                )
+            })?;
+            if tpl.tags.len() > MAX_NOTE_TAGS {
+                return Err(format!(
+                    "the note template {} has {} tags, more than the {MAX_NOTE_TAGS} limit",
+                    tpl.id,
+                    tpl.tags.len()
+                ));
+            }
+            for tag in &tpl.tags {
+                check_tag(tag).map_err(|problem| {
+                    format!(
+                        "the note template {} has an unusable tag: {problem}",
+                        tpl.id
+                    )
+                })?;
             }
         }
         Ok(())
@@ -1724,8 +2230,41 @@ SELECT 1;
             vec!["user", "host-1", "service_name"]
         );
 
-        // Invalid syntax is ignored.
-        assert!(extract_template_vars("echo {{}} {{ bad }} {{a.b}} {single}").is_empty());
+        // Invalid syntax is ignored while whitespace-tolerant `{{ var }}` is accepted.
+        assert!(extract_template_vars("echo {{}} {{ bad name }} {{a.b}} {single}").is_empty());
+        assert_eq!(
+            extract_template_vars("echo {{  service  }} {{ host : prod-01 }}"),
+            vec!["service", "host"]
+        );
+        assert_eq!(
+            extract_template_var_specs("echo {{  service  }} {{ host : prod-01 }}"),
+            vec![
+                TemplateVarSpec {
+                    name: "service".to_owned(),
+                    default: None,
+                },
+                TemplateVarSpec {
+                    name: "host".to_owned(),
+                    default: Some("prod-01".to_owned()),
+                },
+            ]
+        );
+        let mut ws_vals = HashMap::new();
+        ws_vals.insert("service".to_owned(), "nginx".to_owned());
+        ws_vals.insert("host".to_owned(), "web-01".to_owned());
+        assert_eq!(
+            substitute_template_vars(
+                "docker inspect --format '\\{{.State.Status}}' {{ service }} on {{ host : prod-01 }} and \\{{service}}",
+                &ws_vals,
+            ),
+            "docker inspect --format '{{.State.Status}}' nginx on web-01 and {{service}}"
+        );
+        assert_eq!(
+            extract_template_vars(
+                "docker inspect --format '\\{{.State.Status}}' \\{{ignored}} {{container}}"
+            ),
+            vec!["container"]
+        );
 
         // Single-pass substitution never re-expands substituted values and leaves missing vars intact.
         let mut values = HashMap::new();
@@ -1819,5 +2358,102 @@ SELECT 1;
         assert_eq!(title2, "Disk Cleanup");
         assert!(tags2.is_empty());
         assert_eq!(body2, "- [ ] Check `df -h`");
+    }
+
+    #[test]
+    fn lossless_yaml_frontmatter_round_trips_title_tags_scope_pinned_and_body() {
+        let host_id = HostId::new();
+        let group_path = GroupPath::parse("Prod/Edge").expect("path");
+        let cases = [
+            (
+                "Restart \"Nginx\": Phase 1",
+                vec!["ops".to_owned(), "prod-web".to_owned()],
+                NoteScope::Host { host_id },
+                true,
+                "# Steps\n\n```sh\nnginx -t\n```\n",
+            ),
+            (
+                "Group Deploy",
+                vec![],
+                NoteScope::Group { group_path },
+                false,
+                "",
+            ),
+            (
+                "Global Notes",
+                vec!["incident".to_owned()],
+                NoteScope::Global,
+                true,
+                "\nLeading blank line preserved",
+            ),
+        ];
+
+        for (title, tags, scope, pinned, body) in cases {
+            let formatted = format_note_markdown_parts(title, &tags, &scope, pinned, body);
+            let parsed = parse_imported_markdown_full("fallback", &formatted);
+            assert_eq!(parsed.title, title);
+            assert_eq!(parsed.tags, tags);
+            assert_eq!(parsed.scope, Some(scope));
+            assert_eq!(parsed.pinned, Some(pinned));
+            assert_eq!(parsed.body, body);
+        }
+
+        // External markdown with block-list tags and no scope/pinned parses gracefully.
+        let external =
+            "---\ntitle: 'External Runbook'\ntags:\n  - k8s\n  - \"on-call\"\n---\n\nRun checks.";
+        let parsed = parse_imported_markdown_full("fallback", external);
+        assert_eq!(parsed.title, "External Runbook");
+        assert_eq!(parsed.tags, vec!["k8s", "on-call"]);
+        assert_eq!(parsed.scope, None);
+        assert_eq!(parsed.pinned, None);
+        assert_eq!(parsed.body, "Run checks.");
+    }
+
+    #[test]
+    fn custom_note_templates_round_trip_and_preserve_v0_6_2_compat() {
+        // Legacy v0.6.2 notes.json without templates loads cleanly and omits templates on re-encode.
+        let legacy = r#"{"version":1,"notes":[]}"#;
+        let mut book: NoteBook = serde_json::from_str(legacy).expect("decodes legacy");
+        assert_eq!(book.validate(), Ok(()));
+        assert!(book.templates().is_empty());
+        assert!(book.is_completely_empty());
+        assert!(
+            !serde_json::to_string(&book)
+                .expect("encodes")
+                .contains("templates")
+        );
+
+        let tpl_id = book
+            .create_template(
+                "Incident Postmortem",
+                "Incident: {{service}}",
+                ["ops".to_owned(), "OPS".to_owned(), "incident".to_owned()],
+                "## Timeline\n- [ ] Root cause\n",
+            )
+            .expect("template created");
+        assert!(book.is_empty(), "notes list still empty");
+        assert!(!book.is_completely_empty(), "book holds a custom template");
+        let tpl = book.get_template(&tpl_id).expect("exists");
+        assert_eq!(tpl.tags, vec!["ops", "incident"]);
+
+        book.update_template(
+            &tpl_id,
+            "Incident Review",
+            "Review: {{service}}",
+            ["postmortem".to_owned()],
+            "## Summary\n",
+        )
+        .expect("updated");
+
+        let json = serde_json::to_string_pretty(&book).expect("encodes");
+        for forbidden in ["password", "passphrase", "secret", "token", "private_key"] {
+            assert!(!json.to_ascii_lowercase().contains(forbidden), "{json}");
+        }
+        let decoded: NoteBook = serde_json::from_str(&json).expect("decodes");
+        assert_eq!(decoded, book);
+        assert_eq!(decoded.validate(), Ok(()));
+
+        assert!(book.remove_template(&tpl_id).is_some());
+        assert!(book.is_completely_empty());
     }
 }

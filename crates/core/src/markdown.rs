@@ -57,6 +57,13 @@ pub enum MdInline {
         /// Where the link points.
         url: String,
     },
+    /// `![alt](url)`: safe image reference (never auto-fetched).
+    Image {
+        /// Alternative description text (may be empty).
+        alt: String,
+        /// Validated safe image URL or relative path.
+        url: String,
+    },
 }
 
 impl MdInline {
@@ -70,6 +77,13 @@ impl MdInline {
             | Self::Link { inlines, .. } => {
                 for child in inlines {
                     child.append_plain_text(out);
+                }
+            }
+            Self::Image { alt, url } => {
+                if alt.is_empty() {
+                    out.push_str(url);
+                } else {
+                    out.push_str(alt);
                 }
             }
         }
@@ -171,6 +185,13 @@ pub enum MdBlock {
     },
     /// `---`, `***` or `___`.
     Rule,
+    /// A standalone safe Markdown image (`![alt](url)`), never auto-fetched.
+    Image {
+        /// Alternative description text (may be empty).
+        alt: String,
+        /// Validated safe image URL or relative path.
+        url: String,
+    },
     /// A fenced code block, with the same index [`crate::extract_code_blocks`] gives it.
     Code(NoteCodeBlock),
 }
@@ -206,6 +227,13 @@ impl MdBlock {
                 lines.join("\n")
             }
             Self::Rule => String::new(),
+            Self::Image { alt, url } => {
+                if alt.is_empty() {
+                    url.clone()
+                } else {
+                    alt.clone()
+                }
+            }
             Self::Code(block) => block.code.clone(),
         }
     }
@@ -407,7 +435,17 @@ impl Parser {
             return;
         };
         self.blocks.push(match open {
-            Open::Paragraph(lines) => MdBlock::Paragraph(parse_inlines(&lines.join("\n"))),
+            Open::Paragraph(lines) => {
+                let mut inlines = parse_inlines(&lines.join("\n"));
+                if inlines.len() == 1
+                    && matches!(inlines.first(), Some(MdInline::Image { .. }))
+                    && let Some(MdInline::Image { alt, url }) = inlines.pop()
+                {
+                    MdBlock::Image { alt, url }
+                } else {
+                    MdBlock::Paragraph(inlines)
+                }
+            }
             Open::Quote(lines) => {
                 if let Some(first) = lines.first()
                     && let Some((kind, inline_rest)) = CalloutKind::parse_tag(first)
@@ -837,6 +875,18 @@ fn parse_inlines_inner(text: &str, depth: usize, in_link: bool) -> Vec<MdInline>
                     i += run;
                 }
             }
+            '!' if rest.starts_with("![") => {
+                if let Some((parsed, end)) = parse_image(text, i) {
+                    match parsed {
+                        Some(image) => push_inline(&mut out, &mut buf, image),
+                        None => buf.push_str(&text[i..end]),
+                    }
+                    i = end;
+                } else {
+                    buf.push('!');
+                    i += 1;
+                }
+            }
             '[' if !in_link => {
                 if let Some((link, end)) = link(text, i, depth) {
                     push_inline(&mut out, &mut buf, link);
@@ -1049,6 +1099,130 @@ fn underscore_may_close(after: Option<char>) -> bool {
     after.is_none_or(|c| c.is_whitespace() || ",;:!?)]'\"".contains(c))
 }
 
+/// Whether a Markdown image URL is safe to expose as an image node (never
+/// auto-fetched; rejects executable/local-file/inline-data schemes such as
+/// `javascript:`, `vbscript:`, `data:`, `file:`, and protocol-relative `//`).
+#[must_use]
+pub fn is_safe_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || trimmed.starts_with("//")
+    {
+        return false;
+    }
+    if let Some(colon) = trimmed.find(':') {
+        let before_colon = &trimmed[..colon];
+        let is_scheme = !before_colon.is_empty()
+            && !before_colon.contains(['/', '?', '#'])
+            && before_colon
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'));
+        if is_scheme {
+            let lower = trimmed.to_ascii_lowercase();
+            let rest = if let Some(r) = lower.strip_prefix("https://") {
+                r
+            } else if let Some(r) = lower.strip_prefix("http://") {
+                r
+            } else {
+                return false;
+            };
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            return !host.is_empty() && !host.contains('@');
+        }
+    }
+    true
+}
+
+/// `![alt](url)` opened at `start`. Returns `Some((Some(MdInline::Image { .. }), end))`
+/// for safe image URLs, `Some((None, end))` when the syntax is valid but the URL is
+/// unsafe (so the caller preserves the raw literal without falling through to `[alt](url)`),
+/// and `None` when not an image construct.
+fn parse_image(text: &str, start: usize) -> Option<(Option<MdInline>, usize)> {
+    if !text[start..].starts_with("![") {
+        return None;
+    }
+    let alt_start = start + 2;
+    let mut i = alt_start;
+    let mut alt_end = None;
+    while i < text.len() {
+        let rest = &text[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        match ch {
+            '\\' => {
+                i += 1;
+                if let Some(next) = text[i..].chars().next()
+                    && next.is_ascii_punctuation()
+                {
+                    i += next.len_utf8();
+                }
+            }
+            '`' => {
+                let run = rest.chars().take_while(|&c| c == '`').count();
+                if let Some((_, end)) = code_span(text, i, run) {
+                    i = end;
+                } else {
+                    i += run;
+                }
+            }
+            '[' | '\n' => return None,
+            ']' => {
+                alt_end = Some(i);
+                break;
+            }
+            _ => i += ch.len_utf8(),
+        }
+    }
+    let alt_end = alt_end?;
+    if !text[alt_end..].starts_with("](") {
+        return None;
+    }
+    let url_start = alt_end + 2;
+    let mut j = url_start;
+    let mut paren_depth = 0usize;
+    let mut url_end = None;
+    while j < text.len() {
+        let Some(ch) = text[j..].chars().next() else {
+            break;
+        };
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => return None,
+            '(' => {
+                paren_depth += 1;
+                j += 1;
+            }
+            ')' => {
+                if paren_depth == 0 {
+                    url_end = Some(j);
+                    break;
+                }
+                paren_depth -= 1;
+                j += 1;
+            }
+            _ => j += ch.len_utf8(),
+        }
+    }
+    let url_end = url_end?;
+    if url_end == url_start {
+        return None;
+    }
+    let url = &text[url_start..url_end];
+    if !is_safe_image_url(url) {
+        return Some((None, url_end + 1));
+    }
+    Some((
+        Some(MdInline::Image {
+            alt: text[alt_start..alt_end].to_owned(),
+            url: url.to_owned(),
+        }),
+        url_end + 1,
+    ))
+}
+
 /// `[text](url)` opened at `start`, supporting nested inline formatting in the
 /// label and balanced parentheses in the URL.
 fn link(text: &str, start: usize, depth: usize) -> Option<(MdInline, usize)> {
@@ -1221,6 +1395,10 @@ mod tests {
                     collect_inline_kept(inlines, kept);
                     kept.push_str(url);
                 }
+                MdInline::Image { alt, url } => {
+                    kept.push_str(alt);
+                    kept.push_str(url);
+                }
             }
         }
     }
@@ -1260,6 +1438,10 @@ mod tests {
                     }
                 }
                 MdBlock::Rule => {}
+                MdBlock::Image { alt, url } => {
+                    kept.push_str(alt);
+                    kept.push_str(url);
+                }
                 MdBlock::Code(block) => {
                     if let Some(language) = &block.language {
                         kept.push_str(language);
@@ -1695,5 +1877,51 @@ After table";
                 text("."),
             ]
         );
+    }
+
+    #[test]
+    fn safe_images_parse_as_block_or_inline_while_unsafe_schemes_stay_literal_text() {
+        let source = "\
+![Topology Diagram](https://example.com/topology.png)
+
+Status ![ok](./assets/ok.svg) and ![](http://127.0.0.1:8080/chart.png)
+
+Unsafe ![xss](javascript:alert(1)) and ![svg](data:image/svg+xml,<svg/>) and ![local](file:///etc/passwd)";
+        let blocks = parse_markdown(source);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Image {
+                    alt: "Topology Diagram".to_owned(),
+                    url: "https://example.com/topology.png".to_owned(),
+                },
+                MdBlock::Paragraph(vec![
+                    text("Status "),
+                    MdInline::Image {
+                        alt: "ok".to_owned(),
+                        url: "./assets/ok.svg".to_owned(),
+                    },
+                    text(" and "),
+                    MdInline::Image {
+                        alt: String::new(),
+                        url: "http://127.0.0.1:8080/chart.png".to_owned(),
+                    },
+                ]),
+                MdBlock::Paragraph(vec![text(
+                    "Unsafe ![xss](javascript:alert(1)) and ![svg](data:image/svg+xml,<svg/>) and ![local](file:///etc/passwd)"
+                )]),
+            ]
+        );
+        assert_eq!(blocks[0].plain_text(), "Topology Diagram");
+        assert_eq!(kept_characters(&blocks), alphanumerics(source));
+
+        assert!(is_safe_image_url("https://example.com/a.png"));
+        assert!(is_safe_image_url("http://127.0.0.1:8080/a.png"));
+        assert!(is_safe_image_url("./img/a.png"));
+        assert!(!is_safe_image_url("javascript:alert(1)"));
+        assert!(!is_safe_image_url("data:image/png;base64,AAAA"));
+        assert!(!is_safe_image_url("file:///etc/passwd"));
+        assert!(!is_safe_image_url("//evil.example/a.png"));
+        assert!(!is_safe_image_url("https://user:pass@example.com/a.png"));
     }
 }

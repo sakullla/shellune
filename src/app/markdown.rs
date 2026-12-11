@@ -609,6 +609,16 @@ fn text_block(
             .h(px(components::HAIRLINE_WIDTH))
             .my(metrics.scale(spacing::HALF))
             .bg(theme::swatch(palette::BORDER)),
+        MdBlock::Image { alt, url } => {
+            let inlines = [MdInline::Image {
+                alt: alt.clone(),
+                url: url.clone(),
+            }];
+            div()
+                .w_full()
+                .min_w_0()
+                .child(selectable_inlines(block_id, &inlines, options))
+        }
         // Code is drawn by `code_card`; nothing reaches here for it.
         MdBlock::Code(code) => div().child(SharedString::from(code.code.clone())),
     }
@@ -874,6 +884,33 @@ fn flatten_inlines(
                     next.safe_link = true;
                 }
                 flatten_inlines(children, next, out_text, out_spans, out_links);
+                let end = out_text.len();
+                if safe && end > start {
+                    out_links.push(LinkSpan {
+                        range: start..end,
+                        url: SharedString::from(url.trim().to_owned()),
+                    });
+                }
+            }
+            MdInline::Image { alt, url } => {
+                let label = if alt.trim().is_empty() {
+                    url.as_str()
+                } else {
+                    alt.as_str()
+                };
+                let safe = is_safe_url(url);
+                let start = out_text.len();
+                let mut next = mark;
+                if safe {
+                    next.safe_link = true;
+                }
+                if !label.is_empty() {
+                    out_text.push_str(label);
+                    out_spans.push(StyledSpan {
+                        len: label.len(),
+                        kind: StyledSpanKind::Inline(next),
+                    });
+                }
                 let end = out_text.len();
                 if safe && end > start {
                     out_links.push(LinkSpan {

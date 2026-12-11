@@ -191,4 +191,31 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn custom_note_templates_persist_and_load_v0_6_2_notes_losslessly() {
+        let dir = scratch("templates-compat");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = NoteStore::at(&dir);
+
+        let legacy = br#"{"version":1,"notes":[{"id":"6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","title":"Legacy","tags":["ops"],"scope":{"kind":"global"},"body":"ok","updated_unix":10}]}"#;
+        std::fs::write(store.path(), legacy).expect("write legacy");
+        let mut book = store.load().expect("loads v0.6.2");
+        assert!(book.templates().is_empty());
+
+        let tpl_id = book
+            .create_template(
+                "Runbook",
+                "Runbook: {{service}}",
+                ["ops".to_owned()],
+                "## Steps\n- [ ] Verify\n",
+            )
+            .expect("template");
+        store.save(&book).expect("saves");
+        let reloaded = store.load().expect("reloads");
+        assert_eq!(reloaded, book);
+        assert!(reloaded.get_template(&tpl_id).is_some());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

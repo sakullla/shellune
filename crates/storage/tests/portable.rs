@@ -1773,8 +1773,7 @@ fn empty_notes_and_ai_providers_stay_omitted_and_legacy_v1_v2_backups_load_clean
 fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_local_data() {
     use shellune_core::{AiProtocol, NoteScope};
     use shellune_storage::{
-        AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiMessageRole, McpSettings,
-        McpSettingsStore,
+        AiHistoryBook, AiHistoryMessage, AiHistoryStore, McpSettings, McpSettingsStore,
     };
 
     let src = scratch("notes-ai-src");
@@ -1826,18 +1825,27 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
         &thread_id,
         Some("global".to_owned()),
         Some(provider_id),
-        AiHistoryMessage {
-            role: AiMessageRole::User,
-            content: "local-only prompt".to_owned(),
-            created_unix: 100,
-            cancelled: false,
-            context_labels: vec!["Host: web".to_owned()],
-        },
+        AiHistoryMessage::user("local-only prompt", 100).with_context_labels(["Host: web"]),
     );
     AiHistoryStore::at(&src).save(&history).expect("history");
     McpSettingsStore::at(&src)
-        .save(&McpSettings::new(true, 39_444))
+        .save(&McpSettings::new(true, 39_444).with_approval_timeout_secs(Some(90)))
         .expect("mcp");
+    let mut audit_log = shellune_storage::McpAuditLog::new();
+    audit_log.push(shellune_storage::McpAuditRecord {
+        id: "audit-local-src".to_owned(),
+        timestamp_unix: 1_700_000_550,
+        caller: "LocalCursor".to_owned(),
+        tool_name: "execute_terminal_command".to_owned(),
+        target_summary: Some("local-only-audit-target".to_owned()),
+        outcome: shellune_storage::McpAuditRecordOutcome::Approved,
+        duration_ms: 18,
+        error_summary: None,
+        high_risk: false,
+    });
+    shellune_storage::McpAuditStore::at(&src)
+        .save(&audit_log)
+        .expect("mcp audit");
 
     let loaded_src = LocalData::at(&src).load().expect("loads src");
     let exported =
@@ -1854,6 +1862,11 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
     assert!(!json.contains("local-only prompt"), "history excluded");
     assert!(!json.contains("Local Triage"), "thread title excluded");
     assert!(!json.contains("39444"), "mcp config excluded");
+    assert!(
+        !json.contains("local-only-audit-target"),
+        "mcp audit excluded"
+    );
+    assert!(!json.contains("LocalCursor"), "mcp audit caller excluded");
     assert!(!json.contains("notes_enabled"), "R1 toggle excluded");
     assert!(!json.contains("ai_enabled"), "R1 toggle excluded");
     assert!(
@@ -1916,9 +1929,159 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
         applied.state.preferences.notes_sort.as_deref(),
         Some("updated")
     );
-    // Device-local history & mcp on dst were untouched.
+    // Device-local history, mcp settings, & mcp audit log on dst were untouched.
     assert!(AiHistoryStore::at(&dst).load().expect("loads").is_empty());
     assert!(!McpSettingsStore::at(&dst).load().expect("loads").enabled);
+    assert!(
+        shellune_storage::McpAuditStore::at(&dst)
+            .load()
+            .expect("loads")
+            .is_empty()
+    );
+
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn portable_merge_preserves_note_templates_and_ai_provider_models_rules_and_slash_templates() {
+    let src = scratch("portable-t1-merge-src");
+    let dst = scratch("portable-t1-merge-dst");
+    let mut src_fixture = windows_machine();
+    let provider_src = src_fixture
+        .state
+        .ai_providers
+        .create(
+            "OpenAI",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            false,
+            true,
+        )
+        .expect("provider");
+    src_fixture
+        .state
+        .ai_providers
+        .set_provider_models(
+            provider_src,
+            ["gpt-4.1-mini".to_owned(), "o3-mini".to_owned()],
+        )
+        .expect("models");
+    src_fixture
+        .state
+        .ai_providers
+        .set_provider_options(
+            provider_src,
+            Some(0.25),
+            Some(4096),
+            Some(shellune_core::AiReasoningEffort::Medium),
+        )
+        .expect("options");
+    src_fixture
+        .state
+        .ai_providers
+        .set_global_system_prompt(Some("Global rule from backup".to_owned()))
+        .expect("global rule");
+    src_fixture
+        .state
+        .ai_providers
+        .set_host_system_prompt(src_fixture.password_host, "Backup host rule")
+        .expect("host rule");
+    let slash_src = src_fixture
+        .state
+        .ai_providers
+        .create_slash_template("triage", "Triage", "Inspect logs first.")
+        .expect("slash");
+    let tpl_src = src_fixture
+        .state
+        .notes
+        .create_template(
+            "Postmortem",
+            "Incident: {{service}}",
+            ["ops".to_owned()],
+            "## Summary\n",
+        )
+        .expect("note template");
+    save_state(&src, &src_fixture.state);
+
+    // Pre-seed dst with its own local template, host rule, and slash template.
+    let mut dst_state = LocalState::default();
+    let local_host = shellune_core::HostId::new();
+    dst_state
+        .ai_providers
+        .set_host_system_prompt(local_host, "Local host rule")
+        .expect("local host rule");
+    let slash_local = dst_state
+        .ai_providers
+        .create_slash_template("disk", "Disk Check", "Run df -h.")
+        .expect("local slash");
+    let tpl_local = dst_state
+        .notes
+        .create_template("Local Checklist", "Check", [], "- [ ] verify\n")
+        .expect("local note template");
+    save_state(&dst, &dst_state);
+
+    let loaded_src = LocalData::at(&src).load().expect("loads src");
+    let exported =
+        ShelluneData::export_from_vault(&loaded_src, &options(Platform::Linux), None, None)
+            .expect("exports")
+            .document;
+
+    let dst_data = LocalData::at(&dst);
+    let dst_local = dst_data.load().expect("loads dst");
+    let applied = exported
+        .plan(&dst_local, Platform::Linux, ApplyMode::Merge, None)
+        .expect("plans merge")
+        .apply(&dst_data, "merge")
+        .expect("applies merge");
+
+    // Both local and incoming NoteBook.templates survive ApplyMode::Merge.
+    assert!(applied.state.notes.get_template(&tpl_src).is_some());
+    assert!(applied.state.notes.get_template(&tpl_local).is_some());
+
+    // Provider models, options, global rule, both host rules, and both slash templates survive.
+    let p = applied
+        .state
+        .ai_providers
+        .get(provider_src)
+        .expect("provider merged");
+    assert_eq!(p.models(), &["gpt-4.1-mini", "o3-mini"]);
+    assert_eq!(p.temperature(), Some(0.25));
+    assert_eq!(p.max_output_limit(), Some(4096));
+    assert_eq!(
+        p.reasoning_effort(),
+        Some(shellune_core::AiReasoningEffort::Medium)
+    );
+    assert_eq!(
+        applied.state.ai_providers.global_system_prompt(),
+        Some("Global rule from backup")
+    );
+    assert_eq!(
+        applied
+            .state
+            .ai_providers
+            .host_system_prompt(src_fixture.password_host),
+        Some("Backup host rule")
+    );
+    assert_eq!(
+        applied.state.ai_providers.host_system_prompt(local_host),
+        Some("Local host rule")
+    );
+    assert!(
+        applied
+            .state
+            .ai_providers
+            .get_slash_template(&slash_src)
+            .is_some()
+    );
+    assert!(
+        applied
+            .state
+            .ai_providers
+            .get_slash_template(&slash_local)
+            .is_some()
+    );
 
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&dst);

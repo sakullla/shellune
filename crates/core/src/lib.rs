@@ -37,11 +37,16 @@ mod vault;
 mod workspace;
 
 pub use ai::{
-    AI_PROVIDERS_FORMAT_VERSION, AiProtocol, AiProviderBook, AiProviderConfig, AiProviderProblem,
-    MAX_AI_BASE_URL_CHARS, MAX_AI_MODEL_CHARS, MAX_AI_PROVIDER_NAME_CHARS,
-    ai_requires_insecure_http_confirmation, check_base_url as check_ai_base_url,
-    check_model as check_ai_model, check_provider_name as check_ai_provider_name,
-    is_loopback_host as is_ai_loopback_host,
+    AI_PROVIDERS_FORMAT_VERSION, AiBookProblem, AiHostRule, AiProtocol, AiProviderBook,
+    AiProviderConfig, AiProviderProblem, AiReasoningEffort, AiSlashTemplate, MAX_AI_BASE_URL_CHARS,
+    MAX_AI_HOST_RULES, MAX_AI_MODEL_CHARS, MAX_AI_MODELS_PER_PROVIDER, MAX_AI_OUTPUT_LIMIT,
+    MAX_AI_PROVIDER_NAME_CHARS, MAX_AI_SLASH_COMMAND_CHARS, MAX_AI_SLASH_PROMPT_CHARS,
+    MAX_AI_SLASH_TEMPLATES, MAX_AI_SLASH_TITLE_CHARS, MAX_AI_SYSTEM_PROMPT_CHARS,
+    MAX_AI_TEMPERATURE, MIN_AI_TEMPERATURE, ai_requires_insecure_http_confirmation,
+    check_base_url as check_ai_base_url, check_model as check_ai_model,
+    check_output_limit as check_ai_output_limit, check_provider_name as check_ai_provider_name,
+    check_system_prompt as check_ai_system_prompt, check_temperature as check_ai_temperature,
+    is_loopback_host as is_ai_loopback_host, normalize_slash_command as normalize_ai_slash_command,
 };
 pub use auth::{AuthMethod, AuthMethodKind};
 pub use automation::{
@@ -94,14 +99,18 @@ pub use ids::{
     TransferId,
 };
 pub use markdown::{
-    CalloutKind, MdBlock, MdInline, TableAlign, inline_plain_text, parse_inlines, parse_markdown,
+    CalloutKind, MdBlock, MdInline, TableAlign, inline_plain_text, is_safe_image_url,
+    parse_inlines, parse_markdown,
 };
 pub use note::{
-    MAX_NOTE_BODY_CHARS, MAX_NOTE_TAG_CHARS, MAX_NOTE_TAGS, MAX_NOTE_TITLE_CHARS,
-    NOTES_FORMAT_VERSION, Note, NoteBook, NoteCodeBlock, NoteProblem, NoteScope, TemplateVarSpec,
-    check_body as check_note_body, check_tag as check_note_tag, check_title as check_note_title,
+    ImportedMarkdownNote, MAX_NOTE_BODY_CHARS, MAX_NOTE_TAG_CHARS, MAX_NOTE_TAGS,
+    MAX_NOTE_TEMPLATE_NAME_CHARS, MAX_NOTE_TEMPLATES, MAX_NOTE_TITLE_CHARS, NOTES_FORMAT_VERSION,
+    Note, NoteBook, NoteCodeBlock, NoteProblem, NoteScope, NoteTemplate, NoteTemplateProblem,
+    TemplateVarSpec, check_body as check_note_body, check_tag as check_note_tag,
+    check_template_name as check_note_template_name, check_title as check_note_title,
     count_markdown_tasks, extract_code_blocks, extract_template_var_specs, extract_template_vars,
-    is_risky_shell_command, parse_imported_markdown, reset_markdown_tasks,
+    format_note_markdown, format_note_markdown_parts, is_risky_shell_command,
+    parse_imported_markdown, parse_imported_markdown_full, reset_markdown_tasks,
     substitute_template_vars, toggle_markdown_task_line,
 };
 pub use proxy::{ProxyConfig, ProxyKind, ProxyProblem};

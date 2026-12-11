@@ -30,8 +30,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value};
 
 use super::rebase::{
-    is_tagged_enum_mismatch, normalize_note_tags, repair_ai_providers, repair_groups, repair_hosts,
-    repair_known_hosts_version,
+    is_tagged_enum_mismatch, normalize_ai_providers, normalize_note_tags, repair_ai_providers,
+    repair_groups, repair_hosts, repair_known_hosts_version,
 };
 use super::{Platform, PortableError, ShelluneData, merge_recent_connections};
 
@@ -255,15 +255,19 @@ fn normalize_for_merge(mut value: Value) -> Value {
             serde_json::json!({
                 "version": shellune_core::NOTES_FORMAT_VERSION,
                 "notes": [],
+                "templates": [],
             })
         });
         normalize_note_tags(notes);
-        shared.entry("ai_providers".to_owned()).or_insert_with(|| {
+        let ai_providers = shared.entry("ai_providers".to_owned()).or_insert_with(|| {
             serde_json::json!({
                 "version": shellune_core::AI_PROVIDERS_FORMAT_VERSION,
                 "providers": [],
+                "host_system_prompts": [],
+                "slash_templates": [],
             })
         });
+        normalize_ai_providers(ai_providers);
     }
     value
 }
@@ -554,11 +558,37 @@ fn trust_entry_id(value: &Value) -> Option<String> {
     Some(format!("{host}:{port}|{alg}"))
 }
 
+/// Whether `path` points at `/shared/ai_providers/host_system_prompts`.
+fn is_ai_host_rules(path: &[Segment]) -> bool {
+    matches!(
+        path,
+        [
+            Segment::Key(shared),
+            Segment::Key(ai_providers),
+            Segment::Key(host_rules),
+        ] if shared == "shared"
+            && ai_providers == "ai_providers"
+            && host_rules == "host_system_prompts"
+    )
+}
+
+/// The `host_id` key of an `AiHostRule` record inside `/shared/ai_providers/host_system_prompts`.
+fn ai_host_rule_id(value: &Value) -> Option<String> {
+    let host_id = value.as_object()?.get("host_id")?;
+    host_id.is_string().then(|| host_id.to_string())
+}
+
 /// The ids of a list of records, handling composite `(host, port, algorithm)` keys
-/// for `/shared/known_hosts/entries` and plain `id` fields elsewhere.
+/// for `/shared/known_hosts/entries`, `host_id` for `/shared/ai_providers/host_system_prompts`,
+/// and plain `id` fields elsewhere.
 fn record_ids_for_path(path: &[Segment], list: &[Value]) -> Option<Vec<String>> {
     if is_known_hosts_entries(path) {
         let ids: Vec<String> = list.iter().map(trust_entry_id).collect::<Option<_>>()?;
+        let unique: HashSet<&String> = ids.iter().collect();
+        return (unique.len() == ids.len()).then_some(ids);
+    }
+    if is_ai_host_rules(path) {
+        let ids: Vec<String> = list.iter().map(ai_host_rule_id).collect::<Option<_>>()?;
         let unique: HashSet<&String> = ids.iter().collect();
         return (unique.len() == ids.len()).then_some(ids);
     }
@@ -1370,5 +1400,171 @@ mod tests {
         assert_eq!(resolved_entry.fingerprint(), ed_other.fingerprint);
         assert_eq!(resolved_entry.public_key(), ed_other.public_key);
         assert_eq!(resolved_entry.accepted_unix(), 30);
+    }
+
+    #[test]
+    fn three_way_merge_handles_provider_models_rules_slash_templates_and_note_templates() {
+        use shellune_core::{AiProtocol, AiProviderBook, AiReasoningEffort, HostId, NoteBook};
+
+        let host_a = HostId::new();
+        let host_b = HostId::new();
+
+        // Base v0.6.2-like state: 1 provider with no models/rules/slash templates, empty NoteBook.
+        let mut base_providers = AiProviderBook::new();
+        let provider_id = base_providers
+            .create(
+                "OpenAI",
+                AiProtocol::OpenAiCompatible,
+                "https://api.openai.com/v1",
+                "gpt-4.1",
+                false,
+                true,
+            )
+            .expect("provider");
+        let base_notes = NoteBook::new();
+        let base = document_from_state(LocalState {
+            ai_providers: base_providers.clone(),
+            notes: base_notes.clone(),
+            ..LocalState::default()
+        });
+
+        // Local adds model A, host_a rule, slash template A, temperature, and note template A.
+        let mut local_providers = base_providers.clone();
+        local_providers
+            .set_provider_models(provider_id, ["gpt-4.1-mini".to_owned()])
+            .expect("local models");
+        local_providers
+            .set_provider_options(provider_id, Some(0.2), None, Some(AiReasoningEffort::Low))
+            .expect("local options");
+        local_providers
+            .set_host_system_prompt(host_a, "Rule for host A")
+            .expect("host_a rule");
+        let slash_a = local_providers
+            .create_slash_template("logs", "Check Logs", "Inspect journald logs.")
+            .expect("slash A");
+        let mut local_notes = base_notes.clone();
+        let tpl_a = local_notes
+            .create_template("Incident", "Inc: {{svc}}", ["ops".to_owned()], "## Steps\n")
+            .expect("tpl A");
+
+        // Remote adds model B, host_b rule, slash template B, max_output_limit, global rule, and note template B.
+        let mut remote_providers = base_providers;
+        remote_providers
+            .set_provider_models(provider_id, ["o3-mini".to_owned()])
+            .expect("remote models");
+        remote_providers
+            .set_provider_options(provider_id, None, Some(8192), None)
+            .expect("remote options");
+        remote_providers
+            .set_global_system_prompt(Some("Always verify before restarting.".to_owned()))
+            .expect("global rule");
+        remote_providers
+            .set_host_system_prompt(host_b, "Rule for host B")
+            .expect("host_b rule");
+        let slash_b = remote_providers
+            .create_slash_template("disk", "Disk Space", "Run df -h.")
+            .expect("slash B");
+        let mut remote_notes = base_notes;
+        let tpl_b = remote_notes
+            .create_template(
+                "Deploy",
+                "Deploy {{app}}",
+                ["release".to_owned()],
+                "## Rollout\n",
+            )
+            .expect("tpl B");
+
+        let merged = merge_documents(
+            &base,
+            &document_from_state(LocalState {
+                ai_providers: local_providers,
+                notes: local_notes,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                ai_providers: remote_providers,
+                notes: remote_notes,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("clean three-way merge");
+        assert!(
+            merged.conflicts.is_empty(),
+            "disjoint edits should auto-merge cleanly: {:?}",
+            merged.conflicts
+        );
+        let doc = merged.document.expect("merged doc");
+        let p = doc
+            .shared()
+            .ai_providers()
+            .get(provider_id)
+            .expect("provider");
+        assert!(p.models().contains(&"gpt-4.1-mini".to_owned()));
+        assert!(p.models().contains(&"o3-mini".to_owned()));
+        assert_eq!(p.temperature(), Some(0.2));
+        assert_eq!(p.max_output_limit(), Some(8192));
+        assert_eq!(p.reasoning_effort(), Some(AiReasoningEffort::Low));
+        assert_eq!(
+            doc.shared().ai_providers().global_system_prompt(),
+            Some("Always verify before restarting.")
+        );
+        assert_eq!(
+            doc.shared().ai_providers().host_system_prompt(host_a),
+            Some("Rule for host A")
+        );
+        assert_eq!(
+            doc.shared().ai_providers().host_system_prompt(host_b),
+            Some("Rule for host B")
+        );
+        assert!(
+            doc.shared()
+                .ai_providers()
+                .get_slash_template(&slash_a)
+                .is_some()
+        );
+        assert!(
+            doc.shared()
+                .ai_providers()
+                .get_slash_template(&slash_b)
+                .is_some()
+        );
+        assert!(doc.shared().notes().get_template(&tpl_a).is_some());
+        assert!(doc.shared().notes().get_template(&tpl_b).is_some());
+
+        // Concurrent conflicting edit to the SAME host_id rule produces a conflict (no duplicate host_id).
+        let mut base2 = doc.shared().ai_providers().clone();
+        base2
+            .set_host_system_prompt(host_a, "Original host A rule")
+            .expect("base host A");
+        let mut local2 = base2.clone();
+        local2
+            .set_host_system_prompt(host_a, "Local host A rule")
+            .expect("local host A");
+        let mut remote2 = base2.clone();
+        remote2
+            .set_host_system_prompt(host_a, "Remote host A rule")
+            .expect("remote host A");
+        let conflict = merge_documents(
+            &document_from_state(LocalState {
+                ai_providers: base2,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                ai_providers: local2,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                ai_providers: remote2,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("detects conflict");
+        assert!(conflict.document.is_none());
+        assert_eq!(conflict.conflicts.len(), 1);
+        assert_eq!(conflict.conflicts[0].section, ConflictSection::AiProvider);
     }
 }

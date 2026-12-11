@@ -187,4 +187,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn extended_models_options_rules_and_slash_templates_persist_with_zero_secret_violations() {
+        let dir = scratch("extended-fields");
+        let store = AiProviderStore::at(&dir);
+        let mut book = AiProviderBook::new();
+        let id = book
+            .create(
+                "OpenAI",
+                AiProtocol::OpenAiCompatible,
+                "https://api.openai.com/v1",
+                "gpt-4.1",
+                false,
+                true,
+            )
+            .expect("provider");
+        book.set_provider_models(id, ["gpt-4.1-mini".to_owned(), "o3-mini".to_owned()])
+            .expect("models");
+        book.set_provider_options(
+            id,
+            Some(0.4),
+            Some(8192),
+            Some(shellune_core::AiReasoningEffort::High),
+        )
+        .expect("options");
+        book.set_global_system_prompt(Some("Prefer read-only inspection first.".to_owned()))
+            .expect("global");
+        book.set_host_system_prompt(shellune_core::HostId::new(), "Prod host rule")
+            .expect("host rule");
+        book.create_slash_template("triage", "Triage", "Inspect logs first.")
+            .expect("slash");
+
+        store.save(&book).expect("saves");
+        let loaded = store.load().expect("loads without secret-key violation");
+        assert_eq!(loaded, book);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -3283,8 +3283,8 @@ fn sync_files_enforce_private_unix_permissions() {
 fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_device_local_state() {
     use shellune_core::{AiProtocol, NoteScope};
     use shellune_storage::{
-        AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiMessageRole, ConflictSection,
-        McpSettings, McpSettingsStore, MergeSide,
+        AiHistoryBook, AiHistoryMessage, AiHistoryStore, ConflictSection, McpSettings,
+        McpSettingsStore, MergeSide,
     };
 
     let server = WebDavServer::start(USER, DAV_PASSWORD);
@@ -3321,6 +3321,40 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
                 true,
             )
             .expect("provider");
+        state
+            .ai_providers
+            .set_provider_models(provider_id, ["gpt-4.1-mini".to_owned()])
+            .expect("models");
+        state
+            .ai_providers
+            .set_provider_options(
+                provider_id,
+                Some(0.3),
+                Some(4096),
+                Some(shellune_core::AiReasoningEffort::Medium),
+            )
+            .expect("options");
+        state
+            .ai_providers
+            .set_global_system_prompt(Some("Always check logs first.".to_owned()))
+            .expect("global rule");
+        state
+            .ai_providers
+            .set_host_system_prompt(host_id, "Prod web host rule")
+            .expect("host rule");
+        state
+            .ai_providers
+            .create_slash_template("check-web", "Check Web", "Inspect nginx status.")
+            .expect("slash template");
+        state
+            .notes
+            .create_template(
+                "Web Triage",
+                "Triage: {{host}}",
+                ["ops".to_owned()],
+                "## Logs\n",
+            )
+            .expect("note template");
         state.preferences.notes_enabled = Some(false);
         state.preferences.ai_enabled = Some(false);
         state.preferences.side_panel_width = Some(480.0);
@@ -3353,18 +3387,27 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
         &thread_id,
         Some("global".to_owned()),
         Some(provider_id),
-        AiHistoryMessage {
-            role: AiMessageRole::User,
-            content: "private-local-chat".to_owned(),
-            created_unix: 100,
-            cancelled: false,
-            context_labels: vec!["Host: prod-web".to_owned()],
-        },
+        AiHistoryMessage::user("private-local-chat", 100).with_context_labels(["Host: prod-web"]),
     );
     AiHistoryStore::at(&a.root).save(&hist).expect("history");
     McpSettingsStore::at(&a.root)
-        .save(&McpSettings::new(true, 41_234))
+        .save(&McpSettings::new(true, 41_234).with_approval_timeout_secs(Some(75)))
         .expect("mcp");
+    let mut audit_a = shellune_storage::McpAuditLog::new();
+    audit_a.push(shellune_storage::McpAuditRecord {
+        id: "audit-sync-a".to_owned(),
+        timestamp_unix: 105,
+        caller: "LocalSyncClient".to_owned(),
+        tool_name: "read_terminal_output".to_owned(),
+        target_summary: Some("private-audit-target".to_owned()),
+        outcome: shellune_storage::McpAuditRecordOutcome::ReadAllowed,
+        duration_ms: 5,
+        error_summary: None,
+        high_risk: false,
+    });
+    shellune_storage::McpAuditStore::at(&a.root)
+        .save(&audit_a)
+        .expect("mcp audit");
     a.secrets
         .save_app(AppSecret::McpToken, &SecretString::new("mcp-local-token-a"))
         .expect("mcp token");
@@ -3386,6 +3429,14 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
         "history excluded"
     );
     assert!(!remote_json.contains("41234"), "mcp port excluded");
+    assert!(
+        !remote_json.contains("private-audit-target"),
+        "mcp audit excluded"
+    );
+    assert!(
+        !remote_json.contains("LocalSyncClient"),
+        "mcp audit caller excluded"
+    );
     assert!(
         !remote_json.contains("mcp-local-token-a"),
         "mcp token excluded"
@@ -3437,6 +3488,24 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
             .protocol(),
         AiProtocol::OpenAiResponses
     );
+    assert_eq!(
+        b_state
+            .ai_providers
+            .get(provider_id)
+            .expect("provider synced")
+            .models(),
+        &["gpt-4.1-mini"]
+    );
+    assert_eq!(
+        b_state.ai_providers.global_system_prompt(),
+        Some("Always check logs first.")
+    );
+    assert_eq!(
+        b_state.ai_providers.host_system_prompt(host_id),
+        Some("Prod web host rule")
+    );
+    assert_eq!(b_state.ai_providers.slash_templates().len(), 1);
+    assert_eq!(b_state.notes.templates().len(), 1);
     assert_eq!(b_state.preferences.notes_enabled, Some(true));
     assert_eq!(b_state.preferences.ai_enabled, Some(true));
     assert_eq!(b_state.preferences.side_panel_width, Some(340.0));
@@ -3449,6 +3518,12 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
             .is_empty()
     );
     assert!(!McpSettingsStore::at(&b.root).load().expect("loads").enabled);
+    assert!(
+        shellune_storage::McpAuditStore::at(&b.root)
+            .load()
+            .expect("loads")
+            .is_empty()
+    );
     assert!(
         b.secrets
             .load_app(AppSecret::McpToken)
