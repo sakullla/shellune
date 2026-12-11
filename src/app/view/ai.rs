@@ -371,6 +371,14 @@ impl ShelluneView {
             if self.tool == Some(Tool::Ai) {
                 self.tool = None;
             }
+            if self.workspace.destination() == Destination::Ai {
+                let fallback = if self.can_dock_to_side_panel() {
+                    Destination::LocalShells
+                } else {
+                    Destination::Hosts
+                };
+                self.workspace.select(fallback);
+            }
             if self.session_side_panel == Some(super::SessionSidePanel::Ai) {
                 self.session_side_panel = None;
             }
@@ -532,7 +540,7 @@ impl ShelluneView {
             return;
         }
         self.ai_prepare_for_display(cx);
-        self.open_tool(Tool::Ai, cx);
+        self.open_fullscreen_destination(Destination::Ai, cx);
         cx.notify();
     }
 
@@ -1911,6 +1919,98 @@ impl ShelluneView {
                 ..ModalBehaviour::default()
             },
         )
+    }
+
+    /// Renders the full-screen Built-in AI workspace (`Destination::Ai`) (R1).
+    ///
+    /// Delegates cleanly to the shared AI panel body while offering a header
+    /// Dock-to-Side-Panel button whenever an active terminal session exists.
+    pub(super) fn ai_fullscreen_page(&mut self, _window: &Window, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let shared = copy::shared_for(locale);
+        let can_dock = self.can_dock_to_side_panel();
+
+        let dock_button = components::icon_only_button_with_state(
+            Icon::Sidebar,
+            if can_dock {
+                components::ControlState::Resting
+            } else {
+                components::ControlState::Disabled
+            },
+            metrics,
+        )
+        .flex_none()
+        .id("ai.fullscreen.dock")
+        .debug_selector(|| "ai.fullscreen.dock".to_owned())
+        .tooltip(components::tooltip(if can_dock {
+            shared.dock_side_panel
+        } else {
+            shared.dock_no_terminal
+        }))
+        .when(can_dock, |btn| {
+            btn.on_click(cx.listener(|this, _event, window, cx| {
+                this.dock_fullscreen_to_side_panel(super::SessionSidePanel::Ai, window, cx);
+            }))
+        });
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::LOOSE))
+            .py(metrics.scale(spacing::SNUG))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "ai.fullscreen.header".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(icons::icon(
+                        Icon::Sparkle,
+                        metrics.icon_size(),
+                        theme::swatch(palette::ACCENT),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.title_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(strings.panel_title),
+                    ),
+            )
+            .child(dock_button);
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .debug_selector(|| "ai.fullscreen".to_owned())
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .px(metrics.scale(spacing::LOOSE))
+                    .py(metrics.scale(spacing::SNUG))
+                    .child(self.ai_panel_body(true, px(0.0), cx)),
+            )
     }
 
     /// Renders the Built-in AI Assistant session right-side docked panel (`SessionSidePanel::Ai`).
@@ -4610,6 +4710,10 @@ impl ShelluneView {
                     }
                     CodeAction::Run => {
                         self.stage_terminal_command_or_template(&code, true, true, cx)
+                    }
+                    CodeAction::SaveSnippet => self.open_snippet_editor_prefilled(&code, cx),
+                    CodeAction::SaveNote => {
+                        self.open_note_draft_from_terminal_selection(code, cx);
                     }
                 }
             }

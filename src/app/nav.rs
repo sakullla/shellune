@@ -135,17 +135,23 @@ pub enum Destination {
     Forwards,
     /// Appearance, language, terminal and data settings.
     Settings,
+    /// Full-screen AI chat and troubleshooting workspace (R1).
+    Ai,
+    /// Full-screen Runbook notes knowledge workspace (R1, R5).
+    Notes,
 }
 
 impl Destination {
     /// Every destination. Each has its own focus handle.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::LocalShells,
         Self::Hosts,
         Self::Sessions,
         Self::Transfers,
         Self::Forwards,
         Self::Settings,
+        Self::Ai,
+        Self::Notes,
     ];
 
     /// The pages a user moves between: the hosts home (local shells and saved
@@ -153,6 +159,23 @@ impl Destination {
     /// forwards are tools of a host or a session, opened from there; the old session
     /// list repeated the terminal tabs and is gone.
     pub const PAGES: [Self; 3] = [Self::Hosts, Self::LocalShells, Self::Settings];
+
+    /// Top-level pages visible to navigation surfaces such as the Command Palette,
+    /// including full-screen AI and Notes workspaces only when their modules are enabled.
+    #[must_use]
+    pub fn visible_pages(ai_enabled: bool, notes_enabled: bool) -> Vec<Self> {
+        let mut pages = Vec::with_capacity(5);
+        pages.push(Self::Hosts);
+        pages.push(Self::LocalShells);
+        if ai_enabled {
+            pages.push(Self::Ai);
+        }
+        if notes_enabled {
+            pages.push(Self::Notes);
+        }
+        pages.push(Self::Settings);
+        pages
+    }
 
     /// Position in [`Destination::ALL`].
     pub fn index(self) -> usize {
@@ -177,6 +200,8 @@ impl Destination {
             Self::Transfers => strings.nav_transfers,
             Self::Forwards => strings.nav_forwards,
             Self::Settings => crate::app::copy::ux().settings_title,
+            Self::Ai => crate::app::copy::shared().nav_ai,
+            Self::Notes => crate::app::copy::shared().nav_notes,
         }
     }
 
@@ -189,6 +214,8 @@ impl Destination {
             Self::Transfers => strings.nav_transfers_summary,
             Self::Forwards => strings.nav_forwards_summary,
             Self::Settings => crate::app::copy::ux().settings_summary,
+            Self::Ai => crate::app::copy::shared().nav_ai_summary,
+            Self::Notes => crate::app::copy::shared().nav_notes_summary,
         }
     }
 
@@ -202,6 +229,8 @@ impl Destination {
             Self::Transfers => "nav.transfers",
             Self::Forwards => "nav.forwards",
             Self::Settings => "nav.settings",
+            Self::Ai => "nav.ai",
+            Self::Notes => "nav.notes",
         }
     }
 
@@ -243,5 +272,68 @@ impl Destination {
     /// The previous page, wrapping around.
     pub fn previous(self) -> Self {
         Self::PAGES[(self.page_index() + Self::PAGES.len() - 1) % Self::PAGES.len()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_destinations_have_unique_indices_and_selectors() {
+        for (idx, dest) in Destination::ALL.iter().enumerate() {
+            assert_eq!(dest.index(), idx);
+            assert!(!dest.debug_selector().is_empty());
+        }
+        assert_eq!(
+            Destination::PAGES,
+            [
+                Destination::Hosts,
+                Destination::LocalShells,
+                Destination::Settings,
+            ]
+        );
+        assert_eq!(Destination::Ai.shortcut_digit(), 0);
+        assert_eq!(Destination::Notes.shortcut_digit(), 0);
+    }
+
+    #[test]
+    fn visible_pages_gates_ai_and_notes_by_module_flags() {
+        assert_eq!(
+            Destination::visible_pages(false, false),
+            vec![
+                Destination::Hosts,
+                Destination::LocalShells,
+                Destination::Settings,
+            ]
+        );
+        assert_eq!(
+            Destination::visible_pages(true, false),
+            vec![
+                Destination::Hosts,
+                Destination::LocalShells,
+                Destination::Ai,
+                Destination::Settings,
+            ]
+        );
+        assert_eq!(
+            Destination::visible_pages(false, true),
+            vec![
+                Destination::Hosts,
+                Destination::LocalShells,
+                Destination::Notes,
+                Destination::Settings,
+            ]
+        );
+        assert_eq!(
+            Destination::visible_pages(true, true),
+            vec![
+                Destination::Hosts,
+                Destination::LocalShells,
+                Destination::Ai,
+                Destination::Notes,
+                Destination::Settings,
+            ]
+        );
     }
 }

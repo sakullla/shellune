@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
 use std::rc::Rc;
@@ -19,7 +20,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyTooltip, App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId,
     FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollHandle,
     SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, point, px,
     size,
 };
@@ -60,6 +61,12 @@ const TABLE_FIT_MAX_COLUMNS: usize = 3;
 
 /// Translucent accent fill opacity for partial Markdown text selections.
 const SELECTION_FILL_ALPHA: f32 = 0.28;
+
+/// Translucent warning fill opacity for passive in-document find matches.
+const FIND_MATCH_FILL_ALPHA: f32 = 0.26;
+
+/// Stronger warning fill opacity for the currently focused in-document find match.
+const FIND_ACTIVE_MATCH_FILL_ALPHA: f32 = 0.54;
 
 /// Maximum cached parsed Markdown AST documents per UI thread.
 const MARKDOWN_AST_CACHE_CAP: usize = 128;
@@ -197,6 +204,166 @@ pub enum CodeAction {
     Insert,
     /// Run the code in the active terminal, behind the terminal's confirmation.
     Run,
+    /// Save the code block into the Snippets library (R6, R8).
+    SaveSnippet,
+    /// Save the code block into a new or existing Runbook note (R4, R6).
+    SaveNote,
+}
+
+/// Vertical layout anchor table populated while rendering Markdown headings so an
+/// interactive outline can scroll smoothly to any heading (R5).
+#[derive(Default)]
+struct HeadingAnchorsState {
+    container_top: Option<Pixels>,
+    headings: HashMap<usize, Pixels>,
+}
+
+/// Handle tracking rendered vertical offsets of Markdown headings relative to the
+/// document root.
+#[derive(Clone, Default)]
+pub struct MarkdownHeadingAnchors {
+    state: Rc<RefCell<HeadingAnchorsState>>,
+}
+
+impl MarkdownHeadingAnchors {
+    /// Creates an empty heading anchor tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears recorded heading positions (for example when switching notes).
+    pub fn clear(&self) {
+        let mut state = self.state.borrow_mut();
+        state.container_top = None;
+        state.headings.clear();
+    }
+
+    /// Records the window-space top coordinate of the document column.
+    pub fn set_container_top(&self, top: Pixels) {
+        self.state.borrow_mut().container_top = Some(top);
+    }
+
+    /// Records the window-space top coordinate of the `heading_index`-th heading.
+    pub fn record_heading(&self, heading_index: usize, top: Pixels) {
+        self.state.borrow_mut().headings.insert(heading_index, top);
+    }
+
+    /// Returns the vertical offset of `heading_index` relative to the document top, if known.
+    #[must_use]
+    pub fn offset_for(&self, heading_index: usize) -> Option<Pixels> {
+        let state = self.state.borrow();
+        let origin = state.container_top?;
+        let top = *state.headings.get(&heading_index)?;
+        Some((top - origin).max(px(0.0)))
+    }
+
+    /// Scrolls `scroll` so `heading_index` aligns near the top of the viewport.
+    /// Returns `true` when the heading offset was known and applied.
+    pub fn scroll_to_heading(&self, heading_index: usize, scroll: &ScrollHandle) -> bool {
+        let Some(offset) = self.offset_for(heading_index) else {
+            return false;
+        };
+        let max_y = scroll.max_offset().height.max(px(0.0));
+        let target = offset.min(max_y).max(px(0.0));
+        scroll.set_offset(point(scroll.offset().x, -target));
+        true
+    }
+}
+
+/// Finds all non-overlapping case-insensitive UTF-8-safe byte ranges of `query` in `text`.
+#[must_use]
+pub fn find_matches_in_text(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hay: Vec<(char, usize, usize)> = Vec::with_capacity(text.len());
+    for (byte_start, ch) in text.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            hay.push((lower, byte_start, byte_end));
+        }
+    }
+    if hay.len() < needle.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()]
+            .iter()
+            .zip(&needle)
+            .all(|((ch, _, _), expected)| ch == expected)
+        {
+            let start = hay[i].1;
+            let end = hay[i + needle.len() - 1].2;
+            if start < end {
+                matches.push(start..end);
+            }
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
+/// Counts total case-insensitive matches of `query` across a parsed Markdown document.
+#[must_use]
+pub fn count_markdown_find_matches(blocks: &[MdBlock], query: &str) -> usize {
+    if query.is_empty() {
+        return 0;
+    }
+    let mut total = 0usize;
+    let count_inlines = |inlines: &[MdInline]| -> usize {
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut links = Vec::new();
+        flatten_inlines(
+            inlines,
+            InlineMark::default(),
+            &mut text,
+            &mut spans,
+            &mut links,
+        );
+        find_matches_in_text(&text, query).len()
+    };
+    for block in blocks {
+        match block {
+            MdBlock::Heading { inlines, .. }
+            | MdBlock::Paragraph(inlines)
+            | MdBlock::ListItem { inlines, .. }
+            | MdBlock::Quote(inlines)
+            | MdBlock::Callout { inlines, .. } => {
+                total += count_inlines(inlines);
+            }
+            MdBlock::Table { headers, rows, .. } => {
+                for cell in headers {
+                    total += count_inlines(cell);
+                }
+                for row in rows {
+                    for cell in row {
+                        total += count_inlines(cell);
+                    }
+                }
+            }
+            MdBlock::Image { alt, url } => {
+                if !alt.trim().is_empty() {
+                    total += find_matches_in_text(alt, query).len();
+                }
+                total += find_matches_in_text(url, query).len();
+            }
+            MdBlock::Code(code) => {
+                total += find_matches_in_text(&code.code, query).len();
+            }
+            MdBlock::Rule => {}
+        }
+    }
+    total
 }
 
 /// What a press on a code block's button does.
@@ -337,8 +504,39 @@ pub struct CodeActions {
     /// Whether a live terminal can take the code now; Insert and Run are unavailable
     /// otherwise and say why.
     pub live_terminal: bool,
+    /// Whether to show the "Save as snippet" button on each code block (R6).
+    pub allow_save_snippet: bool,
+    /// Whether to show the "Save as note" button on each code block (R4, R6).
+    pub allow_save_note: bool,
     /// What each button does.
     pub on_action: CodeActionHandler,
+}
+
+impl CodeActions {
+    /// Builds standard Copy/Insert/Run code-block actions.
+    #[must_use]
+    pub fn new(live_terminal: bool, on_action: CodeActionHandler) -> Self {
+        Self {
+            live_terminal,
+            allow_save_snippet: false,
+            allow_save_note: false,
+            on_action,
+        }
+    }
+
+    /// Enables or disables the "Save as snippet" button on code blocks.
+    #[must_use]
+    pub fn with_save_snippet(mut self, allow: bool) -> Self {
+        self.allow_save_snippet = allow;
+        self
+    }
+
+    /// Enables or disables the "Save as note" button on code blocks.
+    #[must_use]
+    pub fn with_save_note(mut self, allow: bool) -> Self {
+        self.allow_save_note = allow;
+        self
+    }
 }
 
 /// How a caller wants one document drawn.
@@ -360,6 +558,12 @@ pub struct MarkdownOptions {
     pub on_toggle_task: Option<TaskToggleHandler>,
     /// Optional callback for secondary-click copying a safe Markdown link URL.
     pub on_copy_link: Option<LinkCopyHandler>,
+    /// Optional heading layout anchor tracker for clickable outline navigation (R5).
+    pub heading_anchors: Option<MarkdownHeadingAnchors>,
+    /// Optional case-insensitive find query highlighted across rendered text (R5).
+    pub find_query: Option<SharedString>,
+    /// Optional 0-based global match index highlighted as the active find match (R5).
+    pub active_find_index: Option<usize>,
 }
 
 impl MarkdownOptions {
@@ -373,6 +577,9 @@ impl MarkdownOptions {
             copied_key: None,
             on_toggle_task: None,
             on_copy_link: None,
+            heading_anchors: None,
+            find_query: None,
+            active_find_index: None,
         }
     }
 
@@ -411,6 +618,25 @@ impl MarkdownOptions {
         self.on_copy_link = Some(handler);
         self
     }
+
+    /// Records heading vertical offsets in `anchors` for clickable outline jumps (R5).
+    #[must_use]
+    pub fn with_heading_anchors(mut self, anchors: MarkdownHeadingAnchors) -> Self {
+        self.heading_anchors = Some(anchors);
+        self
+    }
+
+    /// Highlights occurrences of `query` and optionally emphasizes `active_index` (R5).
+    #[must_use]
+    pub fn with_find_query(
+        mut self,
+        query: Option<SharedString>,
+        active_index: Option<usize>,
+    ) -> Self {
+        self.find_query = query.filter(|q| !q.is_empty());
+        self.active_find_index = active_index;
+        self
+    }
 }
 
 /// Returns `true` only for safe web URLs (`http://` or `https://`).
@@ -431,12 +657,14 @@ pub fn selectable_plain_text(
     options: &MarkdownOptions,
 ) -> SelectableTextElement {
     let inlines = [MdInline::Text(text.to_owned())];
-    selectable_inlines(id.into(), &inlines, options)
+    let mut cursor = 0usize;
+    selectable_inlines(id.into(), &inlines, options, &mut cursor)
 }
 
 /// Draws a document's blocks in a column as wide as its parent.
 pub fn render_markdown(blocks: &[MdBlock], options: &MarkdownOptions, metrics: Metrics) -> Div {
     let mut column = div()
+        .relative()
         .flex()
         .flex_col()
         .w_full()
@@ -444,12 +672,45 @@ pub fn render_markdown(blocks: &[MdBlock], options: &MarkdownOptions, metrics: M
         .gap(metrics.scale(spacing::TIGHT))
         .text_size(metrics.body_size())
         .text_color(theme::swatch(palette::TEXT_PRIMARY));
+    if let Some(anchors) = options.heading_anchors.clone() {
+        column = column.child(
+            gpui::canvas(
+                move |bounds, _window, _cx| anchors.set_container_top(bounds.top()),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
+    }
+    let mut heading_index = 0usize;
+    let mut find_cursor = 0usize;
     for (n, block) in blocks.iter().enumerate() {
         let prefix = options.prefix.clone();
         let block_id = SharedString::from(format!("{prefix}.md.{n}"));
         let element = match block {
-            MdBlock::Code(code) => code_card(code, options, metrics).into_any_element(),
-            other => text_block(other, block_id, options, metrics)
+            MdBlock::Code(code) => {
+                code_card(code, options, metrics, &mut find_cursor).into_any_element()
+            }
+            MdBlock::Heading { .. } => {
+                let current_heading = heading_index;
+                heading_index += 1;
+                let mut rendered = text_block(block, block_id, options, metrics, &mut find_cursor)
+                    .debug_selector(move || format!("{prefix}.md.{n}"));
+                if let Some(anchors) = options.heading_anchors.clone() {
+                    rendered = rendered.relative().child(
+                        gpui::canvas(
+                            move |bounds, _window, _cx| {
+                                anchors.record_heading(current_heading, bounds.top());
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
+                }
+                rendered.into_any_element()
+            }
+            other => text_block(other, block_id, options, metrics, &mut find_cursor)
                 .debug_selector(move || format!("{prefix}.md.{n}"))
                 .into_any_element(),
         };
@@ -464,6 +725,7 @@ fn text_block(
     block_id: SharedString,
     options: &MarkdownOptions,
     metrics: Metrics,
+    find_cursor: &mut usize,
 ) -> Div {
     match block {
         MdBlock::Heading { level, inlines } => {
@@ -478,12 +740,14 @@ fn text_block(
                 .pt(metrics.scale(spacing::HALF))
                 .text_size(size)
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(selectable_inlines(block_id, inlines, options))
+                .child(selectable_inlines(block_id, inlines, options, find_cursor))
         }
-        MdBlock::Paragraph(inlines) => div()
-            .w_full()
-            .min_w_0()
-            .child(selectable_inlines(block_id, inlines, options)),
+        MdBlock::Paragraph(inlines) => div().w_full().min_w_0().child(selectable_inlines(
+            block_id,
+            inlines,
+            options,
+            find_cursor,
+        )),
         MdBlock::ListItem {
             ordered,
             number,
@@ -509,10 +773,12 @@ fn text_block(
                     .child(SharedString::from(marker))
                     .into_any_element()
             };
-            let mut body = div()
-                .flex_1()
-                .min_w_0()
-                .child(selectable_inlines(block_id, inlines, options));
+            let mut body = div().flex_1().min_w_0().child(selectable_inlines(
+                block_id,
+                inlines,
+                options,
+                find_cursor,
+            ));
             if *task == Some(true) {
                 body = body.text_color(theme::swatch(palette::TEXT_SECONDARY));
             }
@@ -533,7 +799,7 @@ fn text_block(
             .border_l_2()
             .border_color(theme::swatch(palette::BORDER_STRONG))
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .child(selectable_inlines(block_id, inlines, options)),
+            .child(selectable_inlines(block_id, inlines, options, find_cursor)),
         MdBlock::Callout { kind, inlines } => {
             let strings = copy::shared_for(options.locale);
             let (icon, label, accent, surface) = match kind {
@@ -596,32 +862,146 @@ fn text_block(
                         .w_full()
                         .min_w_0()
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(selectable_inlines(block_id, inlines, options)),
+                        .child(selectable_inlines(block_id, inlines, options, find_cursor)),
                 )
         }
         MdBlock::Table {
             headers,
             alignments,
             rows,
-        } => table_block(headers, alignments, rows, &block_id, options, metrics),
+        } => table_block(
+            headers,
+            alignments,
+            rows,
+            &block_id,
+            options,
+            metrics,
+            find_cursor,
+        ),
         MdBlock::Rule => div()
             .w_full()
             .h(px(components::HAIRLINE_WIDTH))
             .my(metrics.scale(spacing::HALF))
             .bg(theme::swatch(palette::BORDER)),
         MdBlock::Image { alt, url } => {
-            let inlines = [MdInline::Image {
-                alt: alt.clone(),
-                url: url.clone(),
-            }];
-            div()
-                .w_full()
-                .min_w_0()
-                .child(selectable_inlines(block_id, &inlines, options))
+            image_card(alt, url, &block_id, options, metrics, find_cursor)
         }
         // Code is drawn by `code_card`; nothing reaches here for it.
         MdBlock::Code(code) => div().child(SharedString::from(code.code.clone())),
     }
+}
+
+/// Renders a safe Markdown image card without making any automatic network requests (R5).
+fn image_card(
+    alt: &str,
+    url: &str,
+    block_id: &SharedString,
+    options: &MarkdownOptions,
+    metrics: Metrics,
+    find_cursor: &mut usize,
+) -> Div {
+    let shared = copy::shared_for(options.locale);
+    let safe = is_safe_url(url);
+    let card_selector = SharedString::from(format!("{block_id}.image"));
+    let alt_trimmed = alt.trim();
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .gap(metrics.scale(spacing::HAIRLINE))
+        .px(metrics.scale(spacing::TIGHT))
+        .py(metrics.scale(spacing::NARROW))
+        .rounded(px(radius::MEDIUM))
+        .border_1()
+        .border_color(theme::swatch(palette::BORDER))
+        .bg(theme::swatch(palette::SURFACE))
+        .debug_selector(move || card_selector.to_string())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics.scale(spacing::NARROW))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .px(metrics.scale(spacing::NARROW))
+                        .py(metrics.scale(spacing::HALF))
+                        .rounded(px(radius::SMALL))
+                        .bg(theme::swatch(palette::ACCENT_TINT))
+                        .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                        .child(icons::icon(
+                            Icon::Camera,
+                            metrics.caption_size(),
+                            theme::swatch(palette::ACCENT_ON_TINT),
+                        ))
+                        .child(SharedString::from(shared.md_image_badge)),
+                )
+                .when(!alt_trimmed.is_empty(), |row| {
+                    let alt_inlines = [MdInline::Text(alt_trimmed.to_owned())];
+                    let alt_id = SharedString::from(format!("{block_id}.image.alt"));
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(selectable_inlines(
+                                alt_id,
+                                &alt_inlines,
+                                options,
+                                find_cursor,
+                            )),
+                    )
+                }),
+        );
+
+    let url_id = SharedString::from(format!("{block_id}.image.url"));
+    let url_inlines = if safe {
+        vec![MdInline::Link {
+            inlines: vec![MdInline::Text(url.trim().to_owned())],
+            url: url.trim().to_owned(),
+        }]
+    } else {
+        vec![MdInline::Text(url.to_owned())]
+    };
+    card = card
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .font_family(monospace_family())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(if safe {
+                    palette::ACCENT
+                } else {
+                    palette::TEXT_MUTED
+                }))
+                .child(selectable_inlines(
+                    url_id,
+                    &url_inlines,
+                    options,
+                    find_cursor,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(SharedString::from(if safe {
+                    shared.md_image_external_hint
+                } else {
+                    shared.md_image_local_hint
+                })),
+        );
+    card
 }
 
 /// Draws a GFM task-list checkbox, clickable when `options.on_toggle_task` is wired.
@@ -685,6 +1065,7 @@ fn table_block(
     block_id: &SharedString,
     options: &MarkdownOptions,
     metrics: Metrics,
+    find_cursor: &mut usize,
 ) -> Div {
     let col_count = headers
         .len()
@@ -697,32 +1078,33 @@ fn table_block(
         }
     };
 
-    let build_cell = |col: usize, cell_id: SharedString, inlines: &[MdInline]| -> Div {
-        let selector = cell_id.clone();
-        let mut cell = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::NARROW))
-            .whitespace_normal()
-            .debug_selector(move || selector.to_string())
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .child(selectable_inlines(cell_id, inlines, options)),
-            );
-        if col > 0 {
-            cell = cell
-                .border_l_1()
-                .border_color(theme::swatch(palette::BORDER));
-        }
-        cell_align(col, cell)
-    };
+    let build_cell =
+        |col: usize, cell_id: SharedString, inlines: &[MdInline], find_cursor: &mut usize| -> Div {
+            let selector = cell_id.clone();
+            let mut cell = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::NARROW))
+                .whitespace_normal()
+                .debug_selector(move || selector.to_string())
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(selectable_inlines(cell_id, inlines, options, find_cursor)),
+                );
+            if col > 0 {
+                cell = cell
+                    .border_l_1()
+                    .border_color(theme::swatch(palette::BORDER));
+            }
+            cell_align(col, cell)
+        };
 
     let mut header_row = div()
         .flex()
@@ -736,7 +1118,7 @@ fn table_block(
     for col in 0..col_count {
         let inlines = headers.get(col).map(Vec::as_slice).unwrap_or(&[]);
         let cell_id = SharedString::from(format!("{block_id}.th.{col}"));
-        header_row = header_row.child(build_cell(col, cell_id, inlines));
+        header_row = header_row.child(build_cell(col, cell_id, inlines, find_cursor));
     }
 
     let wide = col_count > TABLE_FIT_MAX_COLUMNS;
@@ -763,7 +1145,7 @@ fn table_block(
         for col in 0..col_count {
             let inlines = row.get(col).map(Vec::as_slice).unwrap_or(&[]);
             let cell_id = SharedString::from(format!("{block_id}.tr.{row_idx}.{col}"));
-            tr = tr.child(build_cell(col, cell_id, inlines));
+            tr = tr.child(build_cell(col, cell_id, inlines, find_cursor));
         }
         table_inner = table_inner.child(tr);
     }
@@ -923,10 +1305,28 @@ fn flatten_inlines(
     }
 }
 
+fn compute_find_highlights(
+    text: &str,
+    options: &MarkdownOptions,
+    find_cursor: &mut usize,
+) -> (Vec<Range<usize>>, Option<usize>) {
+    let Some(query) = options.find_query.as_deref().filter(|q| !q.is_empty()) else {
+        return (Vec::new(), None);
+    };
+    let ranges = find_matches_in_text(text, query);
+    let count = ranges.len();
+    let active_local = options.active_find_index.and_then(|global| {
+        (global >= *find_cursor && global < *find_cursor + count).then_some(global - *find_cursor)
+    });
+    *find_cursor += count;
+    (ranges, active_local)
+}
+
 fn selectable_inlines(
     block_id: SharedString,
     inlines: &[MdInline],
     options: &MarkdownOptions,
+    find_cursor: &mut usize,
 ) -> SelectableTextElement {
     let mut text = String::new();
     let mut spans = Vec::new();
@@ -938,11 +1338,14 @@ fn selectable_inlines(
         &mut spans,
         &mut links,
     );
+    let (find_ranges, active_find) = compute_find_highlights(&text, options, find_cursor);
     SelectableTextElement::new(
         block_id,
         text.into(),
         Rc::new(spans),
         links,
+        find_ranges,
+        active_find,
         options.locale,
         options.selection.clone(),
         options.on_copy_link.clone(),
@@ -953,13 +1356,17 @@ fn selectable_code(
     block_id: SharedString,
     block: &NoteCodeBlock,
     options: &MarkdownOptions,
+    find_cursor: &mut usize,
 ) -> SelectableTextElement {
     let (text, spans) = highlighted_code(block.language.as_deref(), &block.code);
+    let (find_ranges, active_find) = compute_find_highlights(text.as_ref(), options, find_cursor);
     SelectableTextElement::new(
         block_id,
         text,
         spans,
         Vec::new(),
+        find_ranges,
+        active_find,
         options.locale,
         options.selection.clone(),
         None,
@@ -987,6 +1394,8 @@ pub struct SelectableTextElement {
     plain_text: SharedString,
     spans: Rc<Vec<StyledSpan>>,
     links: Vec<LinkSpan>,
+    find_ranges: Vec<Range<usize>>,
+    active_find: Option<usize>,
     locale: Locale,
     selection: Option<MarkdownSelectionHandle>,
     on_copy_link: Option<LinkCopyHandler>,
@@ -999,11 +1408,14 @@ struct SelectableTextState {
 }
 
 impl SelectableTextElement {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         block_id: SharedString,
         plain_text: SharedString,
         spans: Rc<Vec<StyledSpan>>,
         links: Vec<LinkSpan>,
+        find_ranges: Vec<Range<usize>>,
+        active_find: Option<usize>,
         locale: Locale,
         selection: Option<MarkdownSelectionHandle>,
         on_copy_link: Option<LinkCopyHandler>,
@@ -1016,6 +1428,8 @@ impl SelectableTextElement {
             plain_text,
             spans,
             links,
+            find_ranges,
+            active_find,
             locale,
             selection,
             on_copy_link,
@@ -1106,7 +1520,13 @@ impl SelectableTextElement {
             .position(|link| link.range.contains(&index))
     }
 
-    fn paint_selection(&self, bounds: Bounds<Pixels>, range: Range<usize>, window: &mut Window) {
+    fn paint_highlight(
+        &self,
+        bounds: Bounds<Pixels>,
+        range: Range<usize>,
+        fill_color: Rgba,
+        window: &mut Window,
+    ) {
         let layout = self.styled.layout();
         let line_height = layout.line_height();
         let Some(start_pos) = layout.position_for_index(range.start) else {
@@ -1115,7 +1535,6 @@ impl SelectableTextElement {
         let Some(end_pos) = layout.position_for_index(range.end) else {
             return;
         };
-        let fill_color = theme::faded(theme::swatch(palette::ACCENT), SELECTION_FILL_ALPHA);
         let half_line = line_height * 0.5;
         if (end_pos.y - start_pos.y).abs() < half_line {
             let width = (end_pos.x - start_pos.x).max(px(0.0));
@@ -1126,7 +1545,7 @@ impl SelectableTextElement {
             return;
         }
 
-        // Multi-line selection: first visual line, full middle lines, then final visual line.
+        // Multi-line highlight: first visual line, full middle lines, then final visual line.
         let first_width = (bounds.right() - start_pos.x).max(px(0.0));
         if first_width > px(0.0) {
             window.paint_quad(gpui::fill(
@@ -1153,6 +1572,11 @@ impl SelectableTextElement {
                 fill_color,
             ));
         }
+    }
+
+    fn paint_selection(&self, bounds: Bounds<Pixels>, range: Range<usize>, window: &mut Window) {
+        let fill_color = theme::faded(theme::swatch(palette::ACCENT), SELECTION_FILL_ALPHA);
+        self.paint_highlight(bounds, range, fill_color, window);
     }
 }
 
@@ -1241,6 +1665,22 @@ impl Element for SelectableTextElement {
     ) {
         let current_view = window.current_view();
         let layout = self.styled.layout().clone();
+
+        if !self.find_ranges.is_empty() {
+            let passive_fill = theme::faded(theme::swatch(palette::WARNING), FIND_MATCH_FILL_ALPHA);
+            let active_fill = theme::faded(
+                theme::swatch(palette::WARNING),
+                FIND_ACTIVE_MATCH_FILL_ALPHA,
+            );
+            for (idx, range) in self.find_ranges.iter().enumerate() {
+                let fill = if self.active_find == Some(idx) {
+                    active_fill
+                } else {
+                    passive_fill
+                };
+                self.paint_highlight(bounds, range.clone(), fill, window);
+            }
+        }
 
         if let Some(range) = self
             .selection
@@ -1451,7 +1891,12 @@ fn word_bounds_at(text: &str, index: usize) -> (usize, usize) {
 
 /// A fenced code block where it stands in the text: its language, its buttons and the
 /// syntax-highlighted code in the terminal's face with dual-axis scrolling.
-fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics) -> Div {
+fn code_card(
+    block: &NoteCodeBlock,
+    options: &MarkdownOptions,
+    metrics: Metrics,
+    find_cursor: &mut usize,
+) -> Div {
     let strings = copy::shared_for(options.locale);
     let index = block.index;
     let prefix = options.prefix.clone();
@@ -1544,6 +1989,32 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 actions,
                 metrics,
             ));
+        if actions.allow_save_snippet {
+            header = header.child(code_button(
+                CodeAction::SaveSnippet,
+                strings.code_save_snippet,
+                false,
+                false,
+                true,
+                &action_block,
+                &prefix,
+                actions,
+                metrics,
+            ));
+        }
+        if actions.allow_save_note {
+            header = header.child(code_button(
+                CodeAction::SaveNote,
+                strings.code_save_note,
+                false,
+                false,
+                true,
+                &action_block,
+                &prefix,
+                actions,
+                metrics,
+            ));
+        }
     }
     let body_prefix = prefix.clone();
     let code_id = SharedString::from(format!("{body_prefix}.code.body.{index}"));
@@ -1587,11 +2058,12 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                         // scroller nothing to scroll and cut a long command at the edge.
                         // Lines are never wrapped, because a command must stay as written.
                         .flex()
-                        .child(
-                            div()
-                                .flex_none()
-                                .child(selectable_code(code_id, block, options)),
-                        ),
+                        .child(div().flex_none().child(selectable_code(
+                            code_id,
+                            block,
+                            options,
+                            find_cursor,
+                        ))),
                 )
                 .child(crate::app::scrollbar::bar(vbar_id, scroll_handle.clone()))
                 .child(crate::app::scrollbar::horizontal_bar(
@@ -1620,6 +2092,8 @@ fn code_button(
         CodeAction::Copy => ("copy", Icon::Copy),
         CodeAction::Insert => ("insert", Icon::Terminal),
         CodeAction::Run => ("run", Icon::Play),
+        CodeAction::SaveSnippet => ("save_snippet", Icon::Star),
+        CodeAction::SaveNote => ("save_note", Icon::File),
     };
     let selector = format!("{prefix}.code.{name}.{}", block.index);
     let state = if enabled {
@@ -1750,5 +2224,67 @@ mod tests {
         assert_eq!(handle.selected_text().as_deref(), Some("reload"));
         handle.clear();
         assert_eq!(handle.selected_text(), None);
+    }
+
+    #[test]
+    fn find_matches_is_case_insensitive_utf8_safe_and_non_overlapping() {
+        let text = "Restart NGINX and reload nginx; 中文测试";
+        let hits = find_matches_in_text(text, "nginx");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(&text[hits[0].clone()], "NGINX");
+        assert_eq!(&text[hits[1].clone()], "nginx");
+
+        let cjk = find_matches_in_text(text, "中文");
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(&text[cjk[0].clone()], "中文");
+
+        assert_eq!(find_matches_in_text("aaaa", "aa"), vec![0..2, 2..4]);
+        assert!(find_matches_in_text("hello", "").is_empty());
+
+        let doc =
+            parse_markdown("# Nginx Guide\n\nCheck `nginx` status.\n\n```sh\nnginx -t\n```\n");
+        assert_eq!(count_markdown_find_matches(&doc, "nginx"), 3);
+    }
+
+    #[test]
+    fn heading_anchors_compute_relative_offsets_and_clear() {
+        let anchors = MarkdownHeadingAnchors::new();
+        let scroll = ScrollHandle::new();
+        assert_eq!(anchors.offset_for(0), None);
+        assert!(!anchors.scroll_to_heading(0, &scroll));
+        anchors.set_container_top(px(120.0));
+        anchors.record_heading(0, px(120.0));
+        anchors.record_heading(1, px(360.0));
+        assert_eq!(anchors.offset_for(0), Some(px(0.0)));
+        assert_eq!(anchors.offset_for(1), Some(px(240.0)));
+        assert!(anchors.scroll_to_heading(1, &scroll));
+        anchors.clear();
+        assert_eq!(anchors.offset_for(1), None);
+    }
+
+    #[test]
+    fn options_and_code_actions_builders_configure_find_anchors_and_save_buttons() {
+        let anchors = MarkdownHeadingAnchors::new();
+        let actions = CodeActions::new(true, Rc::new(|_, _, _, _| {}))
+            .with_save_snippet(true)
+            .with_save_note(true);
+        assert!(actions.live_terminal);
+        assert!(actions.allow_save_snippet);
+        assert!(actions.allow_save_note);
+
+        let opts = MarkdownOptions::new("doc", Locale::English)
+            .with_actions(actions)
+            .with_heading_anchors(anchors)
+            .with_find_query(Some(SharedString::from("nginx")), Some(1));
+        assert!(opts.heading_anchors.is_some());
+        assert_eq!(
+            opts.find_query.as_ref().map(SharedString::as_ref),
+            Some("nginx")
+        );
+        assert_eq!(opts.active_find_index, Some(1));
+
+        let empty_find = MarkdownOptions::new("doc", Locale::English)
+            .with_find_query(Some(SharedString::from("")), Some(0));
+        assert_eq!(empty_find.find_query, None);
     }
 }

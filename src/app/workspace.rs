@@ -1236,7 +1236,7 @@ impl Workspace {
             },
             Destination::Transfers => self.transfers.state(),
             Destination::Forwards => self.forwards.state(),
-            Destination::Settings => SectionState::Populated,
+            Destination::Settings | Destination::Ai | Destination::Notes => SectionState::Populated,
         }
     }
 
@@ -1248,7 +1248,7 @@ impl Workspace {
             Destination::Sessions => self.sessions.count(),
             Destination::Transfers => self.transfers.count(),
             Destination::Forwards => self.forwards.count(),
-            Destination::Settings => 0,
+            Destination::Settings | Destination::Ai | Destination::Notes => 0,
         }
     }
 
@@ -1259,7 +1259,7 @@ impl Workspace {
             Destination::Hosts => self.hosts.status(),
             Destination::Transfers => self.transfers.status(),
             Destination::Forwards => self.forwards.status(),
-            Destination::Settings => return None,
+            Destination::Settings | Destination::Ai | Destination::Notes => return None,
         };
         match status {
             SectionStatus::Failed(failure) => Some(failure),

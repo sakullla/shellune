@@ -1239,8 +1239,11 @@ pub struct ShelluneView {
     closing: Option<SessionId>,
     /// Subsequent busy sessions queued for sequential close confirmation during batch close.
     closing_queue: std::collections::VecDeque<SessionId>,
-    /// The application close is waiting because transfers are still running.
+    /// The application close is waiting because transfers, forwards, or an unsaved note draft
+    /// are still active.
     closing_app: bool,
+    /// Title of an unsaved Runbook note draft that caused `closing_app` to ask before closing.
+    closing_app_note_title: Option<String>,
     /// The user confirmed that those transfers may stop, so the window may close.
     app_close_confirmed: bool,
     /// The system asked to terminate and this shell refused to let it (R9).
@@ -3965,6 +3968,7 @@ impl ShelluneView {
             closing: None,
             closing_queue: std::collections::VecDeque::new(),
             closing_app: false,
+            closing_app_note_title: None,
             app_close_confirmed: false,
             terminate_pending: false,
             exit_after_held_writes: None,
@@ -4378,6 +4382,14 @@ impl ShelluneView {
             if self.tool == Some(shell::Tool::Notes) {
                 self.tool = None;
             }
+            if self.workspace.destination() == Destination::Notes {
+                let fallback = if self.can_dock_to_side_panel() {
+                    Destination::LocalShells
+                } else {
+                    Destination::Hosts
+                };
+                self.workspace.select(fallback);
+            }
             if self.session_side_panel == Some(SessionSidePanel::Notes) {
                 self.session_side_panel = None;
             }
@@ -4395,6 +4407,14 @@ impl ShelluneView {
             let _ = self.ai_panel.cancel_active();
             if self.tool == Some(shell::Tool::Ai) {
                 self.tool = None;
+            }
+            if self.workspace.destination() == Destination::Ai {
+                let fallback = if self.can_dock_to_side_panel() {
+                    Destination::LocalShells
+                } else {
+                    Destination::Hosts
+                };
+                self.workspace.select(fallback);
             }
             if self.session_side_panel == Some(SessionSidePanel::Ai) {
                 self.session_side_panel = None;
@@ -9959,31 +9979,45 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Refuses to close the window while transfers are still running (R9).
+    /// Whether the app-close confirmation dialog currently has an active blocker (transfers,
+    /// forwards, or an unsaved Runbook note draft).
+    pub(super) fn app_close_question_active(&self) -> bool {
+        self.closing_app
+            && (self.transfers.any_active()
+                || self.forwards.any_active()
+                || (self.closing_app_note_title.is_some() && self.notes_panel.editor.is_some()))
+    }
+
+    /// Refuses to close the window while transfers, forwards, or an unsaved Runbook note
+    /// draft are still active (R5, R9).
     ///
-    /// Returning false keeps the window, and the question lists every task that would
-    /// stop. Cancelling that question leaves them running.
+    /// Returning false keeps the window, and the question lists every task or draft that
+    /// would be lost. Cancelling that question leaves them intact.
     ///
     /// A close with nothing to ask about still waits while saves are held back during a
     /// sync or an import: the window closes by itself once they are written (R8).
     fn refuse_app_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.app_close_confirmed || (!self.transfers.any_active() && !self.forwards.any_active())
+        let dirty_note = self.notes_dirty_draft_title(cx);
+        if self.app_close_confirmed
+            || (!self.transfers.any_active() && !self.forwards.any_active() && dirty_note.is_none())
         {
+            self.closing_app_note_title = None;
             return !self.defer_exit_for_held_writes(sync::PendingExit::Window, cx);
         }
+        self.closing_app_note_title = dirty_note;
         self.closing_app = true;
         cx.notify();
         false
     }
 
-    /// Answers a request to terminate the whole application (R9).
+    /// Answers a request to terminate the whole application (R5, R9).
     ///
     /// macOS reaches this for Cmd+Q, the Dock's Quit and the Apple menu before it tears
-    /// anything down, so returning false is the only way to keep a running transfer or
-    /// forward from being killed without a word. The refusal is remembered: the question
-    /// is drawn in this window, and confirming it asks for termination again. A hidden
-    /// window is put back on screen first, because a question nobody can see would just
-    /// look like a quit that did not work.
+    /// anything down, so returning false is the only way to keep a running transfer,
+    /// forward, or unsaved note draft from being lost without a word. The refusal is
+    /// remembered: the question is drawn in this window, and confirming it asks for
+    /// termination again. A hidden window is put back on screen first, because a question
+    /// nobody can see would just look like a quit that did not work.
     ///
     /// Windows and Linux never call this, so their quitting is unchanged.
     pub(crate) fn on_app_should_terminate(
@@ -9991,8 +10025,11 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.app_close_confirmed || (!self.transfers.any_active() && !self.forwards.any_active())
+        let dirty_note = self.notes_dirty_draft_title(cx);
+        if self.app_close_confirmed
+            || (!self.transfers.any_active() && !self.forwards.any_active() && dirty_note.is_none())
         {
+            self.closing_app_note_title = None;
             return !self.defer_exit_for_held_writes(sync::PendingExit::Quit, cx);
         }
         if self.hidden_for_reopen {
@@ -10007,6 +10044,7 @@ impl ShelluneView {
         if let Some(wid) = self.window_id {
             AppHub::note_window_active(wid, cx);
         }
+        self.closing_app_note_title = dirty_note;
         self.terminate_pending = true;
         self.closing_app = true;
         cx.notify();
@@ -10015,6 +10053,7 @@ impl ShelluneView {
 
     fn cancel_close_app(&mut self, cx: &mut Context<Self>) {
         self.closing_app = false;
+        self.closing_app_note_title = None;
         self.terminate_pending = false;
         cx.notify();
     }
@@ -10022,6 +10061,7 @@ impl ShelluneView {
     fn confirm_close_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.app_close_confirmed = true;
         self.closing_app = false;
+        self.closing_app_note_title = None;
         let terminate = std::mem::take(&mut self.terminate_pending);
         self.close_all_sessions(cx);
         let exit = if terminate {
@@ -10041,7 +10081,8 @@ impl ShelluneView {
         }
     }
 
-    /// The question shown before the application closes with transfers still running.
+    /// The question shown before the application closes with transfers, forwards, or an
+    /// unsaved Runbook note draft still active.
     fn close_app_question(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         if !self.closing_app {
             return None;
@@ -10054,15 +10095,19 @@ impl ShelluneView {
             .cloned()
             .collect();
         let rules = self.forwards.active_rules();
-        if active.is_empty() && rules.is_empty() {
+        let unsaved_note = self.notes_dirty_draft_title(cx);
+        if active.is_empty() && rules.is_empty() && unsaved_note.is_none() {
             return None;
         }
         let metrics = self.metrics();
         let strings = self.strings();
-        let heading = if active.is_empty() {
+        let shared = copy::shared_for(self.workspace.locale());
+        let heading = if !active.is_empty() {
+            strings.transfers_close_app_question
+        } else if !rules.is_empty() {
             strings.forward_close_app
         } else {
-            strings.transfers_close_app_question
+            shared.close_app_unsaved_note_heading
         };
         let mut list = Self::close_question_list("app.close.list", metrics);
         list = self.interrupted_task_lines(list, "app.close.task", &active, metrics);
@@ -10077,6 +10122,28 @@ impl ShelluneView {
             );
         }
         list = self.interrupted_forward_lines(list, "app.close.forward", &rules, metrics);
+        if let Some(title) = unsaved_note {
+            if !active.is_empty() || !rules.is_empty() {
+                list = list.child(
+                    div()
+                        .pt(metrics.scale(spacing::HAIRLINE))
+                        .text_size(metrics.caption_size())
+                        .font_weight(metrics.medium_weight())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(shared.close_app_unsaved_note_heading),
+                );
+            }
+            list = list.child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .debug_selector(|| "app.close.note".to_owned())
+                    .child(SharedString::from(copy::fill(
+                        shared.close_app_unsaved_note_item,
+                        &[("title", &title)],
+                    ))),
+            );
+        }
         let cancel = self
             .text_button(
                 SharedString::from("app.close.cancel"),
@@ -10813,6 +10880,8 @@ impl ShelluneView {
                 self.open_tool(shell::Tool::Forwards, cx);
                 return;
             }
+            Destination::Ai if !self.ai_enabled => return,
+            Destination::Notes if !self.notes_enabled => return,
             Destination::Sessions => Destination::LocalShells,
             other => other,
         };
@@ -10820,10 +10889,15 @@ impl ShelluneView {
         if destination == Destination::LocalShells {
             self.showing_connection_form = false;
         } else if self.focus_mode {
-            // Leaving the session workspace always exits focus mode so Hosts/Settings
+            // Leaving the session workspace always exits focus mode so Hosts/Settings/AI/Notes
             // never open without navigation chrome (ADR-1, R1).
             self.focus_mode = false;
             self.sync_panes_focus_mode(cx);
+        }
+        if matches!(destination, Destination::Ai | Destination::Notes) {
+            self.tool = None;
+            self.remember_tool_focus_pending = false;
+            self.drop_ai_pickers();
         }
         self.workspace.select(destination);
         self.workspace.set_context(match destination {
@@ -10832,6 +10906,14 @@ impl ShelluneView {
             Destination::Forwards => shellune_core::PanelSection::Forwards,
             _ => shellune_core::PanelSection::None,
         });
+        match destination {
+            Destination::Ai => self.ai_prepare_for_display(cx),
+            Destination::Notes => {
+                self.ensure_notes_search_field(cx);
+                self.ensure_selected_note();
+            }
+            _ => {}
+        }
         if self.shows_terminal(destination)
             && let Some(handle) = self.active_work_focus(cx)
         {
@@ -10843,6 +10925,43 @@ impl ShelluneView {
         }
         let handle = self.destination_focus(destination).clone();
         window.focus(&handle);
+        cx.notify();
+    }
+
+    /// Switches to a full-screen workspace (`Destination::Ai` or `Destination::Notes`)
+    /// from callers that only have `Context<Self>` (without `&mut Window`) (R1).
+    pub(super) fn open_fullscreen_destination(
+        &mut self,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) {
+        match destination {
+            Destination::Ai if !self.ai_enabled => return,
+            Destination::Notes if !self.notes_enabled => return,
+            _ => {}
+        }
+        self.shell_menu_open = false;
+        self.tool = None;
+        self.remember_tool_focus_pending = false;
+        if self.focus_mode {
+            self.focus_mode = false;
+            self.sync_panes_focus_mode(cx);
+        }
+        if self.key_capture.is_some() {
+            self.keys_capture_cancel(cx);
+        }
+        self.workspace.select(destination);
+        self.workspace
+            .set_context(shellune_core::PanelSection::None);
+        match destination {
+            Destination::Ai => self.ai_prepare_for_display(cx),
+            Destination::Notes => {
+                self.ensure_notes_search_field(cx);
+                self.ensure_selected_note();
+            }
+            _ => {}
+        }
+        self.restore_focus_pending = true;
         cx.notify();
     }
 
@@ -18812,6 +18931,23 @@ impl ShelluneView {
     /// a dialog that holds the page until it is answered: the danger tile and the
     /// question, the record it names, what is and is not removed, then the way out and
     /// the removal - the removal last and in the danger colour. Escape keeps the host.
+    /// Counts Runbook notes directly bound to any host in `host_ids` (R6).
+    pub(super) fn bound_notes_count_for_hosts(&self, host_ids: &[HostId]) -> usize {
+        if host_ids.is_empty() {
+            return 0;
+        }
+        self.notes
+            .notes()
+            .iter()
+            .filter(|note| {
+                matches!(
+                    note.scope(),
+                    shellune_core::NoteScope::Host { host_id } if host_ids.contains(host_id)
+                )
+            })
+            .count()
+    }
+
     pub(super) fn host_delete_overlay(
         &self,
         window: &Window,
@@ -18823,6 +18959,8 @@ impl ShelluneView {
         let id = self.hosts.pending_delete()?;
         let metrics = self.metrics();
         let strings = self.strings();
+        let shared = copy::shared_for(self.workspace.locale());
+        let bound_notes = self.bound_notes_count_for_hosts(&[id]);
         // The question is asked for a host or for a connection of another protocol, so it
         // names whichever record is really there.
         let target = self.book.connection(id).map_or_else(String::new, |record| {
@@ -18873,6 +19011,16 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .child(strings.host_delete_note),
             )
+            .when(bound_notes > 0, |col| {
+                col.child(
+                    components::banner(Tone::Warning, metrics)
+                        .debug_selector(|| "hosts.confirm.bound_notes".to_owned())
+                        .child(SharedString::from(copy::fill_count(
+                            shared.host_delete_bound_notes_warning,
+                            bound_notes,
+                        ))),
+                )
+            })
             .into_any_element();
         let footer = components::modal_footer(metrics)
             .child(
@@ -18983,6 +19131,8 @@ impl ShelluneView {
         let strings = self.strings();
         let ux = copy::ux();
         let selected_ids = self.hosts.selected().ids();
+        let shared = copy::shared_for(self.workspace.locale());
+        let bound_notes = self.bound_notes_count_for_hosts(&selected_ids);
         let count_str = selected_ids.len().to_string();
         let question = copy::fill(ux.hosts_delete_selected_title, &[("count", &count_str)]);
         let (header, subtitle) = self.modal_header_lead(
@@ -19043,6 +19193,16 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .child(ux.hosts_delete_selected_body),
             )
+            .when(bound_notes > 0, |col| {
+                col.child(
+                    components::banner(Tone::Warning, metrics)
+                        .debug_selector(|| "hosts.batch_confirm.bound_notes".to_owned())
+                        .child(SharedString::from(copy::fill_count(
+                            shared.host_batch_delete_bound_notes_warning,
+                            bound_notes,
+                        ))),
+                )
+            })
             .into_any_element();
         let footer = components::modal_footer(metrics)
             .child(
@@ -19166,7 +19326,9 @@ impl ShelluneView {
             Destination::Hosts
             | Destination::Transfers
             | Destination::Forwards
-            | Destination::Settings => self.workspace.item_count(destination),
+            | Destination::Settings
+            | Destination::Ai
+            | Destination::Notes => self.workspace.item_count(destination),
         }
     }
 
@@ -20033,7 +20195,7 @@ impl ShelluneView {
         // a vault or backup dialog drawn above a queued question gets them, or a
         // password typed there would be spent on the question underneath (R6).
         self.telnet_question_is_topmost()
-            || (self.closing_app && (self.transfers.any_active() || self.forwards.any_active()))
+            || self.app_close_question_active()
             || self
                 .closing
                 .is_some_and(|id| self.close_needs_confirmation(id))
@@ -20196,7 +20358,7 @@ impl ShelluneView {
     fn dismiss_window_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
-        if self.closing_app && (self.transfers.any_active() || self.forwards.any_active()) {
+        if self.app_close_question_active() {
             self.cancel_close_app(cx);
             return true;
         }
@@ -20482,6 +20644,28 @@ impl ShelluneView {
         if self.shell_menu_open {
             self.close_shell_menu(cx);
             return true;
+        }
+        // Full-screen AI / Notes workspace Escape layers (confirm bars, rename, note editor).
+        if self.tool.is_none()
+            && self.workspace.destination() == Destination::Ai
+            && self.ai_enabled
+            && self.ai_handle_escape_layer(window, cx)
+        {
+            return true;
+        }
+        if self.tool.is_none()
+            && self.workspace.destination() == Destination::Notes
+            && self.notes_enabled
+        {
+            if self.notes_panel.pending_delete.is_some() {
+                self.notes_panel.pending_delete = None;
+                cx.notify();
+                return true;
+            }
+            if self.notes_panel.editor.is_some() {
+                self.notes_escape_editor(cx);
+                return true;
+            }
         }
         // Docked AI/Notes side-panel layers sit below floating session/tab menus:
         // cancel inline confirmations, step out of an editor draft, then close the panel
@@ -21256,6 +21440,8 @@ impl ShelluneView {
                     Destination::Transfers => strings.empty_transfers_title,
                     Destination::Forwards => strings.empty_forwards_title,
                     Destination::Settings => copy::ux().settings_title,
+                    Destination::Ai => copy::shared().nav_ai,
+                    Destination::Notes => copy::shared().nav_notes,
                 },
                 match destination {
                     Destination::LocalShells => strings.empty_local_body,
@@ -21264,6 +21450,8 @@ impl ShelluneView {
                     Destination::Transfers => strings.empty_transfers_body,
                     Destination::Forwards => strings.empty_forwards_body,
                     Destination::Settings => copy::ux().settings_summary,
+                    Destination::Ai => copy::shared().nav_ai_summary,
+                    Destination::Notes => copy::shared().nav_notes_summary,
                 },
                 None,
                 metrics,
@@ -21286,7 +21474,7 @@ impl ShelluneView {
             Destination::Sessions => self.session_rows(list, cx),
             Destination::Transfers => self.transfer_rows(list, cx),
             Destination::Forwards => self.forward_rows(list, cx),
-            Destination::Settings => list,
+            Destination::Settings | Destination::Ai | Destination::Notes => list,
         }
     }
 
@@ -21454,6 +21642,70 @@ impl ShelluneView {
                         .overflow_hidden()
                         .relative()
                         .child(self.settings_page(cx))
+                        .child(sheet_corners()),
+                );
+        }
+        if destination == Destination::Ai && self.ai_enabled {
+            let metrics = self.metrics();
+            let gutter = metrics.scale(SESSION_SHEET_GUTTER);
+            return div()
+                .id("ai.frame")
+                .track_focus(self.destination_focus(Destination::Ai))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme::swatch(palette::CHROME))
+                .px(gutter)
+                .pb(gutter)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .rounded(px(radius::XLARGE))
+                        .bg(theme::swatch(PAGE_FLOOR))
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .elevation(theme::Elevation::Raised)
+                        .overflow_hidden()
+                        .relative()
+                        .child(self.ai_fullscreen_page(window, cx))
+                        .child(sheet_corners()),
+                );
+        }
+        if destination == Destination::Notes && self.notes_enabled {
+            let metrics = self.metrics();
+            let gutter = metrics.scale(SESSION_SHEET_GUTTER);
+            return div()
+                .id("notes.frame")
+                .track_focus(self.destination_focus(Destination::Notes))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme::swatch(palette::CHROME))
+                .px(gutter)
+                .pb(gutter)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .rounded(px(radius::XLARGE))
+                        .bg(theme::swatch(PAGE_FLOOR))
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .elevation(theme::Elevation::Raised)
+                        .overflow_hidden()
+                        .relative()
+                        .child(self.notes_fullscreen_page(window, cx))
                         .child(sheet_corners()),
                 );
         }
@@ -22224,9 +22476,60 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Whether a terminal session tab exists that full-screen AI/Notes can dock back beside (R1).
+    pub(super) fn can_dock_to_side_panel(&self) -> bool {
+        self.active.is_some() && self.workspace.layout().active_tab().is_some()
+    }
+
+    /// Expands the active terminal side panel (`Ai` or `Notes`) into its full-screen workspace
+    /// while preserving all live state, drafts, and chips zero-copy (R1).
+    pub(super) fn expand_side_panel_to_fullscreen(
+        &mut self,
+        tab: SessionSidePanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match tab {
+            SessionSidePanel::Ai => Destination::Ai,
+            SessionSidePanel::Notes => Destination::Notes,
+        };
+        self.select(target, window, cx);
+    }
+
+    /// Docks a full-screen AI or Notes workspace back into the active terminal's right side
+    /// panel, preserving live conversation/note/editor state zero-copy (R1).
+    pub(super) fn dock_fullscreen_to_side_panel(
+        &mut self,
+        tab: SessionSidePanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_dock_to_side_panel() {
+            return;
+        }
+        let enabled = match tab {
+            SessionSidePanel::Ai => self.ai_enabled,
+            SessionSidePanel::Notes => self.notes_enabled,
+        };
+        if !enabled {
+            return;
+        }
+        if let Some(session_id) = self.active
+            && self.files.is_open(session_id)
+        {
+            self.toggle_files(session_id, cx);
+        }
+        self.session_side_panel = Some(tab);
+        match tab {
+            SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
+            SessionSidePanel::Notes => self.ensure_notes_search_field(cx),
+        }
+        self.select(Destination::LocalShells, window, cx);
+    }
+
     /// The side panel's header: the AI | Notes tabs (a single title when only one
-    /// module is on), then Close. The tab shown does nothing when clicked; the other
-    /// switches to its module as it was left (ADR-1).
+    /// module is on), Expand to full screen, then Close. The tab shown does nothing when
+    /// clicked; the other switches to its module as it was left (ADR-1).
     pub(super) fn side_panel_header(
         &self,
         active: SessionSidePanel,
@@ -22439,9 +22742,9 @@ impl ShelluneView {
                 .into_any_element()
         };
 
-        let close_id = match active {
-            SessionSidePanel::Ai => "ai.side.close",
-            SessionSidePanel::Notes => "notes.side.close",
+        let (expand_id, close_id) = match active {
+            SessionSidePanel::Ai => ("ai.side.expand", "ai.side.close"),
+            SessionSidePanel::Notes => ("notes.side.expand", "notes.side.close"),
         };
 
         div()
@@ -22455,6 +22758,16 @@ impl ShelluneView {
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "side_panel.header".to_owned())
             .child(leading)
+            .child(
+                components::icon_only_button(Icon::Maximize, metrics)
+                    .flex_none()
+                    .id(expand_id)
+                    .debug_selector(move || expand_id.to_owned())
+                    .tooltip(components::tooltip(shared.expand_fullscreen))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.expand_side_panel_to_fullscreen(active, window, cx);
+                    })),
+            )
             .child(
                 components::icon_only_button(Icon::Close, metrics)
                     .flex_none()
@@ -22554,10 +22867,14 @@ impl ShelluneView {
         if self.markdown_probe.is_some() {
             return true;
         }
-        if self.tool == Some(shell::Tool::Ai) && self.ai_enabled {
+        if (self.tool == Some(shell::Tool::Ai)
+            || (self.tool.is_none() && self.workspace.destination() == Destination::Ai))
+            && self.ai_enabled
+        {
             return true;
         }
-        if self.tool == Some(shell::Tool::Notes)
+        if (self.tool == Some(shell::Tool::Notes)
+            || (self.tool.is_none() && self.workspace.destination() == Destination::Notes))
             && self.notes_enabled
             && self
                 .notes_panel
@@ -29652,6 +29969,24 @@ impl ShelluneView {
     /// bar, which resets the mouse pointer to an arrow until the next frame sets it
     /// back, so the pointer flickers over the terminal (R4).
     fn desired_window_title(&self) -> String {
+        let locale = self.workspace.locale();
+        match self.workspace.destination() {
+            Destination::Ai if self.ai_enabled => {
+                return format!(
+                    "{} — {}",
+                    copy::ai_for(locale).panel_title,
+                    crate::app::product::NAME
+                );
+            }
+            Destination::Notes if self.notes_enabled => {
+                return format!(
+                    "{} — {}",
+                    copy::notes_for(locale).title,
+                    crate::app::product::NAME
+                );
+            }
+            _ => {}
+        }
         let label = self
             .active
             .filter(|_| self.shows_terminal(self.workspace.destination()))
@@ -31345,10 +31680,14 @@ impl Render for ShelluneView {
         {
             window.focus(&handle);
         }
-        // Auto-focus the AI prompt composer when opening/docking/popping out AI (R2).
+        // Auto-focus the AI prompt composer when opening/docking/expanding AI (R1, R2).
         if std::mem::take(&mut self.focus_ai_prompt_pending)
             && self.palette.is_none()
-            && (self.tool == Some(shell::Tool::Ai) || self.ai_side_panel_drawn())
+            && (self.tool == Some(shell::Tool::Ai)
+                || (self.tool.is_none()
+                    && self.workspace.destination() == Destination::Ai
+                    && self.ai_enabled)
+                || self.ai_side_panel_drawn())
             && let Some(prompt) = self.ai_panel.prompt.as_ref()
         {
             let handle = prompt.read(cx).focus_handle().clone();
@@ -31369,10 +31708,14 @@ impl Render for ShelluneView {
                 window.focus(&handle);
             }
         }
-        // Auto-focus the Note title field when starting a note editor (R2).
+        // Auto-focus the Note title field when starting a note editor (R1, R2).
         if std::mem::take(&mut self.focus_note_title_pending)
             && self.palette.is_none()
-            && (self.tool == Some(shell::Tool::Notes) || self.notes_side_panel_drawn())
+            && (self.tool == Some(shell::Tool::Notes)
+                || (self.tool.is_none()
+                    && self.workspace.destination() == Destination::Notes
+                    && self.notes_enabled)
+                || self.notes_side_panel_drawn())
             && let Some(editor) = self.notes_panel.editor.as_ref()
         {
             let handle = editor.title.read(cx).focus_handle().clone();
@@ -31651,6 +31994,20 @@ impl Render for ShelluneView {
             .on_action(cx.listener(|this, _: &GoToSettings, window, cx| {
                 this.select(Destination::Settings, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &keymap::GoToAi, window, cx| {
+                if !this.ai_enabled {
+                    cx.propagate();
+                    return;
+                }
+                this.select(Destination::Ai, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &keymap::GoToNotes, window, cx| {
+                if !this.notes_enabled {
+                    cx.propagate();
+                    return;
+                }
+                this.select(Destination::Notes, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &GoToSessions, window, cx| {
                 this.select(Destination::Sessions, window, cx);
             }))
@@ -31781,7 +32138,7 @@ impl Render for ShelluneView {
             .on_action(cx.listener(|this, _: &ToggleFocusMode, window, cx| {
                 this.toggle_focus_mode(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &AiTogglePanel, _window, cx| {
+            .on_action(cx.listener(|this, _: &AiTogglePanel, window, cx| {
                 if !this.ai_enabled {
                     cx.propagate();
                     return;
@@ -31793,6 +32150,13 @@ impl Render for ShelluneView {
                     this.markdown_selection.clear();
                     this.restore_focus_pending = true;
                     cx.notify();
+                } else if this.workspace.destination() == Destination::Ai {
+                    let back = if this.can_dock_to_side_panel() {
+                        Destination::LocalShells
+                    } else {
+                        Destination::Hosts
+                    };
+                    this.select(back, window, cx);
                 } else if this.side_panel_context() {
                     this.toggle_side_panel_tab(SessionSidePanel::Ai, cx);
                 } else {
@@ -31806,7 +32170,7 @@ impl Render for ShelluneView {
                 }
                 this.ai_attach_active_selection(cx);
             }))
-            .on_action(cx.listener(|this, _: &NotesTogglePanel, _window, cx| {
+            .on_action(cx.listener(|this, _: &NotesTogglePanel, window, cx| {
                 if !this.notes_enabled {
                     cx.propagate();
                     return;
@@ -31821,6 +32185,13 @@ impl Render for ShelluneView {
                         this.restore_focus_pending = true;
                         cx.notify();
                     }
+                } else if this.workspace.destination() == Destination::Notes {
+                    let back = if this.can_dock_to_side_panel() {
+                        Destination::LocalShells
+                    } else {
+                        Destination::Hosts
+                    };
+                    this.select(back, window, cx);
                 } else if this.side_panel_context() {
                     this.toggle_side_panel_tab(SessionSidePanel::Notes, cx);
                 } else {
@@ -31834,6 +32205,15 @@ impl Render for ShelluneView {
                 }
                 this.open_new_note_tool(cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &keymap::NotesTogglePreview, _window, cx| {
+                    if !this.notes_enabled || !this.notes_editor_shown() {
+                        cx.propagate();
+                        return;
+                    }
+                    this.notes_toggle_editor_preview(cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &McpApprovalFocus, window, cx| {
                 if !this.mcp_region_step(window, cx) {
                     cx.propagate();
@@ -33176,6 +33556,8 @@ fn destination_icon(destination: Destination) -> Icon {
         Destination::Transfers => Icon::Transfer,
         Destination::Forwards => Icon::Forward,
         Destination::Settings => Icon::Settings,
+        Destination::Ai => Icon::Sparkle,
+        Destination::Notes => Icon::File,
     }
 }
 

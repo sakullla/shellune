@@ -10091,6 +10091,54 @@ shared_strings! {
     md_link_copied: "Link copied", "已复制链接";
     /// Command palette group heading for Runbook notes
     palette_group_notes: "Runbook notes", "运维笔记";
+    /// Top-bar and navigation label for full-screen AI workspace
+    nav_ai: "AI", "AI 助手";
+    /// Navigation summary for full-screen AI workspace
+    nav_ai_summary: "Full-screen AI chat and troubleshooting workspace",
+        "全屏 AI 对话与终端排障工作区";
+    /// Top-bar and navigation label for full-screen Runbook notes workspace
+    nav_notes: "Notes", "笔记";
+    /// Navigation summary for full-screen Runbook notes workspace
+    nav_notes_summary: "Full-screen Runbook notes and knowledge workspace",
+        "全屏运维笔记与知识库工作区";
+    /// Side panel header button to expand to the full-screen workspace
+    expand_fullscreen: "Expand to full screen", "展开到全屏";
+    /// Full-screen workspace header button to dock back beside the active terminal
+    dock_side_panel: "Dock to side panel", "停靠回终端侧栏";
+    /// Disabled tooltip when no terminal session exists to dock beside
+    dock_no_terminal: "Open a terminal session to dock in side panel",
+        "打开终端会话后可停靠到侧栏";
+    /// Tooltip of a code block's Save-to-Snippet button
+    code_save_snippet: "Save as snippet", "存为快捷命令";
+    /// Tooltip of a code block's Save-to-Note button
+    code_save_note: "Save as note", "存为运维笔记";
+    /// Badge label inside a safe Markdown image card
+    md_image_badge: "Image", "图片";
+    /// Safety caption for external http(s) Markdown image cards
+    md_image_external_hint: "External image link (not fetched automatically)",
+        "外部图片链接（不会自动发起网络请求）";
+    /// Safety caption for local or non-http Markdown image cards
+    md_image_local_hint: "Image reference (not loaded automatically)",
+        "图片引用（不会自动加载）";
+    /// Warning shown in single-host delete dialog when Runbook notes are bound to that host
+    host_delete_bound_notes_warning: "{count} Runbook notes are bound to this host and will become unlinked (notes are kept).",
+        "有 {count} 条运维笔记关联了此主机，删除后关联将失效（笔记内容会保留）。";
+    /// Warning shown in batch-host delete dialog when Runbook notes are bound to selected hosts
+    host_batch_delete_bound_notes_warning: "{count} Runbook notes are bound to the selected hosts and will become unlinked (notes are kept).",
+        "有 {count} 条运维笔记关联了所选主机，删除后关联将失效（笔记内容会保留）。";
+    /// App close confirmation heading when only an unsaved Runbook note draft blocks closing
+    close_app_unsaved_note_heading: "Unsaved Runbook note changes",
+        "存在未保存的运维笔记草稿";
+    /// Item line inside app close confirmation for an unsaved note draft
+    close_app_unsaved_note_item: "Unsaved note draft: {title}", "未保存的笔记草稿：{title}";
+    /// Fallback label when an unsaved note draft has an empty title
+    close_app_unsaved_note_untitled: "Untitled note", "未命名笔记";
+}
+
+/// The shared strings of the current language.
+#[must_use]
+pub fn shared() -> &'static SharedStrings {
+    shared_for(Locale::current())
 }
 
 /// The shared strings of one language.
@@ -10292,6 +10340,7 @@ fn adjust_english_plural(mut text: String, singular: bool) -> String {
             ("1 serial sessions", "1 serial session"),
             ("1 selected hosts", "1 selected host"),
             ("1 hosts", "1 host"),
+            ("1 Runbook notes are", "1 Runbook note is"),
             ("1 earlier lines are", "1 earlier line is"),
             ("1 older runs are", "1 older run is"),
             ("1 lines", "1 line"),
@@ -10723,6 +10772,13 @@ mod ux_tests {
         for (en, zh) in english.iter().zip(chinese.iter()) {
             assert!(!en.trim().is_empty() && !zh.trim().is_empty());
             assert_ne!(en, zh, "{en} is not translated");
+            assert!(
+                zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "{en} -> {zh} has no Chinese characters"
+            );
+            for slot in ["{url}", "{count}", "{title}"] {
+                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
+            }
         }
     }
 

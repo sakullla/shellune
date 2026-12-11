@@ -43,8 +43,11 @@ gpui::actions!(
         TerminalFontReset,
         AiTogglePanel,
         AiAskSelection,
+        GoToAi,
         NotesTogglePanel,
         NotesNew,
+        NotesTogglePreview,
+        GoToNotes,
         McpApprovalFocus,
         McpApprovalFocusPrev,
         OpenTabsOverview,
@@ -319,6 +322,20 @@ pub const ACTIONS: &[ActionSpec] = &[
             DefaultKey::Page(Destination::Settings),
             DefaultKey::Modifier(","),
         ],
+    },
+    ActionSpec {
+        id: "nav.ai",
+        context: Context::Shell,
+        name_en: "Go to AI workspace",
+        name_zh: "前往 AI 工作区",
+        defaults: &[DefaultKey::ModifierAlt("i")],
+    },
+    ActionSpec {
+        id: "nav.notes",
+        context: Context::Shell,
+        name_en: "Go to Runbook notes workspace",
+        name_zh: "前往运维笔记工作区",
+        defaults: &[DefaultKey::ModifierAlt("r")],
     },
     ActionSpec {
         id: "nav.next",
@@ -660,6 +677,13 @@ pub const ACTIONS: &[ActionSpec] = &[
         defaults: &[DefaultKey::Literal("alt-shift-n")],
     },
     ActionSpec {
+        id: "notes.toggle_preview",
+        context: Context::OutsideTerminal,
+        name_en: "Toggle note editor preview",
+        name_zh: "切换笔记编辑预览",
+        defaults: &[DefaultKey::Modifier("shift-e")],
+    },
+    ActionSpec {
         id: "mcp.approval_focus",
         context: Context::Shell,
         name_en: "Focus MCP approval banner",
@@ -765,6 +789,8 @@ pub fn page_action(destination: Destination) -> Option<&'static ActionSpec> {
         Destination::LocalShells => "nav.local",
         Destination::Hosts => "nav.hosts",
         Destination::Settings => "nav.settings",
+        Destination::Ai => "nav.ai",
+        Destination::Notes => "nav.notes",
         Destination::Sessions | Destination::Transfers | Destination::Forwards => return None,
     };
     action(id)
@@ -1348,6 +1374,8 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "nav.local" => KeyBinding::new(keystroke, GoToLocalShells, context),
         "nav.hosts" => KeyBinding::new(keystroke, GoToHosts, context),
         "nav.settings" => KeyBinding::new(keystroke, GoToSettings, context),
+        "nav.ai" => KeyBinding::new(keystroke, GoToAi, context),
+        "nav.notes" => KeyBinding::new(keystroke, GoToNotes, context),
         "nav.next" => KeyBinding::new(keystroke, NextDestination, context),
         "nav.previous" => KeyBinding::new(keystroke, PreviousDestination, context),
         "text.size" => KeyBinding::new(keystroke, CycleTextSize, context),
@@ -1396,6 +1424,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "ai.ask_selection" => KeyBinding::new(keystroke, AiAskSelection, context),
         "notes.toggle_panel" => KeyBinding::new(keystroke, NotesTogglePanel, context),
         "notes.new" => KeyBinding::new(keystroke, NotesNew, context),
+        "notes.toggle_preview" => KeyBinding::new(keystroke, NotesTogglePreview, context),
         "mcp.approval_focus" => KeyBinding::new(keystroke, McpApprovalFocus, context),
         "mcp.approval_focus_prev" => KeyBinding::new(keystroke, McpApprovalFocusPrev, context),
         "terminal.search" => KeyBinding::new(keystroke, TerminalSearch, context),
@@ -2287,6 +2316,32 @@ mod tests {
             // Resetting removes the warning.
             keymap.reset("pane.focus-left");
             assert_eq!(keymap.terminal_conflict_warning("pane.focus-left"), None);
+        }
+    }
+
+    #[test]
+    fn t5_workspace_nav_and_note_preview_shortcuts_do_not_collide_with_palette() {
+        for platform in PLATFORMS {
+            let keymap = Keymap::defaults(platform);
+            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
+            let m = platform.keystroke_modifier();
+            assert_eq!(
+                keymap.keystroke("palette.open"),
+                Some(format!("{m}-shift-p").as_str()),
+                "Command Palette keeps Mod+Shift+P on {platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("notes.toggle_preview"),
+                Some(format!("{m}-shift-e").as_str()),
+                "Note preview toggle moves to Mod+Shift+E on {platform:?}"
+            );
+            assert_eq!(page_action(Destination::Ai).map(|s| s.id), Some("nav.ai"));
+            assert_eq!(
+                page_action(Destination::Notes).map(|s| s.id),
+                Some("nav.notes")
+            );
+            assert!(keymap.keystroke("nav.ai").is_some());
+            assert!(keymap.keystroke("nav.notes").is_some());
         }
     }
 }

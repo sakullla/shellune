@@ -685,8 +685,10 @@ impl ShelluneView {
             }
         }
 
-        // R11: Local MCP Server commands exist ONLY while the MCP module is enabled.
-        if self.mcp_enabled() {
+        // R9: Expose MCP discovery (OpenMcpSettings and ToggleMcpServer) even while the
+        // Local MCP Server module is disabled so users can find and enable it via palette;
+        // CopyMcpConfig stays gated to when the module is enabled.
+        {
             let mcp = copy::mcp_for(locale);
             let running = self.mcp.is_running();
             let status_detail = match self.mcp.endpoint_url() {
@@ -717,19 +719,21 @@ impl ShelluneView {
                 icon: if running { Icon::Stop } else { Icon::Play },
                 current: false,
             });
-            entries.push(Entry {
-                command: Command::CopyMcpConfig,
-                group: Group::Actions,
-                title: mcp.palette_copy_config.to_owned(),
-                detail: status_detail,
-                shortcut: None,
-                icon: Icon::Copy,
-                current: false,
-            });
+            if self.mcp_enabled() {
+                entries.push(Entry {
+                    command: Command::CopyMcpConfig,
+                    group: Group::Actions,
+                    title: mcp.palette_copy_config.to_owned(),
+                    detail: status_detail,
+                    shortcut: None,
+                    icon: Icon::Copy,
+                    current: false,
+                });
+            }
         }
 
         let security = copy::security_for(locale);
-        for destination in Destination::PAGES {
+        for destination in Destination::visible_pages(self.ai_enabled, self.notes_enabled) {
             entries.push(Entry {
                 command: Command::GoTo(destination),
                 group: Group::Navigate,

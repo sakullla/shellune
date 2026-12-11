@@ -44,27 +44,50 @@ const FOCUS_HALO: f32 = 3.0;
 /// Minimum width of the right-click context menu in logical pixels.
 const AREA_MENU_MIN_WIDTH: f32 = 168.0;
 
+/// Translucent warning fill opacity for passive in-editor find matches.
+const FIND_MATCH_ALPHA: f32 = 0.26;
+
+/// Stronger warning fill opacity for the currently active in-editor find match.
+const FIND_ACTIVE_MATCH_ALPHA: f32 = 0.54;
+
 type TabHandler = Box<dyn Fn(bool, &mut Window, &mut App) -> bool>;
 
-/// Lightweight Markdown formatting action applied to the active selection or caret (R6).
+/// Lightweight Markdown formatting action applied to the active selection or caret (R5, R6).
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkdownFormat {
-    /// Insert or prefix a level-2 heading (`## `).
+    /// Toggle or set a level-1 heading (`# `).
+    H1,
+    /// Toggle or set a level-2 heading (`## `).
     H2,
-    /// Wrap the selection in bold markers (`**...**`).
+    /// Toggle or set a level-3 heading (`### `).
+    H3,
+    /// Toggle bold markers (`**...**`).
     Bold,
-    /// Wrap the selection in italic markers (`*...*`).
+    /// Toggle italic markers (`*...*`).
     Italic,
-    /// Wrap the selection in inline code backticks (`` `...` ``).
+    /// Toggle strikethrough markers (`~~...~~`).
+    Strikethrough,
+    /// Toggle inline code backticks (`` `...` ``).
     InlineCode,
     /// Wrap the selection in a Markdown link (`[text](url)`).
     Link,
     /// Wrap the selection in a fenced shell code block.
     CodeBlock,
-    /// Insert or prefix a GFM task-list item (`- [ ] `).
+    /// Toggle an unordered list item (`- `).
+    BulletList,
+    /// Toggle an ordered list item (`1. `).
+    NumberedList,
+    /// Toggle a GFM task-list item (`- [ ] `).
     Checklist,
-    /// Insert or prefix a blockquote (`> `).
+    /// Toggle a blockquote (`> `).
     Quote,
+    /// Insert a 2-column GFM Markdown table scaffold.
+    Table,
+    /// Insert or wrap selection in a GFM callout (`> [!NOTE]`).
+    Callout,
+    /// Wrap selection or insert a Runbook template placeholder (`{{var}}`).
+    TemplateVar,
 }
 
 /// A multi-line text input.
@@ -104,6 +127,10 @@ pub struct TextArea {
     fills_height: bool,
     /// The lines as they were last drawn, to map the pointer and the arrows.
     layout: Rc<RefCell<Option<AreaLayout>>>,
+    /// Optional in-text find query highlighted across the editor (R5).
+    find_query: Option<String>,
+    /// Optional 0-based index of the active find match highlighted more strongly.
+    find_active: Option<usize>,
 }
 
 /// One drawn frame of the text: each logical line, shaped and wrapped.
@@ -198,6 +225,8 @@ impl TextArea {
             max_height,
             fills_height: false,
             layout: Rc::new(RefCell::new(None)),
+            find_query: None,
+            find_active: None,
         }
     }
 
@@ -313,6 +342,153 @@ impl TextArea {
             model.select_all();
             model.insert(text);
         });
+    }
+
+    /// Inserts `text` at the current caret (replacing any active selection).
+    #[allow(dead_code)]
+    pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.edit(cx, |model| model.insert(text));
+    }
+
+    /// Normalized vertical scroll position in `0.0..=1.0`, for split-preview scroll sync (R5).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn scroll_ratio(&self) -> f32 {
+        let max = f32::from(self.scroll.max_offset().height);
+        if max <= 0.5 {
+            0.0
+        } else {
+            (-f32::from(self.scroll.offset().y) / max).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Sets the vertical scroll position from a normalized `0.0..=1.0` ratio (R5).
+    #[allow(dead_code)]
+    pub fn set_scroll_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let max = f32::from(self.scroll.max_offset().height);
+        if max > 0.5 {
+            let y = -(ratio.clamp(0.0, 1.0) * max);
+            let x = self.scroll.offset().x;
+            self.scroll.set_offset(point(x, px(y)));
+            cx.notify();
+        }
+    }
+
+    /// Applies this editor's normalized vertical scroll ratio onto `target` (for split preview sync).
+    #[allow(dead_code)]
+    pub fn sync_scroll_handle(&self, target: &ScrollHandle) {
+        let ratio = self.scroll_ratio();
+        let target_max = f32::from(target.max_offset().height);
+        if target_max > 0.5 {
+            let y = -(ratio * target_max);
+            target.set_offset(point(target.offset().x, px(y)));
+        }
+    }
+
+    /// Read-only access to the editor's underlying [`ScrollHandle`].
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn scroll_handle(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
+    /// Finds all case-insensitive UTF-8-safe byte ranges matching `query` in this editor (R5).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn find_matches(&self, query: &str) -> Vec<Range<usize>> {
+        crate::app::markdown::find_matches_in_text(self.model.text(), query)
+    }
+
+    /// Updates the highlighted in-text find query and returns the total number of matches (R5).
+    #[allow(dead_code)]
+    pub fn set_find_query(&mut self, query: Option<&str>, cx: &mut Context<Self>) -> usize {
+        let normalized = query.filter(|q| !q.is_empty()).map(str::to_owned);
+        let count = normalized
+            .as_deref()
+            .map_or(0, |q| self.find_matches(q).len());
+        self.find_query = normalized;
+        if count == 0 {
+            self.find_active = None;
+        } else if let Some(active) = self.find_active {
+            self.find_active = Some(active % count);
+        }
+        cx.notify();
+        count
+    }
+
+    /// Selects and reveals the `index`-th match of the current find query (wrapping modulo count).
+    #[allow(dead_code)]
+    pub fn select_find_match(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<(usize, usize)> {
+        let query = self.find_query.as_deref()?;
+        let matches = self.find_matches(query);
+        if matches.is_empty() {
+            self.find_active = None;
+            cx.notify();
+            return None;
+        }
+        let chosen = index % matches.len();
+        let range = matches[chosen].clone();
+        self.marked = None;
+        self.model.move_to(range.start);
+        self.model.select_to(range.end);
+        self.find_active = Some(chosen);
+        self.goal_x = None;
+        self.reveal = true;
+        cx.notify();
+        Some((chosen, matches.len()))
+    }
+
+    /// Finds and selects the next (or previous) match of `query` relative to the current
+    /// caret/selection, wrapping around the ends of the text (R5).
+    #[allow(dead_code)]
+    pub fn find_next(
+        &mut self,
+        query: &str,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(usize, usize)> {
+        if query.is_empty() {
+            self.clear_find(cx);
+            return None;
+        }
+        self.find_query = Some(query.to_owned());
+        let matches = self.find_matches(query);
+        if matches.is_empty() {
+            self.find_active = None;
+            cx.notify();
+            return None;
+        }
+        let sel = self.model.selection();
+        let chosen = if forward {
+            matches.iter().position(|r| r.start >= sel.end).unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|r| r.end <= sel.start)
+                .unwrap_or(matches.len() - 1)
+        };
+        let range = matches[chosen].clone();
+        self.marked = None;
+        self.model.move_to(range.start);
+        self.model.select_to(range.end);
+        self.find_active = Some(chosen);
+        self.goal_x = None;
+        self.reveal = true;
+        cx.notify();
+        Some((chosen, matches.len()))
+    }
+
+    /// Clears any active in-text find highlight (R5).
+    #[allow(dead_code)]
+    pub fn clear_find(&mut self, cx: &mut Context<Self>) {
+        if self.find_query.take().is_some() || self.find_active.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Clears and zeroizes the underlying text buffer (used for PEM key editors on close, R4).
@@ -819,51 +995,272 @@ fn apply_smart_markdown_enter(model: &mut LineModel) {
     }
 }
 
-/// Applies a Markdown formatting action to `model`, preserving selection semantics and
-/// placing the caret inside inserted delimiters when nothing is selected.
+/// Returns `true` when `before` ends with `marker` and `after` starts with `marker`,
+/// guarding single-character markers (`*`, `` ` ``) against colliding with doubled markers (`**`, ```` ``` ````).
+fn is_delimited_by(before: &str, after: &str, marker: &str, avoid_double: bool) -> bool {
+    if !before.ends_with(marker) || !after.starts_with(marker) {
+        return false;
+    }
+    if !avoid_double || marker.len() != 1 {
+        return true;
+    }
+    let ch = marker.as_bytes()[0];
+    let left_run = before.bytes().rev().take_while(|&b| b == ch).count();
+    let right_run = after.bytes().take_while(|&b| b == ch).count();
+    if ch == b'*' {
+        // `*x*` (1,1) and `***x***` (3,3) have an italic layer; `**x**` (2,2) is bold only.
+        left_run % 2 == 1 && right_run % 2 == 1
+    } else {
+        left_run == 1 && right_run == 1
+    }
+}
+
+/// Applies a bidirectional inline Markdown delimiter toggle (`**`, `*`, `` ` ``, `~~`).
+fn toggle_inline_wrap(model: &mut LineModel, marker: &str, avoid_double: bool) {
+    let sel = model.selection();
+    let m = marker.len();
+    if let Some(selected) = model.selected_text().map(str::to_owned) {
+        // Case 1: selection itself includes the delimiters (e.g. `**foo**`).
+        if selected.len() >= m * 2
+            && selected.starts_with(marker)
+            && selected.ends_with(marker)
+            && (!avoid_double
+                || is_delimited_by(
+                    &selected[..selected.len().min(3)],
+                    &selected[selected.len().saturating_sub(3)..],
+                    marker,
+                    true,
+                ))
+        {
+            let inner = selected[m..selected.len() - m].to_owned();
+            let start = sel.start;
+            model.insert(&inner);
+            model.move_to(start);
+            model.select_to(start + inner.len());
+            return;
+        }
+        // Case 2: delimiters sit immediately outside the selection.
+        let full = model.text().to_owned();
+        let before = &full[..sel.start];
+        let after = &full[sel.end..];
+        if is_delimited_by(before, after, marker, avoid_double) {
+            let new_start = sel.start - m;
+            model.move_to(new_start);
+            model.select_to(sel.end + m);
+            model.insert(&selected);
+            model.move_to(new_start);
+            model.select_to(new_start + selected.len());
+            return;
+        }
+        // Case 3: wrap the selection.
+        let start = sel.start;
+        let wrapped = format!("{marker}{selected}{marker}");
+        model.insert(&wrapped);
+        model.move_to(start + m);
+        model.select_to(start + m + selected.len());
+    } else {
+        let full = model.text().to_owned();
+        let before = &full[..sel.start];
+        let after = &full[sel.start..];
+        if is_delimited_by(before, after, marker, avoid_double) {
+            let new_start = sel.start - m;
+            model.move_to(new_start);
+            model.select_to(sel.start + m);
+            model.insert("");
+            return;
+        }
+        let start = sel.start;
+        let empty = format!("{marker}{marker}");
+        model.insert(&empty);
+        model.move_to(start + m);
+    }
+}
+
+/// Strips any ATX heading prefix (`# `, `## `, ..., `###### `) from `line`, returning its
+/// heading level and remaining text.
+fn strip_heading_prefix(line: &str) -> Option<(usize, &str)> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+        Some((hashes, &line[hashes + 1..]))
+    } else {
+        None
+    }
+}
+
+/// Toggles an ATX heading prefix of `level` (`# `, `## `, `### `) on selected lines or the caret line.
+fn toggle_heading(model: &mut LineModel, level: usize) {
+    let prefix = format!("{} ", "#".repeat(level));
+    let sel = model.selection();
+    if let Some(text) = model.selected_text().map(str::to_owned) {
+        let all_same = text
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .all(|line| strip_heading_prefix(line).is_some_and(|(lvl, _)| lvl == level));
+        let updated = text
+            .split('\n')
+            .map(|line| {
+                if all_same {
+                    strip_heading_prefix(line)
+                        .map_or_else(|| line.to_owned(), |(_, rest)| rest.to_owned())
+                } else if let Some((_, rest)) = strip_heading_prefix(line) {
+                    format!("{prefix}{rest}")
+                } else {
+                    format!("{prefix}{line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = sel.start;
+        model.insert(&updated);
+        model.move_to(start);
+        model.select_to(start + updated.len());
+    } else {
+        let full = model.text().to_owned();
+        let line_start = full[..sel.start].rfind('\n').map_or(0, |idx| idx + 1);
+        let line_end = full[sel.start..]
+            .find('\n')
+            .map_or(full.len(), |idx| sel.start + idx);
+        let line = &full[line_start..line_end];
+        if let Some((existing, rest)) = strip_heading_prefix(line) {
+            let delta = if existing == level {
+                rest.to_owned()
+            } else {
+                format!("{prefix}{rest}")
+            };
+            model.move_to(line_start);
+            model.select_to(line_end);
+            model.insert(&delta);
+        } else if sel.start == line_start {
+            model.insert(&prefix);
+        } else {
+            model.insert(&format!("\n{prefix}"));
+        }
+    }
+}
+
+/// Toggles a fixed line prefix (`- `, `- [ ] `, `> `) across selected lines or the caret line.
+fn toggle_line_prefix(model: &mut LineModel, prefix: &str) {
+    let sel = model.selection();
+    if let Some(text) = model.selected_text().map(str::to_owned) {
+        let non_empty_all_prefixed = text
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .all(|line| line.starts_with(prefix));
+        let has_non_empty = text.split('\n').any(|line| !line.is_empty());
+        let updated = text
+            .split('\n')
+            .map(|line| {
+                if has_non_empty && non_empty_all_prefixed {
+                    line.strip_prefix(prefix).unwrap_or(line).to_owned()
+                } else {
+                    format!("{prefix}{line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = sel.start;
+        model.insert(&updated);
+        model.move_to(start);
+        model.select_to(start + updated.len());
+    } else {
+        let full = model.text().to_owned();
+        let line_start = full[..sel.start].rfind('\n').map_or(0, |idx| idx + 1);
+        let line_end = full[sel.start..]
+            .find('\n')
+            .map_or(full.len(), |idx| sel.start + idx);
+        let line = &full[line_start..line_end];
+        if let Some(stripped) = line.strip_prefix(prefix) {
+            let caret_rel = sel
+                .start
+                .saturating_sub(line_start)
+                .saturating_sub(prefix.len());
+            model.move_to(line_start);
+            model.select_to(line_end);
+            model.insert(stripped);
+            model.move_to(line_start + caret_rel.min(stripped.len()));
+        } else if sel.start == line_start {
+            model.insert(prefix);
+        } else {
+            model.insert(&format!("\n{prefix}"));
+        }
+    }
+}
+
+/// Strips a leading ordered-list marker (`1. `, `2) `, etc.) from `line`.
+fn strip_ordered_prefix(line: &str) -> Option<&str> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && digits <= 9
+        && matches!(line.as_bytes().get(digits), Some(b'.' | b')'))
+        && line.as_bytes().get(digits + 1) == Some(&b' ')
+    {
+        Some(&line[digits + 2..])
+    } else {
+        None
+    }
+}
+
+/// Toggles an ordered list (`1. `, `2. `, ...) across selected lines or the caret line.
+fn toggle_numbered_list(model: &mut LineModel) {
+    let sel = model.selection();
+    if let Some(text) = model.selected_text().map(str::to_owned) {
+        let non_empty_all = text
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .all(|line| strip_ordered_prefix(line).is_some());
+        let has_non_empty = text.split('\n').any(|line| !line.is_empty());
+        let updated = text
+            .split('\n')
+            .enumerate()
+            .map(|(idx, line)| {
+                if has_non_empty && non_empty_all {
+                    strip_ordered_prefix(line).unwrap_or(line).to_owned()
+                } else {
+                    format!("{}. {line}", idx + 1)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = sel.start;
+        model.insert(&updated);
+        model.move_to(start);
+        model.select_to(start + updated.len());
+    } else {
+        let full = model.text().to_owned();
+        let line_start = full[..sel.start].rfind('\n').map_or(0, |idx| idx + 1);
+        let line_end = full[sel.start..]
+            .find('\n')
+            .map_or(full.len(), |idx| sel.start + idx);
+        let line = &full[line_start..line_end];
+        if let Some(stripped) = strip_ordered_prefix(line) {
+            model.move_to(line_start);
+            model.select_to(line_end);
+            model.insert(stripped);
+        } else if sel.start == line_start {
+            model.insert("1. ");
+        } else {
+            model.insert("\n1. ");
+        }
+    }
+}
+
+/// Applies a Markdown formatting action to `model`, supporting bidirectional toggles and
+/// placing the caret inside inserted delimiters when nothing is selected (R5, R6).
 fn apply_markdown_format_to_model(model: &mut LineModel, format: MarkdownFormat) {
     let sel = model.selection();
     let selected = model.selected_text().map(str::to_owned);
     match format {
-        MarkdownFormat::Bold => {
-            if let Some(text) = selected {
-                let start = sel.start;
-                let wrapped = format!("**{text}**");
-                model.insert(&wrapped);
-                model.move_to(start + 2);
-                model.select_to(start + 2 + text.len());
-            } else {
-                let start = sel.start;
-                model.insert("****");
-                model.move_to(start + 2);
-            }
-        }
-        MarkdownFormat::Italic => {
-            if let Some(text) = selected {
-                let start = sel.start;
-                let wrapped = format!("*{text}*");
-                model.insert(&wrapped);
-                model.move_to(start + 1);
-                model.select_to(start + 1 + text.len());
-            } else {
-                let start = sel.start;
-                model.insert("**");
-                model.move_to(start + 1);
-            }
-        }
-        MarkdownFormat::InlineCode => {
-            if let Some(text) = selected {
-                let start = sel.start;
-                let wrapped = format!("`{text}`");
-                model.insert(&wrapped);
-                model.move_to(start + 1);
-                model.select_to(start + 1 + text.len());
-            } else {
-                let start = sel.start;
-                model.insert("``");
-                model.move_to(start + 1);
-            }
-        }
+        MarkdownFormat::Bold => toggle_inline_wrap(model, "**", false),
+        MarkdownFormat::Italic => toggle_inline_wrap(model, "*", true),
+        MarkdownFormat::Strikethrough => toggle_inline_wrap(model, "~~", false),
+        MarkdownFormat::InlineCode => toggle_inline_wrap(model, "`", true),
+        MarkdownFormat::H1 => toggle_heading(model, 1),
+        MarkdownFormat::H2 => toggle_heading(model, 2),
+        MarkdownFormat::H3 => toggle_heading(model, 3),
+        MarkdownFormat::BulletList => toggle_line_prefix(model, "- "),
+        MarkdownFormat::NumberedList => toggle_numbered_list(model),
+        MarkdownFormat::Checklist => toggle_line_prefix(model, "- [ ] "),
+        MarkdownFormat::Quote => toggle_line_prefix(model, "> "),
         MarkdownFormat::Link => {
             if let Some(text) = selected {
                 let start = sel.start;
@@ -887,23 +1284,6 @@ fn apply_markdown_format_to_model(model: &mut LineModel, format: MarkdownFormat)
                 model.select_to(start + 5);
             }
         }
-        MarkdownFormat::Quote => {
-            if let Some(text) = selected {
-                let prefixed = text
-                    .split('\n')
-                    .map(|line| format!("> {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                model.insert(&prefixed);
-            } else {
-                let at_line_start = sel.start == 0 || model.text()[..sel.start].ends_with('\n');
-                if at_line_start {
-                    model.insert("> ");
-                } else {
-                    model.insert("\n> ");
-                }
-            }
-        }
         MarkdownFormat::CodeBlock => {
             let needs_leading_newline = sel.start > 0 && !model.text()[..sel.start].ends_with('\n');
             let lead = if needs_leading_newline { "\n" } else { "" };
@@ -918,38 +1298,39 @@ fn apply_markdown_format_to_model(model: &mut LineModel, format: MarkdownFormat)
                 model.move_to(start + prefix.len());
             }
         }
-        MarkdownFormat::H2 => {
+        MarkdownFormat::Table => {
+            let needs_leading_newline = sel.start > 0 && !model.text()[..sel.start].ends_with('\n');
+            let lead = if needs_leading_newline { "\n" } else { "" };
+            let scaffold =
+                format!("{lead}| Column 1 | Column 2 |\n| --- | --- |\n| Value 1 | Value 2 |\n");
+            model.insert(&scaffold);
+        }
+        MarkdownFormat::Callout => {
+            let needs_leading_newline = sel.start > 0 && !model.text()[..sel.start].ends_with('\n');
+            let lead = if needs_leading_newline { "\n" } else { "" };
             if let Some(text) = selected {
-                let prefixed = text
+                let body = text
                     .split('\n')
-                    .map(|line| format!("## {line}"))
+                    .map(|line| format!("> {line}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                model.insert(&prefixed);
+                model.insert(&format!("{lead}> [!NOTE]\n{body}"));
             } else {
-                let at_line_start = sel.start == 0 || model.text()[..sel.start].ends_with('\n');
-                if at_line_start {
-                    model.insert("## ");
-                } else {
-                    model.insert("\n## ");
-                }
+                model.insert(&format!("{lead}> [!NOTE]\n> "));
             }
         }
-        MarkdownFormat::Checklist => {
+        MarkdownFormat::TemplateVar => {
             if let Some(text) = selected {
-                let prefixed = text
-                    .split('\n')
-                    .map(|line| format!("- [ ] {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                model.insert(&prefixed);
+                let start = sel.start;
+                let wrapped = format!("{{{{{text}}}}}");
+                model.insert(&wrapped);
+                model.move_to(start + 2);
+                model.select_to(start + 2 + text.len());
             } else {
-                let at_line_start = sel.start == 0 || model.text()[..sel.start].ends_with('\n');
-                if at_line_start {
-                    model.insert("- [ ] ");
-                } else {
-                    model.insert("\n- [ ] ");
-                }
+                let start = sel.start;
+                model.insert("{{var}}");
+                model.move_to(start + 2);
+                model.select_to(start + 5);
             }
         }
     }
@@ -1243,13 +1624,25 @@ impl Element for AreaElement {
         let Some(layout) = prepaint.take() else {
             return;
         };
-        let (focus, selection, caret) = {
+        let (focus, selection, caret, find_ranges, find_active) = {
             let area = self.area.read(cx);
             let selection = area.model.selection();
+            let find_ranges: Vec<Range<usize>> = area
+                .find_query
+                .as_deref()
+                .map(|query| {
+                    area.find_matches(query)
+                        .into_iter()
+                        .map(|r| area.display_offset(r.start)..area.display_offset(r.end))
+                        .collect()
+                })
+                .unwrap_or_default();
             (
                 area.focus.clone(),
                 area.display_offset(selection.start)..area.display_offset(selection.end),
                 area.display_offset(area.model.caret()),
+                find_ranges,
+                area.find_active,
             )
         };
         window.handle_input(
@@ -1259,14 +1652,12 @@ impl Element for AreaElement {
         );
         let focused = focus.is_focused(window);
         let line_height = layout.line_height;
-        let tint = theme::faded(
-            theme::swatch(palette::ACCENT),
-            if focused { 0.32 } else { 0.14 },
-        );
-        // The selection, one band per drawn row it covers.
-        if !selection.is_empty() {
-            let start = layout.position(selection.start);
-            let end = layout.position(selection.end);
+        let paint_band = |range: Range<usize>, color: gpui::Rgba, window: &mut Window| {
+            if range.is_empty() {
+                return;
+            }
+            let start = layout.position(range.start);
+            let end = layout.position(range.end);
             let mut y = start.y;
             while y <= end.y {
                 let from = if y == start.y { start.x } else { px(0.0) };
@@ -1280,12 +1671,31 @@ impl Element for AreaElement {
                                 bounds.top() + y + line_height,
                             ),
                         ),
-                        tint,
+                        color,
                     ));
                 }
                 y += line_height;
             }
+        };
+        // In-text find matches, painted beneath the selection so the active selection stays clear.
+        if !find_ranges.is_empty() {
+            let passive = theme::faded(theme::swatch(palette::WARNING), FIND_MATCH_ALPHA);
+            let active = theme::faded(theme::swatch(palette::WARNING), FIND_ACTIVE_MATCH_ALPHA);
+            for (idx, range) in find_ranges.into_iter().enumerate() {
+                let color = if find_active == Some(idx) {
+                    active
+                } else {
+                    passive
+                };
+                paint_band(range, color, window);
+            }
         }
+        let tint = theme::faded(
+            theme::swatch(palette::ACCENT),
+            if focused { 0.32 } else { 0.14 },
+        );
+        // The selection, one band per drawn row it covers.
+        paint_band(selection.clone(), tint, window);
         for line in &layout.lines {
             let _ = line.shaped.paint(
                 point(bounds.left(), bounds.top() + line.top),
@@ -1673,5 +2083,101 @@ mod tests {
         bullet.set_keeps_line_breaks(true);
         apply_smart_markdown_enter(&mut bullet);
         assert_eq!(bullet.text(), "* item\n* ");
+    }
+
+    #[test]
+    fn markdown_format_toggles_bidirectionally_and_supports_extended_blocks() {
+        // Bold wraps and unwraps cleanly.
+        let mut bold = LineModel::new("nginx");
+        bold.set_keeps_line_breaks(true);
+        bold.select_all();
+        apply_markdown_format_to_model(&mut bold, MarkdownFormat::Bold);
+        assert_eq!(bold.text(), "**nginx**");
+        assert_eq!(bold.selected_text(), Some("nginx"));
+        apply_markdown_format_to_model(&mut bold, MarkdownFormat::Bold);
+        assert_eq!(bold.text(), "nginx");
+        assert_eq!(bold.selected_text(), Some("nginx"));
+
+        // Italic does not confuse `**bold**` with italic.
+        let mut bold_then_italic = LineModel::new("word");
+        bold_then_italic.set_keeps_line_breaks(true);
+        bold_then_italic.select_all();
+        apply_markdown_format_to_model(&mut bold_then_italic, MarkdownFormat::Bold);
+        apply_markdown_format_to_model(&mut bold_then_italic, MarkdownFormat::Italic);
+        assert_eq!(bold_then_italic.text(), "***word***");
+        apply_markdown_format_to_model(&mut bold_then_italic, MarkdownFormat::Italic);
+        assert_eq!(bold_then_italic.text(), "**word**");
+
+        // Strikethrough toggles both ways.
+        let mut strike = LineModel::new("old");
+        strike.set_keeps_line_breaks(true);
+        strike.select_all();
+        apply_markdown_format_to_model(&mut strike, MarkdownFormat::Strikethrough);
+        assert_eq!(strike.text(), "~~old~~");
+        apply_markdown_format_to_model(&mut strike, MarkdownFormat::Strikethrough);
+        assert_eq!(strike.text(), "old");
+
+        // Headings switch levels instead of stacking `# ## `, and toggle off on repeat.
+        let mut heading = LineModel::new("Title");
+        heading.set_keeps_line_breaks(true);
+        heading.select_all();
+        apply_markdown_format_to_model(&mut heading, MarkdownFormat::H2);
+        assert_eq!(heading.text(), "## Title");
+        apply_markdown_format_to_model(&mut heading, MarkdownFormat::H1);
+        assert_eq!(heading.text(), "# Title");
+        apply_markdown_format_to_model(&mut heading, MarkdownFormat::H1);
+        assert_eq!(heading.text(), "Title");
+        apply_markdown_format_to_model(&mut heading, MarkdownFormat::H3);
+        assert_eq!(heading.text(), "### Title");
+
+        // Bullet and numbered lists toggle cleanly.
+        let mut list = LineModel::new("a\nb");
+        list.set_keeps_line_breaks(true);
+        list.select_all();
+        apply_markdown_format_to_model(&mut list, MarkdownFormat::BulletList);
+        assert_eq!(list.text(), "- a\n- b");
+        apply_markdown_format_to_model(&mut list, MarkdownFormat::BulletList);
+        assert_eq!(list.text(), "a\nb");
+        apply_markdown_format_to_model(&mut list, MarkdownFormat::NumberedList);
+        assert_eq!(list.text(), "1. a\n2. b");
+        apply_markdown_format_to_model(&mut list, MarkdownFormat::NumberedList);
+        assert_eq!(list.text(), "a\nb");
+
+        // Table, Callout, and TemplateVar helpers.
+        let mut table = LineModel::new("");
+        table.set_keeps_line_breaks(true);
+        apply_markdown_format_to_model(&mut table, MarkdownFormat::Table);
+        assert!(table.text().contains("| Column 1 | Column 2 |"));
+
+        let mut callout = LineModel::new("Check disk space");
+        callout.set_keeps_line_breaks(true);
+        callout.select_all();
+        apply_markdown_format_to_model(&mut callout, MarkdownFormat::Callout);
+        assert_eq!(callout.text(), "> [!NOTE]\n> Check disk space");
+
+        let mut tpl = LineModel::new("");
+        tpl.set_keeps_line_breaks(true);
+        apply_markdown_format_to_model(&mut tpl, MarkdownFormat::TemplateVar);
+        assert_eq!(tpl.text(), "{{var}}");
+        assert_eq!(tpl.selected_text(), Some("var"));
+    }
+
+    #[gpui::test]
+    fn text_area_find_next_selects_and_wraps_matches(cx: &mut gpui::TestAppContext) {
+        let area = cx.new(|cx| TextArea::new("alpha beta ALPHA gamma", px(200.0), cx));
+        area.update(cx, |area, cx| {
+            area.model.move_to(0);
+            assert_eq!(area.set_find_query(Some("alpha"), cx), 2);
+            assert_eq!(area.find_next("alpha", true, cx), Some((0, 2)));
+            assert_eq!(area.model.selected_text(), Some("alpha"));
+            assert_eq!(area.find_next("alpha", true, cx), Some((1, 2)));
+            assert_eq!(area.model.selected_text(), Some("ALPHA"));
+            // Wraps around back to match 0.
+            assert_eq!(area.find_next("alpha", true, cx), Some((0, 2)));
+            // Backward wraps to match 1.
+            assert_eq!(area.find_next("alpha", false, cx), Some((1, 2)));
+            area.clear_find(cx);
+            assert_eq!(area.find_query, None);
+        });
     }
 }

@@ -137,6 +137,14 @@ impl ShelluneView {
             if self.tool == Some(Tool::Notes) {
                 self.tool = None;
             }
+            if self.workspace.destination() == Destination::Notes {
+                let fallback = if self.can_dock_to_side_panel() {
+                    Destination::LocalShells
+                } else {
+                    Destination::Hosts
+                };
+                self.workspace.select(fallback);
+            }
             if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
                 self.session_side_panel = None;
             }
@@ -207,7 +215,7 @@ impl ShelluneView {
         if in_side {
             self.open_notes_side_tab(cx);
         } else {
-            self.open_tool(Tool::Notes, cx);
+            self.open_fullscreen_destination(Destination::Notes, cx);
         }
         self.start_note_editor(None, scope, title.trim(), "", &body, cx);
     }
@@ -260,7 +268,7 @@ impl ShelluneView {
         if in_side {
             self.open_notes_side_tab(cx);
         } else {
-            self.open_tool(Tool::Notes, cx);
+            self.open_fullscreen_destination(Destination::Notes, cx);
         }
         self.start_note_editor(None, scope, title.trim(), "terminal", body.trim_end(), cx);
     }
@@ -307,7 +315,7 @@ impl ShelluneView {
                     _ => NotesFilter::All,
                 };
                 self.ensure_selected_note();
-                self.open_tool(Tool::Notes, cx);
+                self.open_fullscreen_destination(Destination::Notes, cx);
             }
             NotesEntry::SidePanel => {
                 self.notes_panel.scope_filter = NotesFilter::Session;
@@ -318,11 +326,13 @@ impl ShelluneView {
         }
     }
 
-    /// Whether the note editor is on screen: in the notes dialog, or in the session's
-    /// notes side panel as it is drawn now.
+    /// Whether the note editor is on screen: in the full-screen Notes workspace, in the
+    /// legacy notes dialog, or in the session's notes side panel as it is drawn now.
     pub(super) fn notes_editor_shown(&self) -> bool {
         self.notes_panel.editor.is_some()
-            && (self.tool == Some(Tool::Notes) || self.notes_side_panel_drawn())
+            && (self.workspace.destination() == Destination::Notes
+                || self.tool == Some(Tool::Notes)
+                || self.notes_side_panel_drawn())
     }
 
     /// Whether the note editor holds unsaved changes.
@@ -331,6 +341,36 @@ impl ShelluneView {
             .editor
             .as_ref()
             .is_some_and(|editor| editor.is_dirty(cx))
+    }
+
+    /// Returns the draft's display title (or an untitled fallback) when an unsaved note
+    /// draft is dirty, for the window/app close guard (R5).
+    pub(super) fn notes_dirty_draft_title(&self, cx: &App) -> Option<String> {
+        let editor = self.notes_panel.editor.as_ref()?;
+        if !editor.is_dirty(cx) {
+            return None;
+        }
+        let title = editor.title.read(cx).text().trim().to_owned();
+        if title.is_empty() {
+            Some(
+                copy::shared_for(self.workspace.locale())
+                    .close_app_unsaved_note_untitled
+                    .to_owned(),
+            )
+        } else {
+            Some(title)
+        }
+    }
+
+    /// Toggles the note editor between Edit and Preview modes (R5).
+    pub(super) fn notes_toggle_editor_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.notes_panel.editor.as_mut() {
+            editor.mode = match editor.mode {
+                NoteEditorMode::Edit => NoteEditorMode::Preview,
+                NoteEditorMode::Preview | NoteEditorMode::Split => NoteEditorMode::Edit,
+            };
+            cx.notify();
+        }
     }
 
     /// Asks before `to` would drop an edited draft: the draft is brought back on
@@ -355,13 +395,13 @@ impl ShelluneView {
     }
 
     /// Brings the note editor on screen: the side panel's Notes tab beside a
-    /// terminal, the notes dialog elsewhere.
+    /// terminal, or the full-screen Notes workspace elsewhere.
     fn notes_show_editor(&mut self, cx: &mut Context<Self>) {
         self.ensure_notes_search_field(cx);
         if self.side_panel_context() {
             self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
         } else {
-            self.open_tool(Tool::Notes, cx);
+            self.open_fullscreen_destination(Destination::Notes, cx);
         }
     }
 
@@ -391,12 +431,19 @@ impl ShelluneView {
             return false;
         }
         let hides = match destination {
-            // Tools take the place of the notes dialog and cover the side panel.
+            // Staying on or expanding into full-screen Notes keeps the editor visible.
+            Destination::Notes => false,
+            // Tools take the place of the notes workspace and cover the side panel.
             Destination::Transfers | Destination::Forwards => true,
-            // A page change leaves the dialog over the new page; the side panel is
-            // drawn only where the session's terminal is.
-            Destination::Sessions => {
-                self.tool != Some(Tool::Notes) && !self.shows_terminal(Destination::LocalShells)
+            // Returning to a terminal tab hides a full-screen Notes editor unless it is
+            // docked into the session side panel.
+            Destination::Sessions | Destination::LocalShells => {
+                if self.workspace.destination() == Destination::Notes {
+                    self.session_side_panel != Some(super::SessionSidePanel::Notes)
+                        || !self.shows_terminal(Destination::LocalShells)
+                } else {
+                    self.tool != Some(Tool::Notes) && !self.shows_terminal(Destination::LocalShells)
+                }
             }
             page => self.tool != Some(Tool::Notes) && !self.shows_terminal(page),
         };
@@ -565,7 +612,7 @@ impl ShelluneView {
                 self.ensure_notes_search_field(cx);
                 self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
             } else {
-                self.open_tool(Tool::Notes, cx);
+                self.open_fullscreen_destination(Destination::Notes, cx);
             }
             self.notes_ask_before(
                 LeaveEditor::PrefillAiNote {
@@ -603,7 +650,7 @@ impl ShelluneView {
         if in_side_panel {
             self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
         } else {
-            self.open_tool(Tool::Notes, cx);
+            self.open_fullscreen_destination(Destination::Notes, cx);
         }
         cx.notify();
     }
@@ -1791,6 +1838,8 @@ impl ShelluneView {
         self.markdown_options("notes", cx)
             .with_actions(CodeActions {
                 live_terminal,
+                allow_save_snippet: false,
+                allow_save_note: false,
                 on_action: Rc::new(move |action, block, _window, cx| {
                     let code = block.code.clone();
                     let copy_key = SharedString::from(format!("notes.code.copy.{}", block.index));
@@ -1801,6 +1850,10 @@ impl ShelluneView {
                         }
                         CodeAction::Run => {
                             view.handle_note_code_command(code, true, true, cx);
+                        }
+                        CodeAction::SaveSnippet => view.open_snippet_editor_prefilled(&code, cx),
+                        CodeAction::SaveNote => {
+                            view.open_note_draft_from_terminal_selection(code, cx);
                         }
                     });
                 }),
@@ -2372,6 +2425,125 @@ impl ShelluneView {
         (viewport.height - metrics.scale(NOTES_EDITOR_CHROME))
             .min(metrics.scale(NOTES_EDITOR_HEIGHT))
             .max(metrics.scale(NOTES_EDITOR_MIN_HEIGHT))
+    }
+
+    /// Renders the full-screen Runbook notes workspace (`Destination::Notes`) (R1, R5).
+    ///
+    /// Delegates to the shared Notes body and editor footer while offering a header
+    /// Dock-to-Side-Panel button whenever an active terminal session exists.
+    pub(super) fn notes_fullscreen_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let strings = copy::notes_for(locale);
+        let shared = copy::shared_for(locale);
+        let can_dock = self.can_dock_to_side_panel();
+        let editing = self.notes_panel.editor.as_ref();
+        let heading = match editing {
+            Some(editor) if editor.id.is_none() => strings.new_note,
+            Some(_) => strings.edit_note,
+            None => strings.title,
+        };
+        let dock_button = components::icon_only_button_with_state(
+            Icon::Sidebar,
+            if can_dock {
+                components::ControlState::Resting
+            } else {
+                components::ControlState::Disabled
+            },
+            metrics,
+        )
+        .flex_none()
+        .id("notes.fullscreen.dock")
+        .debug_selector(|| "notes.fullscreen.dock".to_owned())
+        .tooltip(components::tooltip(if can_dock {
+            shared.dock_side_panel
+        } else {
+            shared.dock_no_terminal
+        }))
+        .when(can_dock, |btn| {
+            btn.on_click(cx.listener(|this, _event, window, cx| {
+                this.dock_fullscreen_to_side_panel(super::SessionSidePanel::Notes, window, cx);
+            }))
+        });
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::LOOSE))
+            .py(metrics.scale(spacing::SNUG))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "notes.fullscreen.header".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(icons::icon(
+                        Icon::File,
+                        metrics.icon_size(),
+                        theme::swatch(palette::ACCENT),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.title_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(heading),
+                    ),
+            )
+            .child(dock_button);
+
+        let split_height = self.notes_split_height(window);
+        let editor_split_available = self.notes_editor_split_available(window);
+        let content = self.notes_body(
+            false,
+            split_height,
+            Some(self.notes_editor_height(window)),
+            editor_split_available,
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .debug_selector(|| "notes.fullscreen".to_owned())
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .px(metrics.scale(spacing::LOOSE))
+                    .py(metrics.scale(spacing::SNUG))
+                    .child(content),
+            )
+            .when_some(editing, |page, editor| {
+                page.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .px(metrics.scale(spacing::LOOSE))
+                        .py(metrics.scale(spacing::SNUG))
+                        .border_t_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .child(self.notes_editor_footer(editor, cx)),
+                )
+            })
     }
 
     /// Renders the Runbook notes session right-side docked panel (`SessionSidePanel::Notes`).
@@ -5131,7 +5303,8 @@ impl ShelluneView {
     }
 
     /// Cmd/Ctrl+S and Cmd/Ctrl+Enter save the draft; Cmd/Ctrl+B/I/E/K apply Markdown
-    /// formatting when the body editor is focused; Cmd/Ctrl+Shift+P toggles Edit/Preview.
+    /// formatting when the body editor is focused; Cmd/Ctrl+Shift+E toggles Edit/Preview
+    /// (keeping Cmd/Ctrl+Shift+P exclusively for the Command Palette).
     fn notes_save_shortcut(
         &mut self,
         event: &KeyDownEvent,
@@ -5148,18 +5321,14 @@ impl ShelluneView {
             self.save_note_editor(cx);
             return;
         }
-        if key == "p"
+        if key == "e"
             && modifiers.number_of_modifiers() == 2
             && modifiers.secondary()
             && modifiers.shift
         {
-            if let Some(editor) = self.notes_panel.editor.as_mut() {
-                editor.mode = match editor.mode {
-                    NoteEditorMode::Edit => NoteEditorMode::Preview,
-                    NoteEditorMode::Preview | NoteEditorMode::Split => NoteEditorMode::Edit,
-                };
+            if self.notes_panel.editor.is_some() {
+                self.notes_toggle_editor_preview(cx);
                 cx.stop_propagation();
-                cx.notify();
             }
             return;
         }

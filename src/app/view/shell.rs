@@ -141,6 +141,10 @@ pub(super) struct SessionBarParts {
 /// compact row ([`ShelluneView::header_compact`]).
 const HEADER_FULL_ROW: f32 = 460.0;
 
+/// Additional logical room each pinned full-screen workspace tab (AI, Notes) takes
+/// in the full top bar before collapsing into compact icon-only mode (R1, R10).
+const WORKSPACE_TAB_ROOM: f32 = 76.0;
+
 /// The logical room one notice of the top row takes as an icon: a newer release, a
 /// failed or conflicting sync, a run this window drives (R2, R9).
 const NOTICE_ICON_ROOM: f32 = 30.0;
@@ -240,18 +244,21 @@ impl ShelluneView {
     /// Whether the hosts home is what the content area shows.
     pub(super) fn home_is_shown(&self) -> bool {
         match self.workspace.destination() {
-            Destination::Settings => false,
+            Destination::Settings | Destination::Ai | Destination::Notes => false,
             Destination::LocalShells => !self.shows_terminal(Destination::LocalShells),
             _ => true,
         }
     }
 
     /// Whether the page under the head is the hosts home itself - the page
-    /// [`Self::destination_panel`] falls back to - rather than the settings or a
-    /// terminal.
+    /// [`Self::destination_panel`] falls back to - rather than the settings, full-screen
+    /// AI/Notes workspaces, or a terminal.
     pub(super) fn home_page_shown(&self) -> bool {
         let destination = self.workspace.destination();
-        destination != Destination::Settings && !self.shows_terminal(destination)
+        !matches!(
+            destination,
+            Destination::Settings | Destination::Ai | Destination::Notes
+        ) && !self.shows_terminal(destination)
     }
 
     /// The window's head: the tab strip and, in the same surface under it, what the
@@ -267,12 +274,15 @@ impl ShelluneView {
         // raised pill inside the head and no longer reaches it (ADR-7). Over the hosts
         // home there is none: the head, the sidebar and the frame around the page's
         // card are one chrome surface there, and the card's own edge is the line.
-        // The sessions and the settings sit on the same inset sheet, so the head is
-        // open above them too; only a page without its sheet closes the head.
+        // The sessions, settings, and full-screen AI/Notes sit on the same inset sheet,
+        // so the head is open above them too; only a page without its sheet closes the head.
         let destination = self.workspace.destination();
         let open_below = self.home_page_shown()
             || (self.shows_terminal(destination) && self.session_sheet_shown())
-            || destination == Destination::Settings;
+            || matches!(
+                destination,
+                Destination::Settings | Destination::Ai | Destination::Notes
+            );
         div()
             .relative()
             .flex()
@@ -337,8 +347,11 @@ impl ShelluneView {
             .flex()
             .items_center()
             .flex_none()
+            .gap(metrics.scale(spacing::HALF))
             .h(height)
             .child(self.home_tab(cx))
+            .when(self.ai_enabled, |row| row.child(self.ai_nav_tab(cx)))
+            .when(self.notes_enabled, |row| row.child(self.notes_nav_tab(cx)))
             .when(has_tabs && !compact, |row| {
                 row.child(
                     div()
@@ -759,39 +772,22 @@ impl ShelluneView {
                 .into_any_element(),
             );
         }
-        // One combined side-panel button on the session bar: the side panel itself
-        // switches between AI Assistant and Runbook Notes, while Split Right/Down and
-        // direct Notes access live cleanly in `session.more`.
+        // Direct side-panel controls on the session bar: both AI Assistant and Runbook
+        // Notes get their own button whenever both modules are enabled (ADR-1, R1).
         if self.ai_enabled {
-            let panel_active = self.session_side_panel.is_some();
-            let ai_title = copy::ai_for(self.workspace.locale()).panel_title;
-            let tooltip = if self.notes_enabled {
-                format!(
-                    "{ai_title} / {}",
-                    copy::notes_for(self.workspace.locale()).title
-                )
-            } else {
-                ai_title.to_owned()
-            };
+            let ai_active = self.session_side_panel == Some(super::SessionSidePanel::Ai);
+            let tooltip = copy::ai_for(self.workspace.locale()).panel_title.to_owned();
             right.push(
-                self.bar_icon("session.ai", Icon::Sparkle, tooltip, panel_active)
+                self.bar_icon("session.ai", Icon::Sparkle, tooltip, ai_active)
                     .size(metrics.hit_target())
                     .flex_none()
                     .on_click(cx.listener(|view, _event, _window, cx| {
-                        // Shown on either tab, the panel closes; closed, it opens on
-                        // the AI tab (ADR-1).
-                        let shown = view
-                            .session_side_panel
-                            .is_some_and(|tab| view.side_panel_tab_drawn(tab));
-                        if shown {
-                            view.close_side_panel(cx);
-                        } else {
-                            view.toggle_ai_side_panel(cx);
-                        }
+                        view.toggle_ai_side_panel(cx);
                     }))
                     .into_any_element(),
             );
-        } else if self.notes_enabled {
+        }
+        if self.notes_enabled {
             let notes_active = self.session_side_panel == Some(super::SessionSidePanel::Notes);
             let tooltip = copy::notes_for(self.workspace.locale()).title.to_owned();
             right.push(
@@ -887,7 +883,8 @@ impl ShelluneView {
         }
         if self.ai_enabled {
             controls.push(BarControl::Ai);
-        } else if self.notes_enabled {
+        }
+        if self.notes_enabled {
             controls.push(BarControl::Notes);
         }
         controls
@@ -994,9 +991,12 @@ impl ShelluneView {
         let notices = (self.topbar_notice_count()
             + usize::from(self.security_topbar_lock_shown())
             + usize::from(self.mcp_topbar_visible())) as f32;
+        let workspace_tabs =
+            (usize::from(self.ai_enabled) + usize::from(self.notes_enabled)) as f32;
         self.viewport_width
-            < metrics.scale(HEADER_FULL_ROW + NOTICE_ICON_ROOM * notices)
-                + super::titlebar::window_controls_width(Platform::current())
+            < metrics.scale(
+                HEADER_FULL_ROW + WORKSPACE_TAB_ROOM * workspace_tabs + NOTICE_ICON_ROOM * notices,
+            ) + super::titlebar::window_controls_width(Platform::current())
     }
 
     /// How many notices the top row has to show: active/pending transfers, a newer release,
@@ -1177,8 +1177,11 @@ impl ShelluneView {
         }
         let metrics = self.metrics();
         let notices = self.topbar_notice_count() as f32;
-        let words = metrics.scale(HEADER_FULL_ROW + NOTICE_WORDS_ROOM * notices)
-            + super::titlebar::window_controls_width(Platform::current());
+        let workspace_tabs =
+            (usize::from(self.ai_enabled) + usize::from(self.notes_enabled)) as f32;
+        let words = metrics.scale(
+            HEADER_FULL_ROW + WORKSPACE_TAB_ROOM * workspace_tabs + NOTICE_WORDS_ROOM * notices,
+        ) + super::titlebar::window_controls_width(Platform::current());
         if self.viewport_width >= words.max(metrics.scale(super::update::TOPBAR_FULL_CHIP_WIDTH)) {
             NoticeForm::Words
         } else {
@@ -1351,6 +1354,80 @@ impl ShelluneView {
                         .flex_none()
                         .debug_selector(|| "nav.hosts.label".to_owned())
                         .child(components::line_text(strings.nav_hosts)),
+                )
+            })
+    }
+
+    /// Pinned top-bar entry for the full-screen AI chat workspace (R1).
+    fn ai_nav_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let shared = copy::shared_for(locale);
+        let ai_strings = copy::ai_for(locale);
+        let selected = self.workspace.destination() == Destination::Ai;
+        let compact = self.header_compact();
+        let shortcut = crate::app::keymap::page_action(Destination::Ai)
+            .and_then(|spec| self.keymap.label(spec.id));
+        let tooltip = match shortcut {
+            Some(shortcut) => format!("{} · {shortcut}", ai_strings.panel_title),
+            None => ai_strings.panel_title.to_owned(),
+        };
+        super::browser_tab("nav.ai", "nav.ai".to_owned(), selected, None, metrics)
+            .flex_none()
+            .justify_center()
+            .min_w(metrics.tab_height())
+            .pr(metrics.scale(spacing::SNUG - spacing::HALF))
+            .tooltip(components::tooltip(SharedString::from(tooltip)))
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.select(Destination::Ai, window, cx);
+            }))
+            .child(super::tab_icon(Icon::Sparkle, selected, metrics))
+            .when(!compact, |tab| {
+                tab.gap(metrics.scale(spacing::NARROW)).child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "nav.ai.label".to_owned())
+                        .child(components::line_text(shared.nav_ai)),
+                )
+            })
+    }
+
+    /// Pinned top-bar entry for the full-screen Runbook notes workspace (R1, R5).
+    fn notes_nav_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let shared = copy::shared_for(locale);
+        let notes_strings = copy::notes_for(locale);
+        let selected = self.workspace.destination() == Destination::Notes;
+        let compact = self.header_compact();
+        let count = self.notes.notes().len();
+        let name = if count > 0 {
+            format!("{} ({count})", notes_strings.title)
+        } else {
+            notes_strings.title.to_owned()
+        };
+        let shortcut = crate::app::keymap::page_action(Destination::Notes)
+            .and_then(|spec| self.keymap.label(spec.id));
+        let tooltip = match shortcut {
+            Some(shortcut) => format!("{name} · {shortcut}"),
+            None => name,
+        };
+        super::browser_tab("nav.notes", "nav.notes".to_owned(), selected, None, metrics)
+            .flex_none()
+            .justify_center()
+            .min_w(metrics.tab_height())
+            .pr(metrics.scale(spacing::SNUG - spacing::HALF))
+            .tooltip(components::tooltip(SharedString::from(tooltip)))
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.select(Destination::Notes, window, cx);
+            }))
+            .child(super::tab_icon(Icon::File, selected, metrics))
+            .when(!compact, |tab| {
+                tab.gap(metrics.scale(spacing::NARROW)).child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "nav.notes.label".to_owned())
+                        .child(components::line_text(shared.nav_notes)),
                 )
             })
     }
@@ -2853,6 +2930,35 @@ impl ShelluneView {
         // The keyboard goes to the first field on the next draw, which is the only place
         // with a window to give it to.
         self.snippet_focus_pending = Some(name_focus);
+        cx.notify();
+    }
+
+    /// Opens the Snippets manager on a new snippet pre-filled with `body_text` (R6, R8).
+    pub(super) fn open_snippet_editor_prefilled(
+        &mut self,
+        body_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = body_text.trim_end();
+        if trimmed.is_empty() {
+            return;
+        }
+        let suggested_name: String = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Snippet")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        self.open_snippets(true, cx);
+        if let Some(editor) = self.snippet_panel.editor() {
+            let name = editor.name.clone();
+            let body = editor.body.clone();
+            name.update(cx, |field, cx| field.set_text(suggested_name.trim(), cx));
+            body.update(cx, |area, cx| area.replace_all(trimmed, cx));
+        }
         cx.notify();
     }
 
@@ -4970,6 +5076,8 @@ impl ShelluneView {
         let view = cx.entity().downgrade();
         CodeActions {
             live_terminal,
+            allow_save_snippet: false,
+            allow_save_note: false,
             on_action: Rc::new(move |action, block, _window, cx| {
                 let code = block.code.clone();
                 let copy_key = SharedString::from(format!("{prefix}.code.copy.{}", block.index));
@@ -4981,6 +5089,8 @@ impl ShelluneView {
                     CodeAction::Run => {
                         view.stage_terminal_command_or_template(&code, true, true, cx)
                     }
+                    CodeAction::SaveSnippet => view.open_snippet_editor_prefilled(&code, cx),
+                    CodeAction::SaveNote => view.open_note_draft_from_terminal_selection(code, cx),
                 });
             }),
         }

@@ -1712,6 +1712,8 @@ pub struct TerminalPane {
     /// leave the bottom again. Unphased mouse wheels do not use this latch.
     scroll_gesture_active: bool,
     scroll_gesture_pinned: bool,
+    /// Monotonic command-block and output progress channel for async completion watchers (R7).
+    progress: ProgressTracker,
     block_filter: BlockFilter,
     /// The shortcuts the pane's own controls answer, as the bindings in force show
     /// them (R5). The view keeps this in step with the settings page.
@@ -1757,6 +1759,46 @@ pub struct TerminalPane {
     /// device, its settings, the two send habits, the port list and the one line about
     /// the line are what a pane whose device could not be opened still has to show.
     serial: Option<SerialPane>,
+}
+
+/// Snapshot of terminal output and command-block progress for async completion watchers (R7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerminalProgress {
+    /// Monotonic counter from [`TerminalCore::block_generation`], bumped whenever a
+    /// command block starts, updates, or finishes.
+    pub block_generation: u64,
+    /// Total count of OSC 133/633 commands completed on this pane.
+    pub completed_blocks: u64,
+    /// Monotonic counter bumped whenever output bytes are processed by the terminal.
+    pub output_generation: u64,
+}
+
+struct ProgressTracker {
+    tx: tokio::sync::watch::Sender<TerminalProgress>,
+    last_output_at: Option<std::time::Instant>,
+}
+
+impl Default for ProgressTracker {
+    fn default() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(TerminalProgress::default());
+        Self {
+            tx,
+            last_output_at: None,
+        }
+    }
+}
+
+impl ProgressTracker {
+    fn note_activity(&mut self, block_generation: u64, commands_finished: usize) {
+        self.last_output_at = Some(std::time::Instant::now());
+        self.tx.send_modify(|progress| {
+            progress.block_generation = block_generation;
+            progress.completed_blocks = progress
+                .completed_blocks
+                .saturating_add(commands_finished as u64);
+            progress.output_generation = progress.output_generation.saturating_add(1);
+        });
+    }
 }
 
 /// What a terminal's copy, paste and search controls answer, written the way a
@@ -2209,6 +2251,7 @@ impl TerminalPane {
             scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
+            progress: ProgressTracker::default(),
             block_filter: BlockFilter::All,
             shortcuts: TerminalShortcuts::defaults(),
             attention: TerminalAttention::default(),
@@ -2356,6 +2399,7 @@ impl TerminalPane {
             scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
+            progress: ProgressTracker::default(),
             block_filter: BlockFilter::All,
             shortcuts: TerminalShortcuts::defaults(),
             attention: TerminalAttention::default(),
@@ -2503,6 +2547,7 @@ impl TerminalPane {
             scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
+            progress: ProgressTracker::default(),
             block_filter: BlockFilter::All,
             shortcuts: TerminalShortcuts::defaults(),
             attention: TerminalAttention::default(),
@@ -2647,6 +2692,7 @@ impl TerminalPane {
             scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
+            progress: ProgressTracker::default(),
             block_filter: BlockFilter::All,
             shortcuts: TerminalShortcuts::defaults(),
             attention: TerminalAttention::default(),
@@ -2826,6 +2872,7 @@ impl TerminalPane {
             scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
+            progress: ProgressTracker::default(),
             block_filter: BlockFilter::All,
             shortcuts: TerminalShortcuts::defaults(),
             attention: TerminalAttention::default(),
@@ -3083,6 +3130,7 @@ impl TerminalPane {
             scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
+            progress: ProgressTracker::default(),
         }
     }
 
@@ -3610,6 +3658,7 @@ impl TerminalPane {
             scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
+            progress: ProgressTracker::default(),
             block_filter: BlockFilter::All,
             shortcuts: TerminalShortcuts::defaults(),
             attention: TerminalAttention::default(),
@@ -4615,6 +4664,8 @@ impl TerminalPane {
         if let Some(finished) = effects.finished_command {
             self.push_system_notice(PaneNotice::Finished(finished));
         }
+        self.progress
+            .note_activity(self.core.block_generation(), effects.commands_finished);
         if let Some(directory) = effects.directory {
             // The shell stated where it is. The report is kept until the window reads
             // it, so one that arrived between two frames is not lost; keeping only the
@@ -6363,6 +6414,48 @@ impl TerminalPane {
 
     pub fn command_block(&self, id: CommandBlockId) -> Option<CommandBlock> {
         self.core.command_block(id)
+    }
+
+    /// Current monotonic [`shellune_terminal::BlockBook`] generation counter (R7).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn block_generation(&self) -> u64 {
+        self.core.block_generation()
+    }
+
+    /// Current output and command-block progress snapshot (R7).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn terminal_progress(&self) -> TerminalProgress {
+        *self.progress.tx.borrow()
+    }
+
+    /// Subscribes to async output and command-block completion notifications (R7).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn subscribe_progress(&self) -> tokio::sync::watch::Receiver<TerminalProgress> {
+        self.progress.tx.subscribe()
+    }
+
+    /// Timestamp of the last processed output chunk on this pane, if any (R7).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn last_output_at(&self) -> Option<std::time::Instant> {
+        self.progress.last_output_at
+    }
+
+    /// Returns the newest finished command block recorded after `previous_generation`, if any (R7).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn latest_completed_block_since(&self, previous_generation: u64) -> Option<CommandBlock> {
+        if self.core.block_generation() <= previous_generation {
+            return None;
+        }
+        let (_, recent) = self.core.recent_command_blocks(8);
+        recent
+            .rev()
+            .find(|block| !matches!(block.status, BlockStatus::Running))
+            .map(Cow::into_owned)
     }
 
     /// Why a block's rerun is not offered, in the pane's language; `None` when the
