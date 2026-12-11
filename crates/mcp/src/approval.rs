@@ -1286,7 +1286,8 @@ fn classify_effective_command(cmd: &str, args: &[String], depth: u8, flags: &mut
             }
         }
         "helm" => {
-            if first_positional(args).is_some_and(|sub| matches!(sub, "uninstall" | "delete")) {
+            if first_helm_subcommand(args).is_some_and(|sub| matches!(sub, "uninstall" | "delete"))
+            {
                 flags.destructive_vcs_or_infra = true;
             }
         }
@@ -1831,32 +1832,60 @@ fn is_system_path(raw: &str) -> bool {
 
 fn is_recursive_system_permission_change(cmd: &str, args: &[String]) -> bool {
     let mut recursive = false;
+    let mut has_reference = false;
     let mut positionals: Vec<&str> = Vec::new();
     let mut after_double_dash = false;
 
-    for arg in args {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
         if !after_double_dash && arg == "--" {
             after_double_dash = true;
+            idx += 1;
             continue;
         }
         if !after_double_dash && arg == "--recursive" {
             recursive = true;
+            idx += 1;
+            continue;
+        }
+        if !after_double_dash && arg == "--reference" {
+            has_reference = true;
+            idx += 2;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with("--reference=") {
+            has_reference = true;
+            idx += 1;
+            continue;
+        }
+        if !after_double_dash && arg == "--from" {
+            idx += 2;
             continue;
         }
         if !after_double_dash && arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
             if arg[1..].contains('R') {
                 recursive = true;
             }
+            idx += 1;
             continue;
         }
         if !after_double_dash && arg.starts_with("--") {
+            idx += 1;
             continue;
         }
-        positionals.push(arg.as_str());
+        positionals.push(arg);
+        idx += 1;
     }
 
     if !recursive {
         return false;
+    }
+
+    // When `--reference` is supplied, there is no positional MODE or OWNER;
+    // every positional argument is a target path.
+    if has_reference {
+        return positionals.iter().any(|path| is_system_path(path));
     }
 
     // First positional is MODE (for chmod) or OWNER[:GROUP] (for chown);
@@ -1951,11 +1980,15 @@ fn is_destructive_git(args: &[String]) -> bool {
         }
         let rest = &args[idx + 1..];
         return match arg {
-            "push" => rest.iter().any(|a| {
+            "push" => rest.iter().take_while(|a| a.as_str() != "--").any(|a| {
                 matches!(
                     a.as_str(),
-                    "-f" | "--force" | "--force-with-lease" | "--force-if-includes" | "--mirror"
+                    "--force" | "--force-with-lease" | "--force-if-includes" | "--mirror"
                 ) || a.starts_with("--force-with-lease=")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.len() > 1
+                        && a[1..].contains('f'))
             }),
             "reset" => rest.iter().any(|a| a == "--hard"),
             "clean" => rest.iter().any(|a| {
@@ -1987,6 +2020,75 @@ fn first_kubectl_subcommand(args: &[String]) -> Option<&str> {
             continue;
         }
         return Some(arg);
+    }
+    None
+}
+
+fn first_helm_subcommand(args: &[String]) -> Option<&str> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            return args.get(idx + 1).map(String::as_str);
+        }
+        if matches!(
+            arg,
+            "-n" | "--namespace"
+                | "--kube-context"
+                | "--kubeconfig"
+                | "--kube-apiserver"
+                | "--kube-as-user"
+                | "--kube-as-group"
+                | "--kube-ca-file"
+                | "--kube-token"
+                | "--kube-tls-server-name"
+                | "--repository-cache"
+                | "--repository-config"
+                | "--registry-config"
+                | "--burst-limit"
+                | "--qps"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+fn split_compose_subcommand(args: &[String]) -> Option<(&str, &[String])> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            return args
+                .get(idx + 1)
+                .map(|sub| (sub.as_str(), &args[idx + 2..]));
+        }
+        if matches!(
+            arg,
+            "-f" | "--file"
+                | "-p"
+                | "--project-name"
+                | "--env-file"
+                | "--project-directory"
+                | "--profile"
+                | "--ansi"
+                | "--parallel"
+                | "--progress"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Some((arg, &args[idx + 1..]));
     }
     None
 }
@@ -2027,16 +2129,16 @@ fn is_destructive_container_cmd(args: &[String]) -> bool {
             }),
             "system" => first_positional(rest) == Some("prune"),
             "volume" => matches!(first_positional(rest), Some("rm" | "prune")),
-            "compose" => {
-                first_positional(rest) == Some("down")
-                    && rest.iter().any(|a| {
+            "compose" => split_compose_subcommand(rest).is_some_and(|(sub, sub_args)| {
+                sub == "down"
+                    && sub_args.iter().take_while(|a| a.as_str() != "--").any(|a| {
                         a == "--volumes"
                             || (a.starts_with('-')
                                 && !a.starts_with("--")
                                 && a.len() > 1
                                 && a[1..].contains('v'))
                     })
-            }
+            }),
             _ => false,
         };
     }

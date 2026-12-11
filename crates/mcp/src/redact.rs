@@ -139,7 +139,8 @@ fn scrub_line(line: &str) -> (String, bool) {
     (step3, r1 || r2 || r3)
 }
 
-/// Scrubs `Bearer <token>` and `Authorization: Basic <token>` while preserving spacing.
+/// Scrubs `Bearer <token>` and `Authorization: Basic <token>` (unquoted or quoted,
+/// failing closed on unclosed/truncated quotes) while preserving spacing.
 fn scrub_auth_schemes(line: &str) -> (String, bool) {
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -153,16 +154,13 @@ fn scrub_auth_schemes(line: &str) -> (String, bool) {
             // Match `Bearer <token>` (case-insensitive).
             if let Some(after_bearer) = match_ascii_ci_word(bytes, i, b"bearer") {
                 let ws_end = skip_hspace(bytes, after_bearer);
-                if ws_end > after_bearer && ws_end < len {
-                    let val_end = scan_unquoted_value_end(line, ws_end);
-                    let val = &line[ws_end..val_end];
-                    if !val.is_empty() && val != REDACTED_PLACEHOLDER {
-                        out.push_str(&line[i..ws_end]);
-                        out.push_str(REDACTED_PLACEHOLDER);
-                        redacted = true;
-                        i = val_end;
-                        continue;
-                    }
+                if ws_end > after_bearer
+                    && ws_end < len
+                    && let Some(next_i) = scrub_auth_token_value(line, bytes, i, ws_end, &mut out)
+                {
+                    redacted = true;
+                    i = next_i;
+                    continue;
                 }
             }
             // Match `Authorization: Basic <token>` (case-insensitive).
@@ -172,16 +170,14 @@ fn scrub_auth_schemes(line: &str) -> (String, bool) {
                     pos = skip_hspace(bytes, pos + 1);
                     if let Some(after_basic) = match_ascii_ci_word(bytes, pos, b"basic") {
                         let ws_end = skip_hspace(bytes, after_basic);
-                        if ws_end > after_basic && ws_end < len {
-                            let val_end = scan_unquoted_value_end(line, ws_end);
-                            let val = &line[ws_end..val_end];
-                            if !val.is_empty() && val != REDACTED_PLACEHOLDER {
-                                out.push_str(&line[i..ws_end]);
-                                out.push_str(REDACTED_PLACEHOLDER);
-                                redacted = true;
-                                i = val_end;
-                                continue;
-                            }
+                        if ws_end > after_basic
+                            && ws_end < len
+                            && let Some(next_i) =
+                                scrub_auth_token_value(line, bytes, i, ws_end, &mut out)
+                        {
+                            redacted = true;
+                            i = next_i;
+                            continue;
                         }
                     }
                 }
@@ -193,6 +189,45 @@ fn scrub_auth_schemes(line: &str) -> (String, bool) {
     }
 
     (out, redacted)
+}
+
+fn scrub_auth_token_value(
+    line: &str,
+    bytes: &[u8],
+    prefix_start: usize,
+    val_start: usize,
+    out: &mut String,
+) -> Option<usize> {
+    if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
+        let quote = bytes[val_start];
+        if let Some(close_pos) = find_closing_quote(bytes, val_start + 1, quote) {
+            let inner = &line[val_start + 1..close_pos];
+            if should_redact_value(inner, true) {
+                out.push_str(&line[prefix_start..=val_start]);
+                out.push_str(REDACTED_PLACEHOLDER);
+                out.push(quote as char);
+                return Some(close_pos + 1);
+            }
+            return None;
+        }
+        // Unclosed/truncated quoted auth value: fail closed through end-of-line.
+        let inner = &line[val_start + 1..];
+        if should_redact_value(inner, true) {
+            out.push_str(&line[prefix_start..=val_start]);
+            out.push_str(REDACTED_PLACEHOLDER);
+            return Some(bytes.len());
+        }
+        return None;
+    }
+
+    let val_end = scan_unquoted_value_end(line, val_start);
+    let val = &line[val_start..val_end];
+    if !val.is_empty() && val != REDACTED_PLACEHOLDER {
+        out.push_str(&line[prefix_start..val_start]);
+        out.push_str(REDACTED_PLACEHOLDER);
+        return Some(val_end);
+    }
+    None
 }
 
 /// Scrubs inline `key=value`, `key: value`, and `"key": "value"` assignments
@@ -259,6 +294,16 @@ fn scrub_inline_assignments(line: &str) -> (String, bool) {
                                         out.push(quote as char);
                                         redacted = true;
                                         i = close_pos + 1;
+                                        continue;
+                                    }
+                                } else {
+                                    // Unclosed/truncated quoted value: fail closed through end-of-line.
+                                    let inner = &line[val_start + 1..];
+                                    if should_redact_value(inner, true) {
+                                        out.push_str(&line[i..=val_start]);
+                                        out.push_str(REDACTED_PLACEHOLDER);
+                                        redacted = true;
+                                        i = len;
                                         continue;
                                     }
                                 }

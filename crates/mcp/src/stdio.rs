@@ -618,10 +618,14 @@ impl<W: Write, E: Write> BridgeContext<'_, W, E> {
                 .session
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(sid) = resp_sid {
+            if let Some(sid) = resp_sid
+                && (method == Some("initialize") || guard.session_id.is_none())
+            {
                 guard.session_id = Some(sid);
             }
-            if let Some(proto) = resp_proto {
+            if let Some(proto) = resp_proto
+                && (method == Some("initialize") || guard.protocol_version.is_none())
+            {
                 guard.protocol_version = Some(proto);
             }
         }

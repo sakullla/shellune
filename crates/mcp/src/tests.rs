@@ -4781,3 +4781,512 @@ fn new_client_presets_and_env_var_embed_mode_never_leak_plaintext_token() {
             .expect("gemini json");
     assert_eq!(gemini["mcpServers"]["shellune"]["httpUrl"], url);
 }
+
+#[test]
+fn redact_sensitive_text_fails_closed_on_unclosed_quotes_and_scrubs_quoted_auth_schemes() {
+    use crate::{REDACTED_PLACEHOLDER, redact_sensitive_text};
+
+    // 1. Truncated / unclosed quoted credential assignments fail closed through EOL.
+    let truncated_cases = [
+        (
+            r#"export DB_PASSWORD="super_secret_truncated"#,
+            "super_secret_truncated",
+            r#"export DB_PASSWORD="<redacted>"#,
+        ),
+        (
+            "export API_KEY='single_secret_cut_off",
+            "single_secret_cut_off",
+            "export API_KEY='<redacted>",
+        ),
+        (
+            r#"{"api_key": "json_truncated_secret_value"#,
+            "json_truncated_secret_value",
+            r#"{"api_key": "<redacted>"#,
+        ),
+        (
+            r#"password="escaped\"still_secret_tail"#,
+            "still_secret_tail",
+            r#"password="<redacted>"#,
+        ),
+    ];
+    for (input, leaked, expected) in truncated_cases {
+        let res = redact_sensitive_text(input, &[]);
+        assert!(res.redacted, "must redact truncated input: {input}");
+        assert!(
+            !res.text.contains(leaked),
+            "truncated input leaked '{leaked}': {}",
+            res.text
+        );
+        assert_eq!(res.text, expected);
+
+        // Idempotent when re-run on already-redacted truncated output.
+        let rerun = redact_sensitive_text(&res.text, &[]);
+        assert!(
+            !rerun.redacted,
+            "re-redacting must be idempotent: {}",
+            res.text
+        );
+        assert_eq!(rerun.text, res.text);
+    }
+
+    // 2. Quoted Bearer and Basic auth tokens (both closed and unclosed, single and double quoted).
+    let auth_cases = [
+        (
+            r#"Authorization: Bearer "my_secret_token""#,
+            "my_secret_token",
+            r#"Authorization: Bearer "<redacted>""#,
+        ),
+        (
+            "Authorization: Bearer 'single_bearer_secret'",
+            "single_bearer_secret",
+            "Authorization: Bearer '<redacted>'",
+        ),
+        (
+            r#"Authorization: Bearer "unclosed_bearer_secret"#,
+            "unclosed_bearer_secret",
+            r#"Authorization: Bearer "<redacted>"#,
+        ),
+        (
+            r#"Authorization: Basic "dXNlcjpwYXNz""#,
+            "dXNlcjpwYXNz",
+            r#"Authorization: Basic "<redacted>""#,
+        ),
+        (
+            "Authorization: Basic 'dXNlcjpwYXNz'",
+            "dXNlcjpwYXNz",
+            "Authorization: Basic '<redacted>'",
+        ),
+        (
+            r#"Authorization: Basic "dXNlcjpwYXNz_truncated"#,
+            "dXNlcjpwYXNz_truncated",
+            r#"Authorization: Basic "<redacted>"#,
+        ),
+    ];
+    for (input, leaked, expected) in auth_cases {
+        let res = redact_sensitive_text(input, &[]);
+        assert!(res.redacted, "must redact quoted auth header: {input}");
+        assert!(
+            !res.text.contains(leaked),
+            "quoted auth leaked '{leaked}': {}",
+            res.text
+        );
+        assert_eq!(res.text, expected);
+
+        let rerun = redact_sensitive_text(&res.text, &[]);
+        assert!(
+            !rerun.redacted,
+            "re-redacting auth must be idempotent: {}",
+            res.text
+        );
+        assert_eq!(rerun.text, res.text);
+    }
+
+    // Empty quotes and already-redacted placeholders do not trigger spurious redaction.
+    for unchanged in [
+        r#"export DB_PASSWORD="""#,
+        r#"Authorization: Bearer """#,
+        &format!(r#"Authorization: Bearer "{REDACTED_PLACEHOLDER}""#),
+        &format!(r#"Authorization: Basic "{REDACTED_PLACEHOLDER}""#),
+    ] {
+        let res = redact_sensitive_text(unchanged, &[]);
+        assert!(!res.redacted, "unexpected redaction on: {unchanged}");
+        assert_eq!(res.text, unchanged);
+    }
+}
+
+#[test]
+fn risk_classifier_catches_flagged_helm_compose_git_push_and_reference_chmod_chown() {
+    let exec = |command: &str| ApprovalOperation::ExecuteTerminalCommand {
+        session_id: "sess-1".to_owned(),
+        session_label: "prod-web-01".to_owned(),
+        command: command.to_owned(),
+    };
+
+    let high_cases: &[(&str, ApprovalRiskReason)] = &[
+        // Helm with value-taking global flags before uninstall/delete.
+        (
+            "helm -n prod uninstall ingress",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "helm --namespace prod delete web",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "helm --kube-context prod-ctx --kubeconfig /etc/kube/cfg uninstall api",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "helm --kube-apiserver https://k8s.internal:6443 --registry-config /tmp/reg.json uninstall app",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        // Docker / Podman compose with value-taking flags before down -v / --volumes.
+        (
+            "docker compose -f compose.yml down -v",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "docker compose -p app down --volumes",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "docker compose --file prod.yml --project-name app --env-file .env.prod --project-directory /srv/app --profile web down -v",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "podman compose -f compose.yml down -v",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        // Git push with combined short flags containing 'f'.
+        (
+            "git push -uf origin main",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "git push -fv origin main",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "git push -fu origin release",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        // Recursive chmod / chown with --reference targeting system paths.
+        (
+            "chmod -R --reference=/tmp/ref /etc",
+            ApprovalRiskReason::RecursivePermissionChange,
+        ),
+        (
+            "chown -R --reference=/tmp/ref /etc",
+            ApprovalRiskReason::RecursivePermissionChange,
+        ),
+        (
+            "chmod -R --reference /tmp/ref /var/www",
+            ApprovalRiskReason::RecursivePermissionChange,
+        ),
+        (
+            "chown -R --reference /tmp/ref /etc/nginx",
+            ApprovalRiskReason::RecursivePermissionChange,
+        ),
+    ];
+
+    for &(cmd, expected_reason) in high_cases {
+        let assessment = assess_approval_risk(&exec(cmd));
+        assert_eq!(
+            assessment.level,
+            ApprovalRiskLevel::High,
+            "expected High risk for `{cmd}`, got {assessment:?}"
+        );
+        assert!(
+            assessment.reasons.contains(&expected_reason),
+            "expected {expected_reason:?} for `{cmd}`, got {:?}",
+            assessment.reasons
+        );
+    }
+
+    // Benign counterparts stay Standard.
+    for benign in [
+        "helm -n prod list",
+        "helm --kube-context prod status web",
+        "docker compose -f compose.yml up -d",
+        "docker compose -f compose.yml down",
+        "git push -u origin feature-branch",
+        "chmod -R --reference=/tmp/ref /tmp/app",
+        "chmod -R --reference=/etc/hosts /tmp/app",
+        "chown -R --reference /tmp/ref /tmp/app",
+    ] {
+        let assessment = assess_approval_risk(&exec(benign));
+        assert_eq!(
+            assessment.level,
+            ApprovalRiskLevel::Standard,
+            "benign command `{benign}` misclassified: {assessment:?}"
+        );
+    }
+}
+
+#[test]
+fn stdio_bridge_slow_old_session_response_does_not_clobber_reinitialized_session_id() {
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct ChannelReader {
+        rx: mpsc::Receiver<String>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl io::Read for ChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            while self.pos >= self.buf.len() {
+                let Ok(next) = self.rx.recv() else {
+                    return Ok(0);
+                };
+                self.buf = next.into_bytes();
+                self.pos = 0;
+            }
+            let avail = &self.buf[self.pos..];
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct ChannelLineWriter {
+        tx: mpsc::Sender<String>,
+        pending: Vec<u8>,
+    }
+
+    impl io::Write for ChannelLineWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.pending.extend_from_slice(buf);
+            while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.pending.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&line_bytes).trim().to_owned();
+                let _ = self.tx.send(line);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn read_http_req(stream: &mut TcpStream) -> Option<(Option<String>, Value)> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let header_end;
+        let content_len;
+        loop {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..pos]);
+                let cl = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if raw.len() >= pos + 4 + cl {
+                    header_end = pos;
+                    content_len = cl;
+                    break;
+                }
+            }
+        }
+        let head = String::from_utf8_lossy(&raw[..header_end]);
+        let sid = head.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("mcp-session-id")
+                .then(|| v.trim().to_owned())
+        });
+        let body = &raw[header_end + 4..header_end + 4 + content_len];
+        let parsed: Value = serde_json::from_slice(body).ok()?;
+        Some((sid, parsed))
+    }
+
+    fn write_http_resp(stream: &mut TcpStream, status: &str, sid: Option<&str>, body: &str) {
+        let mut resp = format!(
+            "HTTP/1.1 {status}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n",
+            body.len()
+        );
+        if let Some(s) = sid {
+            resp.push_str(&format!("Mcp-Session-Id: {s}\r\n"));
+        }
+        resp.push_str("\r\n");
+        resp.push_str(body);
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let port = listener.local_addr().expect("addr").port();
+    let endpoint_url = format!("http://127.0.0.1:{port}/mcp");
+
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let final_ping_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let (slow_arrived_tx, slow_arrived_rx) = mpsc::channel::<()>();
+    let (release_slow_tx, release_slow_rx) = mpsc::channel::<()>();
+    let release_slow_rx = Arc::new(Mutex::new(release_slow_rx));
+
+    let init_count_srv = Arc::clone(&init_count);
+    let final_ping_sid_srv = Arc::clone(&final_ping_sid);
+    let server_thread = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        for stream_res in listener.incoming() {
+            let Ok(mut stream) = stream_res else {
+                break;
+            };
+            let Some((req_sid, req_json)) = read_http_req(&mut stream) else {
+                continue;
+            };
+            let method = req_json
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let id = req_json.get("id").cloned();
+
+            if method == "initialize" {
+                let n = init_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let assigned_sid = if n == 1 { "old-sid" } else { "new-sid" };
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(json!(1)),
+                    "result": { "protocolVersion": "2025-06-18" }
+                })
+                .to_string();
+                write_http_resp(&mut stream, "200 OK", Some(assigned_sid), &body);
+            } else if method == "notifications/initialized" {
+                write_http_resp(&mut stream, "202 Accepted", req_sid.as_deref(), "");
+            } else if id == Some(json!(10)) {
+                // Slow in-flight request from old-sid: hold until new-sid is established,
+                // then return HTTP 200 carrying stale `Mcp-Session-Id: old-sid`.
+                let _ = slow_arrived_tx.send(());
+                let rx_clone = Arc::clone(&release_slow_rx);
+                workers.push(std::thread::spawn(move || {
+                    let _ = rx_clone
+                        .lock()
+                        .expect("lock")
+                        .recv_timeout(Duration::from_secs(5));
+                    let body = json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "result": { "isError": true, "structuredContent": { "error": { "code": "approval_cancelled" } } }
+                    })
+                    .to_string();
+                    write_http_resp(&mut stream, "200 OK", Some("old-sid"), &body);
+                }));
+            } else if id == Some(json!(11)) {
+                if req_sid.as_deref() == Some("old-sid") {
+                    write_http_resp(&mut stream, "404 Not Found", None, "session expired");
+                } else {
+                    let body = json!({ "jsonrpc": "2.0", "id": 11, "result": {} }).to_string();
+                    write_http_resp(&mut stream, "200 OK", req_sid.as_deref(), &body);
+                }
+            } else if id == Some(json!(12)) {
+                *final_ping_sid_srv.lock().expect("lock") = req_sid.clone();
+                let body = json!({ "jsonrpc": "2.0", "id": 12, "result": {} }).to_string();
+                write_http_resp(&mut stream, "200 OK", req_sid.as_deref(), &body);
+                break;
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let cfg = StdioBridgeConfig::new(endpoint_url, SecretString::new("test-token")).expect("cfg");
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<String>();
+    let bridge_thread = std::thread::spawn(move || {
+        let mut stderr = Vec::new();
+        let reader = BufReader::new(ChannelReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        });
+        let writer = ChannelLineWriter {
+            tx: out_tx,
+            pending: Vec::new(),
+        };
+        run_stdio_bridge_with_io(&cfg, reader, writer, &mut stderr).expect("bridge runs");
+    });
+
+    // 1. Initial handshake -> old-sid.
+    in_tx
+        .send(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "race-test", "version": "1.0" } }
+            })
+            .to_string()
+                + "\n",
+        )
+        .expect("send init");
+    let init_line = out_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("init reply");
+    assert_eq!(serde_json::from_str::<Value>(&init_line).unwrap()["id"], 1);
+
+    // 2. Start slow request id=10 under old-sid and wait until server is holding it.
+    in_tx
+        .send(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "execute_terminal_command", "arguments": {} }
+            })
+            .to_string()
+                + "\n",
+        )
+        .expect("send slow");
+    slow_arrived_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("slow request reached mock server");
+
+    // 3. Send concurrent ping id=11 -> server returns 404 for old-sid -> bridge re-initializes to new-sid and retries.
+    in_tx
+        .send(json!({ "jsonrpc": "2.0", "id": 11, "method": "ping" }).to_string() + "\n")
+        .expect("send ping 11");
+    let ping11_line = out_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("ping 11 recovered");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ping11_line).unwrap()["id"],
+        11
+    );
+
+    // 4. Release slow id=10 response carrying stale `Mcp-Session-Id: old-sid`.
+    release_slow_tx.send(()).expect("release slow");
+    let slow10_line = out_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("slow 10 reply");
+    assert_eq!(
+        serde_json::from_str::<Value>(&slow10_line).unwrap()["id"],
+        10
+    );
+
+    // 5. Next request id=12 MUST still use `new-sid` (never clobbered back to `old-sid`).
+    in_tx
+        .send(json!({ "jsonrpc": "2.0", "id": 12, "method": "ping" }).to_string() + "\n")
+        .expect("send ping 12");
+    let ping12_line = out_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("ping 12 reply");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ping12_line).unwrap()["id"],
+        12
+    );
+
+    drop(in_tx);
+    bridge_thread.join().expect("bridge join");
+    server_thread.join().expect("server join");
+
+    assert_eq!(
+        final_ping_sid.lock().expect("lock").as_deref(),
+        Some("new-sid"),
+        "slower old-session response must not overwrite freshly re-initialized session_id"
+    );
+    assert_eq!(
+        init_count.load(Ordering::SeqCst),
+        2,
+        "bridge must only initialize twice (initial + single recovery), not re-init again"
+    );
+}
