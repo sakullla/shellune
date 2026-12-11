@@ -24,7 +24,7 @@ use russh_sftp::client::{Config, SftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use shellune_core::{
     BrowseFailure, BrowseRequest, BrowseResponse, DirEntry, DirectoryListing, FileKind,
-    MutationAction, MutationOutcome, MutationStep, is_single_name, join_path,
+    MutationAction, MutationOutcome, MutationStep, is_single_name, join_path, normalize_path,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -197,7 +197,8 @@ impl SftpClient {
 
     /// Lists entries in `path`, deterministically sorted and capped at `max_entries`.
     ///
-    /// An empty path or `"."` resolves the server's login directory via SFTP `canonicalize(".")`.
+    /// An empty path resolves the server's login directory via SFTP `canonicalize(".")`, and any
+    /// non-absolute path is resolved on the server via SFTP `canonicalize(path)` before listing.
     ///
     /// # Errors
     ///
@@ -208,8 +209,10 @@ impl SftpClient {
         path: &str,
         max_entries: usize,
     ) -> Result<SftpDirListing, BrowseFailure> {
-        let resolved = if path.trim().is_empty() || path == "." {
+        let resolved = if path.trim().is_empty() {
             canonicalize(&self.session, ".").await?
+        } else if !path.starts_with('/') {
+            canonicalize(&self.session, path).await?
         } else {
             path.to_owned()
         };
@@ -607,6 +610,12 @@ impl SftpClient {
             kind,
         };
         if kind.is_directory() {
+            let canonical = canonicalize(&self.session, path).await?;
+            if normalize_path(&canonical) == "/" {
+                return Err(BrowseFailure::Refused {
+                    reason: "refusing to delete root directory '/'".to_owned(),
+                });
+            }
             if recursive {
                 let outcome = delete(&self.session, path.to_owned(), kind).await;
                 if !outcome.succeeded() {
@@ -679,11 +688,16 @@ impl SftpClient {
     ) -> Result<SftpRenameResult, BrowseFailure> {
         validate_non_empty_path(from, "source path")?;
         validate_non_empty_path(to, "destination path")?;
-        self.session
+        let from_meta = self
+            .session
             .symlink_metadata(from)
             .await
             .map_err(|error| describe(&error, from))?;
-        if from == to {
+        if from == to
+            || self
+                .is_same_remote_entry(from, to, from_meta.is_dir())
+                .await?
+        {
             return Ok(SftpRenameResult {
                 from: from.to_owned(),
                 to: to.to_owned(),
@@ -739,6 +753,64 @@ impl SftpClient {
             .await
             .map_err(|error| describe(&error, ""))
     }
+
+    async fn is_same_remote_entry(
+        &self,
+        from: &str,
+        to: &str,
+        from_is_dir: bool,
+    ) -> Result<bool, BrowseFailure> {
+        let Some((from_parent, from_leaf)) = split_parent_and_leaf(from, from_is_dir) else {
+            return Ok(false);
+        };
+        let Some((to_parent, to_leaf)) = split_parent_and_leaf(to, from_is_dir) else {
+            return Ok(false);
+        };
+        if from_leaf != to_leaf {
+            return Ok(false);
+        }
+        if from_parent.starts_with('/') && to_parent.starts_with('/') && from_parent == to_parent {
+            return Ok(true);
+        }
+        let from_canonical_parent = canonicalize(&self.session, from_parent).await?;
+        let to_canonical_parent = match canonicalize(&self.session, to_parent).await {
+            Ok(parent) => parent,
+            Err(BrowseFailure::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(normalize_path(&from_canonical_parent) == normalize_path(&to_canonical_parent))
+    }
+}
+
+fn split_parent_and_leaf(path: &str, allow_trailing_slash: bool) -> Option<(&str, &str)> {
+    if !allow_trailing_slash && path.ends_with('/') {
+        return None;
+    }
+    let stripped = path.trim_end_matches('/');
+    if stripped.is_empty() {
+        return None;
+    }
+    match stripped.rfind('/') {
+        Some(idx) => {
+            let leaf = &stripped[idx + 1..];
+            if leaf.is_empty() || leaf == "." || leaf == ".." {
+                return None;
+            }
+            let raw_parent = &stripped[..idx];
+            let parent = if raw_parent.is_empty() || raw_parent.bytes().all(|byte| byte == b'/') {
+                "/"
+            } else {
+                raw_parent
+            };
+            Some((parent, leaf))
+        }
+        None => {
+            if stripped == "." || stripped == ".." {
+                return None;
+            }
+            Some((".", stripped))
+        }
+    }
 }
 
 fn validate_non_empty_path(path: &str, label: &str) -> Result<(), BrowseFailure> {
@@ -750,10 +822,25 @@ fn validate_non_empty_path(path: &str, label: &str) -> Result<(), BrowseFailure>
     Ok(())
 }
 
+fn is_root_or_dot_component_target(path: &str) -> bool {
+    let stripped = path.trim_end_matches('/');
+    if stripped.is_empty() {
+        return true;
+    }
+    matches!(stripped.rsplit('/').next(), Some("." | ".."))
+}
+
 fn validate_deletable_path(path: &str) -> Result<(), BrowseFailure> {
     validate_non_empty_path(path, "remote path")?;
     let trimmed = path.trim();
-    if trimmed == "/" || trimmed.bytes().all(|byte| byte == b'/') {
+    if is_root_or_dot_component_target(path) || is_root_or_dot_component_target(trimmed) {
+        return Err(BrowseFailure::Refused {
+            reason: format!("refusing to delete protected directory path '{path}'"),
+        });
+    }
+    if (path.starts_with('/') && normalize_path(path) == "/")
+        || (trimmed.starts_with('/') && normalize_path(trimmed) == "/")
+    {
         return Err(BrowseFailure::Refused {
             reason: "refusing to delete root directory '/'".to_owned(),
         });
@@ -1613,7 +1700,7 @@ async fn removal_order(
 
 /// Whether a path below this directory was already reported as unchanged.
 fn has_failed_below(steps: &[MutationStep], directory: &str) -> bool {
-    let prefix = format!("{directory}/");
+    let prefix = format!("{}/", directory.trim_end_matches('/'));
     steps
         .iter()
         .any(|step| !step.is_done() && step.path().starts_with(&prefix))
@@ -1971,15 +2058,86 @@ mod tests {
             validate_non_empty_path("   ", "remote path"),
             Err(BrowseFailure::Refused { .. })
         ));
-        assert!(matches!(
-            validate_deletable_path("/"),
-            Err(BrowseFailure::Refused { .. })
-        ));
-        assert!(matches!(
-            validate_deletable_path("///"),
-            Err(BrowseFailure::Refused { .. })
-        ));
-        assert!(validate_deletable_path("/tmp/file.txt").is_ok());
+        for forbidden in [
+            "/",
+            "///",
+            " / ",
+            "/.",
+            "/..",
+            "/tmp/.",
+            "/tmp/..",
+            "/tmp/..//",
+            "/a/b/../..",
+            "/a/b/../../",
+            ".",
+            "..",
+            "./",
+            "../",
+            "../../../..",
+            "sub/.",
+            "sub/..",
+        ] {
+            assert!(
+                matches!(
+                    validate_deletable_path(forbidden),
+                    Err(BrowseFailure::Refused { .. })
+                ),
+                "expected '{forbidden}' to be rejected by validate_deletable_path"
+            );
+        }
+        for allowed in [
+            "/tmp/file.txt",
+            "/tmp/.hidden",
+            "/tmp/..file",
+            "/tmp/a/../b",
+            "file.txt",
+            "sub/dir",
+        ] {
+            assert!(
+                validate_deletable_path(allowed).is_ok(),
+                "expected '{allowed}' to be accepted by validate_deletable_path"
+            );
+        }
+    }
+
+    #[test]
+    fn split_parent_and_leaf_handles_normalized_relative_and_trailing_slashes() {
+        assert_eq!(
+            split_parent_and_leaf("/tmp/a.txt", false),
+            Some(("/tmp", "a.txt"))
+        );
+        assert_eq!(
+            split_parent_and_leaf("/tmp//a.txt", false),
+            Some(("/tmp/", "a.txt"))
+        );
+        assert_eq!(
+            split_parent_and_leaf("/tmp/./a.txt", false),
+            Some(("/tmp/.", "a.txt"))
+        );
+        assert_eq!(
+            split_parent_and_leaf("/tmp/sub/../a.txt", false),
+            Some(("/tmp/sub/..", "a.txt"))
+        );
+        assert_eq!(split_parent_and_leaf("a.txt", false), Some((".", "a.txt")));
+        assert_eq!(
+            split_parent_and_leaf("./a.txt", false),
+            Some((".", "a.txt"))
+        );
+        assert_eq!(split_parent_and_leaf("/a.txt", false), Some(("/", "a.txt")));
+        assert_eq!(
+            split_parent_and_leaf("///a.txt", false),
+            Some(("/", "a.txt"))
+        );
+        assert_eq!(split_parent_and_leaf("/tmp/a.txt/", false), None);
+        assert_eq!(
+            split_parent_and_leaf("/tmp/dir/", true),
+            Some(("/tmp", "dir"))
+        );
+        assert_eq!(split_parent_and_leaf("/", true), None);
+        assert_eq!(split_parent_and_leaf(".", true), None);
+        assert_eq!(split_parent_and_leaf("..", true), None);
+        assert_eq!(split_parent_and_leaf("/tmp/.", true), None);
+        assert_eq!(split_parent_and_leaf("/tmp/..", true), None);
     }
 
     #[test]
@@ -2015,6 +2173,15 @@ mod tests {
         sftp_bin: Option<&'static str>,
         seed: u8,
     ) -> InProcessSftpServer {
+        start_in_process_sftp_server_in_dir(runtime, sftp_bin, seed, None)
+    }
+
+    fn start_in_process_sftp_server_in_dir(
+        runtime: &tokio::runtime::Runtime,
+        sftp_bin: Option<&'static str>,
+        seed: u8,
+        working_dir: Option<PathBuf>,
+    ) -> InProcessSftpServer {
         use russh::server::{self, ChannelOpenHandle};
         use russh::{Channel, ChannelId};
         use std::collections::HashMap;
@@ -2022,6 +2189,7 @@ mod tests {
 
         struct SftpPeer {
             sftp_bin: Option<&'static str>,
+            working_dir: Option<PathBuf>,
             channels: HashMap<ChannelId, UnboundedSender<Vec<u8>>>,
         }
 
@@ -2058,12 +2226,14 @@ mod tests {
                 if name != "sftp" {
                     return session.channel_failure(channel);
                 }
-                let mut child = tokio::process::Command::new(sftp_bin)
-                    .stdin(std::process::Stdio::piped())
+                let mut cmd = tokio::process::Command::new(sftp_bin);
+                cmd.stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(russh::Error::IO)?;
+                    .stderr(std::process::Stdio::null());
+                if let Some(dir) = &self.working_dir {
+                    cmd.current_dir(dir);
+                }
+                let mut child = cmd.spawn().map_err(russh::Error::IO)?;
                 let mut stdin = child.stdin.take().expect("sftp stdin");
                 let mut stdout = child.stdout.take().expect("sftp stdout");
                 let (in_tx, mut in_rx) = unbounded_channel::<Vec<u8>>();
@@ -2147,12 +2317,14 @@ mod tests {
         let task = runtime.spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let config = Arc::clone(&config);
+                let working_dir = working_dir.clone();
                 tokio::spawn(async move {
                     if let Ok(running) = server::run_stream(
                         config,
                         socket,
                         SftpPeer {
                             sftp_bin,
+                            working_dir,
                             channels: HashMap::new(),
                         },
                     )
@@ -2649,5 +2821,320 @@ mod tests {
         drop(transport);
         session.close();
         server.task.abort();
+    }
+
+    #[test]
+    fn sftp_client_guards_self_rename_root_delete_and_relative_list_dir() {
+        use crate::{ConnectRequest, PtySize, RemoteEvent, RemoteSession};
+        use shellune_core::AuthMethod;
+        use std::time::{Duration, Instant};
+
+        let Some(sftp_bin) = find_sftp_server_binary() else {
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let work_dir = std::env::temp_dir().join(format!(
+            "shellune-sftp-safety-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let home_dir = work_dir.join("home");
+        let sub_dir = home_dir.join("subdir");
+        let sibling_dir = work_dir.join("sibling");
+        let real_dir = home_dir.join("real_dir");
+        std::fs::create_dir_all(&sub_dir).expect("create subdir");
+        std::fs::create_dir_all(&sibling_dir).expect("create sibling");
+        std::fs::create_dir_all(&real_dir).expect("create real_dir");
+
+        std::fs::write(home_dir.join("a.txt"), "precious-content").expect("write a.txt");
+        std::fs::write(sub_dir.join("target.txt"), "sub-target").expect("write target.txt");
+        std::fs::write(sibling_dir.join("sib.txt"), "sib-content").expect("write sib.txt");
+        std::fs::write(real_dir.join("shared.txt"), "shared-content").expect("write shared.txt");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("target.txt", sub_dir.join("link_to_target")).expect("symlink in subdir");
+            symlink("sib.txt", sibling_dir.join("link_to_sib")).expect("symlink in sibling");
+            symlink(&real_dir, home_dir.join("link_dir")).expect("symlink parent dir");
+            symlink("/", home_dir.join("root_link")).expect("symlink to root");
+        }
+
+        let canonical_work = std::fs::canonicalize(&work_dir)
+            .expect("canonical work_dir")
+            .to_string_lossy()
+            .into_owned();
+        let canonical_home = std::fs::canonicalize(&home_dir)
+            .expect("canonical home_dir")
+            .to_string_lossy()
+            .into_owned();
+        let canonical_sub = std::fs::canonicalize(&sub_dir)
+            .expect("canonical sub_dir")
+            .to_string_lossy()
+            .into_owned();
+        let canonical_sibling = std::fs::canonicalize(&sibling_dir)
+            .expect("canonical sibling_dir")
+            .to_string_lossy()
+            .into_owned();
+
+        let server = start_in_process_sftp_server_in_dir(
+            &runtime,
+            Some(sftp_bin),
+            73,
+            Some(home_dir.clone()),
+        );
+        let mut session = RemoteSession::connect(
+            ConnectRequest::new(
+                "127.0.0.1",
+                server.port,
+                "alice",
+                AuthMethod::password("test"),
+                PtySize::default(),
+                server.known,
+            )
+            .without_shell(),
+        );
+        let transport = session.shared_transport().expect("shared transport");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut connected = false;
+            for event in session.drain() {
+                match event {
+                    RemoteEvent::Connected => connected = true,
+                    RemoteEvent::Failed(err) => panic!("session failed: {err}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for connect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        runtime.block_on(async {
+            let client = transport.open_sftp().await.expect("open sftp");
+
+            // --- Finding 1: rename_path(..., overwrite = true) must not delete same entry ---
+            let a_abs = format!("{canonical_home}/a.txt");
+            let same_spellings = [
+                format!("{canonical_home}//a.txt"),
+                format!("{canonical_home}/./a.txt"),
+                format!("{canonical_home}/subdir/../a.txt"),
+                "a.txt".to_owned(),
+                "./a.txt".to_owned(),
+            ];
+            for alt in &same_spellings {
+                client
+                    .rename_path(&a_abs, alt, true)
+                    .await
+                    .unwrap_or_else(|err| panic!("self-rename {a_abs} -> {alt} failed: {err}"));
+                assert_eq!(
+                    std::fs::read_to_string(home_dir.join("a.txt")).unwrap(),
+                    "precious-content",
+                    "self-rename {a_abs} -> {alt} must preserve file contents"
+                );
+            }
+            // Reverse direction: relative source to absolute destination.
+            client
+                .rename_path("a.txt", &a_abs, true)
+                .await
+                .expect("relative-to-absolute self-rename");
+            assert_eq!(
+                std::fs::read_to_string(home_dir.join("a.txt")).unwrap(),
+                "precious-content"
+            );
+            // Trailing slash on regular file destination is not a valid no-op and must not delete.
+            assert!(
+                client
+                    .rename_path(&a_abs, &format!("{a_abs}/"), true)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read_to_string(home_dir.join("a.txt")).unwrap(),
+                "precious-content"
+            );
+
+            #[cfg(unix)]
+            {
+                let via_link = format!("{canonical_home}/link_dir/shared.txt");
+                let via_real = format!("{canonical_home}/real_dir/shared.txt");
+                client
+                    .rename_path(&via_link, &via_real, true)
+                    .await
+                    .expect("symlinked parent self-rename overwrite=true");
+                client
+                    .rename_path(&via_link, &via_real, false)
+                    .await
+                    .expect("symlinked parent self-rename overwrite=false");
+                assert_eq!(
+                    std::fs::read_to_string(real_dir.join("shared.txt")).unwrap(),
+                    "shared-content"
+                );
+
+                // Renaming a symlink entry onto its own target is NOT a self-rename.
+                let link_file_path = home_dir.join("link_to_other");
+                let other_file_path = home_dir.join("other_target.txt");
+                std::fs::write(&other_file_path, "replace-me").expect("write other_target");
+                std::os::unix::fs::symlink(&other_file_path, &link_file_path)
+                    .expect("create file symlink");
+                client
+                    .rename_path(
+                        &link_file_path.to_string_lossy(),
+                        &other_file_path.to_string_lossy(),
+                        true,
+                    )
+                    .await
+                    .expect("rename symlink onto target");
+                assert!(!link_file_path.exists());
+                assert!(
+                    std::fs::symlink_metadata(&other_file_path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+            }
+
+            // --- Finding 2: delete_path rejects root bypasses and '.' / '..' ---
+            for forbidden in [
+                "/",
+                "///",
+                "/.",
+                "/..",
+                "/tmp/..",
+                "/a/b/../..",
+                "../../../..",
+                ".",
+                "..",
+                "./",
+                "../",
+                "subdir/.",
+                "subdir/..",
+            ] {
+                assert!(
+                    matches!(
+                        client.delete_path(forbidden, true).await,
+                        Err(BrowseFailure::Refused { .. })
+                    ),
+                    "delete_path('{forbidden}', true) must be refused"
+                );
+            }
+            assert!(
+                home_dir.join("a.txt").exists(),
+                "refused '.' / '..' deletes must leave cwd files intact"
+            );
+
+            #[cfg(unix)]
+            {
+                // Trailing slash on symlink-to-root follows symlink -> server canonicalizes to '/' -> refused!
+                let root_link_slash = format!("{canonical_home}/root_link/");
+                assert!(matches!(
+                    client.delete_path(&root_link_slash, true).await,
+                    Err(BrowseFailure::Refused { .. })
+                ));
+                assert!(
+                    std::fs::symlink_metadata(home_dir.join("root_link")).is_ok(),
+                    "refused trailing-slash symlink-to-root must remain untouched"
+                );
+
+                // Without trailing slash, symlink_metadata reports Symlink -> removes only the link itself.
+                let root_link = format!("{canonical_home}/root_link");
+                let deleted_link = client
+                    .delete_path(&root_link, true)
+                    .await
+                    .expect("delete symlink to root removes only the symlink");
+                assert_eq!(deleted_link.kind, FileKind::Symlink);
+                assert!(std::fs::symlink_metadata(home_dir.join("root_link")).is_err());
+            }
+
+            // --- Finding 3: list_dir resolves relative paths via server canonicalize ---
+            let empty_list = client
+                .list_dir("", DEFAULT_LIST_DIR_LIMIT)
+                .await
+                .expect("list empty");
+            assert_eq!(empty_list.path, canonical_home);
+
+            let dot_list = client
+                .list_dir(".", DEFAULT_LIST_DIR_LIMIT)
+                .await
+                .expect("list dot");
+            assert_eq!(dot_list.path, canonical_home);
+
+            let sub_list = client
+                .list_dir("subdir", DEFAULT_LIST_DIR_LIMIT)
+                .await
+                .expect("list relative subdir");
+            assert_eq!(sub_list.path, canonical_sub);
+            assert!(sub_list.entries.iter().any(|e| e.name() == "target.txt"));
+            #[cfg(unix)]
+            {
+                let link_entry = sub_list
+                    .entries
+                    .iter()
+                    .find(|e| e.name() == "link_to_target")
+                    .expect("link_to_target entry");
+                assert_eq!(link_entry.link_target(), Some("target.txt"));
+            }
+
+            let dot_sub_list = client
+                .list_dir("./subdir", DEFAULT_LIST_DIR_LIMIT)
+                .await
+                .expect("list ./subdir");
+            assert_eq!(dot_sub_list.path, canonical_sub);
+
+            let parent_list = client
+                .list_dir("..", DEFAULT_LIST_DIR_LIMIT)
+                .await
+                .expect("list ..");
+            assert_eq!(parent_list.path, canonical_work);
+            assert!(parent_list.entries.iter().any(|e| e.name() == "home"));
+            assert!(parent_list.entries.iter().any(|e| e.name() == "sibling"));
+
+            let sibling_list = client
+                .list_dir("../sibling", DEFAULT_LIST_DIR_LIMIT)
+                .await
+                .expect("list ../sibling");
+            assert_eq!(sibling_list.path, canonical_sibling);
+            #[cfg(unix)]
+            {
+                let sib_link = sibling_list
+                    .entries
+                    .iter()
+                    .find(|e| e.name() == "link_to_sib")
+                    .expect("link_to_sib entry");
+                assert_eq!(sib_link.link_target(), Some("sib.txt"));
+            }
+
+            // Relative path pointing to a regular file still reports NotADirectory with resolved path.
+            let not_dir = client
+                .list_dir("subdir/target.txt", DEFAULT_LIST_DIR_LIMIT)
+                .await;
+            assert!(matches!(
+                not_dir,
+                Err(BrowseFailure::NotADirectory { ref path }) if path == &format!("{canonical_sub}/target.txt")
+            ));
+
+            // Relative missing path reports NotFound.
+            assert!(matches!(
+                client
+                    .list_dir("does_not_exist", DEFAULT_LIST_DIR_LIMIT)
+                    .await,
+                Err(BrowseFailure::NotFound { .. })
+            ));
+
+            client.close().await.expect("close sftp");
+        });
+
+        drop(transport);
+        session.close();
+        server.task.abort();
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }
