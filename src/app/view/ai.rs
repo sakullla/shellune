@@ -1630,7 +1630,7 @@ impl ShelluneView {
                     StreamEvent::TextDelta(delta) => {
                         worker_queue.push(AiStreamMsg::Delta(delta));
                     }
-                    StreamEvent::Done { .. } => {}
+                    StreamEvent::ToolCallDelta { .. } | StreamEvent::Done { .. } => {}
                 },
             );
             worker_queue.push(AiStreamMsg::Finished(result));

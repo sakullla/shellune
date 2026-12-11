@@ -6,11 +6,17 @@
 //! metadata, or secret fields.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use shellune_core::{ConnectionRecord, HostConfig, Note};
 
 /// Maximum Unicode scalar values retained for a single attached text block
 /// before truncating cleanly at a character boundary.
 pub const MAX_CONTEXT_CHIP_CHARS: usize = 32_000;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Speaker role in an AI chat conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,6 +28,8 @@ pub enum ChatRole {
     User,
     /// Assistant reply.
     Assistant,
+    /// Tool execution result returned to the model.
+    Tool,
 }
 
 impl ChatRole {
@@ -32,6 +40,77 @@ impl ChatRole {
             Self::System => "system",
             Self::User => "user",
             Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+/// Definition of one built-in tool exposed to the model in Assistant mode (R3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiToolSpec {
+    /// Stable tool name (e.g. `"read_terminal_output"`).
+    pub name: String,
+    /// Concise description of what the tool does and when to call it.
+    pub description: String,
+    /// JSON Schema object describing the tool's input arguments.
+    pub input_schema: Value,
+}
+
+impl AiToolSpec {
+    /// Builds a new tool specification.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+        }
+    }
+}
+
+/// One tool call requested by the model during an assistant turn (R3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiToolCall {
+    /// Provider-assigned call identifier used to correlate tool results.
+    pub id: String,
+    /// Name of the requested tool.
+    pub name: String,
+    /// Raw JSON arguments string supplied by the model.
+    pub arguments: String,
+}
+
+impl AiToolCall {
+    /// Builds a new tool call record.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    /// Parses [`Self::arguments`] as JSON, returning an empty object (`{}`) when
+    /// the arguments string is blank.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`serde_json::Error`] if [`Self::arguments`] is non-blank and
+    /// not valid JSON.
+    pub fn parsed_arguments(&self) -> Result<Value, serde_json::Error> {
+        let trimmed = self.arguments.trim();
+        if trimmed.is_empty() {
+            Ok(Value::Object(serde_json::Map::new()))
+        } else {
+            serde_json::from_str(trimmed)
         }
     }
 }
@@ -41,8 +120,20 @@ impl ChatRole {
 pub struct ChatMessage {
     /// Speaker role.
     pub role: ChatRole,
-    /// Plaintext / Markdown message body.
+    /// Plaintext / Markdown message body (or tool result text for [`ChatRole::Tool`]).
     pub content: String,
+    /// Tool calls requested by an assistant turn, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<AiToolCall>,
+    /// Correlation identifier answered by a [`ChatRole::Tool`] message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Optional tool name associated with a [`ChatRole::Tool`] message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Whether a [`ChatRole::Tool`] result represents an error or user denial.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_error: bool,
 }
 
 impl ChatMessage {
@@ -52,6 +143,10 @@ impl ChatMessage {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
         }
     }
 
@@ -61,6 +156,10 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
         }
     }
 
@@ -70,6 +169,44 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        }
+    }
+
+    /// Builds an assistant message that requested one or more tool calls.
+    #[must_use]
+    pub fn assistant_with_tool_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<AiToolCall>,
+    ) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            content: content.into(),
+            tool_calls,
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        }
+    }
+
+    /// Builds a tool execution result message correlated to `tool_call_id`.
+    #[must_use]
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        tool_name: Option<String>,
+        content: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
+            tool_name,
+            is_error,
         }
     }
 }

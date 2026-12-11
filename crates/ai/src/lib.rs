@@ -26,12 +26,13 @@ pub mod testing;
 mod tests;
 
 pub use client::{
-    AiClient, ChatRequest, DEFAULT_ANTHROPIC_MAX_TOKENS, DEFAULT_SYSTEM_PROMPT, FinishReason,
-    StreamEvent, StreamResponse,
+    AiClient, AiTokenUsage, ChatRequest, DEFAULT_ANTHROPIC_MAX_TOKENS, DEFAULT_SYSTEM_PROMPT,
+    FinishReason, StreamEvent, StreamResponse,
 };
 pub use context::{
-    ChatMessage, ChatRole, CommandBlockContext, ContextChip, ExplicitContext, HostMetadataContext,
-    MAX_CONTEXT_CHIP_CHARS, NoteContext, assemble_user_prompt,
+    AiToolCall, AiToolSpec, ChatMessage, ChatRole, CommandBlockContext, ContextChip,
+    ExplicitContext, HostMetadataContext, MAX_CONTEXT_CHIP_CHARS, NoteContext,
+    assemble_user_prompt,
 };
 pub use error::AiError;
 pub use http::{
@@ -39,3 +40,4 @@ pub use http::{
     DEFAULT_RESPONSE_TIMEOUT, DEFAULT_TEST_CONNECTION_TIMEOUT, resolve_endpoint_url,
     resolve_models_url,
 };
+pub use shellune_core::AiReasoningEffort;

@@ -1,8 +1,9 @@
 //! Streaming OpenAI-compatible, OpenAI Responses and Anthropic LLM client on `ureq 3.5.2`.
 //!
-//! This client deliberately implements only text completion / messages streaming
-//! with explicitly provided context chips. It contains zero external MCP Client
-//! functionality (R9).
+//! Supports Pure Chat (zero tool definitions) and built-in internal tool calling
+//! across all three protocols, with explicit context chips, token usage, reasoning
+//! deltas, and real-time cancellation. Contains zero external MCP Client
+//! functionality (R9, R11).
 
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,10 +11,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use shellune_core::{AiProtocol, AiProviderConfig, SecretString};
+use shellune_core::{
+    AiProtocol, AiProviderConfig, AiReasoningEffort, SecretString, check_ai_model,
+};
 
-use crate::context::{ChatMessage, ChatRole, ExplicitContext, assemble_user_prompt};
+use crate::context::{
+    AiToolCall, AiToolSpec, ChatMessage, ChatRole, ExplicitContext, assemble_user_prompt,
+};
 use crate::error::{AiError, redact_secret};
 use crate::http::{
     ANTHROPIC_API_VERSION, AiTimeouts, DEFAULT_TEST_CONNECTION_TIMEOUT, agent_for,
@@ -70,17 +76,59 @@ pub enum FinishReason {
     Length,
     /// Filtered by provider safety policy.
     ContentFilter,
+    /// The model paused to invoke one or more tools.
+    ToolCalls,
     /// Any other provider-specific stop reason.
     Other(String),
 }
 
 impl FinishReason {
+    /// Stable lowercase identifier suitable for persistence and diagnostics.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::ContentFilter => "content_filter",
+            Self::ToolCalls => "tool_calls",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+
     fn parse(raw: &str) -> Self {
         match raw.trim() {
             "stop" | "end_turn" | "stop_sequence" => Self::Stop,
-            "length" | "max_tokens" => Self::Length,
+            "length" | "max_tokens" | "max_output_tokens" => Self::Length,
             "content_filter" => Self::ContentFilter,
+            "tool_calls" | "tool_use" | "function_call" => Self::ToolCalls,
             other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// Token usage counts reported by the provider for one completion turn (R2, R4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiTokenUsage {
+    /// Prompt / input token count.
+    pub input_tokens: u64,
+    /// Completion / output token count.
+    pub output_tokens: u64,
+    /// Total token count (`input_tokens + output_tokens` when omitted by the provider).
+    pub total_tokens: u64,
+}
+
+impl AiTokenUsage {
+    /// Builds a token usage record, filling `total_tokens` from
+    /// `input_tokens + output_tokens` when omitted or zero while inputs/outputs
+    /// are non-zero.
+    #[must_use]
+    pub fn new(input_tokens: u64, output_tokens: u64, total_tokens: Option<u64>) -> Self {
+        let sum = input_tokens.saturating_add(output_tokens);
+        let total = total_tokens.filter(|&v| v > 0 || sum == 0).unwrap_or(sum);
+        Self {
+            input_tokens,
+            output_tokens,
+            total_tokens: total,
         }
     }
 }
@@ -92,6 +140,17 @@ pub enum StreamEvent {
     ThinkingDelta(String),
     /// One incremental text delta from the assistant.
     TextDelta(String),
+    /// One incremental tool-call fragment emitted while streaming a tool invocation.
+    ToolCallDelta {
+        /// Zero-based tool-call slot index within this assistant turn.
+        index: usize,
+        /// Provider-assigned call identifier, when announced.
+        id: Option<String>,
+        /// Tool name, when announced.
+        name: Option<String>,
+        /// Incremental JSON arguments fragment.
+        arguments_delta: String,
+    },
     /// The stream finished cleanly.
     Done {
         /// Optional finish reason reported by the provider.
@@ -106,6 +165,10 @@ pub struct StreamResponse {
     pub content: String,
     /// Full concatenated reasoning/thinking text emitted by the model, if any.
     pub thinking: String,
+    /// Completed tool calls requested by the model during this turn, if any.
+    pub tool_calls: Vec<AiToolCall>,
+    /// Token usage counts reported by the provider, if any.
+    pub usage: Option<AiTokenUsage>,
     /// Finish reason reported by the provider, if any.
     pub finish_reason: Option<FinishReason>,
     /// Model identifier echoed by the provider, if any.
@@ -124,14 +187,22 @@ pub struct ChatRequest {
     pub prompt: String,
     /// User-attached explicit context chips for this turn (default: empty).
     pub context: ExplicitContext,
+    /// Optional model identifier overriding `provider.model()` for this turn.
+    pub model_override: Option<String>,
     /// Optional output token cap.
     pub max_tokens: Option<u32>,
     /// Optional sampling temperature.
     pub temperature: Option<f32>,
+    /// Optional reasoning effort hint for reasoning-capable models.
+    pub reasoning_effort: Option<AiReasoningEffort>,
+    /// Optional built-in tool specifications available in Assistant mode.
+    ///
+    /// Empty in Pure Chat mode — when empty, wire payloads omit `"tools"` entirely.
+    pub tools: Vec<AiToolSpec>,
 }
 
 impl ChatRequest {
-    /// Creates a new chat request with an empty [`ExplicitContext`].
+    /// Creates a new chat request with an empty [`ExplicitContext`] and zero tools.
     #[must_use]
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
@@ -139,8 +210,11 @@ impl ChatRequest {
             history: Vec::new(),
             prompt: prompt.into(),
             context: ExplicitContext::new(),
+            model_override: None,
             max_tokens: None,
             temperature: None,
+            reasoning_effort: None,
+            tools: Vec::new(),
         }
     }
 
@@ -165,6 +239,13 @@ impl ChatRequest {
         self
     }
 
+    /// Overrides the model identifier for this request instead of `provider.model()`.
+    #[must_use]
+    pub fn with_model_override(mut self, model: impl Into<String>) -> Self {
+        self.model_override = Some(model.into());
+        self
+    }
+
     /// Sets the maximum output tokens.
     #[must_use]
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
@@ -178,12 +259,36 @@ impl ChatRequest {
         self.temperature = Some(temperature);
         self
     }
+
+    /// Sets the requested reasoning effort hint.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, effort: AiReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
+    }
+
+    /// Attaches built-in tool specifications for Assistant mode.
+    ///
+    /// Passing an empty list keeps the request in Pure Chat mode (zero `"tools"` key).
+    #[must_use]
+    pub fn with_tools(mut self, tools: Vec<AiToolSpec>) -> Self {
+        self.tools = tools;
+        self
+    }
 }
 
-/// Blocking, render-independent streaming AI client (R5, R6, R9).
+/// Blocking, render-independent streaming AI client (R2, R3, R5, R6, R9).
 #[derive(Clone, Debug, Default)]
 pub struct AiClient {
     timeouts: AiTimeouts,
+}
+
+const fn anthropic_thinking_budget(effort: AiReasoningEffort) -> u32 {
+    match effort {
+        AiReasoningEffort::Low => 1_024,
+        AiReasoningEffort::Medium => 4_096,
+        AiReasoningEffort::High => 10_240,
+    }
 }
 
 fn wire_message(role: ChatRole, content: String) -> Value {
@@ -191,6 +296,238 @@ fn wire_message(role: ChatRole, content: String) -> Value {
         ("role".into(), Value::from(role.as_str())),
         ("content".into(), Value::String(content)),
     ]))
+}
+
+fn build_openai_messages(
+    system_text: &str,
+    history: &[ChatMessage],
+    current_user: &str,
+) -> Result<Vec<Value>, AiError> {
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    if !system_text.is_empty() {
+        messages.push(wire_message(ChatRole::System, system_text.to_owned()));
+    }
+    let system_messages = messages.len();
+    for msg in history {
+        match msg.role {
+            ChatRole::System => {}
+            ChatRole::User => {
+                if !msg.content.trim().is_empty() {
+                    messages.push(wire_message(ChatRole::User, msg.content.clone()));
+                }
+            }
+            ChatRole::Assistant => {
+                if !msg.tool_calls.is_empty() {
+                    let mut obj = Map::new();
+                    obj.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                    let content_val = if msg.content.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(msg.content.clone())
+                    };
+                    obj.insert("content".to_owned(), content_val);
+                    let calls: Vec<Value> = msg
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments,
+                                }
+                            })
+                        })
+                        .collect();
+                    obj.insert("tool_calls".to_owned(), Value::Array(calls));
+                    messages.push(Value::Object(obj));
+                } else if !msg.content.trim().is_empty() {
+                    messages.push(wire_message(ChatRole::Assistant, msg.content.clone()));
+                }
+            }
+            ChatRole::Tool => {
+                if let Some(call_id) = msg
+                    .tool_call_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": msg.content,
+                    }));
+                }
+            }
+        }
+    }
+    if !current_user.is_empty() {
+        messages.push(wire_message(ChatRole::User, current_user.to_owned()));
+    }
+    if messages.len() == system_messages {
+        return Err(AiError::EmptyRequest);
+    }
+    Ok(messages)
+}
+
+fn build_responses_input(
+    history: &[ChatMessage],
+    current_user: &str,
+) -> Result<Vec<Value>, AiError> {
+    let mut items = Vec::with_capacity(history.len() + 1);
+    for msg in history {
+        match msg.role {
+            ChatRole::System => {}
+            ChatRole::User => {
+                if !msg.content.trim().is_empty() {
+                    items.push(wire_message(ChatRole::User, msg.content.clone()));
+                }
+            }
+            ChatRole::Assistant => {
+                if !msg.content.trim().is_empty() {
+                    items.push(wire_message(ChatRole::Assistant, msg.content.clone()));
+                }
+                for tc in &msg.tool_calls {
+                    items.push(json!({
+                        "type": "function_call",
+                        "call_id": tc.id,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                    }));
+                }
+            }
+            ChatRole::Tool => {
+                if let Some(call_id) = msg
+                    .tool_call_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    items.push(json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": msg.content,
+                    }));
+                }
+            }
+        }
+    }
+    if !current_user.is_empty() {
+        items.push(wire_message(ChatRole::User, current_user.to_owned()));
+    }
+    if items.is_empty() {
+        return Err(AiError::EmptyRequest);
+    }
+    Ok(items)
+}
+
+fn push_anthropic_user_text(messages: &mut Vec<Value>, text: String) {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(Value::Array(blocks)) = last.get_mut("content")
+    {
+        blocks.push(json!({ "type": "text", "text": text }));
+        return;
+    }
+    messages.push(wire_message(ChatRole::User, text));
+}
+
+fn push_anthropic_tool_result(messages: &mut Vec<Value>, block: Value) {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+    {
+        match last.get_mut("content") {
+            Some(Value::Array(blocks)) => {
+                blocks.push(block);
+                return;
+            }
+            Some(Value::String(existing)) => {
+                let text = std::mem::take(existing);
+                let mut blocks = Vec::with_capacity(2);
+                if !text.trim().is_empty() {
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+                blocks.push(block);
+                if let Some(obj) = last.as_object_mut() {
+                    obj.insert("content".to_owned(), Value::Array(blocks));
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": [block],
+    }));
+}
+
+fn build_anthropic_messages(
+    history: &[ChatMessage],
+    current_user: &str,
+) -> Result<Vec<Value>, AiError> {
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    for msg in history {
+        match msg.role {
+            ChatRole::System => {}
+            ChatRole::User => {
+                if !msg.content.trim().is_empty() {
+                    push_anthropic_user_text(&mut messages, msg.content.clone());
+                }
+            }
+            ChatRole::Assistant => {
+                if !msg.tool_calls.is_empty() {
+                    let mut blocks = Vec::with_capacity(msg.tool_calls.len() + 1);
+                    if !msg.content.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": msg.content }));
+                    }
+                    for tc in &msg.tool_calls {
+                        let input = match tc.parsed_arguments() {
+                            Ok(Value::Object(map)) => Value::Object(map),
+                            _ => Value::Object(Map::new()),
+                        };
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": input,
+                        }));
+                    }
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": blocks,
+                    }));
+                } else if !msg.content.trim().is_empty() {
+                    messages.push(wire_message(ChatRole::Assistant, msg.content.clone()));
+                }
+            }
+            ChatRole::Tool => {
+                if let Some(call_id) = msg
+                    .tool_call_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut block = Map::new();
+                    block.insert("type".to_owned(), Value::String("tool_result".to_owned()));
+                    block.insert("tool_use_id".to_owned(), Value::String(call_id.to_owned()));
+                    block.insert("content".to_owned(), Value::String(msg.content.clone()));
+                    if msg.is_error {
+                        block.insert("is_error".to_owned(), Value::Bool(true));
+                    }
+                    push_anthropic_tool_result(&mut messages, Value::Object(block));
+                }
+            }
+        }
+    }
+    if !current_user.is_empty() {
+        push_anthropic_user_text(&mut messages, current_user.to_owned());
+    }
+    if messages.is_empty() {
+        return Err(AiError::EmptyRequest);
+    }
+    Ok(messages)
 }
 
 impl AiClient {
@@ -209,12 +546,15 @@ impl AiClient {
     /// Builds and validates the protocol-specific JSON request payload without
     /// opening a network connection.
     ///
+    /// When `request.tools` is empty (Pure Chat mode), the serialized JSON
+    /// payload omits `"tools"` completely and never emits `"mcp_servers"` (R11).
+    ///
     /// # Errors
     ///
     /// Returns [`AiError::InsecureHttpNotConfirmed`] when the provider targets a
     /// non-loopback `http://` URL without confirmation, [`AiError::InvalidConfig`]
-    /// on invalid provider fields, or [`AiError::EmptyRequest`] when no user or
-    /// assistant messages are present.
+    /// on invalid provider or model fields, or [`AiError::EmptyRequest`] when no
+    /// user, assistant, or tool messages are present.
     pub fn build_payload(
         provider: &AiProviderConfig,
         request: &ChatRequest,
@@ -222,37 +562,40 @@ impl AiClient {
         // Validate provider URL + insecure HTTP guard before building payload.
         let _ = resolve_endpoint_url(provider)?;
 
+        let effective_model = match request.model_override.as_deref() {
+            Some(override_model) => {
+                let trimmed = override_model.trim();
+                if trimmed.is_empty() {
+                    provider.model()
+                } else {
+                    check_ai_model(trimmed).map_err(|problem| AiError::InvalidConfig {
+                        reason: problem.to_string(),
+                    })?;
+                    trimmed
+                }
+            }
+            None => provider.model(),
+        };
+
         let system_text = match request.system_prompt.as_deref() {
             Some(custom) => custom.trim(),
             None => DEFAULT_SYSTEM_PROMPT,
         };
-
-        let mut messages = Vec::with_capacity(request.history.len() + 2);
-        if provider.protocol() == AiProtocol::OpenAiCompatible && !system_text.is_empty() {
-            messages.push(wire_message(ChatRole::System, system_text.to_owned()));
-        }
-        let system_messages = messages.len();
-        for msg in &request.history {
-            if msg.role != ChatRole::System && !msg.content.trim().is_empty() {
-                messages.push(wire_message(msg.role, msg.content.clone()));
-            }
-        }
         let current_user = assemble_user_prompt(&request.prompt, &request.context);
-        if !current_user.is_empty() {
-            messages.push(wire_message(ChatRole::User, current_user));
-        }
-        if messages.len() == system_messages {
-            return Err(AiError::EmptyRequest);
-        }
 
         match provider.protocol() {
             AiProtocol::OpenAiCompatible => {
+                let messages = build_openai_messages(system_text, &request.history, &current_user)?;
                 let mut body = Map::new();
                 body.insert(
                     "model".to_owned(),
-                    Value::String(provider.model().to_owned()),
+                    Value::String(effective_model.to_owned()),
                 );
                 body.insert("stream".to_owned(), Value::Bool(true));
+                body.insert(
+                    "stream_options".to_owned(),
+                    json!({ "include_usage": true }),
+                );
                 body.insert("messages".to_owned(), Value::Array(messages));
                 if let Some(max_tokens) = request.max_tokens {
                     body.insert("max_tokens".to_owned(), json!(max_tokens));
@@ -260,16 +603,40 @@ impl AiClient {
                 if let Some(temperature) = request.temperature {
                     body.insert("temperature".to_owned(), json!(temperature));
                 }
+                if let Some(effort) = request.reasoning_effort {
+                    body.insert(
+                        "reasoning_effort".to_owned(),
+                        Value::String(effort.as_str().to_owned()),
+                    );
+                }
+                if !request.tools.is_empty() {
+                    let tools: Vec<Value> = request
+                        .tools
+                        .iter()
+                        .map(|tool| {
+                            json!({
+                                "type": "function",
+                                "function": {
+                                    "name": tool.name,
+                                    "description": tool.description,
+                                    "parameters": tool.input_schema,
+                                }
+                            })
+                        })
+                        .collect();
+                    body.insert("tools".to_owned(), Value::Array(tools));
+                }
                 Ok(Value::Object(body))
             }
             AiProtocol::OpenAiResponses => {
+                let input = build_responses_input(&request.history, &current_user)?;
                 let mut body = Map::new();
                 body.insert(
                     "model".to_owned(),
-                    Value::String(provider.model().to_owned()),
+                    Value::String(effective_model.to_owned()),
                 );
                 body.insert("stream".to_owned(), Value::Bool(true));
-                body.insert("input".to_owned(), Value::Array(messages));
+                body.insert("input".to_owned(), Value::Array(input));
                 if !system_text.is_empty() {
                     body.insert(
                         "instructions".to_owned(),
@@ -282,25 +649,69 @@ impl AiClient {
                 if let Some(temperature) = request.temperature {
                     body.insert("temperature".to_owned(), json!(temperature));
                 }
+                if let Some(effort) = request.reasoning_effort {
+                    body.insert("reasoning".to_owned(), json!({ "effort": effort.as_str() }));
+                }
+                if !request.tools.is_empty() {
+                    let tools: Vec<Value> = request
+                        .tools
+                        .iter()
+                        .map(|tool| {
+                            json!({
+                                "type": "function",
+                                "name": tool.name,
+                                "description": tool.description,
+                                "parameters": tool.input_schema,
+                            })
+                        })
+                        .collect();
+                    body.insert("tools".to_owned(), Value::Array(tools));
+                }
                 Ok(Value::Object(body))
             }
             AiProtocol::Anthropic => {
+                let messages = build_anthropic_messages(&request.history, &current_user)?;
                 let mut body = Map::new();
                 body.insert(
                     "model".to_owned(),
-                    Value::String(provider.model().to_owned()),
+                    Value::String(effective_model.to_owned()),
                 );
-                body.insert(
-                    "max_tokens".to_owned(),
-                    json!(request.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS)),
-                );
+                let base_max_tokens = request.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+                if let Some(effort) = request.reasoning_effort {
+                    let budget_tokens = anthropic_thinking_budget(effort);
+                    let effective_max = base_max_tokens.max(budget_tokens.saturating_add(1_024));
+                    body.insert("max_tokens".to_owned(), json!(effective_max));
+                    body.insert(
+                        "thinking".to_owned(),
+                        json!({
+                            "type": "enabled",
+                            "budget_tokens": budget_tokens,
+                        }),
+                    );
+                } else {
+                    body.insert("max_tokens".to_owned(), json!(base_max_tokens));
+                    if let Some(temperature) = request.temperature {
+                        body.insert("temperature".to_owned(), json!(temperature));
+                    }
+                }
                 body.insert("stream".to_owned(), Value::Bool(true));
                 if !system_text.is_empty() {
                     body.insert("system".to_owned(), Value::String(system_text.to_owned()));
                 }
                 body.insert("messages".to_owned(), Value::Array(messages));
-                if let Some(temperature) = request.temperature {
-                    body.insert("temperature".to_owned(), json!(temperature));
+                if !request.tools.is_empty() {
+                    let tools: Vec<Value> = request
+                        .tools
+                        .iter()
+                        .map(|tool| {
+                            json!({
+                                "name": tool.name,
+                                "description": tool.description,
+                                "input_schema": tool.input_schema,
+                            })
+                        })
+                        .collect();
+                    body.insert("tools".to_owned(), Value::Array(tools));
                 }
                 Ok(Value::Object(body))
             }
@@ -659,6 +1070,181 @@ fn parse_model_ids(value: &Value) -> Option<Vec<String>> {
     Some(ids)
 }
 
+#[derive(Default)]
+struct ToolCallSlot {
+    id: String,
+    name: String,
+    arguments: String,
+    item_id: Option<String>,
+    provider_index: Option<usize>,
+}
+
+#[derive(Default)]
+struct StreamState {
+    full_content: String,
+    full_thinking: String,
+    tool_calls: Vec<ToolCallSlot>,
+    usage: Option<AiTokenUsage>,
+    finish_reason: Option<FinishReason>,
+    model: Option<String>,
+    seen_protocol_event: bool,
+    responses_completed: bool,
+}
+
+impl StreamState {
+    fn slot_by_provider_index(&mut self, provider_index: usize) -> usize {
+        if let Some(pos) = self
+            .tool_calls
+            .iter()
+            .position(|slot| slot.provider_index == Some(provider_index))
+        {
+            return pos;
+        }
+        let pos = self.tool_calls.len();
+        self.tool_calls.push(ToolCallSlot {
+            provider_index: Some(provider_index),
+            ..ToolCallSlot::default()
+        });
+        pos
+    }
+
+    fn slot_for_responses_item(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<usize>,
+    ) -> usize {
+        if let Some(id) = item_id.filter(|s| !s.is_empty())
+            && let Some(pos) = self
+                .tool_calls
+                .iter()
+                .position(|slot| slot.item_id.as_deref() == Some(id))
+        {
+            return pos;
+        }
+        if let Some(out_idx) = output_index
+            && let Some(pos) = self
+                .tool_calls
+                .iter()
+                .position(|slot| slot.provider_index == Some(out_idx))
+        {
+            if let Some(id) = item_id.filter(|s| !s.is_empty())
+                && self.tool_calls[pos].item_id.is_none()
+            {
+                self.tool_calls[pos].item_id = Some(id.to_owned());
+            }
+            return pos;
+        }
+        let pos = self.tool_calls.len();
+        self.tool_calls.push(ToolCallSlot {
+            item_id: item_id.filter(|s| !s.is_empty()).map(str::to_owned),
+            provider_index: output_index,
+            ..ToolCallSlot::default()
+        });
+        pos
+    }
+
+    fn finalize_tool_calls(
+        self,
+    ) -> (
+        String,
+        String,
+        Vec<AiToolCall>,
+        Option<AiTokenUsage>,
+        Option<FinishReason>,
+        Option<String>,
+    ) {
+        let mut finalized = Vec::with_capacity(self.tool_calls.len());
+        for (idx, slot) in self.tool_calls.into_iter().enumerate() {
+            let name = slot.name.trim().to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let id = if slot.id.trim().is_empty() {
+                format!("call_{idx}")
+            } else {
+                slot.id
+            };
+            let arguments = if slot.arguments.trim().is_empty() {
+                "{}".to_owned()
+            } else {
+                slot.arguments
+            };
+            finalized.push(AiToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+        let finish_reason = match self.finish_reason {
+            None if !finalized.is_empty() => Some(FinishReason::ToolCalls),
+            other => other,
+        };
+        (
+            self.full_content,
+            self.full_thinking,
+            finalized,
+            self.usage,
+            finish_reason,
+            self.model,
+        )
+    }
+}
+
+fn parse_usage_object(value: &Value) -> Option<AiTokenUsage> {
+    let obj = value.as_object()?;
+    let input = obj
+        .get("prompt_tokens")
+        .or_else(|| obj.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let output = obj
+        .get("completion_tokens")
+        .or_else(|| obj.get("output_tokens"))
+        .and_then(Value::as_u64);
+    let total = obj.get("total_tokens").and_then(Value::as_u64);
+    if input.is_none() && output.is_none() && total.is_none() {
+        return None;
+    }
+    Some(AiTokenUsage::new(
+        input.unwrap_or(0),
+        output.unwrap_or(0),
+        total,
+    ))
+}
+
+fn merge_anthropic_usage(current: &mut Option<AiTokenUsage>, value: &Value) {
+    let Some(obj) = value.as_object() else {
+        return;
+    };
+    let input_opt = obj.get("input_tokens").and_then(Value::as_u64);
+    let output_opt = obj.get("output_tokens").and_then(Value::as_u64);
+    if input_opt.is_none() && output_opt.is_none() {
+        return;
+    }
+    let input = input_opt.unwrap_or_else(|| current.map_or(0, |u| u.input_tokens));
+    let output = output_opt.unwrap_or_else(|| current.map_or(0, |u| u.output_tokens));
+    *current = Some(AiTokenUsage::new(input, output, None));
+}
+
+fn json_arguments_to_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) if !other.is_null() => {
+            serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned())
+        }
+        _ => "{}".to_owned(),
+    }
+}
+
+fn append_reasoning_line(target: &mut String, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    if !target.is_empty() && !target.ends_with('\n') && !piece.starts_with('\n') {
+        target.push('\n');
+    }
+    target.push_str(piece);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_and_read_response<F>(
     agent: &ureq::Agent,
@@ -759,12 +1345,7 @@ where
 
     let reader = BufReader::new(response.into_body().into_reader());
     let mut sse = SseReader::new(reader);
-    let mut full_content = String::new();
-    let mut full_thinking = String::new();
-    let mut finish_reason: Option<FinishReason> = None;
-    let mut model: Option<String> = None;
-    let mut seen_protocol_event = false;
-    let mut responses_completed = false;
+    let mut state = StreamState::default();
 
     while let Some(event) = sse
         .next_event(cancel)
@@ -779,38 +1360,22 @@ where
         }
 
         let done = match protocol {
-            AiProtocol::OpenAiCompatible => handle_openai_event(
-                data,
-                api_key,
-                &mut full_content,
-                &mut full_thinking,
-                &mut finish_reason,
-                &mut model,
-                &mut seen_protocol_event,
-                &mut on_event,
-            )?,
+            AiProtocol::OpenAiCompatible => {
+                handle_openai_event(data, api_key, &mut state, &mut on_event)?
+            }
             AiProtocol::OpenAiResponses => handle_responses_event(
                 event.event.as_deref(),
                 data,
                 api_key,
                 mode,
-                &mut full_content,
-                &mut full_thinking,
-                &mut finish_reason,
-                &mut model,
-                &mut seen_protocol_event,
-                &mut responses_completed,
+                &mut state,
                 &mut on_event,
             )?,
             AiProtocol::Anthropic => handle_anthropic_event(
                 event.event.as_deref(),
                 data,
                 api_key,
-                &mut full_content,
-                &mut full_thinking,
-                &mut finish_reason,
-                &mut model,
-                &mut seen_protocol_event,
+                &mut state,
                 &mut on_event,
             )?,
         };
@@ -824,15 +1389,20 @@ where
         return Err(AiError::Cancelled);
     }
 
+    let seen_protocol_event = state.seen_protocol_event;
+    let responses_completed = state.responses_completed;
+    let (content, thinking, tool_calls, usage, finish_reason, model) = state.finalize_tool_calls();
+
     if protocol == AiProtocol::OpenAiResponses {
         if !responses_completed {
             return Err(AiError::InvalidResponse {
                 reason: "OpenAI Responses SSE stream ended before response.completed".to_owned(),
             });
         }
-        if mode == ResponseMode::Chat && full_content.trim().is_empty() {
+        if mode == ResponseMode::Chat && content.trim().is_empty() && tool_calls.is_empty() {
             return Err(AiError::InvalidResponse {
-                reason: "OpenAI Responses completed without any output text".to_owned(),
+                reason: "OpenAI Responses completed without any output text or tool calls"
+                    .to_owned(),
             });
         }
     }
@@ -848,29 +1418,26 @@ where
     });
 
     Ok(StreamResponse {
-        content: full_content,
-        thinking: full_thinking,
+        content,
+        thinking,
+        tool_calls,
+        usage,
         finish_reason,
         model,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_openai_event<F>(
     data: &str,
     api_key: Option<&SecretString>,
-    full_content: &mut String,
-    full_thinking: &mut String,
-    finish_reason: &mut Option<FinishReason>,
-    model: &mut Option<String>,
-    seen_protocol_event: &mut bool,
+    state: &mut StreamState,
     on_event: &mut F,
 ) -> Result<bool, AiError>
 where
     F: FnMut(StreamEvent),
 {
     if data == "[DONE]" {
-        *seen_protocol_event = true;
+        state.seen_protocol_event = true;
         return Ok(true);
     }
 
@@ -882,14 +1449,19 @@ where
         return Err(classify_inline_error(error_obj, api_key));
     }
 
-    if model.is_none()
+    if state.model.is_none()
         && let Some(m) = value.get("model").and_then(Value::as_str)
     {
-        *model = Some(m.to_owned());
+        state.model = Some(m.to_owned());
+    }
+
+    if let Some(usage) = value.get("usage").and_then(parse_usage_object) {
+        state.usage = Some(usage);
+        state.seen_protocol_event = true;
     }
 
     if let Some(choices) = value.get("choices").and_then(Value::as_array) {
-        *seen_protocol_event = true;
+        state.seen_protocol_event = true;
         if let Some(choice) = choices.first() {
             if let Some(delta) = choice.get("delta") {
                 if let Some(thinking_text) = delta
@@ -898,18 +1470,62 @@ where
                     .and_then(Value::as_str)
                     && !thinking_text.is_empty()
                 {
-                    full_thinking.push_str(thinking_text);
+                    state.full_thinking.push_str(thinking_text);
                     on_event(StreamEvent::ThinkingDelta(thinking_text.to_owned()));
                 }
                 if let Some(delta_text) = delta.get("content").and_then(Value::as_str)
                     && !delta_text.is_empty()
                 {
-                    full_content.push_str(delta_text);
+                    state.full_content.push_str(delta_text);
                     on_event(StreamEvent::TextDelta(delta_text.to_owned()));
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let provider_idx = call
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(0);
+                        let slot_idx = state.slot_by_provider_index(provider_idx);
+                        let id = call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let function = call.get("function");
+                        let name = function
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let args_delta = function
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+
+                        let slot = &mut state.tool_calls[slot_idx];
+                        if let Some(id_val) = id {
+                            slot.id = id_val.to_owned();
+                        }
+                        if let Some(name_val) = name
+                            && slot.name != name_val
+                        {
+                            slot.name.push_str(name_val);
+                        }
+                        if !args_delta.is_empty() {
+                            slot.arguments.push_str(args_delta);
+                        }
+                        if id.is_some() || name.is_some() || !args_delta.is_empty() {
+                            on_event(StreamEvent::ToolCallDelta {
+                                index: slot_idx,
+                                id: id.map(str::to_owned),
+                                name: name.map(str::to_owned),
+                                arguments_delta: args_delta.to_owned(),
+                            });
+                        }
+                    }
                 }
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                *finish_reason = Some(FinishReason::parse(reason));
+                state.finish_reason = Some(FinishReason::parse(reason));
             }
         }
     }
@@ -917,18 +1533,20 @@ where
     Ok(false)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn responses_incomplete_finish_reason(reason: &str) -> Option<FinishReason> {
+    match reason.trim() {
+        "max_output_tokens" => Some(FinishReason::Length),
+        "content_filter" => Some(FinishReason::ContentFilter),
+        _ => None,
+    }
+}
+
 fn handle_responses_event<F>(
     event_name: Option<&str>,
     data: &str,
     api_key: Option<&SecretString>,
     mode: ResponseMode,
-    full_content: &mut String,
-    full_thinking: &mut String,
-    finish_reason: &mut Option<FinishReason>,
-    model: &mut Option<String>,
-    seen_protocol_event: &mut bool,
-    completed: &mut bool,
+    state: &mut StreamState,
     on_event: &mut F,
 ) -> Result<bool, AiError>
 where
@@ -948,53 +1566,237 @@ where
 
     match kind {
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-            *seen_protocol_event = true;
+            state.seen_protocol_event = true;
             if let Some(delta) = value.get("delta").and_then(Value::as_str)
                 && !delta.is_empty()
             {
-                full_thinking.push_str(delta);
+                state.full_thinking.push_str(delta);
                 on_event(StreamEvent::ThinkingDelta(delta.to_owned()));
             }
         }
         "response.output_text.delta" => {
-            *seen_protocol_event = true;
+            state.seen_protocol_event = true;
             let delta = value.get("delta").and_then(Value::as_str).ok_or_else(|| {
                 AiError::InvalidResponse {
                     reason: "OpenAI Responses text delta did not contain a string delta".to_owned(),
                 }
             })?;
             if !delta.is_empty() {
-                full_content.push_str(delta);
+                state.full_content.push_str(delta);
                 on_event(StreamEvent::TextDelta(delta.to_owned()));
             }
         }
+        "response.output_item.added" | "response.output_item.done" => {
+            state.seen_protocol_event = true;
+            let output_index = value
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            if let Some(item) = value.get("item")
+                && item.get("type").and_then(Value::as_str) == Some("function_call")
+            {
+                let item_id = item.get("id").and_then(Value::as_str);
+                let call_id = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+
+                let slot_idx = state.slot_for_responses_item(item_id, output_index);
+                let slot = &mut state.tool_calls[slot_idx];
+                let announced_id = if let Some(cid) = call_id
+                    && slot.id != cid
+                {
+                    slot.id = cid.to_owned();
+                    Some(cid.to_owned())
+                } else {
+                    None
+                };
+                let announced_name = if let Some(n) = name
+                    && slot.name != n
+                {
+                    slot.name = n.to_owned();
+                    Some(n.to_owned())
+                } else {
+                    None
+                };
+                let args_delta = if slot.arguments.is_empty() && !arguments.is_empty() {
+                    slot.arguments = arguments.to_owned();
+                    arguments.to_owned()
+                } else {
+                    String::new()
+                };
+                if announced_id.is_some() || announced_name.is_some() || !args_delta.is_empty() {
+                    on_event(StreamEvent::ToolCallDelta {
+                        index: slot_idx,
+                        id: announced_id,
+                        name: announced_name,
+                        arguments_delta: args_delta,
+                    });
+                }
+            }
+        }
+        "response.function_call_arguments.delta" => {
+            state.seen_protocol_event = true;
+            let item_id = value.get("item_id").and_then(Value::as_str);
+            let output_index = value
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                let slot_idx = state.slot_for_responses_item(item_id, output_index);
+                state.tool_calls[slot_idx].arguments.push_str(delta);
+                on_event(StreamEvent::ToolCallDelta {
+                    index: slot_idx,
+                    id: None,
+                    name: None,
+                    arguments_delta: delta.to_owned(),
+                });
+            }
+        }
+        "response.function_call_arguments.done" => {
+            state.seen_protocol_event = true;
+            let item_id = value.get("item_id").and_then(Value::as_str);
+            let output_index = value
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            let name = value
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let arguments = value.get("arguments").and_then(Value::as_str).unwrap_or("");
+            if item_id.is_some() || output_index.is_some() || !arguments.is_empty() {
+                let slot_idx = state.slot_for_responses_item(item_id, output_index);
+                let slot = &mut state.tool_calls[slot_idx];
+                let announced_name = if let Some(n) = name
+                    && slot.name.is_empty()
+                {
+                    slot.name = n.to_owned();
+                    Some(n.to_owned())
+                } else {
+                    None
+                };
+                let args_delta = if slot.arguments.is_empty() && !arguments.is_empty() {
+                    slot.arguments = arguments.to_owned();
+                    arguments.to_owned()
+                } else {
+                    String::new()
+                };
+                if announced_name.is_some() || !args_delta.is_empty() {
+                    on_event(StreamEvent::ToolCallDelta {
+                        index: slot_idx,
+                        id: None,
+                        name: announced_name,
+                        arguments_delta: args_delta,
+                    });
+                }
+            }
+        }
         "response.completed" => {
-            *seen_protocol_event = true;
-            *completed = true;
-            *finish_reason = Some(FinishReason::Stop);
-            if model.is_none() {
-                *model = value
-                    .get("response")
-                    .and_then(|response| response.get("model"))
+            state.seen_protocol_event = true;
+            state.responses_completed = true;
+            let response = value.get("response").unwrap_or(&value);
+            if state.model.is_none() {
+                state.model = response
+                    .get("model")
                     .or_else(|| value.get("model"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
-            // The completed event carries the full output too. Deltas already
-            // emitted above are the sole source of content, so it is not repeated.
+            if let Some(usage) = response
+                .get("usage")
+                .or_else(|| value.get("usage"))
+                .and_then(parse_usage_object)
+            {
+                state.usage = Some(usage);
+            }
+            if state.tool_calls.is_empty()
+                && let Some(output) = response.get("output").and_then(Value::as_array)
+            {
+                for item in output {
+                    if item.get("type").and_then(Value::as_str) == Some("function_call")
+                        && let Some(name) = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    {
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let args = json_arguments_to_string(item.get("arguments"));
+                        let slot_idx = state.tool_calls.len();
+                        state.tool_calls.push(ToolCallSlot {
+                            id: call_id.clone(),
+                            name: name.to_owned(),
+                            arguments: args.clone(),
+                            item_id: item.get("id").and_then(Value::as_str).map(str::to_owned),
+                            provider_index: None,
+                        });
+                        on_event(StreamEvent::ToolCallDelta {
+                            index: slot_idx,
+                            id: (!call_id.is_empty()).then_some(call_id),
+                            name: Some(name.to_owned()),
+                            arguments_delta: args,
+                        });
+                    }
+                }
+            }
+            state.finish_reason = if !state.tool_calls.is_empty() {
+                Some(FinishReason::ToolCalls)
+            } else {
+                Some(FinishReason::Stop)
+            };
+            // The completed event carries the full output too. Text deltas already
+            // emitted above are the sole source of text content, so it is not repeated.
             return Ok(true);
         }
-        "response.incomplete"
-            if mode == ResponseMode::ConnectionProbe
-                && responses_incomplete_reason(&value) == Some("max_output_tokens") =>
-        {
-            *seen_protocol_event = true;
-            *completed = true;
-            *finish_reason = Some(FinishReason::Length);
-            return Ok(true);
+        "response.incomplete" => {
+            state.seen_protocol_event = true;
+            let reason = responses_incomplete_reason(&value);
+            if mode == ResponseMode::ConnectionProbe && reason == Some("max_output_tokens") {
+                state.responses_completed = true;
+                state.finish_reason = Some(FinishReason::Length);
+                return Ok(true);
+            }
+            let has_output = !state.full_content.trim().is_empty() || !state.tool_calls.is_empty();
+            if mode == ResponseMode::Chat
+                && has_output
+                && let Some(mapped) = reason.and_then(responses_incomplete_finish_reason)
+            {
+                let response = value.get("response").unwrap_or(&value);
+                if state.model.is_none() {
+                    state.model = response
+                        .get("model")
+                        .or_else(|| value.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                if let Some(usage) = response
+                    .get("usage")
+                    .or_else(|| value.get("usage"))
+                    .and_then(parse_usage_object)
+                {
+                    state.usage = Some(usage);
+                }
+                state.responses_completed = true;
+                state.finish_reason = Some(mapped);
+                return Ok(true);
+            }
+            return Err(classify_responses_event_error(&value, kind, api_key));
         }
-        "response.failed" | "response.incomplete" | "error" => {
-            *seen_protocol_event = true;
+        "response.failed" | "error" => {
+            state.seen_protocol_event = true;
             return Err(classify_responses_event_error(&value, kind, api_key));
         }
         _ => {}
@@ -1063,59 +1865,119 @@ fn classify_responses_status(
     }
 }
 
-fn responses_json_text(value: &Value) -> Result<String, AiError> {
-    match value.get("output_text") {
-        Some(Value::String(text)) => return Ok(text.clone()),
-        Some(Value::Null) | None => {}
+fn extract_responses_reasoning_item(item: &Value, thinking: &mut String) {
+    if let Some(summary) = item.get("summary") {
+        match summary {
+            Value::String(s) => append_reasoning_line(thinking, s),
+            Value::Array(entries) => {
+                for entry in entries {
+                    if let Some(s) = entry.as_str() {
+                        append_reasoning_line(thinking, s);
+                    } else if let Some(s) = entry.get("text").and_then(Value::as_str) {
+                        append_reasoning_line(thinking, s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(content) = item.get("content").and_then(Value::as_array) {
+        for entry in content {
+            if let Some(s) = entry.get("text").and_then(Value::as_str) {
+                append_reasoning_line(thinking, s);
+            }
+        }
+    }
+}
+
+fn responses_json_parts(value: &Value) -> Result<(String, String, Vec<AiToolCall>), AiError> {
+    let aggregate_text = match value.get("output_text") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Null) | None => None,
         Some(_) => {
             return Err(AiError::InvalidResponse {
                 reason: "OpenAI Responses output_text was not a string".to_owned(),
             });
         }
+    };
+
+    let output = value.get("output").and_then(Value::as_array);
+    if aggregate_text.is_none() && output.is_none() {
+        return Err(AiError::InvalidResponse {
+            reason: "OpenAI Responses did not contain output_text or an output array".to_owned(),
+        });
     }
 
-    let output = value
-        .get("output")
-        .and_then(Value::as_array)
-        .ok_or_else(|| AiError::InvalidResponse {
-            reason: "OpenAI Responses did not contain output_text or an output array".to_owned(),
-        })?;
-    let mut text = String::new();
-    for item in output {
-        if item.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let content = item
-            .get("content")
-            .and_then(Value::as_array)
-            .ok_or_else(|| AiError::InvalidResponse {
-                reason: "OpenAI Responses message did not contain a content array".to_owned(),
-            })?;
-        for block in content {
-            if block.get("type").and_then(Value::as_str) == Some("output_text") {
-                let piece = block.get("text").and_then(Value::as_str).ok_or_else(|| {
-                    AiError::InvalidResponse {
-                        reason: "OpenAI Responses output_text block did not contain text"
-                            .to_owned(),
+    let mut message_text = String::new();
+    let mut thinking = String::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(items) = output {
+        for item in items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("reasoning") => {
+                    extract_responses_reasoning_item(item, &mut thinking);
+                }
+                Some("function_call") => {
+                    if let Some(name) = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let raw_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let id = if raw_id.trim().is_empty() {
+                            format!("call_{}", tool_calls.len())
+                        } else {
+                            raw_id.to_owned()
+                        };
+                        let arguments = json_arguments_to_string(item.get("arguments"));
+                        tool_calls.push(AiToolCall {
+                            id,
+                            name: name.to_owned(),
+                            arguments,
+                        });
                     }
-                })?;
-                text.push_str(piece);
+                }
+                Some("message") if aggregate_text.is_none() => {
+                    let content =
+                        item.get("content")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| AiError::InvalidResponse {
+                                reason: "OpenAI Responses message did not contain a content array"
+                                    .to_owned(),
+                            })?;
+                    for block in content {
+                        if block.get("type").and_then(Value::as_str) == Some("output_text") {
+                            let piece =
+                                block.get("text").and_then(Value::as_str).ok_or_else(|| {
+                                    AiError::InvalidResponse {
+                                    reason:
+                                        "OpenAI Responses output_text block did not contain text"
+                                            .to_owned(),
+                                }
+                                })?;
+                            message_text.push_str(piece);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    Ok(text)
+
+    let text = aggregate_text.unwrap_or(message_text);
+    Ok((text, thinking, tool_calls))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_anthropic_event<F>(
     event_name: Option<&str>,
     data: &str,
     api_key: Option<&SecretString>,
-    full_content: &mut String,
-    full_thinking: &mut String,
-    finish_reason: &mut Option<FinishReason>,
-    model: &mut Option<String>,
-    seen_protocol_event: &mut bool,
+    state: &mut StreamState,
     on_event: &mut F,
 ) -> Result<bool, AiError>
 where
@@ -1133,25 +1995,32 @@ where
 
     match kind {
         "message_start" => {
-            *seen_protocol_event = true;
-            if model.is_none()
-                && let Some(m) = value
-                    .get("message")
-                    .and_then(|msg| msg.get("model"))
-                    .and_then(Value::as_str)
-            {
-                *model = Some(m.to_owned());
+            state.seen_protocol_event = true;
+            if let Some(message) = value.get("message") {
+                if state.model.is_none()
+                    && let Some(m) = message.get("model").and_then(Value::as_str)
+                {
+                    state.model = Some(m.to_owned());
+                }
+                if let Some(usage) = message.get("usage") {
+                    merge_anthropic_usage(&mut state.usage, usage);
+                }
             }
         }
         "content_block_start" => {
-            *seen_protocol_event = true;
+            state.seen_protocol_event = true;
+            let block_index = value
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(state.tool_calls.len());
             if let Some(block) = value.get("content_block") {
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         if let Some(text) = block.get("text").and_then(Value::as_str)
                             && !text.is_empty()
                         {
-                            full_content.push_str(text);
+                            state.full_content.push_str(text);
                             on_event(StreamEvent::TextDelta(text.to_owned()));
                         }
                     }
@@ -1159,8 +2028,45 @@ where
                         if let Some(thinking) = block.get("thinking").and_then(Value::as_str)
                             && !thinking.is_empty()
                         {
-                            full_thinking.push_str(thinking);
+                            state.full_thinking.push_str(thinking);
                             on_event(StreamEvent::ThinkingDelta(thinking.to_owned()));
+                        }
+                    }
+                    Some("tool_use") => {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        // Anthropic sends `"input": {}` in content_block_start before streaming
+                        // `input_json_delta` fragments; only seed arguments when non-empty.
+                        let initial_args = match block.get("input") {
+                            Some(Value::Object(map)) if !map.is_empty() => {
+                                serde_json::to_string(map).unwrap_or_default()
+                            }
+                            _ => String::new(),
+                        };
+                        let slot_idx = state.slot_by_provider_index(block_index);
+                        let slot = &mut state.tool_calls[slot_idx];
+                        if let Some(id_val) = id {
+                            slot.id = id_val.to_owned();
+                        }
+                        if let Some(name_val) = name {
+                            slot.name = name_val.to_owned();
+                        }
+                        if !initial_args.is_empty() {
+                            slot.arguments.push_str(&initial_args);
+                        }
+                        if id.is_some() || name.is_some() || !initial_args.is_empty() {
+                            on_event(StreamEvent::ToolCallDelta {
+                                index: slot_idx,
+                                id: id.map(str::to_owned),
+                                name: name.map(str::to_owned),
+                                arguments_delta: initial_args,
+                            });
                         }
                     }
                     _ => {}
@@ -1168,14 +2074,18 @@ where
             }
         }
         "content_block_delta" => {
-            *seen_protocol_event = true;
+            state.seen_protocol_event = true;
+            let block_index = value
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
             if let Some(delta) = value.get("delta") {
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str)
                             && !text.is_empty()
                         {
-                            full_content.push_str(text);
+                            state.full_content.push_str(text);
                             on_event(StreamEvent::TextDelta(text.to_owned()));
                         }
                     }
@@ -1183,8 +2093,26 @@ where
                         if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
                             && !thinking.is_empty()
                         {
-                            full_thinking.push_str(thinking);
+                            state.full_thinking.push_str(thinking);
                             on_event(StreamEvent::ThinkingDelta(thinking.to_owned()));
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
+                            && !partial.is_empty()
+                        {
+                            let slot_idx = match block_index {
+                                Some(idx) => state.slot_by_provider_index(idx),
+                                None if !state.tool_calls.is_empty() => state.tool_calls.len() - 1,
+                                None => state.slot_by_provider_index(0),
+                            };
+                            state.tool_calls[slot_idx].arguments.push_str(partial);
+                            on_event(StreamEvent::ToolCallDelta {
+                                index: slot_idx,
+                                id: None,
+                                name: None,
+                                arguments_delta: partial.to_owned(),
+                            });
                         }
                     }
                     _ => {}
@@ -1192,20 +2120,23 @@ where
             }
         }
         "content_block_stop" => {
-            *seen_protocol_event = true;
+            state.seen_protocol_event = true;
         }
         "message_delta" => {
-            *seen_protocol_event = true;
+            state.seen_protocol_event = true;
             if let Some(reason) = value
                 .get("delta")
                 .and_then(|delta| delta.get("stop_reason"))
                 .and_then(Value::as_str)
             {
-                *finish_reason = Some(FinishReason::parse(reason));
+                state.finish_reason = Some(FinishReason::parse(reason));
+            }
+            if let Some(usage) = value.get("usage") {
+                merge_anthropic_usage(&mut state.usage, usage);
             }
         }
         "message_stop" => {
-            *seen_protocol_event = true;
+            state.seen_protocol_event = true;
             return Ok(true);
         }
         "error" => {
@@ -1264,7 +2195,8 @@ where
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let (content, thinking, finish_reason) = match protocol {
+    let usage = value.get("usage").and_then(parse_usage_object);
+    let (content, thinking, tool_calls, finish_reason) = match protocol {
         AiProtocol::OpenAiCompatible => {
             let choice = value
                 .get("choices")
@@ -1290,27 +2222,72 @@ where
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let mut tool_calls = Vec::new();
+            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let function = call.get("function");
+                    let Some(name) = function
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    let raw_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                    let id = if raw_id.trim().is_empty() {
+                        format!("call_{}", tool_calls.len())
+                    } else {
+                        raw_id.to_owned()
+                    };
+                    let arguments =
+                        json_arguments_to_string(function.and_then(|f| f.get("arguments")));
+                    tool_calls.push(AiToolCall {
+                        id,
+                        name: name.to_owned(),
+                        arguments,
+                    });
+                }
+            }
             let reason = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
-                .map(FinishReason::parse);
-            (text, thinking, reason)
+                .map(FinishReason::parse)
+                .or_else(|| (!tool_calls.is_empty()).then_some(FinishReason::ToolCalls));
+            (text, thinking, tool_calls, reason)
         }
         AiProtocol::OpenAiResponses => {
             let status = value.get("status").and_then(Value::as_str);
-            if status == Some("incomplete")
-                && mode == ResponseMode::ConnectionProbe
-                && responses_incomplete_reason(&value) == Some("max_output_tokens")
-            {
-                (String::new(), String::new(), Some(FinishReason::Length))
+            if status == Some("incomplete") {
+                let reason = responses_incomplete_reason(&value);
+                if mode == ResponseMode::ConnectionProbe && reason == Some("max_output_tokens") {
+                    (
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                        Some(FinishReason::Length),
+                    )
+                } else if mode == ResponseMode::Chat
+                    && let Some(mapped) = reason.and_then(responses_incomplete_finish_reason)
+                    && let Ok((text, thinking, tool_calls)) = responses_json_parts(&value)
+                    && (!text.trim().is_empty() || !tool_calls.is_empty())
+                {
+                    (text, thinking, tool_calls, Some(mapped))
+                } else {
+                    return Err(classify_responses_status(&value, "incomplete", api_key));
+                }
             } else {
                 if let Some(status) = status
                     && status != "completed"
                 {
                     return Err(classify_responses_status(&value, status, api_key));
                 }
-                let text = responses_json_text(&value)?;
-                (text, String::new(), Some(FinishReason::Stop))
+                let (text, thinking, tool_calls) = responses_json_parts(&value)?;
+                let reason = if !tool_calls.is_empty() {
+                    Some(FinishReason::ToolCalls)
+                } else {
+                    Some(FinishReason::Stop)
+                };
+                (text, thinking, tool_calls, reason)
             }
         }
         AiProtocol::Anthropic => {
@@ -1322,6 +2299,7 @@ where
                 })?;
             let mut text = String::new();
             let mut thinking = String::new();
+            let mut tool_calls = Vec::new();
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
@@ -1334,23 +2312,45 @@ where
                             thinking.push_str(piece);
                         }
                     }
+                    Some("tool_use") => {
+                        if let Some(name) = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let raw_id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                            let id = if raw_id.trim().is_empty() {
+                                format!("call_{}", tool_calls.len())
+                            } else {
+                                raw_id.to_owned()
+                            };
+                            let arguments = json_arguments_to_string(block.get("input"));
+                            tool_calls.push(AiToolCall {
+                                id,
+                                name: name.to_owned(),
+                                arguments,
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
             let reason = value
                 .get("stop_reason")
                 .and_then(Value::as_str)
-                .map(FinishReason::parse);
-            (text, thinking, reason)
+                .map(FinishReason::parse)
+                .or_else(|| (!tool_calls.is_empty()).then_some(FinishReason::ToolCalls));
+            (text, thinking, tool_calls, reason)
         }
     };
 
     if protocol == AiProtocol::OpenAiResponses
         && mode == ResponseMode::Chat
         && content.trim().is_empty()
+        && tool_calls.is_empty()
     {
         return Err(AiError::InvalidResponse {
-            reason: "OpenAI Responses completed without any output text".to_owned(),
+            reason: "OpenAI Responses completed without any output text or tool calls".to_owned(),
         });
     }
 
@@ -1360,6 +2360,14 @@ where
     if !content.is_empty() {
         on_event(StreamEvent::TextDelta(content.clone()));
     }
+    for (index, tc) in tool_calls.iter().enumerate() {
+        on_event(StreamEvent::ToolCallDelta {
+            index,
+            id: Some(tc.id.clone()),
+            name: Some(tc.name.clone()),
+            arguments_delta: tc.arguments.clone(),
+        });
+    }
     on_event(StreamEvent::Done {
         finish_reason: finish_reason.clone(),
     });
@@ -1367,6 +2375,8 @@ where
     Ok(StreamResponse {
         content,
         thinking,
+        tool_calls,
+        usage,
         finish_reason,
         model,
     })

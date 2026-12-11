@@ -11,9 +11,10 @@ use shellune_core::{
 
 use crate::testing::{MockAiServer, MockResponse, SseFrame};
 use crate::{
-    ANTHROPIC_API_VERSION, AiClient, AiError, AiTimeouts, ChatMessage, ChatRequest,
-    CommandBlockContext, ContextChip, ExplicitContext, FinishReason, HostMetadataContext,
-    NoteContext, StreamEvent, resolve_endpoint_url,
+    ANTHROPIC_API_VERSION, AiClient, AiError, AiReasoningEffort, AiTimeouts, AiTokenUsage,
+    AiToolCall, AiToolSpec, ChatMessage, ChatRequest, CommandBlockContext, ContextChip,
+    ExplicitContext, FinishReason, HostMetadataContext, NoteContext, StreamEvent,
+    resolve_endpoint_url,
 };
 
 fn openai_provider(base_url: String) -> AiProviderConfig {
@@ -1946,4 +1947,898 @@ fn list_models_discovers_and_sorts_models_and_enforces_http_guard() {
         )
         .expect("list models");
     assert_eq!(models, vec!["gpt-4.1", "gpt-4.1-mini"]);
+}
+
+fn sample_tools() -> Vec<AiToolSpec> {
+    vec![
+        AiToolSpec::new(
+            "read_terminal_output",
+            "Read recent redacted output from a terminal session.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "lines": { "type": "integer" }
+                },
+                "required": ["session_id"]
+            }),
+        ),
+        AiToolSpec::new(
+            "list_hosts",
+            "List saved non-secret hosts.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn pure_chat_omits_tools_and_mcp_servers_across_all_three_protocols() {
+    let openai = openai_provider("http://127.0.0.1:8080/v1".to_owned());
+    let responses = responses_provider("http://127.0.0.1:8080/v1".to_owned());
+    let anthropic = anthropic_provider("http://127.0.0.1:8080".to_owned());
+
+    for provider in [&openai, &responses, &anthropic] {
+        let payload = AiClient::build_payload(provider, &ChatRequest::new("Explain TCP TIME_WAIT"))
+            .expect("pure chat payload");
+        let obj = payload.as_object().expect("json object");
+        assert!(
+            !obj.contains_key("tools"),
+            "Pure Chat must never emit tools for {:?}: {payload}",
+            provider.protocol()
+        );
+        assert!(
+            !obj.contains_key("mcp_servers"),
+            "Pure Chat must never emit mcp_servers for {:?}: {payload}",
+            provider.protocol()
+        );
+        let wire = serde_json::to_string(&payload).expect("serialize");
+        assert!(!wire.contains("mcp_servers"), "{wire}");
+    }
+}
+
+#[test]
+fn model_override_and_reasoning_effort_serialize_across_all_three_protocols() {
+    let openai = openai_provider("http://127.0.0.1:8080/v1".to_owned());
+    let responses = responses_provider("http://127.0.0.1:8080/v1".to_owned());
+    let anthropic = anthropic_provider("http://127.0.0.1:8080".to_owned());
+
+    // OpenAI Compatible: model_override + reasoning_effort + stream_options.include_usage
+    let req_openai = ChatRequest::new("Analyze logs")
+        .with_model_override("o3-mini")
+        .with_reasoning_effort(AiReasoningEffort::High);
+    let p_openai = AiClient::build_payload(&openai, &req_openai).expect("openai payload");
+    assert_eq!(p_openai["model"], "o3-mini");
+    assert_eq!(p_openai["reasoning_effort"], "high");
+    assert_eq!(p_openai["stream_options"], json!({ "include_usage": true }));
+    assert!(p_openai.get("tools").is_none());
+
+    // OpenAI Responses: model_override + reasoning.effort
+    let req_responses = ChatRequest::new("Analyze logs")
+        .with_model_override("o4-mini")
+        .with_reasoning_effort(AiReasoningEffort::Medium);
+    let p_responses =
+        AiClient::build_payload(&responses, &req_responses).expect("responses payload");
+    assert_eq!(p_responses["model"], "o4-mini");
+    assert_eq!(p_responses["reasoning"], json!({ "effort": "medium" }));
+    assert!(p_responses.get("tools").is_none());
+
+    // Anthropic: model_override + thinking.budget_tokens and max_tokens > budget_tokens
+    let req_anthro_high = ChatRequest::new("Analyze logs")
+        .with_model_override("claude-opus-4-20250514")
+        .with_temperature(0.4)
+        .with_reasoning_effort(AiReasoningEffort::High);
+    let p_anthro_high =
+        AiClient::build_payload(&anthropic, &req_anthro_high).expect("anthropic high payload");
+    assert_eq!(p_anthro_high["model"], "claude-opus-4-20250514");
+    assert_eq!(p_anthro_high["thinking"]["type"], "enabled");
+    let budget = p_anthro_high["thinking"]["budget_tokens"]
+        .as_u64()
+        .expect("budget_tokens");
+    let max_tokens = p_anthro_high["max_tokens"].as_u64().expect("max_tokens");
+    assert!(
+        max_tokens > budget,
+        "Anthropic max_tokens ({max_tokens}) must exceed budget_tokens ({budget})"
+    );
+    assert!(
+        p_anthro_high.get("temperature").is_none(),
+        "Anthropic omits temperature when extended thinking is enabled"
+    );
+
+    // Anthropic respects larger caller max_tokens when already > budget_tokens
+    let req_anthro_low = ChatRequest::new("Analyze logs")
+        .with_max_tokens(8192)
+        .with_reasoning_effort(AiReasoningEffort::Low);
+    let p_anthro_low =
+        AiClient::build_payload(&anthropic, &req_anthro_low).expect("anthropic low payload");
+    assert_eq!(p_anthro_low["thinking"]["budget_tokens"], 1024);
+    assert_eq!(p_anthro_low["max_tokens"], 8192);
+
+    // Blank model_override falls back to provider.model(); invalid control char is rejected.
+    let blank_override =
+        AiClient::build_payload(&openai, &ChatRequest::new("hi").with_model_override("   "))
+            .expect("blank falls back");
+    assert_eq!(blank_override["model"], "gpt-4.1-mini");
+
+    let bad_override = AiClient::build_payload(
+        &openai,
+        &ChatRequest::new("hi").with_model_override("bad\nmodel"),
+    )
+    .expect_err("control char rejected");
+    assert!(matches!(bad_override, AiError::InvalidConfig { .. }));
+}
+
+#[test]
+fn tool_definitions_and_tool_history_serialize_across_all_three_protocols() {
+    let openai = openai_provider("http://127.0.0.1:8080/v1".to_owned());
+    let responses = responses_provider("http://127.0.0.1:8080/v1".to_owned());
+    let anthropic = anthropic_provider("http://127.0.0.1:8080".to_owned());
+
+    // Multi-step tool loop continuation with empty prompt and parallel tool results.
+    let history = vec![
+        ChatMessage::user("Why is nginx down?"),
+        ChatMessage::assistant_with_tool_calls(
+            "",
+            vec![
+                AiToolCall::new(
+                    "call_1",
+                    "read_terminal_output",
+                    r#"{"session_id":"s1","lines":50}"#,
+                ),
+                AiToolCall::new("call_2", "list_hosts", "{}"),
+            ],
+        ),
+        ChatMessage::tool_result(
+            "call_1",
+            Some("read_terminal_output".to_owned()),
+            "nginx: [emerg] bind failed",
+            false,
+        ),
+        ChatMessage::tool_result(
+            "call_2",
+            Some("list_hosts".to_owned()),
+            "denied by user",
+            true,
+        ),
+    ];
+
+    let req = ChatRequest::new("")
+        .with_history(history)
+        .with_tools(sample_tools());
+
+    // 1. OpenAI Compatible
+    let p_openai = AiClient::build_payload(&openai, &req).expect("openai tool payload");
+    assert!(p_openai.get("mcp_servers").is_none());
+    let openai_tools = p_openai["tools"].as_array().expect("tools");
+    assert_eq!(openai_tools.len(), 2);
+    assert_eq!(openai_tools[0]["type"], "function");
+    assert_eq!(openai_tools[0]["function"]["name"], "read_terminal_output");
+    let openai_msgs = p_openai["messages"].as_array().expect("messages");
+    // [system, user, assistant(tool_calls), tool(call_1), tool(call_2)]
+    assert_eq!(openai_msgs.len(), 5);
+    assert_eq!(openai_msgs[2]["role"], "assistant");
+    assert!(openai_msgs[2]["content"].is_null());
+    assert_eq!(openai_msgs[2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(
+        openai_msgs[2]["tool_calls"][0]["function"]["name"],
+        "read_terminal_output"
+    );
+    assert_eq!(openai_msgs[3]["role"], "tool");
+    assert_eq!(openai_msgs[3]["tool_call_id"], "call_1");
+    assert_eq!(openai_msgs[4]["role"], "tool");
+    assert_eq!(openai_msgs[4]["tool_call_id"], "call_2");
+
+    // 2. OpenAI Responses (flat function schema + function_call / function_call_output items)
+    let p_responses = AiClient::build_payload(&responses, &req).expect("responses tool payload");
+    assert!(p_responses.get("mcp_servers").is_none());
+    let resp_tools = p_responses["tools"].as_array().expect("tools");
+    assert_eq!(resp_tools.len(), 2);
+    assert_eq!(resp_tools[0]["type"], "function");
+    assert_eq!(resp_tools[0]["name"], "read_terminal_output");
+    assert!(resp_tools[0].get("function").is_none());
+    let resp_input = p_responses["input"].as_array().expect("input");
+    assert_eq!(resp_input.len(), 5);
+    assert_eq!(resp_input[1]["type"], "function_call");
+    assert_eq!(resp_input[1]["call_id"], "call_1");
+    assert_eq!(resp_input[2]["type"], "function_call");
+    assert_eq!(resp_input[2]["call_id"], "call_2");
+    assert_eq!(resp_input[3]["type"], "function_call_output");
+    assert_eq!(resp_input[3]["call_id"], "call_1");
+    assert_eq!(resp_input[4]["type"], "function_call_output");
+    assert_eq!(resp_input[4]["call_id"], "call_2");
+
+    // 3. Anthropic (input_schema + assistant tool_use blocks + merged user tool_result blocks)
+    let p_anthro = AiClient::build_payload(&anthropic, &req).expect("anthropic tool payload");
+    assert!(p_anthro.get("mcp_servers").is_none());
+    let anthro_tools = p_anthro["tools"].as_array().expect("tools");
+    assert_eq!(anthro_tools.len(), 2);
+    assert_eq!(anthro_tools[0]["name"], "read_terminal_output");
+    assert!(anthro_tools[0]["input_schema"].is_object());
+    let anthro_msgs = p_anthro["messages"].as_array().expect("messages");
+    // [user, assistant([tool_use, tool_use]), user([tool_result, tool_result])]
+    assert_eq!(anthro_msgs.len(), 3);
+    assert_eq!(anthro_msgs[1]["role"], "assistant");
+    assert_eq!(anthro_msgs[1]["content"][0]["type"], "tool_use");
+    assert_eq!(anthro_msgs[1]["content"][0]["id"], "call_1");
+    assert_eq!(
+        anthro_msgs[1]["content"][0]["input"],
+        json!({"session_id": "s1", "lines": 50})
+    );
+    assert_eq!(anthro_msgs[2]["role"], "user");
+    let results = anthro_msgs[2]["content"]
+        .as_array()
+        .expect("merged results");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["type"], "tool_result");
+    assert_eq!(results[0]["tool_use_id"], "call_1");
+    assert!(results[0].get("is_error").is_none());
+    assert_eq!(results[1]["type"], "tool_result");
+    assert_eq!(results[1]["tool_use_id"], "call_2");
+    assert_eq!(results[1]["is_error"], true);
+}
+
+#[test]
+fn openai_compatible_parses_streaming_and_json_tool_calls_usage_and_finish_reasons() {
+    let server = MockAiServer::start();
+    let provider = openai_provider(server.base_url("v1"));
+    let client = AiClient::new();
+
+    // 1. Streaming SSE with parallel tool calls + trailing usage-only chunk
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "model": "gpt-4.1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_read_1",
+                                "type": "function",
+                                "function": { "name": "read_terminal_output", "arguments": "{\"session_id\":" }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                })
+            )),
+            SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "model": "gpt-4.1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "function": { "arguments": "\"sess-9\"}" }
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_hosts_2",
+                                    "type": "function",
+                                    "function": { "name": "list_hosts", "arguments": "{}" }
+                                }
+                            ]
+                        },
+                        "finish_reason": null
+                    }]
+                })
+            )),
+            SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "model": "gpt-4.1",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+                })
+            )),
+            SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "model": "gpt-4.1",
+                    "choices": [],
+                    "usage": { "prompt_tokens": 120, "completion_tokens": 35, "total_tokens": 155 }
+                })
+            )),
+            SseFrame::immediate("data: [DONE]\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+
+    let mut events = Vec::new();
+    let sse_res = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Check active session").with_tools(sample_tools()),
+            Arc::new(AtomicBool::new(false)),
+            |ev| events.push(ev),
+        )
+        .expect("openai tool SSE");
+
+    assert_eq!(sse_res.content, "");
+    assert_eq!(sse_res.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(
+        sse_res.usage,
+        Some(AiTokenUsage {
+            input_tokens: 120,
+            output_tokens: 35,
+            total_tokens: 155,
+        })
+    );
+    assert_eq!(
+        sse_res.tool_calls,
+        vec![
+            AiToolCall::new(
+                "call_read_1",
+                "read_terminal_output",
+                r#"{"session_id":"sess-9"}"#,
+            ),
+            AiToolCall::new("call_hosts_2", "list_hosts", "{}"),
+        ]
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some(id),
+            name: Some(name),
+            ..
+        } if id == "call_read_1" && name == "read_terminal_output"
+    )));
+
+    // 2. Non-streaming JSON with reasoning_content, tool_calls, and usage
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "model": "deepseek-reasoner",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "Need host list first.",
+                    "tool_calls": [{
+                        "id": "call_json_1",
+                        "type": "function",
+                        "function": { "name": "list_hosts", "arguments": "{}" }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62 }
+        })
+        .to_string(),
+    });
+    let json_res = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("List hosts").with_tools(sample_tools()),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("openai tool JSON");
+    assert_eq!(json_res.thinking, "Need host list first.");
+    assert_eq!(json_res.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(json_res.tool_calls.len(), 1);
+    assert_eq!(json_res.tool_calls[0].id, "call_json_1");
+    assert_eq!(
+        json_res.usage,
+        Some(AiTokenUsage {
+            input_tokens: 50,
+            output_tokens: 12,
+            total_tokens: 62,
+        })
+    );
+}
+
+#[test]
+fn openai_responses_parses_streaming_tool_calls_usage_truncation_and_empty_text_tool_turns() {
+    let server = MockAiServer::start();
+    let provider = responses_provider(server.base_url("v1"));
+    let client = AiClient::new();
+
+    // 1. Tool-call-only streaming turn (empty text MUST succeed) + reasoning + usage
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(format!(
+                "event: response.reasoning_summary_text.delta\ndata: {}\n\n",
+                json!({
+                    "type": "response.reasoning_summary_text.delta",
+                    "delta": "Inspecting terminal output."
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: response.output_item.added\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 1,
+                    "item": {
+                        "id": "fc_item_1",
+                        "type": "function_call",
+                        "call_id": "call_resp_1",
+                        "name": "read_terminal_output",
+                        "arguments": ""
+                    }
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: response.function_call_arguments.delta\ndata: {}\n\n",
+                json!({
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": "fc_item_1",
+                    "output_index": 1,
+                    "delta": "{\"session_id\":"
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: response.function_call_arguments.delta\ndata: {}\n\n",
+                json!({
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": "fc_item_1",
+                    "output_index": 1,
+                    "delta": "\"s-42\"}"
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: response.function_call_arguments.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": "fc_item_1",
+                    "output_index": 1,
+                    "arguments": "{\"session_id\":\"s-42\"}"
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: response.output_item.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "id": "fc_item_1",
+                        "type": "function_call",
+                        "call_id": "call_resp_1",
+                        "name": "read_terminal_output",
+                        "arguments": "{\"session_id\":\"s-42\"}"
+                    }
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_1",
+                        "status": "completed",
+                        "model": "o4-mini",
+                        "usage": { "input_tokens": 210, "output_tokens": 44, "total_tokens": 254 }
+                    }
+                })
+            )),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+
+    let mut events = Vec::new();
+    let res = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Check session").with_tools(sample_tools()),
+            Arc::new(AtomicBool::new(false)),
+            |ev| events.push(ev),
+        )
+        .expect("responses tool-call-only SSE succeeds");
+
+    assert_eq!(res.content, "");
+    assert_eq!(res.thinking, "Inspecting terminal output.");
+    assert_eq!(res.model.as_deref(), Some("o4-mini"));
+    assert_eq!(res.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(
+        res.usage,
+        Some(AiTokenUsage {
+            input_tokens: 210,
+            output_tokens: 44,
+            total_tokens: 254,
+        })
+    );
+    assert_eq!(
+        res.tool_calls,
+        vec![AiToolCall::new(
+            "call_resp_1",
+            "read_terminal_output",
+            r#"{"session_id":"s-42"}"#,
+        )]
+    );
+    assert!(events.contains(&StreamEvent::ThinkingDelta(
+        "Inspecting terminal output.".to_owned()
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some(id),
+            name: Some(name),
+            ..
+        } if id == "call_resp_1" && name == "read_terminal_output"
+    )));
+
+    // 2. Truncated SSE stream (partial text + response.incomplete max_output_tokens) -> FinishReason::Length
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(format!(
+                "event: response.output_text.delta\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_text.delta",
+                    "delta": "Partial explanation before hitting token cap..."
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: response.incomplete\ndata: {}\n\n",
+                json!({
+                    "type": "response.incomplete",
+                    "response": {
+                        "status": "incomplete",
+                        "model": "gpt-4.1-mini",
+                        "incomplete_details": { "reason": "max_output_tokens" },
+                        "usage": { "input_tokens": 30, "output_tokens": 100, "total_tokens": 130 }
+                    }
+                })
+            )),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+
+    let truncated = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Write a long guide"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("partial output with max_output_tokens returns Length");
+    assert_eq!(
+        truncated.content,
+        "Partial explanation before hitting token cap..."
+    );
+    assert_eq!(truncated.finish_reason, Some(FinishReason::Length));
+    assert_eq!(
+        truncated.usage,
+        Some(AiTokenUsage {
+            input_tokens: 30,
+            output_tokens: 100,
+            total_tokens: 130,
+        })
+    );
+}
+
+#[test]
+fn openai_responses_non_streaming_json_parses_reasoning_tool_calls_usage_and_truncation() {
+    let server = MockAiServer::start();
+    let provider = responses_provider(server.base_url("v1"));
+    let client = AiClient::new();
+
+    // 1. Non-streaming reasoning blocks + message text + usage
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "status": "completed",
+            "model": "o3",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "summary": [
+                        { "type": "summary_text", "text": "Step 1: check socket state." },
+                        { "type": "summary_text", "text": "Step 2: verify systemd unit." }
+                    ]
+                },
+                {
+                    "type": "message",
+                    "content": [{ "type": "output_text", "text": "Run `systemctl status nginx`." }]
+                }
+            ],
+            "usage": { "input_tokens": 64, "output_tokens": 28, "total_tokens": 92 }
+        })
+        .to_string(),
+    });
+    let mut events = Vec::new();
+    let res = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Check nginx"),
+            Arc::new(AtomicBool::new(false)),
+            |ev| events.push(ev),
+        )
+        .expect("responses non-streaming reasoning");
+    assert_eq!(
+        res.thinking,
+        "Step 1: check socket state.\nStep 2: verify systemd unit."
+    );
+    assert_eq!(res.content, "Run `systemctl status nginx`.");
+    assert_eq!(res.finish_reason, Some(FinishReason::Stop));
+    assert_eq!(
+        res.usage,
+        Some(AiTokenUsage {
+            input_tokens: 64,
+            output_tokens: 28,
+            total_tokens: 92,
+        })
+    );
+    assert!(events.contains(&StreamEvent::ThinkingDelta(res.thinking.clone())));
+
+    // 2. Non-streaming tool-call-only response with reasoning block (empty text succeeds!)
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "status": "completed",
+            "model": "o4-mini",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "content": [{ "type": "reasoning_text", "text": "Need to list hosts first." }]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_fc_9",
+                    "name": "list_hosts",
+                    "arguments": "{}"
+                }
+            ],
+            "usage": { "input_tokens": 40, "output_tokens": 15, "total_tokens": 55 }
+        })
+        .to_string(),
+    });
+    let tool_only = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Which hosts exist?").with_tools(sample_tools()),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("responses non-streaming tool-call-only");
+    assert_eq!(tool_only.content, "");
+    assert_eq!(tool_only.thinking, "Need to list hosts first.");
+    assert_eq!(tool_only.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(
+        tool_only.tool_calls,
+        vec![AiToolCall::new("call_fc_9", "list_hosts", "{}")]
+    );
+
+    // 3. Non-streaming incomplete with partial text -> FinishReason::Length
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "status": "incomplete",
+            "model": "gpt-4.1-mini",
+            "incomplete_details": { "reason": "max_output_tokens" },
+            "output_text": "Truncated output text",
+            "usage": { "input_tokens": 20, "output_tokens": 16, "total_tokens": 36 }
+        })
+        .to_string(),
+    });
+    let incomplete_partial = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Explain"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("incomplete with partial text returns Length");
+    assert_eq!(incomplete_partial.content, "Truncated output text");
+    assert_eq!(incomplete_partial.finish_reason, Some(FinishReason::Length));
+}
+
+#[test]
+fn anthropic_parses_streaming_and_json_tool_use_usage_and_finish_reasons() {
+    let server = MockAiServer::start();
+    let provider = anthropic_provider(server.base_url(""));
+    let client = AiClient::new();
+
+    // 1. Streaming SSE with message_start usage + thinking + text + 2 tool_use blocks (1 with empty input) + message_delta usage
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_1",
+                        "model": "claude-sonnet-4-20250514",
+                        "usage": { "input_tokens": 180, "output_tokens": 2 }
+                    }
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "thinking", "thinking": "" }
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "thinking_delta", "thinking": "Checking terminal and hosts." }
+                })
+            )),
+            SseFrame::immediate("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"),
+            SseFrame::immediate(format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": { "type": "text", "text": "Let me inspect that." }
+                })
+            )),
+            SseFrame::immediate("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"),
+            SseFrame::immediate(format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_start",
+                    "index": 2,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "read_terminal_output",
+                        "input": {}
+                    }
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": { "type": "input_json_delta", "partial_json": "{\"session_id\":" }
+                })
+            )),
+            SseFrame::immediate(format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": { "type": "input_json_delta", "partial_json": "\"s1\",\"lines\":40}" }
+                })
+            )),
+            SseFrame::immediate("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n"),
+            SseFrame::immediate(format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_start",
+                    "index": 3,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_2",
+                        "name": "list_hosts",
+                        "input": {}
+                    }
+                })
+            )),
+            SseFrame::immediate("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n"),
+            SseFrame::immediate(format!(
+                "event: message_delta\ndata: {}\n\n",
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "tool_use" },
+                    "usage": { "output_tokens": 58 }
+                })
+            )),
+            SseFrame::immediate("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+
+    let mut events = Vec::new();
+    let sse_res = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Inspect server").with_tools(sample_tools()),
+            Arc::new(AtomicBool::new(false)),
+            |ev| events.push(ev),
+        )
+        .expect("anthropic tool_use SSE");
+
+    assert_eq!(sse_res.thinking, "Checking terminal and hosts.");
+    assert_eq!(sse_res.content, "Let me inspect that.");
+    assert_eq!(sse_res.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(
+        sse_res.usage,
+        Some(AiTokenUsage {
+            input_tokens: 180,
+            output_tokens: 58,
+            total_tokens: 238,
+        })
+    );
+    assert_eq!(
+        sse_res.tool_calls,
+        vec![
+            AiToolCall::new(
+                "toolu_1",
+                "read_terminal_output",
+                r#"{"session_id":"s1","lines":40}"#,
+            ),
+            AiToolCall::new("toolu_2", "list_hosts", "{}"),
+        ]
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some(id),
+            name: Some(name),
+            ..
+        } if id == "toolu_1" && name == "read_terminal_output"
+    )));
+
+    // 2. Non-streaming JSON with tool_use + usage + max_tokens mapping
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "model": "claude-sonnet-4-20250514",
+            "content": [
+                { "type": "thinking", "thinking": "Deciding tool." },
+                { "type": "text", "text": "Checking." },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_json_1",
+                    "name": "read_terminal_output",
+                    "input": { "session_id": "s2" }
+                }
+            ],
+            "stop_reason": "tool_use",
+            "usage": { "input_tokens": 90, "output_tokens": 25 }
+        })
+        .to_string(),
+    });
+    let json_res = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Check").with_tools(sample_tools()),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("anthropic tool_use JSON");
+    assert_eq!(json_res.thinking, "Deciding tool.");
+    assert_eq!(json_res.content, "Checking.");
+    assert_eq!(json_res.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(json_res.tool_calls.len(), 1);
+    assert_eq!(json_res.tool_calls[0].id, "toolu_json_1");
+    assert_eq!(
+        json_res.tool_calls[0]
+            .parsed_arguments()
+            .expect("valid json"),
+        json!({ "session_id": "s2" })
+    );
+    assert_eq!(
+        json_res.usage,
+        Some(AiTokenUsage {
+            input_tokens: 90,
+            output_tokens: 25,
+            total_tokens: 115,
+        })
+    );
 }
