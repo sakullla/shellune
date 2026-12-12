@@ -1,36 +1,52 @@
 //! Built-in AI Assistant state: provider library, device-local conversation
-//! history, explicit context chips, streaming cancellation, and provider editor
-//! state (R1, R5, R6, R9, R11).
+//! history, explicit context chips, per-conversation isolated drafts, concurrent
+//! streaming + approval-gated internal troubleshooting tool loop, and provider
+//! editor state (R1, R2, R3, R4, R10, R11).
 //!
-//! Deliberately contains zero external MCP Client state or configuration (R9).
+//! Deliberately contains zero external MCP Client state or configuration (R11).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use gpui::{Entity, FocusHandle, Pixels, ScrollHandle, px};
+use uuid::Uuid;
 
-use shellune_ai::{ContextChip, ExplicitContext};
+use shellune_ai::{
+    AiTokenUsage, AiToolCall, ChatMessage, ContextChip, ExplicitContext, FinishReason,
+};
 use shellune_core::{
-    AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem, MdBlock,
-    SessionId, parse_markdown,
+    AiBookProblem, AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem,
+    AiReasoningEffort, HostId, MdBlock, SecretString, SessionId, check_ai_output_limit,
+    check_ai_temperature, parse_markdown,
+};
+use shellune_mcp::{
+    ApprovalContext, ApprovalOperation, ApprovalRiskAssessment, ApprovalRiskLevel,
+    ExecuteCommandOptions,
 };
 use shellune_storage::{
-    AiConversation, AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiProviderStore,
+    AiConversation, AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiMessageRole,
+    AiProviderStore, AiStoredToolRecord,
 };
 
 use crate::app::copy::{self, Locale};
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 
-/// Why an AI provider configuration save was refused.
+/// Maximum number of sequential tool-call steps permitted within a single user
+/// turn in Troubleshooting Assistant mode (prevents unbounded loops, R3).
+pub const AI_MAX_TOOL_STEPS: usize = 12;
+
+/// Why an AI provider configuration, rule, or slash template save was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiProviderSaveError {
-    /// Field validation failed (blank name, invalid URL, unconfirmed non-loopback HTTP, etc.).
+    /// Core provider field validation failed.
     Problem(AiProviderProblem),
+    /// Extended provider options, system rules, or slash template validation failed.
+    Book(AiBookProblem),
     /// Atomic persistence failed or an unreadable file was protected from overwrite.
     Write(String),
 }
@@ -41,6 +57,7 @@ impl AiProviderSaveError {
     pub fn text(&self, locale: Locale) -> String {
         match self {
             Self::Problem(problem) => copy::ai_provider_problem_text(problem, locale),
+            Self::Book(problem) => copy::ai_book_problem_text(problem, locale),
             Self::Write(reason) => {
                 let strings = copy::ai_for(locale);
                 copy::fill(strings.save_failed, &[("reason", reason)])
@@ -49,7 +66,7 @@ impl AiProviderSaveError {
     }
 }
 
-/// Syncable non-secret AI provider configurations (`ai_providers.json`).
+/// Syncable non-secret AI provider configurations, rules, and custom slash templates (`ai_providers.json`).
 #[derive(Clone, Debug)]
 pub struct AiProviderLibrary {
     store: AiProviderStore,
@@ -174,6 +191,81 @@ impl AiProviderLibrary {
         Ok(removed)
     }
 
+    /// Updates or clears the global operational system prompt and commits atomically (R2).
+    pub fn set_global_system_prompt(
+        &mut self,
+        prompt: Option<String>,
+    ) -> Result<(), AiProviderSaveError> {
+        let mut next = self.book.clone();
+        next.set_global_system_prompt(prompt)
+            .map_err(AiProviderSaveError::Book)?;
+        self.commit(next)
+    }
+
+    /// Sets or updates a host-specific operational system rule and commits atomically (R2).
+    pub fn set_host_system_prompt(
+        &mut self,
+        host_id: HostId,
+        prompt: impl Into<String>,
+    ) -> Result<(), AiProviderSaveError> {
+        let mut next = self.book.clone();
+        next.set_host_system_prompt(host_id, prompt)
+            .map_err(AiProviderSaveError::Book)?;
+        self.commit(next)
+    }
+
+    /// Removes a host-specific system rule and commits atomically (R2).
+    pub fn remove_host_system_prompt(
+        &mut self,
+        host_id: HostId,
+    ) -> Result<bool, AiProviderSaveError> {
+        let mut next = self.book.clone();
+        let removed = next.remove_host_system_prompt(host_id).is_some();
+        if removed {
+            self.commit(next)?;
+        }
+        Ok(removed)
+    }
+
+    /// Creates a new custom slash command template and commits atomically (R2).
+    pub fn create_slash_template(
+        &mut self,
+        command: impl Into<String>,
+        title: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Result<String, AiProviderSaveError> {
+        let mut next = self.book.clone();
+        let id = next
+            .create_slash_template(command, title, prompt)
+            .map_err(AiProviderSaveError::Book)?;
+        self.commit(next)?;
+        Ok(id)
+    }
+
+    /// Updates an existing custom slash command template and commits atomically (R2).
+    pub fn update_slash_template(
+        &mut self,
+        id: &str,
+        command: impl Into<String>,
+        title: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Result<(), AiProviderSaveError> {
+        let mut next = self.book.clone();
+        next.update_slash_template(id, command, title, prompt)
+            .map_err(AiProviderSaveError::Book)?;
+        self.commit(next)
+    }
+
+    /// Removes a custom slash command template and commits atomically (R2).
+    pub fn remove_slash_template(&mut self, id: &str) -> Result<bool, AiProviderSaveError> {
+        let mut next = self.book.clone();
+        let removed = next.remove_slash_template(id).is_some();
+        if removed {
+            self.commit(next)?;
+        }
+        Ok(removed)
+    }
+
     fn commit(&mut self, next: AiProviderBook) -> Result<(), AiProviderSaveError> {
         if let Some(problem) = self.read_problem.clone() {
             let reason = format!("{} · {}", self.store.path().display(), problem.trim());
@@ -201,7 +293,7 @@ impl AiProviderLibrary {
     }
 }
 
-/// Device-local AI conversation history (`ai_history.json`, excluded from sync — R5, R11).
+/// Device-local AI conversation history (`ai_history.json`, excluded from sync — R4, R11).
 #[derive(Clone, Debug)]
 pub struct AiHistoryLibrary {
     store: AiHistoryStore,
@@ -230,6 +322,12 @@ impl AiHistoryLibrary {
         }
     }
 
+    /// All persisted conversations across every scope (R4).
+    #[must_use]
+    pub fn conversations(&self) -> &[AiConversation] {
+        self.book.conversations()
+    }
+
     /// Looks up one conversation by key (`"global"`, `"host:<uuid>"`, `"thread:<uuid>"`, etc.).
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&AiConversation> {
@@ -242,12 +340,53 @@ impl AiHistoryLibrary {
         self.book.threads_for_scope(scope)
     }
 
-    /// Creates a new empty conversation thread in `scope` and persists locally (R4).
+    /// Creates a new empty conversation thread in `scope` and persists locally.
+    #[allow(dead_code)]
     pub fn create_thread(&mut self, scope: impl Into<String>, now_unix: u64) -> String {
         let mut next = self.book.clone();
         let id = next.create_thread(scope, now_unix);
         self.commit(next);
         id
+    }
+
+    /// Updates persisted `(provider_id, model)` binding for conversation `id` (R2).
+    pub fn set_conversation_model(
+        &mut self,
+        id: &str,
+        provider_id: Option<AiProviderId>,
+        model: Option<String>,
+    ) -> bool {
+        let mut next = self.book.clone();
+        if !next.set_conversation_model(id, provider_id, model) {
+            return false;
+        }
+        self.commit(next);
+        true
+    }
+
+    /// Updates persisted assistant mode (`Some(true)` = Assistant, `Some(false)` = Pure Chat) (R3).
+    pub fn set_conversation_assistant_mode(
+        &mut self,
+        id: &str,
+        assistant_mode: Option<bool>,
+    ) -> bool {
+        let mut next = self.book.clone();
+        if !next.set_conversation_assistant_mode(id, assistant_mode) {
+            return false;
+        }
+        self.commit(next);
+        true
+    }
+
+    /// Clears only the messages inside conversation `id`, preserving its thread
+    /// title, scope, model binding, assistant mode, and monotonic `next_message_id` (R4).
+    pub fn clear_conversation_messages(&mut self, id: &str, now_unix: u64) -> bool {
+        let mut next = self.book.clone();
+        if !next.clear_conversation_messages(id, now_unix) {
+            return false;
+        }
+        self.commit(next);
+        true
     }
 
     /// Renames a conversation thread and persists locally (R4).
@@ -348,7 +487,8 @@ impl AiHistoryLibrary {
         self.commit(next);
     }
 
-    /// Clears one conversation by id.
+    /// Removes one conversation by id.
+    #[allow(dead_code)]
     pub fn clear_conversation(&mut self, conversation_id: &str) {
         let mut next = self.book.clone();
         if next.clear_conversation(conversation_id) {
@@ -581,7 +721,6 @@ pub enum AiConnectionTestState {
     VaultLocked,
 }
 
-/// Editor form state for adding or editing an AI provider in Settings (R5).
 /// Non-secret values an AI provider editor started with. The typed key is never
 /// included: dirty tracking only asks whether a new secret was entered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -590,10 +729,15 @@ pub struct AiProviderOriginal {
     pub protocol: AiProtocol,
     pub base_url: String,
     pub model: String,
+    pub models: Vec<String>,
+    pub temperature: String,
+    pub max_output_limit: String,
+    pub reasoning_effort: Option<AiReasoningEffort>,
     pub clear_api_key: bool,
     pub allow_insecure_http: bool,
 }
 
+/// Editor form state for adding or editing an AI provider in Settings (R2, R5).
 pub struct AiProviderEditor {
     /// Existing provider id, or `None` when adding a new provider.
     pub id: Option<AiProviderId>,
@@ -607,8 +751,22 @@ pub struct AiProviderEditor {
     pub protocol: AiProtocol,
     /// Base URL field.
     pub base_url: Entity<TextField>,
-    /// Model identifier field.
+    /// Default model identifier field.
     pub model: Entity<TextField>,
+    /// Additional selectable model identifiers associated with this provider (R2).
+    pub models: Vec<String>,
+    /// Inline input for adding a custom model ID to `models` (R2).
+    pub custom_model_input: Entity<TextField>,
+    /// Live filter text inside the scrollable fetched-model dropdown (R2).
+    pub model_filter: Entity<TextField>,
+    /// Whether the scrollable fetched-model dropdown is currently expanded (R2).
+    pub model_dropdown_open: bool,
+    /// Optional temperature text field (`0.0..=2.0`, R2).
+    pub temperature: Entity<TextField>,
+    /// Optional max output limit text field (`1..=1_000_000`, R2).
+    pub max_output_limit: Entity<TextField>,
+    /// Optional reasoning effort selection (R2).
+    pub reasoning_effort: Option<AiReasoningEffort>,
     /// Masked API key field (stored in encrypted `VaultStore`, never plaintext).
     pub api_key: Entity<TextField>,
     /// Whether the user explicitly checked "Remove stored API key" when editing.
@@ -623,6 +781,10 @@ pub struct AiProviderEditor {
     pub base_url_problem: Option<String>,
     /// Validation beside the model field.
     pub model_problem: Option<String>,
+    /// Validation beside the temperature field.
+    pub temperature_problem: Option<String>,
+    /// Validation beside the max output limit field.
+    pub max_output_problem: Option<String>,
     /// Inline persistence error, or a validation error with no single field.
     pub problem: Option<String>,
     /// Transient connection test result or running probe handle (never affects `is_dirty`).
@@ -638,6 +800,10 @@ impl AiProviderEditor {
             || self.protocol != self.original.protocol
             || self.base_url.read(cx).text() != self.original.base_url
             || self.model.read(cx).text() != self.original.model
+            || self.models != self.original.models
+            || self.temperature.read(cx).text() != self.original.temperature
+            || self.max_output_limit.read(cx).text() != self.original.max_output_limit
+            || self.reasoning_effort != self.original.reasoning_effort
             || self.clear_api_key != self.original.clear_api_key
             || self.allow_insecure_http != self.original.allow_insecure_http
             || !self.api_key.read(cx).text().is_empty()
@@ -654,11 +820,32 @@ impl AiProviderEditor {
     }
 }
 
-/// Active streaming AI request state (R1, R4, R5).
+/// One write/exec/SFTP/connect tool call awaiting inline human approval inside a Chat turn (R3).
+pub struct AiPendingToolApproval {
+    /// Original tool call requested by the model.
+    pub call: AiToolCall,
+    /// Structured operation details shown to the user.
+    pub operation: ApprovalOperation,
+    /// Target-pane context (including `is_alternate_screen` for TUI protection).
+    pub context: ApprovalContext,
+    /// Live risk assessment (re-evaluated whenever the user edits the payload).
+    pub risk: ApprovalRiskAssessment,
+    /// Optional execution options (e.g. wait-for-completion for `execute_terminal_command`).
+    pub execute_options: Option<ExecuteCommandOptions>,
+    /// Inline payload editor for editable operations (`insert_terminal_text`,
+    /// `execute_terminal_command`, `create_note`, `update_note`, `append_note`, `sftp_write_file`).
+    pub payload_editor: Option<Entity<TextArea>>,
+    /// Optional deny reason input fed back to the model when the user denies.
+    pub deny_reason: Entity<TextField>,
+    /// Timestamp when the tool call started awaiting approval.
+    pub started_at: Instant,
+}
+
+/// Active streaming AI request and multi-step tool loop state for one conversation (R2, R3, R4).
 pub struct AiStreamState {
     /// Monotonic request identifier to ignore stale events after cancellation.
     pub request_id: u64,
-    /// Cooperative cancellation flag shared with the background SSE reader.
+    /// Cooperative cancellation flag shared with the active background SSE reader.
     pub cancel: Arc<AtomicBool>,
     /// Conversation thread key receiving the response.
     pub conversation_id: String,
@@ -666,14 +853,47 @@ pub struct AiStreamState {
     pub scope: String,
     /// Active session id where this stream was started, if any (for Jump to active chat).
     pub session_id: Option<SessionId>,
-    /// Provider used for this turn.
+    /// Provider id used for this turn.
     pub provider_id: AiProviderId,
-    /// Accumulated assistant text received so far.
+    /// Cloned provider config snapshot for multi-step tool rounds.
+    pub provider: AiProviderConfig,
+    /// Effective model identifier used for this turn.
+    pub model_name: String,
+    /// Optional API key kept in memory strictly for this turn's multi-step tool rounds.
+    pub api_key: Option<SecretString>,
+    /// Whether this turn is running in Troubleshooting Assistant mode (with internal tools).
+    pub assistant_mode: bool,
+    /// Assembled system prompt used across all rounds of this turn.
+    pub system_prompt: String,
+    /// Wire messages accumulated across rounds in this user turn (prior history +
+    /// user prompt + assistant tool_calls + tool results).
+    pub wire_messages: Vec<ChatMessage>,
+    /// Number of tool execution rounds completed in this turn (bounded by [`AI_MAX_TOOL_STEPS`]).
+    pub step_count: usize,
+    /// Redacted summaries of internal tool calls executed during this turn.
+    pub tool_records: Vec<AiStoredToolRecord>,
+    /// Expanded state of live inline tool call cards while streaming.
+    pub tool_cards_expanded: HashSet<usize>,
+    /// Remaining tool calls from the latest assistant response waiting to run.
+    pub pending_calls: VecDeque<AiToolCall>,
+    /// Write/exec/SFTP/connect tool currently paused for human approval.
+    pub current_approval: Option<AiPendingToolApproval>,
+    /// Name of an async internal tool currently executing (e.g. SFTP, command wait, connect_host).
+    pub running_tool: Option<String>,
+    /// Summed token usage across all LLM rounds of this turn, when reported by the provider.
+    pub accumulated_usage: Option<AiTokenUsage>,
+    /// Most recent provider finish reason observed during this turn.
+    pub last_finish_reason: Option<FinishReason>,
+    /// Accumulated assistant text received so far across rounds.
     pub partial: String,
+    /// Assistant text accumulated in the current LLM round only.
+    pub round_partial: String,
     /// Accumulated reasoning/thinking text received so far, if the model emits it.
     pub thinking: String,
-    /// Whether the live streaming thought process disclosure is expanded.
-    pub thinking_expanded: bool,
+    /// User override for the live streaming thought process disclosure:
+    /// `None` = auto (expanded during thinking-only phase, collapsed once answer text arrives),
+    /// `Some(bool)` = explicit user toggle (fixes inverted-state collapse bug, R4).
+    pub thinking_expanded: Option<bool>,
     /// Cached parsed Markdown AST for `partial`, invalidated only when `partial.len()` grows.
     cached_markdown: RefCell<(usize, Rc<Vec<MdBlock>>)>,
     /// Last time a streaming delta triggered a full UI repaint (for frame pacing).
@@ -683,16 +903,23 @@ pub struct AiStreamState {
 }
 
 impl AiStreamState {
-    /// Creates a fresh streaming state with an empty partial buffer and AST cache.
+    /// Creates a fresh streaming state for one conversation turn.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         request_id: u64,
         cancel: Arc<AtomicBool>,
         conversation_id: String,
         scope: String,
         session_id: Option<SessionId>,
-        provider_id: AiProviderId,
+        provider: AiProviderConfig,
+        model_name: String,
+        api_key: Option<SecretString>,
+        assistant_mode: bool,
+        system_prompt: String,
+        wire_messages: Vec<ChatMessage>,
     ) -> Self {
+        let provider_id = provider.id();
         Self {
             request_id,
             cancel,
@@ -700,13 +927,53 @@ impl AiStreamState {
             scope,
             session_id,
             provider_id,
+            provider,
+            model_name,
+            api_key,
+            assistant_mode,
+            system_prompt,
+            wire_messages,
+            step_count: 0,
+            tool_records: Vec::new(),
+            tool_cards_expanded: HashSet::new(),
+            pending_calls: VecDeque::new(),
+            current_approval: None,
+            running_tool: None,
+            accumulated_usage: None,
+            last_finish_reason: None,
             partial: String::new(),
+            round_partial: String::new(),
             thinking: String::new(),
-            thinking_expanded: false,
+            thinking_expanded: None,
             cached_markdown: RefCell::new((0, Rc::new(Vec::new()))),
             last_paint: None,
             paint_scheduled: false,
         }
+    }
+
+    /// Whether the live streaming thought disclosure should currently render expanded.
+    #[must_use]
+    pub fn is_thinking_expanded(&self) -> bool {
+        let thinking_only = !self.thinking.trim().is_empty() && self.partial.trim().is_empty();
+        self.thinking_expanded.unwrap_or(thinking_only)
+    }
+
+    /// Toggles the live streaming thought disclosure cleanly, even during thinking-only phase.
+    pub fn toggle_thinking_expanded(&mut self) {
+        let current = self.is_thinking_expanded();
+        self.thinking_expanded = Some(!current);
+    }
+
+    /// Merges one round's provider token usage into `accumulated_usage`.
+    pub fn add_usage(&mut self, usage: AiTokenUsage) {
+        let entry = self.accumulated_usage.get_or_insert(AiTokenUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+        });
+        entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+        entry.total_tokens = entry.total_tokens.saturating_add(usage.total_tokens);
     }
 
     /// Returns parsed Markdown blocks for the current `partial` text, reusing the
@@ -728,31 +995,81 @@ impl AiStreamState {
     }
 }
 
-/// The last turn sent from the panel, kept so a failed or stopped turn can be sent
-/// again as it was, into the conversation that asked it (ADR-4, R2).
+/// Scope filter for the full-screen Chat conversation sidebar (R4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AiScopeFilter {
+    #[default]
+    All,
+    Global,
+    Hosts,
+    Sessions,
+}
+
+/// Isolated composer draft preserved per conversation across thread/host switches (R4).
+#[derive(Clone, Debug, Default)]
+pub struct AiComposerDraft {
+    /// Draft text in the prompt composer.
+    pub text: String,
+    /// Explicitly attached context chips for this conversation only.
+    pub context: ExplicitContext,
+    /// Index of the expanded chip preview card, if any.
+    pub preview_chip: Option<usize>,
+    /// User message index currently being edited via Edit & Resend, if any.
+    pub editing_turn: Option<usize>,
+    /// Snapshot of `(text, context)` before entering Edit & Resend, restored on cancel.
+    pub edit_snapshot: Option<(String, ExplicitContext)>,
+}
+
+/// The last turn sent in a conversation, kept so a failed or stopped turn can be
+/// sent again into the same conversation (R2, R3, R4).
 #[derive(Clone, Debug, Default)]
 pub struct AiLastRequest {
-    /// The conversation the turn was asked in; only that conversation offers Retry.
+    /// The conversation the turn was asked in.
     pub conversation_id: String,
     /// The words of the prompt, trimmed.
     pub prompt: String,
     /// The context chips that went with it.
     pub chips: ExplicitContext,
-    /// Why the turn failed (secret-redacted); `None` while it is running, after it
-    /// went through, or when it was stopped.
+    /// Why the turn failed (secret-redacted); `None` while running, after success, or when stopped.
     pub failure: Option<String>,
+    /// Whether Retry is currently offered for this turn.
+    pub retryable: bool,
+    /// Whether the failure indicates the provider/model rejected tool calling (offers Pure Chat retry).
+    pub unsupported_tools: bool,
 }
 
 /// The least change of the transcript offset that counts as the reader scrolling,
 /// in pixels; anything smaller is layout rounding.
 const SCROLL_MOVED: f32 = 0.5;
 
-/// Interactive state of the Built-in AI Assistant panel (R4, R5, R6).
+/// Interactive state of the Built-in AI Assistant panel & full-screen workspace (R1–R4, R10).
 pub struct AiPanelState {
-    /// User-selected provider override (falls back to default provider when `None`).
+    /// Fallback user-selected provider override (per-conversation binding takes precedence).
     pub selected_provider: Option<AiProviderId>,
+    /// Fallback user-selected model override.
+    pub selected_model: Option<String>,
+    /// Per-conversation `(provider_id, model)` selection, including unpersisted drafts (R2).
+    pub draft_models: HashMap<String, (AiProviderId, String)>,
+    /// Per-conversation assistant mode (`true` = Troubleshooting Assistant, `false` = Pure Chat) (R3).
+    pub draft_assistant_modes: HashMap<String, bool>,
+    /// Lazily allocated `"thread:<uuid>"` ids created via New Chat before first message send (R4).
+    pub draft_threads: HashSet<String>,
     /// Active conversation thread id per scope (`"global"`, `"host:<uuid>"`, `"session:<uuid>"`, R4).
     pub active_threads: HashMap<String, String>,
+    /// Cross-scope thread explicitly selected from the full-screen sidebar (R4).
+    pub fullscreen_thread_override: Option<String>,
+    /// Whether the full-screen conversation sidebar is open on wide viewports (R4).
+    pub sidebar_open: bool,
+    /// Active scope filter in the full-screen conversation sidebar (R4).
+    pub sidebar_scope: AiScopeFilter,
+    /// Global thread search field in the full-screen sidebar (R4).
+    pub sidebar_search: Option<Entity<TextField>>,
+    /// Scroll handle for the full-screen sidebar thread list.
+    pub sidebar_scroll: ScrollHandle,
+    /// Whether in-chat search bar is open (R4).
+    pub in_chat_find_open: bool,
+    /// In-chat find text field (R4).
+    pub in_chat_find: Option<Entity<TextField>>,
     /// Inline rename editor for a thread `(thread_id, input_field)` (R4).
     pub renaming_thread: Option<(String, Entity<TextField>)>,
     /// Thread id awaiting inline delete confirmation (R4).
@@ -761,7 +1078,13 @@ pub struct AiPanelState {
     pub pending_clear_all: bool,
     /// User message being edited for Edit & Resend: `(conversation_id, message_index)` (R4).
     pub editing_turn: Option<(String, usize)>,
-    /// Explicitly attached context chips (empty by default — R6).
+    /// Snapshot of `(text, context)` saved before entering Edit & Resend, restored on cancel (R4).
+    pub edit_snapshot: Option<(String, ExplicitContext)>,
+    /// Per-conversation isolated composer drafts (`text`, `context`, `preview_chip`, `editing_turn`) (R4).
+    pub drafts: HashMap<String, AiComposerDraft>,
+    /// Conversation id currently mirrored in the live `prompt` / `context` fields.
+    pub draft_conversation: Option<String>,
+    /// Explicitly attached context chips for the active conversation (empty by default — R3, R4).
     pub context: ExplicitContext,
     /// Index of the attached context chip whose inline preview card is currently expanded (R5).
     pub preview_chip: Option<usize>,
@@ -776,57 +1099,61 @@ pub struct AiPanelState {
     pub prompt_slash_active: bool,
     /// Multi-line prompt composer (lazily created with GPUI context).
     pub prompt: Option<Entity<TextArea>>,
-    /// In-flight streaming request, if any.
-    pub stream: Option<AiStreamState>,
+    /// Concurrent in-flight streaming requests, keyed by `conversation_id` (R4).
+    pub streams: HashMap<String, AiStreamState>,
     /// Monotonic counter for stream request ids.
     pub next_request_id: u64,
-    /// Why the last attempt to send could not start (no provider, a locked Vault);
-    /// shown only in `error_conversation`. A turn's own failure lives on
-    /// [`AiLastRequest::failure`].
-    pub error: Option<String>,
-    /// The conversation `error` was raised in.
-    pub error_conversation: Option<String>,
-    /// The last turn sent, for "Retry".
-    pub last_request: Option<AiLastRequest>,
-    /// Whether the last turn failed or was stopped, so it can be sent again.
-    pub retryable: bool,
+    /// Per-conversation start errors (no provider, locked Vault, etc.).
+    pub start_errors: HashMap<String, String>,
+    /// Per-conversation last turn records (for Retry and failure display).
+    pub last_requests: HashMap<String, AiLastRequest>,
+    /// Strictly in-memory per-conversation allowlist of non-high-risk write tool names
+    /// granted via "Approve & allow in this chat" (never persisted to disk, R3, R11).
+    pub session_allowed_tools: HashMap<String, HashSet<String>>,
     /// Whether "Clear chat" is waiting for its inline confirmation.
     pub pending_clear: bool,
-    /// Whether the transcript follows new text down; a scroll up away from the end
-    /// stops it until the reader comes back to the end or sends again.
+    /// Whether the transcript follows new text down.
     pub follow_bottom: bool,
-    /// Whether text arrived while the reader was away from the end: the transcript
-    /// says so and offers the way back down without moving what is being read.
+    /// Whether text arrived while the reader was away from the end.
     pub unread_while_scrolled: bool,
-    /// The conversation the two marks above describe. A switch starts the transcript
-    /// clean instead of carrying an old conversation's unread mark (R2, R8).
+    /// The conversation the scroll/unread marks describe.
     pub transcript_conversation: Option<String>,
     /// Scroll handle for the conversation transcript.
     pub scroll: ScrollHandle,
-    /// Keyboard focus of the transcript, reached from the composer by Shift+Tab so
-    /// Home/End/Page keys scroll it; a click does not take it (R1, R2).
+    /// Keyboard focus of the transcript, reached from the composer by Shift+Tab.
     pub transcript_focus: Option<FocusHandle>,
     /// Last offset observed while deciding whether the reader follows the end.
-    /// A layout-only height change leaves this unchanged and must not look like a scroll.
     pub last_scroll_offset: Pixels,
-    /// The reply the keyboard is on while the transcript has the keys: ↑/↓ move it
-    /// between replies and Enter opens its actions. `None` means the last reply.
-    /// Kept with the conversation it was chosen in, so another conversation, or this
-    /// one cleared and written again, starts on its last reply.
+    /// Reply index the keyboard is on while the transcript has the keys.
     pub keyboard_reply: Option<(String, usize)>,
-    /// Whether the transcript had the keyboard when the window was last drawn, so
-    /// the reply the keys are on is marked only while they really are there.
+    /// Whether the transcript had the keyboard when the window was last drawn.
     pub transcript_has_keys: bool,
-    /// In-memory attached context chips per `(conversation_id, user_message_index)`
-    /// so follow-up turns, Regenerate, and Edit & Resend preserve attached context
-    /// without bloating `ai_history.json` on disk.
-    pub turn_contexts: HashMap<(String, usize), ExplicitContext>,
-    /// In-memory reasoning/thinking text per `(conversation_id, assistant_message_index)`
-    /// so completed replies keep a collapsible "Thought process" disclosure without
-    /// polluting saved history, copied answers, or saved notes.
-    pub turn_thinking: HashMap<(String, usize), String>,
-    /// Expanded state of completed replies' thought process disclosures.
-    pub thinking_expanded: HashMap<(String, usize), bool>,
+    /// In-memory attached context chips keyed by stable `(conversation_id, message_id)` (R4).
+    pub turn_contexts: HashMap<(String, u64), ExplicitContext>,
+    /// In-memory reasoning/thinking text keyed by stable `(conversation_id, message_id)` (R4).
+    pub turn_thinking: HashMap<(String, u64), String>,
+    /// Expanded state of completed replies' thought process disclosures keyed by `(conv_id, message_id)`.
+    pub thinking_expanded: HashMap<(String, u64), bool>,
+    /// Expanded state of completed replies' inline tool call cards keyed by `(conv_id, message_id, tool_idx)`.
+    pub tool_cards_expanded: HashMap<(String, u64, usize), bool>,
+    /// Settings -> Global system rule editor (lazily created).
+    pub settings_global_rule: Option<Entity<TextArea>>,
+    /// Settings -> Per-host rule form: target host id when editing/adding.
+    pub settings_host_rule_host: Option<HostId>,
+    /// Settings -> Per-host rule form: prompt editor.
+    pub settings_host_rule_prompt: Option<Entity<TextArea>>,
+    /// Settings -> Per-host rule inline validation error.
+    pub settings_host_rule_problem: Option<String>,
+    /// Settings -> Custom slash template editor: `None` = closed, `Some(None)` = new, `Some(Some(id))` = edit.
+    pub settings_slash_editing: Option<Option<String>>,
+    /// Settings -> Custom slash template command field.
+    pub settings_slash_cmd: Option<Entity<TextField>>,
+    /// Settings -> Custom slash template title field.
+    pub settings_slash_title: Option<Entity<TextField>>,
+    /// Settings -> Custom slash template prompt area.
+    pub settings_slash_prompt: Option<Entity<TextArea>>,
+    /// Settings -> Custom slash template inline validation error.
+    pub settings_slash_problem: Option<String>,
 }
 
 impl Default for AiPanelState {
@@ -841,11 +1168,25 @@ impl AiPanelState {
     pub fn new() -> Self {
         Self {
             selected_provider: None,
+            selected_model: None,
+            draft_models: HashMap::new(),
+            draft_assistant_modes: HashMap::new(),
+            draft_threads: HashSet::new(),
             active_threads: HashMap::new(),
+            fullscreen_thread_override: None,
+            sidebar_open: true,
+            sidebar_scope: AiScopeFilter::All,
+            sidebar_search: None,
+            sidebar_scroll: ScrollHandle::new(),
+            in_chat_find_open: false,
+            in_chat_find: None,
             renaming_thread: None,
             pending_delete_thread: None,
             pending_clear_all: false,
             editing_turn: None,
+            edit_snapshot: None,
+            drafts: HashMap::new(),
+            draft_conversation: None,
             context: ExplicitContext::new(),
             preview_chip: None,
             slash_highlight: 0,
@@ -853,12 +1194,11 @@ impl AiPanelState {
             prompt_has_text: false,
             prompt_slash_active: false,
             prompt: None,
-            stream: None,
+            streams: HashMap::new(),
             next_request_id: 1,
-            error: None,
-            error_conversation: None,
-            last_request: None,
-            retryable: false,
+            start_errors: HashMap::new(),
+            last_requests: HashMap::new(),
+            session_allowed_tools: HashMap::new(),
             pending_clear: false,
             follow_bottom: true,
             unread_while_scrolled: false,
@@ -871,21 +1211,33 @@ impl AiPanelState {
             turn_contexts: HashMap::new(),
             turn_thinking: HashMap::new(),
             thinking_expanded: HashMap::new(),
+            tool_cards_expanded: HashMap::new(),
+            settings_global_rule: None,
+            settings_host_rule_host: None,
+            settings_host_rule_prompt: None,
+            settings_host_rule_problem: None,
+            settings_slash_editing: None,
+            settings_slash_cmd: None,
+            settings_slash_title: None,
+            settings_slash_prompt: None,
+            settings_slash_problem: None,
         }
     }
 
-    /// Removes cached per-turn contexts and thinking disclosures for `conversation_id`
-    /// starting at `from_index` (inclusive).
-    pub fn prune_turn_metadata(&mut self, conversation_id: &str, from_index: usize) {
+    /// Removes cached per-turn metadata for `conversation_id` whose stable message id
+    /// is greater than or equal to `from_message_id` (R4).
+    pub fn prune_turn_metadata(&mut self, conversation_id: &str, from_message_id: u64) {
         self.turn_contexts
-            .retain(|(conv, idx), _| conv != conversation_id || *idx < from_index);
+            .retain(|(conv, mid), _| conv != conversation_id || *mid < from_message_id);
         self.turn_thinking
-            .retain(|(conv, idx), _| conv != conversation_id || *idx < from_index);
+            .retain(|(conv, mid), _| conv != conversation_id || *mid < from_message_id);
         self.thinking_expanded
-            .retain(|(conv, idx), _| conv != conversation_id || *idx < from_index);
+            .retain(|(conv, mid), _| conv != conversation_id || *mid < from_message_id);
+        self.tool_cards_expanded
+            .retain(|(conv, mid, _), _| conv != conversation_id || *mid < from_message_id);
     }
 
-    /// Attaches `chip` only if no semantically identical chip is already attached (R5).
+    /// Attaches `chip` only if no semantically identical chip is already attached.
     /// Returns `true` when added, `false` when deduplicated.
     pub fn push_context_chip_dedup(&mut self, chip: ContextChip) -> bool {
         let duplicate = self
@@ -900,7 +1252,7 @@ impl AiPanelState {
         true
     }
 
-    /// Removes the chip at `index`, keeping `preview_chip` in bounds (R5).
+    /// Removes the chip at `index`, keeping `preview_chip` in bounds.
     pub fn remove_context_chip(&mut self, index: usize) -> bool {
         if self.context.remove(index).is_none() {
             return false;
@@ -917,82 +1269,154 @@ impl AiPanelState {
 
     /// Records why a turn in `conversation` could not start.
     pub fn set_start_error(&mut self, conversation: impl Into<String>, error: impl Into<String>) {
-        self.error = Some(error.into());
-        self.error_conversation = Some(conversation.into());
+        self.start_errors.insert(conversation.into(), error.into());
     }
 
-    /// Forgets why the last attempt could not start.
+    /// Forgets the start error for `conversation`.
+    pub fn clear_start_error_for(&mut self, conversation: &str) {
+        self.start_errors.remove(conversation);
+    }
+
+    /// Forgets all start errors.
     pub fn clear_start_error(&mut self) {
-        self.error = None;
-        self.error_conversation = None;
+        self.start_errors.clear();
     }
 
-    /// Why the last attempt in `conversation` could not start, if it is the one
-    /// that could not. Another conversation's reason is not shown here (R2).
+    /// Why the last attempt in `conversation` could not start, if any.
     #[must_use]
     pub fn start_error_for(&self, conversation: &str) -> Option<&str> {
-        self.error
-            .as_deref()
-            .filter(|_| self.error_conversation.as_deref() == Some(conversation))
+        self.start_errors.get(conversation).map(String::as_str)
     }
 
-    /// The failed or stopped turn `conversation` may send again. A turn asked in
-    /// another conversation is never offered here, so Retry cannot write one
-    /// conversation's question into another's history (R2).
+    /// The failed or stopped turn `conversation` may send again.
     #[must_use]
     pub fn retry_for(&self, conversation: &str) -> Option<&AiLastRequest> {
-        if !self.retryable || self.is_streaming() {
+        if self.is_streaming_conversation(conversation) {
             return None;
         }
-        self.last_request
-            .as_ref()
-            .filter(|last| last.conversation_id == conversation)
+        self.last_requests
+            .get(conversation)
+            .filter(|last| last.retryable)
     }
 
-    /// The turn of `conversation` ended without its reply: it failed for `failure`,
-    /// or was stopped when `failure` is `None`. It stays there for Retry.
-    pub fn mark_unfinished(&mut self, conversation: &str, failure: Option<String>) {
-        if let Some(last) = self
-            .last_request
-            .as_mut()
-            .filter(|last| last.conversation_id == conversation)
-        {
+    /// Marks the turn of `conversation` as unfinished (failed or stopped) so Retry is offered.
+    pub fn mark_unfinished(
+        &mut self,
+        conversation: &str,
+        failure: Option<String>,
+        unsupported_tools: bool,
+    ) {
+        if let Some(last) = self.last_requests.get_mut(conversation) {
             last.failure = failure;
-            self.retryable = true;
+            last.retryable = true;
+            last.unsupported_tools = unsupported_tools;
         }
     }
 
-    /// Whether a reply is streaming into a conversation other than `conversation`;
-    /// its Stop and its state belong there, and this one waits to send (R2).
+    /// Whether `conversation` itself has an active streaming request or tool loop.
     #[must_use]
-    pub fn streaming_elsewhere(&self, conversation: &str) -> bool {
-        self.stream
-            .as_ref()
-            .is_some_and(|stream| stream.conversation_id != conversation)
+    pub fn is_streaming_conversation(&self, conversation: &str) -> bool {
+        self.streams.contains_key(conversation)
     }
 
-    /// Cancels any active streaming request immediately (R1, R5).
-    pub fn cancel_active(&mut self) -> Option<AiStreamState> {
-        let active = self.stream.take()?;
+    /// Whether any conversation has an active streaming request.
+    #[must_use]
+    pub fn is_streaming(&self) -> bool {
+        !self.streams.is_empty()
+    }
+
+    /// Whether at least one conversation other than `conversation` is currently streaming.
+    #[must_use]
+    pub fn streaming_elsewhere(&self, conversation: &str) -> bool {
+        self.streams
+            .keys()
+            .any(|conv_id| conv_id.as_str() != conversation)
+    }
+
+    /// Returns one active stream running in a conversation other than `conversation`, if any.
+    #[must_use]
+    pub fn other_active_stream(&self, conversation: &str) -> Option<&AiStreamState> {
+        self.streams
+            .values()
+            .find(|stream| stream.conversation_id != conversation)
+    }
+
+    /// Cancels the active stream for `conversation_id`, if any, and clears its
+    /// per-session non-high-risk tool allowlist (R3).
+    pub fn cancel_conversation(&mut self, conversation_id: &str) -> Option<AiStreamState> {
+        self.session_allowed_tools.remove(conversation_id);
+        let active = self.streams.remove(conversation_id)?;
         active.request_cancel();
         Some(active)
     }
 
-    /// Whether a request is currently streaming.
-    #[must_use]
-    pub fn is_streaming(&self) -> bool {
-        self.stream.is_some()
+    /// Cancels every active streaming request across all conversations and clears
+    /// all per-session tool allowlists (R1, R3, R4).
+    pub fn cancel_active(&mut self) -> Vec<AiStreamState> {
+        self.session_allowed_tools.clear();
+        let drained: Vec<AiStreamState> = self.streams.drain().map(|(_, s)| s).collect();
+        for stream in &drained {
+            stream.request_cancel();
+        }
+        drained
     }
 
-    /// Strips any attached Runbook note chips from the pending explicit context and
-    /// from the turn kept for "Retry" (R1: disabling Notes stops AI access).
+    /// Whether `tool_name` has been granted per-session non-high-risk allow in `conversation_id`.
+    #[must_use]
+    pub fn is_tool_allowed_in_session(&self, conversation_id: &str, tool_name: &str) -> bool {
+        self.session_allowed_tools
+            .get(conversation_id)
+            .is_some_and(|set| set.contains(tool_name))
+    }
+
+    /// Grants per-session non-high-risk allow for `tool_name` in `conversation_id`.
+    /// Callers MUST verify the operation is NOT high-risk before calling (R3, R11).
+    pub fn allow_tool_in_session(&mut self, conversation_id: &str, tool_name: impl Into<String>) {
+        self.session_allowed_tools
+            .entry(conversation_id.to_owned())
+            .or_default()
+            .insert(tool_name.into());
+    }
+
+    /// Revokes all per-session non-high-risk tool allowances for `conversation_id`.
+    pub fn clear_session_allowed_tools(&mut self, conversation_id: &str) {
+        self.session_allowed_tools.remove(conversation_id);
+    }
+
+    /// Lists granted non-high-risk tool names for `conversation_id` in sorted order.
+    #[must_use]
+    pub fn session_allowed_tools_list(&self, conversation_id: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .session_allowed_tools
+            .get(conversation_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// Strips any attached Runbook note chips from the active context, saved drafts,
+    /// retry records, and turn context cache (R1: disabling Notes stops AI access).
     pub fn strip_note_chips(&mut self) {
         let before = self.context.len();
         strip_notes(&mut self.context);
         if self.context.len() != before {
             self.preview_chip = None;
         }
-        if let Some(last) = self.last_request.as_mut() {
+        for draft in self.drafts.values_mut() {
+            let b = draft.context.len();
+            strip_notes(&mut draft.context);
+            if draft.context.len() != b {
+                draft.preview_chip = None;
+            }
+            if let Some((_, snap_ctx)) = draft.edit_snapshot.as_mut() {
+                strip_notes(snap_ctx);
+            }
+        }
+        if let Some((_, snap_ctx)) = self.edit_snapshot.as_mut() {
+            strip_notes(snap_ctx);
+        }
+        for last in self.last_requests.values_mut() {
             strip_notes(&mut last.chips);
         }
         for ctx in self.turn_contexts.values_mut() {
@@ -1001,24 +1425,17 @@ impl AiPanelState {
         self.turn_contexts.retain(|_, ctx| !ctx.is_empty());
     }
 
-    /// Whether the end of the transcript is within `slack` of where the reader is,
-    /// read from the scroll handle so wheel, keyboard and drag scrolling all count.
+    /// Whether the end of the transcript is within `slack` of where the reader is.
     #[must_use]
     pub fn at_end(&self, slack: Pixels) -> bool {
         let max = self.scroll.max_offset().height;
         if max <= px(0.0) {
             return true;
         }
-        // The offset runs from zero at the top to `-max` at the end.
         max + self.scroll.offset().y <= slack
     }
 
     /// Re-derives following from the handle's real offset without moving it.
-    ///
-    /// Only a real offset change counts as the reader's scroll. The viewport can
-    /// shrink while the reader stays at the end (an input grows, a chip appears, the
-    /// window resizes); a layout change moves `max_offset` without moving `offset`,
-    /// and must not silently stop following the stream (R2).
     pub fn sync_follow(&mut self, slack: Pixels) {
         let offset = self.scroll.offset().y;
         if (offset - self.last_scroll_offset).abs() > px(SCROLL_MOVED) {
@@ -1030,8 +1447,7 @@ impl AiPanelState {
         }
     }
 
-    /// Notes a hand scroll that ends at `next` (negative, from the top) and follows
-    /// the reader to whatever they can now see.
+    /// Notes a hand scroll that ends at `next` (negative, from the top).
     pub fn note_user_scroll(&mut self, next: Pixels, slack: Pixels) {
         let max = self.scroll.max_offset().height;
         self.last_scroll_offset = next;
@@ -1042,7 +1458,6 @@ impl AiPanelState {
     }
 
     /// New text arrived: it is followed down, or marked unseen without moving.
-    /// Returns whether the transcript stayed at its end.
     pub fn new_content(&mut self) -> bool {
         if self.follow_bottom {
             self.scroll.scroll_to_bottom();
@@ -1053,18 +1468,15 @@ impl AiPanelState {
         }
     }
 
-    /// The reply streaming into `conversation`, if one is. A reply for another
-    /// conversation is neither drawn nor scrolled there (R2).
+    /// The reply streaming into `conversation`, if one is.
     #[must_use]
     pub fn partial_for(&self, conversation: &str) -> Option<&str> {
-        self.stream
-            .as_ref()
-            .filter(|stream| stream.conversation_id == conversation)
+        self.streams
+            .get(conversation)
             .map(|stream| stream.partial.as_str())
     }
 
-    /// Whether the transcript of `conversation` offers the way back to its end, and
-    /// if so whether it says text arrived unseen. `None` while the reader is at the end.
+    /// Whether the transcript of `conversation` offers the way back to its end.
     #[must_use]
     pub fn way_down(&self, conversation: &str, slack: Pixels) -> Option<bool> {
         let tracked = self.transcript_conversation.as_deref() == Some(conversation);
@@ -1079,8 +1491,7 @@ impl AiPanelState {
         self.scroll.scroll_to_bottom();
     }
 
-    /// Brings the transcript's tracking up to date for `conversation`. A conversation
-    /// that is not the one the marks describe starts at its end with no mark.
+    /// Brings the transcript's tracking up to date for `conversation`.
     pub fn sync_transcript(&mut self, conversation: &str, slack: Pixels) {
         if self.transcript_conversation.as_deref() == Some(conversation) {
             self.sync_follow(slack);
@@ -1091,6 +1502,163 @@ impl AiPanelState {
         self.keyboard_reply = None;
         self.jump_to_bottom();
     }
+}
+
+/// Allocates a fresh unique `"thread:<uuid>"` identifier without persisting yet (R4).
+#[must_use]
+pub fn new_draft_thread_id() -> String {
+    format!("thread:{}", Uuid::new_v4())
+}
+
+/// Filters candidate model identifiers by case-insensitive substring query (R2).
+#[must_use]
+pub fn filter_model_candidates<'a>(models: &'a [String], query: &str) -> Vec<&'a String> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return models.iter().collect();
+    }
+    models
+        .iter()
+        .filter(|model| model.to_ascii_lowercase().contains(&needle))
+        .collect()
+}
+
+/// Parses an optional temperature string (`""` -> `None`, else validated `0.0..=2.0`) (R2).
+pub fn parse_optional_temperature(raw: &str) -> Result<Option<f32>, AiBookProblem> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<f32>()
+        .map_err(|_| AiBookProblem::InvalidTemperature)?;
+    check_ai_temperature(parsed)?;
+    Ok(Some(parsed))
+}
+
+/// Parses an optional max output limit string (`""` -> `None`, else validated `1..=MAX`) (R2).
+pub fn parse_optional_output_limit(raw: &str) -> Result<Option<u32>, AiBookProblem> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<u32>()
+        .map_err(|_| AiBookProblem::InvalidOutputLimit {
+            max: shellune_core::MAX_AI_OUTPUT_LIMIT,
+        })?;
+    check_ai_output_limit(parsed)?;
+    Ok(Some(parsed))
+}
+
+/// Rough local token estimate when a provider omits `usage` (clearly labelled as estimate, R2).
+#[must_use]
+pub fn estimate_tokens(text: &str) -> u64 {
+    let chars = text.chars().count() as u64;
+    if chars == 0 {
+        0
+    } else {
+        chars.saturating_add(3) / 4
+    }
+}
+
+/// Whether `tool_name` belongs to the read-only automatic internal tool set (R3).
+#[must_use]
+pub fn ai_tool_is_read_only(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "list_hosts"
+            | "list_sessions"
+            | "read_terminal_output"
+            | "read_command_blocks"
+            | "search_notes"
+            | "get_note"
+            | "list_snippets"
+            | "sftp_list_dir"
+            | "sftp_read_file"
+    )
+}
+
+/// Whether an approval risk assessment mandates explicit per-call human approval
+/// and MUST NEVER be bypassed by per-session allow (R3, R11).
+#[must_use]
+pub fn ai_approval_requires_explicit_gate(risk: &ApprovalRiskAssessment) -> bool {
+    risk.level == ApprovalRiskLevel::High
+}
+
+/// Whether an AI provider error likely indicates the endpoint/model rejected `tools` (R3).
+#[must_use]
+pub fn ai_error_looks_like_unsupported_tools(err: &shellune_ai::AiError) -> bool {
+    let message = match err {
+        shellune_ai::AiError::Provider { status, message }
+            if matches!(*status, 0 | 400 | 404 | 422) =>
+        {
+            message.as_str()
+        }
+        _ => return false,
+    };
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("tool") || lower.contains("function"))
+        && (lower.contains("support")
+            || lower.contains("unknown")
+            || lower.contains("invalid")
+            || lower.contains("unrecognized")
+            || lower.contains("not allowed"))
+}
+
+/// Formats one AI conversation into clean Markdown suitable for `.md` export or saving as a Note (R4).
+#[must_use]
+pub fn format_conversation_markdown(title: &str, conv: &AiConversation) -> String {
+    let heading = title.trim();
+    let heading = if heading.is_empty() {
+        "AI Conversation"
+    } else {
+        heading
+    };
+    let mut out = format!("# {heading}\n\n");
+    for msg in &conv.messages {
+        match msg.role {
+            AiMessageRole::User => {
+                out.push_str("## You\n\n");
+                if !msg.context_labels.is_empty() {
+                    out.push_str(&format!(
+                        "> Attached: {}\n\n",
+                        msg.context_labels.join(", ")
+                    ));
+                }
+                if !msg.content.trim().is_empty() {
+                    out.push_str(msg.content.trim());
+                    out.push_str("\n\n");
+                }
+            }
+            AiMessageRole::Assistant => {
+                if let Some(model) = msg.model.as_deref().filter(|m| !m.is_empty()) {
+                    out.push_str(&format!("## Assistant (`{model}`)\n\n"));
+                } else {
+                    out.push_str("## Assistant\n\n");
+                }
+                if !msg.tool_records.is_empty() {
+                    for rec in &msg.tool_records {
+                        let target = rec
+                            .target
+                            .as_deref()
+                            .map(|t| format!(" ({t})"))
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            "- Tool `{}`{target}: **{}**\n",
+                            rec.tool_name, rec.status
+                        ));
+                    }
+                    out.push('\n');
+                }
+                if !msg.content.trim().is_empty() {
+                    out.push_str(msg.content.trim());
+                    out.push_str("\n\n");
+                }
+            }
+        }
+    }
+    out.trim_end().to_owned() + "\n"
 }
 
 /// Static AI conversation states available to the hidden-window capture tool.
@@ -1151,4 +1719,141 @@ pub enum AiVaultKeyError {
     Opening,
     /// Opening the Vault failed with a readable error.
     Problem(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shellune_mcp::{ApprovalContext, ApprovalOperation, assess_approval_risk_with_context};
+
+    #[test]
+    fn filter_model_candidates_matches_case_insensitively_without_truncation() {
+        let models: Vec<String> = (0..60).map(|i| format!("gpt-4.1-mini-{i:02}")).collect();
+        assert_eq!(filter_model_candidates(&models, "").len(), 60);
+        let hits = filter_model_candidates(&models, "MINI-4");
+        assert_eq!(hits.len(), 10);
+        assert!(hits.iter().all(|m| m.contains("mini-4")));
+        assert!(filter_model_candidates(&models, "claude").is_empty());
+    }
+
+    #[test]
+    fn parse_optional_generation_options_validates_bounds() {
+        assert_eq!(parse_optional_temperature(""), Ok(None));
+        assert_eq!(parse_optional_temperature("0.7"), Ok(Some(0.7)));
+        assert!(parse_optional_temperature("-0.1").is_err());
+        assert!(parse_optional_temperature("2.5").is_err());
+        assert!(parse_optional_temperature("abc").is_err());
+
+        assert_eq!(parse_optional_output_limit(""), Ok(None));
+        assert_eq!(parse_optional_output_limit("8192"), Ok(Some(8192)));
+        assert!(parse_optional_output_limit("0").is_err());
+        assert!(parse_optional_output_limit("2000000").is_err());
+    }
+
+    #[test]
+    fn read_only_vs_write_and_high_risk_tui_gate_invariants() {
+        assert!(ai_tool_is_read_only("read_terminal_output"));
+        assert!(ai_tool_is_read_only("sftp_read_file"));
+        assert!(!ai_tool_is_read_only("execute_terminal_command"));
+        assert!(!ai_tool_is_read_only("sftp_write_file"));
+        assert!(!ai_tool_is_read_only("connect_host"));
+
+        let safe_op = ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "s1".to_owned(),
+            session_label: "prod".to_owned(),
+            command: "systemctl status nginx".to_owned(),
+        };
+        let safe_risk = assess_approval_risk_with_context(&safe_op, ApprovalContext::default());
+        assert!(!ai_approval_requires_explicit_gate(&safe_risk));
+
+        // Alternate-screen TUI mode MUST trigger high-risk explicit gate.
+        let tui_risk = assess_approval_risk_with_context(
+            &safe_op,
+            ApprovalContext {
+                is_alternate_screen: true,
+            },
+        );
+        assert!(ai_approval_requires_explicit_gate(&tui_risk));
+
+        // Destructive commands MUST trigger high-risk explicit gate.
+        let danger_op = ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "s1".to_owned(),
+            session_label: "prod".to_owned(),
+            command: "rm -rf /var/log/app".to_owned(),
+        };
+        let danger_risk = assess_approval_risk_with_context(&danger_op, ApprovalContext::default());
+        assert!(ai_approval_requires_explicit_gate(&danger_risk));
+    }
+
+    #[test]
+    fn thinking_disclosure_toggle_works_during_thinking_only_phase() {
+        let provider = AiProviderConfig::new(
+            "Test",
+            AiProtocol::OpenAiCompatible,
+            "https://api.openai.com/v1",
+            "o3-mini",
+            false,
+            false,
+        )
+        .expect("provider");
+        let mut stream = AiStreamState::new(
+            1,
+            Arc::new(AtomicBool::new(false)),
+            "conv-1".to_owned(),
+            "global".to_owned(),
+            None,
+            provider,
+            "o3-mini".to_owned(),
+            None,
+            false,
+            String::new(),
+            Vec::new(),
+        );
+        stream.thinking.push_str("Analyzing root cause...");
+        assert!(
+            stream.is_thinking_expanded(),
+            "auto-expands in thinking-only phase"
+        );
+        stream.toggle_thinking_expanded();
+        assert!(
+            !stream.is_thinking_expanded(),
+            "user can collapse during thinking-only phase"
+        );
+        stream.toggle_thinking_expanded();
+        assert!(stream.is_thinking_expanded(), "user can re-expand");
+    }
+
+    #[test]
+    fn format_conversation_markdown_includes_model_and_redacted_tools() {
+        let conv = AiConversation {
+            id: "thread:1".to_owned(),
+            scope: Some("global".to_owned()),
+            title: Some("Nginx Triage".to_owned()),
+            provider_id: None,
+            model: Some("gpt-4.1".to_owned()),
+            assistant_mode: Some(true),
+            next_message_id: 2,
+            updated_unix: 100,
+            messages: vec![
+                AiHistoryMessage::user("Why is nginx failing?", 100).with_id(0),
+                AiHistoryMessage::assistant("Port 80 is in use.", 101, false)
+                    .with_id(1)
+                    .with_model("gpt-4.1")
+                    .with_tool_records(vec![AiStoredToolRecord {
+                        tool_name: "read_terminal_output".to_owned(),
+                        target: Some("prod-web".to_owned()),
+                        status: "ok".to_owned(),
+                        input_summary: None,
+                        result_summary: None,
+                        redacted: true,
+                        duration_ms: Some(12),
+                    }]),
+            ],
+        };
+        let md = format_conversation_markdown("Nginx Triage", &conv);
+        assert!(md.contains("# Nginx Triage"));
+        assert!(md.contains("## Assistant (`gpt-4.1`)"));
+        assert!(md.contains("Tool `read_terminal_output` (prod-web): **ok**"));
+        assert!(md.contains("Port 80 is in use."));
+    }
 }

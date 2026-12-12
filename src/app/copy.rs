@@ -9824,6 +9824,249 @@ ai_strings! {
     cancel_test: "Cancel test", "取消测试";
     /// Connection test succeeded banner
     test_connection_ok: "Connection verified ({ms} ms)", "连接测试成功（{ms} 毫秒）";
+    /// Additional models section label in provider editor (R2)
+    field_models_extra: "Additional models", "附加可选模型";
+    /// Additional models section hint
+    field_models_extra_hint: "Select multiple models from the dropdown or add custom model IDs for quick switching in Chat.",
+        "从下拉列表多选模型或手动添加自定义模型 ID，供 Chat 输入区快速切换。";
+    /// Add custom model button
+    add_model_btn: "+ Add model", "+ 添加模型";
+    /// Custom model input placeholder
+    add_model_placeholder: "Custom model ID", "自定义模型 ID";
+    /// Set model as provider default
+    set_as_default_model: "Set default", "设为默认";
+    /// Model dropdown filter placeholder
+    model_dropdown_search: "Filter models…", "搜索筛选模型…";
+    /// Model dropdown summary
+    models_dropdown_title: "Available models ({shown}/{total})", "可用模型（{shown}/{total}）";
+    /// Model dropdown no matches
+    models_dropdown_empty_match: "No models match \"{query}\"", "未找到匹配“{query}”的模型";
+    /// Temperature field label
+    field_temperature: "Temperature", "温度 (Temperature)";
+    /// Temperature field placeholder
+    field_temperature_placeholder: "Default (0.0 – 2.0)", "默认（0.0 – 2.0）";
+    /// Max output limit field label
+    field_max_output: "Max output limit", "最大输出上限";
+    /// Max output limit placeholder
+    field_max_output_placeholder: "Default (provider default)", "默认（按服务商默认）";
+    /// Reasoning effort label
+    field_reasoning_effort: "Reasoning effort", "推理强度";
+    /// Reasoning effort: default
+    reasoning_default: "Default", "默认";
+    /// Reasoning effort: low
+    reasoning_low: "Low", "低";
+    /// Reasoning effort: medium
+    reasoning_medium: "Medium", "中";
+    /// Reasoning effort: high
+    reasoning_high: "High", "高";
+    /// Validation: invalid temperature
+    problem_invalid_temperature: "Temperature must be a number between 0.0 and 2.0.", "温度必须是 0.0 到 2.0 之间的数字。";
+    /// Validation: invalid output limit
+    problem_invalid_output_limit: "Max output limit must be a positive integer (up to {max}).", "最大输出上限必须是正整数（不超过 {max}）。";
+    /// Validation: too many models
+    problem_too_many_models: "A provider can configure at most {max} models.", "单个提供商最多配置 {max} 个模型。";
+    /// Validation: system prompt too long
+    problem_system_prompt_long: "System rule cannot exceed {max} characters.", "系统规则不能超过 {max} 个字符。";
+    /// Validation: empty host rule
+    problem_empty_host_rule: "Enter operational guidance for this host rule.", "请填写该主机的运维规则内容。";
+    /// Validation: too many host rules
+    problem_too_many_host_rules: "At most {max} per-host rules can be configured.", "最多配置 {max} 条按主机规则。";
+    /// Validation: empty slash command
+    problem_empty_slash_cmd: "Enter a slash command name.", "请填写斜杠指令名。";
+    /// Validation: slash command too long
+    problem_slash_cmd_long: "Slash command name cannot exceed {max} characters.", "斜杠指令名不能超过 {max} 个字符。";
+    /// Validation: invalid slash command chars
+    problem_invalid_slash_cmd: "Slash command may only use letters, digits, '-' and '_'.", "斜杠指令名只能包含字母、数字、'-' 和 '_'。";
+    /// Validation: duplicate slash command
+    problem_dup_slash_cmd: "A slash command named \"/{command}\" already exists.", "斜杠指令“/{command}”已存在。";
+    /// Validation: empty slash title
+    problem_empty_slash_title: "Enter a short title for this slash command.", "请填写该斜杠指令的简短标题。";
+    /// Validation: slash title too long
+    problem_slash_title_long: "Slash command title cannot exceed {max} characters.", "斜杠指令标题不能超过 {max} 个字符。";
+    /// Validation: control char in slash title
+    problem_slash_title_control: "Slash command title cannot contain control characters.", "斜杠指令标题不能包含控制字符。";
+    /// Validation: empty slash prompt
+    problem_empty_slash_prompt: "Enter the prompt template for this slash command.", "请填写该斜杠指令的提示词内容。";
+    /// Validation: slash prompt too long
+    problem_slash_prompt_long: "Slash command prompt cannot exceed {max} characters.", "斜杠指令提示词不能超过 {max} 个字符。";
+    /// Validation: too many slash templates
+    problem_too_many_slash: "At most {max} custom slash commands can be configured.", "最多配置 {max} 条自定义斜杠指令。";
+    /// Settings section: system rules (R2)
+    rules_section_title: "System rules", "系统规则与提示词";
+    /// Settings section hint: system rules
+    rules_section_hint: "Append custom operational rules to every AI conversation or specific saved hosts. Synced as non-secret config.",
+        "为全部 AI 对话或指定已保存主机附加自定义运维规则（非机密配置，随同步保留）。";
+    /// Global rule label
+    global_rule_label: "Global system rule", "全局系统规则";
+    /// Global rule placeholder
+    global_rule_placeholder: "e.g. Always prefer dry-run flags and explain risky commands first.",
+        "例如：优先使用 dry-run 参数，执行风险命令前先说明影响。";
+    /// Host rules label
+    host_rules_label: "Per-host rules", "按主机规则";
+    /// Add host rule button
+    host_rule_add: "Add host rule", "添加主机规则";
+    /// Host rule placeholder
+    host_rule_placeholder: "Host-specific operational guidance (e.g. production database constraints)",
+        "该主机专属运维说明（如生产库变更限制、服务重启规范）";
+    /// Host rules empty state
+    host_rule_empty: "No host-specific rules configured.", "尚未配置按主机规则。";
+    /// Host rules no saved hosts hint
+    host_rule_no_hosts: "Save a host first to attach host-specific rules.", "请先保存主机后再配置按主机规则。";
+    /// Choose host for host rule
+    host_rule_pick_host: "Select host", "选择目标主机";
+    /// Toast: system rules saved
+    toast_rules_saved: "AI system rules saved", "AI 系统规则已保存";
+    /// Settings section: custom slash templates (R2)
+    slash_section_title: "Custom slash commands", "自定义斜杠指令";
+    /// Settings section hint: custom slash templates
+    slash_section_hint: "Create reusable /command prompt templates that appear in the Chat slash menu.",
+        "创建可复用的 /指令 提示词模板，将在 Chat 斜杠菜单中自动展示。";
+    /// Add slash template button
+    slash_add: "Add command", "新增指令";
+    /// Empty slash templates state
+    slash_empty: "No custom slash commands yet.", "暂无自定义斜杠指令。";
+    /// Slash command name field label
+    slash_cmd_label: "Command", "指令名";
+    /// Slash command name placeholder
+    slash_cmd_placeholder: "e.g. nginx-check", "例如：nginx-check";
+    /// Slash template title label
+    slash_title_label: "Title", "标题说明";
+    /// Slash template title placeholder
+    slash_title_placeholder: "Short description shown in menu", "在斜杠菜单中显示的简短说明";
+    /// Slash template prompt label
+    slash_prompt_label: "Prompt template", "提示词内容";
+    /// Slash template prompt placeholder
+    slash_prompt_placeholder: "Prompt text inserted when selected", "选中该指令时填入输入框的提示词";
+    /// Toast: slash command saved
+    toast_slash_saved: "Slash command saved", "自定义斜杠指令已保存";
+    /// Toast: slash command deleted
+    toast_slash_deleted: "Slash command removed", "已删除自定义斜杠指令";
+    /// Fallback notice when conversation's provider was removed (R2)
+    model_fallback_provider: "This conversation's previous provider is no longer configured. Using {provider} · {model}.",
+        "该对话原先使用的提供商已不存在，已回退为 {provider} · {model}。";
+    /// Fallback notice when conversation's model was removed from its provider (R2)
+    model_fallback_model: "Model \"{missing}\" is no longer listed on {provider}. Using {model}.",
+        "模型“{missing}”已从 {provider} 移除，已回退为 {model}。";
+    /// Reported token usage badge (R2)
+    usage_badge: "{total} tok ({input}↑ {output}↓)", "{total} tok（{input}↑ {output}↓）";
+    /// Estimated token usage badge when provider omits usage (R2)
+    usage_estimated: "~{total} tok (est.)", "约 {total} tok（估算）";
+    /// Truncation banner: output limit reached (R2)
+    truncated_length: "Response stopped early because the output limit was reached.", "回复因达到输出长度上限而被截断。";
+    /// Truncation banner: content filter (R2)
+    truncated_filter: "Response was stopped early by the provider's content filter.", "回复因服务商内容策略限制而提前中止。";
+    /// Continue generating button (R2)
+    continue_generating: "Continue generating", "继续生成";
+    /// Prompt sent when clicking Continue generating
+    continue_prompt: "Please continue directly from where your previous response stopped.", "请从刚才中断的地方继续输出。";
+    /// Rate limit retry-after guidance (R2)
+    rate_limit_retry_after: "Rate limited by provider — retry suggested in {secs}s.", "触发服务商限流，建议等待 {secs} 秒后重试。";
+    /// Toast when active terminal buffer is empty on attach recent output (R3)
+    no_terminal_output_toast: "No terminal output available yet.", "当前终端暂无可附带的输出。";
+    /// Composer mode: Pure Chat (R3)
+    mode_pure_chat: "Pure Chat", "纯聊天";
+    /// Composer mode: Troubleshooting Assistant (R3)
+    mode_assistant: "Assistant", "排障助手";
+    /// Tooltip for Pure Chat mode
+    mode_pure_chat_hint: "Zero tool calls, zero automatic terminal reads — only your prompt and attached chips.",
+        "零工具调用、零自动读屏，仅发送用户输入与显式附带的上下文芯片。";
+    /// Tooltip for Assistant mode
+    mode_assistant_hint: "Automatically runs redacted read-only tools and requests approval for write/exec actions.",
+        "自动调用脱敏只读工具，写/执行操作需人工审批（高危强制逐次确认）。";
+    /// Live tool execution indicator (R3)
+    tool_running: "Running tool: {tool}…", "正在调用工具：{tool}…";
+    /// Collapsible tool call card heading
+    tool_card_title: "Tool: {tool}", "工具：{tool}";
+    /// Tool execution status: ok
+    tool_status_ok: "Done", "已完成";
+    /// Tool execution status: denied
+    tool_status_denied: "Denied", "已拒绝";
+    /// Tool execution status: error
+    tool_status_error: "Failed", "失败";
+    /// Tool execution status: cancelled
+    tool_status_cancelled: "Cancelled", "已取消";
+    /// Badge when sensitive text was scrubbed from tool output
+    tool_redacted_badge: "Redacted", "已脱敏";
+    /// Tool card input arguments section
+    tool_input_label: "Arguments", "入参摘要";
+    /// Tool card output result section
+    tool_result_label: "Result", "返回摘要";
+    /// Notice when assistant reaches per-turn tool step limit
+    tool_step_limit: "Stopped after reaching the {max}-step tool call limit.", "已达到单轮最多 {max} 步工具调用上限。";
+    /// Hint when model rejects tools payload (R3)
+    tools_unsupported_hint: "This model or endpoint rejected tool calling. Switch to Pure Chat to retry without tools.",
+        "当前模型或端点不支持工具调用，可切回纯聊天模式重试。";
+    /// Action button to switch to Pure Chat and retry
+    switch_pure_and_retry: "Switch to Pure Chat & Retry", "切回纯聊天并重试";
+    /// Inline approval card title (R3)
+    approval_title: "Assistant requests approval", "排障助手请求审批";
+    /// High-risk approval warning badge
+    approval_high_risk: "High risk — explicit approval required", "高危操作——强制逐次人工确认";
+    /// Alternate-screen TUI warning in approval card
+    approval_tui_warning: "Target pane is in alternate-screen TUI mode (e.g. vim/less/htop).",
+        "目标窗格正处于全屏 TUI 模式（如 vim/less/htop），注入文本可能破坏当前界面。";
+    /// Editable payload label in approval card
+    approval_edit_label: "Edit payload before approving", "批准前可修改执行内容";
+    /// Deny reason input placeholder in approval card
+    approval_deny_reason_placeholder: "Optional reason for model (e.g. use dry-run instead)",
+        "可选拒绝理由（将反馈给模型调整方案）";
+    /// Approve tool call button
+    approval_approve: "Approve", "批准执行";
+    /// Approve and allow non-high-risk tool category in this chat session
+    approval_allow_session: "Approve & allow in this chat", "批准并在本会话放行此类操作";
+    /// Deny tool call button
+    approval_deny: "Deny", "拒绝";
+    /// Target summary line in approval card
+    approval_target: "Target: {target}", "目标：{target}";
+    /// Banner showing active per-session non-high-risk tool grants
+    approval_session_allowed_note: "Session allow active (non-high-risk only): {tools}",
+        "本会话已放行非高危操作：{tools}";
+    /// Reset per-session tool grants button
+    approval_revoke_session: "Reset", "重置";
+    /// Full-screen sidebar toggle tooltip (R4)
+    sidebar_toggle: "Toggle conversation sidebar", "展开/收起对话侧栏";
+    /// Global thread search placeholder (R4)
+    sidebar_search_placeholder: "Search all conversations…", "全局搜索对话标题与内容…";
+    /// Scope filter: all
+    scope_all: "All", "全部";
+    /// Scope filter: global
+    scope_global: "Global", "全局";
+    /// Scope filter: hosts
+    scope_hosts: "Hosts", "主机";
+    /// Scope filter: sessions
+    scope_sessions: "Sessions", "临时会话";
+    /// Scope badge for global threads
+    scope_badge_global: "Global", "全局";
+    /// Scope badge for local session threads
+    scope_badge_session: "Local session", "本地会话";
+    /// Sidebar empty state when search has no hits
+    sidebar_empty_search: "No matching conversations", "未找到匹配的对话";
+    /// Sidebar empty state when no conversations exist
+    sidebar_empty: "No saved conversations yet", "暂无已保存对话";
+    /// In-chat find placeholder (R4)
+    in_chat_find_placeholder: "Find in conversation…", "在当前对话中查找…";
+    /// In-chat find match count
+    in_chat_find_matches: "{count} matches", "{count} 处匹配";
+    /// In-chat find zero matches
+    in_chat_find_none: "No matches", "无匹配";
+    /// Open in-chat find tooltip / menu action
+    in_chat_find_open: "Find in chat", "对话内查找";
+    /// Export conversation to Markdown file (R4)
+    export_markdown: "Export as Markdown…", "导出为 Markdown…";
+    /// Export conversation as a Runbook note (R4)
+    export_as_note: "Save thread as note", "整段对话存为笔记";
+    /// Toast after exporting conversation to Markdown
+    toast_exported_md: "Exported conversation to {file}", "已导出对话到 {file}";
+    /// Toast when exporting conversation fails
+    export_failed: "Could not export conversation: {reason}", "导出对话失败：{reason}";
+    /// Toast after saving full conversation as a note
+    toast_thread_saved_note: "Saved conversation as note \"{title}\"", "已将整段对话保存为笔记“{title}”";
+    /// Save code block to snippet (keyboard menu label)
+    code_save_snippet: "Save as snippet", "存为快捷命令";
+    /// Save code block as note (keyboard menu label)
+    code_save_note: "Save block as note", "单块存为笔记";
+    /// Model badge tooltip / default tag in picker
+    model_default_badge: "Default", "默认";
 }
 
 /// The AI strings of one language.
@@ -10516,6 +10759,76 @@ pub fn ai_provider_problem_text(
             strings.problem_model_control.to_owned()
         }
         shellune_core::AiProviderProblem::Unknown { .. } => strings.problem_unknown.to_owned(),
+    }
+}
+
+/// Why an AI provider book extended option, system rule, or custom slash template
+/// cannot be saved, in a language (R2).
+#[must_use]
+pub fn ai_book_problem_text(problem: &shellune_core::AiBookProblem, locale: Locale) -> String {
+    let strings = ai_for(locale);
+    match problem {
+        shellune_core::AiBookProblem::InvalidModel(inner) => {
+            ai_provider_problem_text(inner, locale)
+        }
+        shellune_core::AiBookProblem::TooManyModels { max } => fill(
+            strings.problem_too_many_models,
+            &[("max", &max.to_string())],
+        ),
+        shellune_core::AiBookProblem::InvalidTemperature => {
+            strings.problem_invalid_temperature.to_owned()
+        }
+        shellune_core::AiBookProblem::InvalidOutputLimit { max } => fill(
+            strings.problem_invalid_output_limit,
+            &[("max", &max.to_string())],
+        ),
+        shellune_core::AiBookProblem::SystemPromptTooLong { max } => fill(
+            strings.problem_system_prompt_long,
+            &[("max", &max.to_string())],
+        ),
+        shellune_core::AiBookProblem::EmptyHostRulePrompt => {
+            strings.problem_empty_host_rule.to_owned()
+        }
+        shellune_core::AiBookProblem::TooManyHostRules { max } => fill(
+            strings.problem_too_many_host_rules,
+            &[("max", &max.to_string())],
+        ),
+        shellune_core::AiBookProblem::EmptySlashCommand => {
+            strings.problem_empty_slash_cmd.to_owned()
+        }
+        shellune_core::AiBookProblem::SlashCommandTooLong { max } => {
+            fill(strings.problem_slash_cmd_long, &[("max", &max.to_string())])
+        }
+        shellune_core::AiBookProblem::InvalidSlashCommand => {
+            strings.problem_invalid_slash_cmd.to_owned()
+        }
+        shellune_core::AiBookProblem::DuplicateSlashCommand { command } => {
+            fill(strings.problem_dup_slash_cmd, &[("command", command)])
+        }
+        shellune_core::AiBookProblem::EmptySlashTitle => {
+            strings.problem_empty_slash_title.to_owned()
+        }
+        shellune_core::AiBookProblem::SlashTitleTooLong { max } => fill(
+            strings.problem_slash_title_long,
+            &[("max", &max.to_string())],
+        ),
+        shellune_core::AiBookProblem::ControlCharacterInSlashTitle => {
+            strings.problem_slash_title_control.to_owned()
+        }
+        shellune_core::AiBookProblem::EmptySlashPrompt => {
+            strings.problem_empty_slash_prompt.to_owned()
+        }
+        shellune_core::AiBookProblem::SlashPromptTooLong { max } => fill(
+            strings.problem_slash_prompt_long,
+            &[("max", &max.to_string())],
+        ),
+        shellune_core::AiBookProblem::TooManySlashTemplates { max } => {
+            fill(strings.problem_too_many_slash, &[("max", &max.to_string())])
+        }
+        shellune_core::AiBookProblem::UnknownSlashTemplate { .. }
+        | shellune_core::AiBookProblem::UnknownProvider { .. } => {
+            strings.problem_unknown.to_owned()
+        }
     }
 }
 

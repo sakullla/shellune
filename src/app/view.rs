@@ -6895,6 +6895,16 @@ impl ShelluneView {
                 field.set_placeholder(ai_strings.rename_thread_placeholder, cx);
             });
         }
+        if let Some(search_field) = self.ai_panel.sidebar_search.as_ref() {
+            search_field.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.sidebar_search_placeholder, cx);
+            });
+        }
+        if let Some(find_field) = self.ai_panel.in_chat_find.as_ref() {
+            find_field.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.in_chat_find_placeholder, cx);
+            });
+        }
         self.relabel_mcp_fields(cx);
         if let Some(editor) = self.ai_provider_editor.as_ref() {
             editor.name.update(cx, |field, cx| {
@@ -6905,6 +6915,18 @@ impl ShelluneView {
             });
             editor.model.update(cx, |field, cx| {
                 field.set_placeholder(ai_strings.field_model_placeholder, cx);
+            });
+            editor.custom_model_input.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.add_model_placeholder, cx);
+            });
+            editor.model_filter.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.model_dropdown_search, cx);
+            });
+            editor.temperature.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.field_temperature_placeholder, cx);
+            });
+            editor.max_output_limit.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.field_max_output_placeholder, cx);
             });
             editor.api_key.update(cx, |field, cx| {
                 field.set_placeholder(ai_strings.field_api_key_placeholder, cx);
@@ -8601,6 +8623,7 @@ impl ShelluneView {
     /// the same way, so a tab can be closed while its connection is still being made,
     /// and the other sessions keep answering.
     pub fn close_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.ai_on_session_closed(id, cx);
         self.end_session_resources(id, ResourceEnd::Closed, cx);
         // A host that was only saved as an unsaved quick connection goes with the
         // session it belonged to; the record of a session that is still open does not.

@@ -4329,6 +4329,8 @@ pub(crate) enum PickerKind {
     /// Every action of an AI reply (by message index) and of its code blocks, for the
     /// keyboard: the transcript opens it with Enter on the reply it is on.
     AiReplyActions(usize),
+    /// Host picker for AI per-host system rules in Settings (R2).
+    AiHostRule,
     /// The notes list's group filter.
     NotesGroupFilter,
     /// The notes list's tag filter.
@@ -4360,9 +4362,11 @@ impl PickerKind {
     pub(crate) fn always_searchable(self) -> bool {
         matches!(
             self,
-            Self::AiAttach
+            Self::AiProvider
+                | Self::AiAttach
                 | Self::AiSaveNote(_)
                 | Self::AiReplyActions(_)
+                | Self::AiHostRule
                 | Self::NotesInsertSnippet
         )
     }
