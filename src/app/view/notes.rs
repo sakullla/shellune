@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, FontWeight, KeyDownEvent, Pixels, SharedString, Stateful, Window, div, px,
+    App, Context, Div, FontWeight, KeyDownEvent, MouseButton, Pixels, SharedString, Stateful,
+    Window, div, px,
 };
 
 use shellune_core::{
@@ -44,7 +45,7 @@ use crate::app::notes::{
 use crate::app::terminal::{SnippetOffer, TerminalPane, monospace_family};
 use crate::app::text_area::{MarkdownFormat, TextArea};
 use crate::app::text_field::TextField;
-use crate::app::theme::{self, Tone, palette, radius, spacing};
+use crate::app::theme::{self, Elevated, Elevation, Tone, palette, radius, spacing};
 
 /// The least height of the Markdown body editor, before zoom: the body takes what
 /// the editor leaves it and scrolls inside, and the fields above it give way first.
@@ -139,8 +140,9 @@ const NOTES_THREE_PANE_EDITOR_MIN_WIDTH: f32 = 1260.0;
 /// workspace, before zoom (~270px per column while keeping 720x480 narrow windows single-pane).
 const NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH: f32 = 540.0;
 
-/// Minimum viewport width to show list + document canvas side by side in full-screen Notes, before zoom.
-const NOTES_TWO_PANE_MIN_WIDTH: f32 = 680.0;
+/// Minimum viewport width to show list + document canvas side by side in full-screen Notes, before zoom
+/// (accounts for the 48px global left activity rail + 280px list + comfortable detail canvas).
+const NOTES_TWO_PANE_MIN_WIDTH: f32 = 760.0;
 
 /// Minimum viewport width to keep the middle list pane beside an open note editor in full-screen
 /// Notes, before zoom; narrow 720x480 windows give the editor the full width instead.
@@ -1438,9 +1440,15 @@ impl ShelluneView {
 
     /// Layered Escape handler for Notes (full-screen workspace, legacy modal, and side panel) (R1, R5, R10).
     ///
-    /// Dismisses in order: mismatch confirmation -> in-note find bar -> outline ->
-    /// delete confirmation -> note editor (with unsaved-draft guard) -> side-panel focus reading.
+    /// Dismisses in order: overlay nav rail drawer -> mismatch confirmation -> in-note find bar ->
+    /// outline -> delete confirmation -> note editor (with unsaved-draft guard) -> bulk select ->
+    /// side-panel focus reading.
     pub(super) fn notes_handle_escape_layer(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.notes_nav_drawer_open(self.viewport_width) {
+            self.notes_panel.nav_rail_open = false;
+            cx.notify();
+            return true;
+        }
         if self.notes_panel.pending_mismatch_run.take().is_some() {
             cx.notify();
             return true;
@@ -1460,11 +1468,6 @@ impl ShelluneView {
         }
         if self.notes_panel.editor.is_some() {
             self.notes_escape_editor(cx);
-            return true;
-        }
-        if self.notes_panel.nav_rail_open {
-            self.notes_panel.nav_rail_open = false;
-            cx.notify();
             return true;
         }
         if self.notes_panel.bulk_select_mode {
@@ -4112,6 +4115,26 @@ impl ShelluneView {
         })
     }
 
+    /// Whether the full-screen Notes workspace has enough width to keep the left
+    /// navigation rail inline beside the inset sheet (vs collapsing behind an overlay drawer).
+    fn notes_wide_three_pane(&self, viewport_width: Pixels) -> bool {
+        let metrics = self.metrics();
+        let threshold = if self.notes_panel.editor.is_some() {
+            NOTES_THREE_PANE_EDITOR_MIN_WIDTH
+        } else {
+            NOTES_THREE_PANE_MIN_WIDTH
+        };
+        viewport_width >= metrics.scale(threshold)
+    }
+
+    /// Whether the full-screen Notes navigation rail is currently displayed as an overlay drawer.
+    fn notes_nav_drawer_open(&self, viewport_width: Pixels) -> bool {
+        self.workspace.destination() == Destination::Notes
+            && self.tool.is_none()
+            && self.notes_panel.nav_rail_open
+            && !self.notes_wide_three_pane(viewport_width)
+    }
+
     /// Whether the current Notes surface is wide enough for side-by-side editor Split
     /// mode (editor + live Markdown preview). Narrow 720×480 windows return `false` so
     /// the editor auto-falls back to single-pane Edit / Preview switching (R5, R6).
@@ -4120,11 +4143,7 @@ impl ShelluneView {
         let viewport = window.viewport_size();
         if self.workspace.destination() == Destination::Notes && self.tool.is_none() {
             let editing = self.notes_panel.editor.is_some();
-            let wide_three_pane = if editing {
-                viewport.width >= metrics.scale(NOTES_THREE_PANE_EDITOR_MIN_WIDTH)
-            } else {
-                viewport.width >= metrics.scale(NOTES_THREE_PANE_MIN_WIDTH)
-            };
+            let wide_three_pane = self.notes_wide_three_pane(viewport.width);
             let two_pane = if editing {
                 viewport.width >= metrics.scale(NOTES_TWO_PANE_EDITOR_MIN_WIDTH)
             } else {
@@ -4133,10 +4152,10 @@ impl ShelluneView {
             if !two_pane {
                 return false;
             }
-            let show_rail = wide_three_pane || self.notes_panel.nav_rail_open;
             let show_list = !self.filtered_notes().is_empty();
             let canvas_width = viewport.width
-                - if show_rail {
+                - metrics.scale(components::ACTIVITY_RAIL_WIDTH)
+                - if wide_three_pane {
                     metrics.scale(NOTES_NAV_RAIL_WIDTH)
                 } else {
                     px(0.0)
@@ -4204,9 +4223,9 @@ impl ShelluneView {
     /// Renders the full-screen Runbook notes workspace (`Destination::Notes`) (R3, R5).
     ///
     /// Uses the unified Chrome-sidebar + single `workspace_inset_sheet` spatial grammar:
-    /// * Left Chrome navigation rail (`notes_navigation_rail`, 212px) rendered directly on
-    ///   `CHROME` surface beside the raised main sheet (collapses into an inline compact drawer
-    ///   on narrow `< 680px` viewports).
+    /// * Left Chrome navigation rail (`notes_navigation_rail`, 212px) rendered inline on `CHROME`
+    ///   surface when `wide_three_pane` is true, or as an elevated overlay drawer with backdrop
+    ///   scrim when toggled open at narrower widths (matching `ai_fullscreen_page`).
     /// * Right single `workspace_inset_sheet`:
     ///   - Empty (`editor.is_none() && visible.is_empty()`): single centered guided empty canvas
     ///     (no duplicate empty list + empty detail columns).
@@ -4220,18 +4239,14 @@ impl ShelluneView {
         let strings = copy::notes_for(locale);
         let viewport = window.viewport_size();
         let editing = self.notes_panel.editor.as_ref();
-        let wide_three_pane = if editing.is_some() {
-            viewport.width >= metrics.scale(NOTES_THREE_PANE_EDITOR_MIN_WIDTH)
-        } else {
-            viewport.width >= metrics.scale(NOTES_THREE_PANE_MIN_WIDTH)
-        };
+        let wide_three_pane = self.notes_wide_three_pane(viewport.width);
         let two_pane = if editing.is_some() {
             viewport.width >= metrics.scale(NOTES_TWO_PANE_EDITOR_MIN_WIDTH)
         } else {
             viewport.width >= metrics.scale(NOTES_TWO_PANE_MIN_WIDTH)
         };
-        let show_rail = wide_three_pane || self.notes_panel.nav_rail_open;
-        let rail_inline = two_pane && show_rail;
+        let rail_inline = wide_three_pane;
+        let rail_overlay = !wide_three_pane && self.notes_panel.nav_rail_open;
         let can_dock = self.can_dock_to_side_panel();
 
         // Read/write error banners span cleanly at the top of the inset sheet.
@@ -4366,17 +4381,6 @@ impl ShelluneView {
                 }
                 empty_sheet = empty_sheet.child(strip);
             }
-            if !two_pane && self.notes_panel.nav_rail_open {
-                empty_sheet = empty_sheet.child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .min_w_0()
-                        .px(metrics.scale(spacing::SNUG))
-                        .pt(metrics.scale(spacing::TIGHT))
-                        .child(self.notes_navigation_rail_compact(cx)),
-                );
-            }
             empty_sheet.child(
                 div()
                     .flex()
@@ -4483,7 +4487,7 @@ impl ShelluneView {
             row.child(self.notes_workspace_list_pane(&visible, cx))
                 .child(right_canvas)
         } else {
-            // Narrow viewport (< 680px): collapsible compact rail + stacked list/detail.
+            // Narrow viewport (< 760px): overlay nav rail drawer + stacked list/detail.
             let mut narrow_bar = div()
                 .flex()
                 .flex_none()
@@ -4516,9 +4520,6 @@ impl ShelluneView {
                     },
                 ));
             }
-            if self.notes_panel.nav_rail_open {
-                narrow = narrow.child(self.notes_navigation_rail_compact(cx));
-            }
             narrow = narrow.child(self.notes_workspace_list_pane_narrow(&visible, cx));
             if let Some(note) = self.active_note_in(&visible) {
                 narrow = narrow.child(self.note_detail_view(note, NotesFit::Stacked, cx));
@@ -4545,30 +4546,50 @@ impl ShelluneView {
             })
             .child(workspace_body);
 
+        let sheet =
+            super::workspace_inset_sheet(sheet_inner, !rail_inline, Some("notes.sheet"), metrics);
+
         let mut page = div()
+            .relative()
             .flex()
             .flex_row()
             .size_full()
             .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .bg(theme::swatch(palette::CHROME))
             .debug_selector(|| "notes.fullscreen".to_owned());
         if rail_inline {
-            page = page.child(self.notes_navigation_rail(cx));
+            page = page.child(self.notes_navigation_rail(false, cx));
         }
-        page.child(super::workspace_inset_sheet(
-            sheet_inner,
-            !rail_inline,
-            Some("notes.sheet"),
-            metrics,
-        ))
+        page = page.child(sheet);
+        if rail_overlay {
+            let drawer = self.notes_navigation_rail(true, cx);
+            page = page.child(
+                div()
+                    .id("notes.nav.drawer.scrim")
+                    .debug_selector(|| "notes.nav.drawer.scrim".to_owned())
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .bg(theme::scrim())
+                    .child(drawer)
+                    .child(div().flex_1().h_full().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.notes_panel.nav_rail_open = false;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        page
     }
 
     /// Left knowledge-base navigation rail drawn directly on `CHROME` surface beside the
-    /// workspace inset sheet (R3, R5): All notes / Global notes / Unlinked counts,
-    /// expandable Hosts, expandable Groups (0-count empty groups hidden by default), and
-    /// multi-select Tags.
-    fn notes_navigation_rail(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// workspace inset sheet (when `as_drawer == false`) or as an elevated overlay drawer
+    /// over a backdrop scrim on narrower viewports (when `as_drawer == true`) (R3, R5).
+    fn notes_navigation_rail(&self, as_drawer: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let metrics = self.metrics();
         div()
             .id("notes.nav.rail")
@@ -4581,31 +4602,24 @@ impl ShelluneView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.notes_panel.nav_scroll)
-            .p(metrics.scale(spacing::TIGHT))
+            .p(metrics.scale(if as_drawer {
+                spacing::SNUG
+            } else {
+                spacing::TIGHT
+            }))
             .gap(metrics.scale(spacing::SNUG))
-            .bg(theme::swatch(palette::CHROME))
-            .child(self.notes_navigation_rail_contents(cx))
+            .when(as_drawer, |bar| {
+                bar.bg(theme::swatch(palette::OVERLAY))
+                    .border_r_1()
+                    .border_color(theme::swatch(palette::BORDER_STRONG))
+                    .rounded_r(px(radius::XLARGE))
+                    .elevation(Elevation::Overlay)
+            })
+            .when(!as_drawer, |bar| bar.bg(theme::swatch(palette::CHROME)))
+            .child(self.notes_navigation_rail_contents(as_drawer, cx))
     }
 
-    /// Compact inline navigation drawer used on narrow viewports (< 680px) when toggled open.
-    fn notes_navigation_rail_compact(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        div()
-            .debug_selector(|| "notes.nav.rail".to_owned())
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::LARGE))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::CHROME))
-            .child(self.notes_navigation_rail_contents(cx))
-    }
-
-    fn notes_navigation_rail_contents(&self, cx: &mut Context<Self>) -> Div {
+    fn notes_navigation_rail_contents(&self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
         let all_notes = self.notes.notes();
@@ -4633,7 +4647,10 @@ impl ShelluneView {
                 )
                 .id("notes.filter.all")
                 .debug_selector(|| "notes.filter.all".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if as_drawer {
+                        this.notes_panel.nav_rail_open = false;
+                    }
                     this.notes_set_filter(NotesFilter::All, cx);
                 })),
             )
@@ -4647,7 +4664,10 @@ impl ShelluneView {
                 )
                 .id("notes.filter.global")
                 .debug_selector(|| "notes.filter.global".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if as_drawer {
+                        this.notes_panel.nav_rail_open = false;
+                    }
                     this.notes_set_filter(NotesFilter::Global, cx);
                 })),
             );
@@ -4680,13 +4700,16 @@ impl ShelluneView {
                                 .hover(move |s| s.bg(hover_fill).text_color(hover_ink))
                         }
                     })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if as_drawer {
+                            this.notes_panel.nav_rail_open = false;
+                        }
                         this.notes_set_filter(NotesFilter::Dangling, cx);
                     }))
                     .child(
                         icons::icon(
                             Icon::AlertTriangle,
-                            metrics.small_icon_size(),
+                            metrics.icon_size(),
                             if active {
                                 theme::swatch(palette::ACCENT)
                             } else {
@@ -4824,6 +4847,9 @@ impl ShelluneView {
                             .id(("notes.nav.host", idx))
                             .debug_selector(move || format!("notes.nav.host.{idx}"))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if as_drawer {
+                                    this.notes_panel.nav_rail_open = false;
+                                }
                                 this.notes_set_filter(NotesFilter::Host(hid), cx);
                             })),
                     );
@@ -4881,6 +4907,9 @@ impl ShelluneView {
                             .id(("notes.nav.group", idx))
                             .debug_selector(move || format!("notes.nav.group.{idx}"))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if as_drawer {
+                                    this.notes_panel.nav_rail_open = false;
+                                }
                                 this.notes_set_filter(NotesFilter::Group(path.clone()), cx);
                             })),
                     );
@@ -7118,7 +7147,8 @@ impl ShelluneView {
         } else {
             let mut actions = div()
                 .flex()
-                .flex_none()
+                .flex_wrap()
+                .min_w_0()
                 .items_center()
                 .gap(metrics.scale(spacing::HAIRLINE));
             let pinned = note.pinned();
@@ -9326,7 +9356,7 @@ impl ShelluneView {
                 )
             });
 
-        div()
+        let editor_col = div()
             .flex()
             .flex_col()
             .w_full()
@@ -9355,7 +9385,21 @@ impl ShelluneView {
                         .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
                         .child(self.notes_editor_footer(editor, cx)),
                 )
-            })
+            });
+
+        if frameless_workspace && effective_mode != NoteEditorMode::Split {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .child(editor_col.max_w(metrics.scale(NOTES_DOC_MAX_WIDTH)))
+        } else {
+            editor_col
+        }
     }
 
     /// Cmd/Ctrl+S and Cmd/Ctrl+Enter save the draft; Cmd/Ctrl+B/I/E/K apply Markdown
