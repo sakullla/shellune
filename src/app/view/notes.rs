@@ -13,8 +13,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, FontWeight, KeyDownEvent, MouseButton, Pixels, SharedString, Stateful,
-    Window, div, px,
+    App, Context, Div, FontWeight, KeyDownEvent, Pixels, SharedString, Stateful, Window, div, px,
 };
 
 use shellune_core::{
@@ -4571,16 +4570,17 @@ impl ShelluneView {
                     .debug_selector(|| "notes.nav.drawer.scrim".to_owned())
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .flex()
                     .bg(theme::scrim())
                     .child(drawer)
-                    .child(div().flex_1().h_full().on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _w, cx| {
+                    .child(div().flex_1().h_full().on_any_mouse_down(cx.listener(
+                        |this, _ev, _w, cx| {
+                            cx.stop_propagation();
                             this.notes_panel.nav_rail_open = false;
                             cx.notify();
-                        }),
-                    )),
+                        },
+                    ))),
             );
         }
         page
