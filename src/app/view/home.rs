@@ -2660,7 +2660,7 @@ impl ShelluneView {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
-        let monograms = self.monograms();
+        let monograms = self.monograms_cached();
         let mut strip = div()
             .flex()
             .flex_none()
@@ -2691,14 +2691,14 @@ impl ShelluneView {
         {
             let id = record.id();
             let name = record.name().to_owned();
-            let letters = monograms
+            let letters: std::borrow::Cow<'_, str> = monograms
                 .get(&id)
-                .cloned()
-                .unwrap_or_else(|| crate::app::monogram::initials(&name));
+                .map(|s| std::borrow::Cow::Borrowed(s.as_str()))
+                .unwrap_or_else(|| std::borrow::Cow::Owned(crate::app::monogram::initials(&name)));
             let platform = record
                 .protocol()
                 .is_ssh()
-                .then(|| self.host_platform(id).map(str::to_owned))
+                .then(|| self.host_platform(id))
                 .flatten();
             let when = copy::relative_time(*last_connected_unix, now, copy::Locale::current());
             let target_label = if record.protocol().is_ssh() {
@@ -2736,7 +2736,7 @@ impl ShelluneView {
                     .child(super::host_avatar_sized(
                         &name,
                         &letters,
-                        platform.as_deref(),
+                        platform,
                         false,
                         RECENT_CHIP_TILE,
                         metrics,
@@ -3681,7 +3681,7 @@ impl ShelluneView {
                 enter: cursor.is_none(),
             }));
         }
-        let monograms = self.monograms();
+        let monograms = self.monograms_cached();
         let monogram = |id: HostId, name: &str| {
             SharedString::from(
                 monograms

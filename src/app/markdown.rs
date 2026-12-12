@@ -69,14 +69,16 @@ const FIND_MATCH_FILL_ALPHA: f32 = 0.26;
 const FIND_ACTIVE_MATCH_FILL_ALPHA: f32 = 0.54;
 
 /// Maximum cached parsed Markdown AST documents per UI thread.
-const MARKDOWN_AST_CACHE_CAP: usize = 128;
+const MARKDOWN_AST_CACHE_CAP: usize = 64;
 
 /// Maximum cached syntax-highlighted code blocks per UI thread.
-const SYNTAX_SPAN_CACHE_CAP: usize = 256;
+const SYNTAX_SPAN_CACHE_CAP: usize = 128;
 
-// Source bytes limit how much history a thread can pin. Syntax entries also
-// charge the allocated span buffer, which can be larger than the source.
-const CACHE_BYTE_BUDGET: usize = 4 * 1024 * 1024;
+// Source bytes (plus AST/span overhead) limit how much history a thread can pin (R13).
+const CACHE_BYTE_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Estimated retained heap multiplier for a parsed Markdown AST relative to its source bytes.
+const MARKDOWN_AST_OVERHEAD_FACTOR: usize = 4;
 
 struct BoundedCache<K, V> {
     entries: IndexMap<K, (V, usize)>,
@@ -91,6 +93,20 @@ impl<K: Eq + Hash, V> BoundedCache<K, V> {
             bytes: 0,
             cap,
         }
+    }
+
+    /// Looks up `key` and promotes it to the most-recently-used position (R13).
+    fn get_lru<Q>(&mut self, key: &Q) -> Option<(&K, &V)>
+    where
+        Q: ?Sized + Hash + Equivalent<K>,
+    {
+        let idx = self.entries.get_index_of(key)?;
+        let last = self.entries.len() - 1;
+        if idx != last {
+            self.entries.move_index(idx, last);
+        }
+        let (k, (v, _)) = self.entries.get_index(last)?;
+        Some((k, v))
     }
 
     /// Called only after a lookup misses.
@@ -120,7 +136,7 @@ impl Equivalent<SyntaxCacheKey> for SyntaxLookup<'_> {
 }
 
 /// Maximum cached horizontal scroll handles per UI thread.
-const SCROLL_HANDLE_CACHE_CAP: usize = 256;
+const SCROLL_HANDLE_CACHE_CAP: usize = 128;
 
 thread_local! {
     static MARKDOWN_AST_CACHE: RefCell<BoundedCache<String, Rc<Vec<MdBlock>>>> =
@@ -134,7 +150,7 @@ thread_local! {
 fn scroll_handle_for(key: &SharedString) -> ScrollHandle {
     MARKDOWN_SCROLL_HANDLES.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((handle, _)) = cache.entries.get(key) {
+        if let Some((_, handle)) = cache.get_lru(key) {
             return handle.clone();
         }
         let handle = ScrollHandle::new();
@@ -156,12 +172,16 @@ pub fn code_scroll_room_for_test(prefix: &str, index: usize) -> f32 {
 pub fn parse_markdown_cached(content: &str) -> Rc<Vec<MdBlock>> {
     MARKDOWN_AST_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((parsed, _)) = cache.entries.get(content) {
+        if let Some((_, parsed)) = cache.get_lru(content) {
             return Rc::clone(parsed);
         }
         let parsed = Rc::new(parse_markdown(content));
-        if content.len() <= CACHE_BYTE_BUDGET {
-            cache.insert(content.to_owned(), Rc::clone(&parsed), content.len());
+        let charged = content
+            .len()
+            .saturating_mul(MARKDOWN_AST_OVERHEAD_FACTOR)
+            .max(64);
+        if charged <= CACHE_BYTE_BUDGET {
+            cache.insert(content.to_owned(), Rc::clone(&parsed), charged);
         }
         parsed
     })
@@ -170,8 +190,7 @@ pub fn parse_markdown_cached(content: &str) -> Rc<Vec<MdBlock>> {
 fn highlighted_code(language: Option<&str>, code: &str) -> (SharedString, Rc<Vec<StyledSpan>>) {
     SYNTAX_SPAN_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((key, (spans, _))) = cache.entries.get_key_value(&SyntaxLookup(language, code))
-        {
+        if let Some((key, spans)) = cache.get_lru(&SyntaxLookup(language, code)) {
             return (key.1.clone(), Rc::clone(spans));
         }
         let spans: Rc<Vec<_>> = Rc::new(
@@ -299,6 +318,24 @@ impl MarkdownHeadingAnchors {
 pub fn find_matches_in_text(text: &str, query: &str) -> Vec<Range<usize>> {
     if query.is_empty() || text.is_empty() {
         return Vec::new();
+    }
+    if text.is_ascii() && query.is_ascii() {
+        let hay = text.as_bytes();
+        let needle = query.as_bytes();
+        if hay.len() < needle.len() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        let mut i = 0;
+        while i + needle.len() <= hay.len() {
+            if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                matches.push(i..i + needle.len());
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        return matches;
     }
     let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     if needle.is_empty() {
@@ -2410,5 +2447,28 @@ mod tests {
         let empty_find = MarkdownOptions::new("doc", Locale::English)
             .with_find_query(Some(SharedString::from("")), Some(0));
         assert_eq!(empty_find.find_query, None);
+    }
+
+    #[test]
+    fn bounded_cache_promotes_lru_hits_before_eviction() {
+        let mut cache = BoundedCache::new(2);
+        cache.insert("hot", 1usize, 64);
+        cache.insert("cold", 2usize, 64);
+        // Touch "hot" so "cold" becomes the least-recently-used entry.
+        assert_eq!(cache.get_lru("hot"), Some((&"hot", &1)));
+        cache.insert("fresh", 3usize, 64);
+        assert!(cache.get_lru("hot").is_some());
+        assert!(cache.get_lru("fresh").is_some());
+        assert!(cache.get_lru("cold").is_none());
+    }
+
+    #[test]
+    fn find_matches_ascii_fast_path_finds_non_overlapping_ranges() {
+        assert_eq!(find_matches_in_text("AAAaa", "aa"), vec![0..2, 2..4]);
+        assert_eq!(
+            find_matches_in_text("Check Nginx and NGINX logs", "nginx"),
+            vec![6..11, 16..21]
+        );
+        assert!(find_matches_in_text("short", "longer").is_empty());
     }
 }

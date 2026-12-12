@@ -3856,72 +3856,82 @@ impl ShelluneView {
     fn filtered_notes(&self) -> Vec<&Note> {
         let (session_host, session_group) = self.active_session_host_and_group();
         let is_session = matches!(self.notes_panel.scope_filter, NotesFilter::Session);
-        let base: Vec<&Note> = match &self.notes_panel.scope_filter {
-            NotesFilter::Session => self
+        let query = self.notes_panel.query.as_str();
+        let query_lower = query.trim().to_lowercase();
+        let active_tags = self.notes_panel.active_tag_filters();
+        let matches_query_and_tags = |note: &&Note| -> bool {
+            let query_ok = note.matches_query(query)
+                || (!query_lower.is_empty()
+                    && note
+                        .scope()
+                        .host_id()
+                        .and_then(|hid| self.book.connection(hid))
+                        .is_some_and(|rec| {
+                            contains_lowercase_needle(rec.name(), &query_lower)
+                                || match rec {
+                                    shellune_core::ConnectionRecord::Ssh(h) => {
+                                        contains_lowercase_needle(h.address(), &query_lower)
+                                    }
+                                    shellune_core::ConnectionRecord::Rdp(h) => {
+                                        contains_lowercase_needle(h.address(), &query_lower)
+                                    }
+                                    shellune_core::ConnectionRecord::Vnc(h) => {
+                                        contains_lowercase_needle(h.address(), &query_lower)
+                                    }
+                                    shellune_core::ConnectionRecord::Telnet(h) => {
+                                        contains_lowercase_needle(h.address(), &query_lower)
+                                    }
+                                    shellune_core::ConnectionRecord::Serial(h) => {
+                                        contains_lowercase_needle(h.device(), &query_lower)
+                                    }
+                                }
+                        }));
+            query_ok && active_tags.iter().all(|tag| note.has_tag(tag))
+        };
+        let mut out: Vec<&Note> = match &self.notes_panel.scope_filter {
+            NotesFilter::Session => {
+                let mut session_notes = self
+                    .notes
+                    .book()
+                    .for_session(session_host, session_group.as_ref());
+                session_notes.retain(|note| matches_query_and_tags(note));
+                session_notes
+            }
+            NotesFilter::All => self
                 .notes
-                .book()
-                .for_session(session_host, session_group.as_ref()),
-            NotesFilter::All => self.notes.notes().iter().collect(),
+                .notes()
+                .iter()
+                .filter(matches_query_and_tags)
+                .collect(),
             NotesFilter::Global => self
                 .notes
                 .notes()
                 .iter()
-                .filter(|note| note.scope().is_global())
+                .filter(|note| note.scope().is_global() && matches_query_and_tags(note))
                 .collect(),
             NotesFilter::Host(host_id) => self
                 .notes
                 .notes()
                 .iter()
-                .filter(|note| note.scope().host_id() == Some(*host_id))
+                .filter(|note| {
+                    note.scope().host_id() == Some(*host_id) && matches_query_and_tags(note)
+                })
                 .collect(),
             NotesFilter::Group(group_path) => self
                 .notes
                 .notes()
                 .iter()
-                .filter(|note| note.scope().group_path() == Some(group_path))
+                .filter(|note| {
+                    note.scope().group_path() == Some(group_path) && matches_query_and_tags(note)
+                })
                 .collect(),
             NotesFilter::Dangling => self
                 .notes
                 .notes()
                 .iter()
-                .filter(|note| self.note_is_dangling(note))
+                .filter(|note| self.note_is_dangling(note) && matches_query_and_tags(note))
                 .collect(),
         };
-        let query = self.notes_panel.query.as_str();
-        let query_lower = query.trim().to_lowercase();
-        let active_tags = self.notes_panel.active_tag_filters();
-        let mut out: Vec<&Note> = base
-            .into_iter()
-            .filter(|note| {
-                note.matches_query(query)
-                    || (!query_lower.is_empty()
-                        && note
-                            .scope()
-                            .host_id()
-                            .and_then(|hid| self.book.connection(hid))
-                            .is_some_and(|rec| {
-                                rec.name().to_lowercase().contains(&query_lower)
-                                    || match rec {
-                                        shellune_core::ConnectionRecord::Ssh(h) => {
-                                            h.address().to_lowercase().contains(&query_lower)
-                                        }
-                                        shellune_core::ConnectionRecord::Rdp(h) => {
-                                            h.address().to_lowercase().contains(&query_lower)
-                                        }
-                                        shellune_core::ConnectionRecord::Vnc(h) => {
-                                            h.address().to_lowercase().contains(&query_lower)
-                                        }
-                                        shellune_core::ConnectionRecord::Telnet(h) => {
-                                            h.address().to_lowercase().contains(&query_lower)
-                                        }
-                                        shellune_core::ConnectionRecord::Serial(h) => {
-                                            h.device().to_lowercase().contains(&query_lower)
-                                        }
-                                    }
-                            }))
-            })
-            .filter(|note| active_tags.iter().all(|tag| note.has_tag(tag)))
-            .collect();
         let sort = self.notes_panel.sort;
         let session_rank = |note: &Note| -> u8 {
             if !is_session {
@@ -3948,29 +3958,29 @@ impl ShelluneView {
             let order_cmp = match sort {
                 NotesSort::Updated => Reverse(a.updated_unix())
                     .cmp(&Reverse(b.updated_unix()))
-                    .then_with(|| a.title().to_lowercase().cmp(&b.title().to_lowercase())),
-                NotesSort::Title => a
-                    .title()
-                    .to_lowercase()
-                    .cmp(&b.title().to_lowercase())
+                    .then_with(|| cmp_str_lowercase(a.title(), b.title())),
+                NotesSort::Title => cmp_str_lowercase(a.title(), b.title())
                     .then_with(|| Reverse(a.updated_unix()).cmp(&Reverse(b.updated_unix()))),
             };
             pin_cmp
                 .then(scope_cmp)
                 .then(order_cmp)
-                .then_with(|| a.id().to_string().cmp(&b.id().to_string()))
+                .then_with(|| a.id().cmp(&b.id()))
         });
         out
     }
 
     pub(super) fn ensure_selected_note(&mut self) {
-        let visible_ids: Vec<NoteId> = self.filtered_notes().iter().map(|n| n.id()).collect();
-        if let Some(selected) = self.notes_panel.selected
-            && visible_ids.contains(&selected)
-        {
-            return;
-        }
-        self.notes_panel.selected = visible_ids.first().copied();
+        let first_id = {
+            let visible = self.filtered_notes();
+            if let Some(selected) = self.notes_panel.selected
+                && visible.iter().any(|note| note.id() == selected)
+            {
+                return;
+            }
+            visible.first().map(|note| note.id())
+        };
+        self.notes_panel.selected = first_id;
     }
 
     fn all_note_tags(&self) -> Vec<String> {
@@ -3986,8 +3996,9 @@ impl ShelluneView {
     /// Returns every tag in the library paired with its note count (sorted case-insensitively) (R5).
     fn all_note_tags_with_counts(&self) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        let mut seen_in_note = HashSet::new();
         for note in self.notes.notes() {
-            let mut seen_in_note = HashSet::new();
+            seen_in_note.clear();
             for tag in note.tags() {
                 let key = tag.to_lowercase();
                 if seen_in_note.insert(key.clone()) {
@@ -4769,7 +4780,7 @@ impl ShelluneView {
                     .map(|rec| (hid, rec.name().to_owned(), count))
             })
             .collect();
-        noted_hosts.sort_by_key(|a| a.1.to_lowercase());
+        noted_hosts.sort_by(|a, b| cmp_str_lowercase(&a.1, &b.1));
 
         // Groups with bound notes (plus active group filter if any); 0-count empty host
         // groups are suppressed by default so the rail stays clean (R5).
@@ -5880,7 +5891,7 @@ impl ShelluneView {
                 noted_hosts.push((hid, rec.name().to_owned()));
             }
         }
-        noted_hosts.sort_by_key(|a| a.1.to_lowercase());
+        noted_hosts.sort_by(|a, b| cmp_str_lowercase(&a.1, &b.1));
         for (index, (hid, host_name)) in noted_hosts.into_iter().enumerate() {
             items.push(
                 PickerItem::new(format!("notes.filter.host.{index}"), host_name)
@@ -10419,6 +10430,38 @@ fn note_excerpt(title: &str, body: &str) -> Option<String> {
     Some(cut)
 }
 
+/// Zero-allocation case-insensitive lexicographical comparison equivalent to
+/// `a.to_lowercase().cmp(&b.to_lowercase())` (R13).
+fn cmp_str_lowercase(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()));
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Case-insensitive substring match against an already-lowercased needle, avoiding
+/// heap allocations on ASCII strings (R13).
+fn contains_lowercase_needle(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let needle = needle_lower.as_bytes();
+        return haystack.as_bytes().windows(needle.len()).any(|window| {
+            window
+                .iter()
+                .zip(needle)
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        });
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 #[cfg(test)]
 mod tests {
     use shellune_core::{
@@ -10549,5 +10592,38 @@ mod tests {
             }),
             NoteProblemField::General
         );
+    }
+
+    #[test]
+    fn zero_alloc_lowercase_helpers_match_std_to_lowercase() {
+        for (a, b) in [
+            ("Alpha", "beta"),
+            ("beta", "ALPHA"),
+            ("nginx-prod", "NGINX-PROD"),
+            ("运维笔记", "运维笔记"),
+            ("Straße", "strasse"),
+            ("", "a"),
+        ] {
+            assert_eq!(
+                super::cmp_str_lowercase(a, b),
+                a.to_lowercase().cmp(&b.to_lowercase()),
+                "cmp mismatch for ({a:?}, {b:?})"
+            );
+        }
+        for (haystack, needle) in [
+            ("prod-web-01.example.com", "web-01"),
+            ("10.0.0.15", "0.0.1"),
+            ("生产主机-DB", "db"),
+            ("生产主机-DB", "主机"),
+            ("short", "much-longer"),
+            ("anything", ""),
+        ] {
+            let expected = haystack.to_lowercase().contains(needle);
+            assert_eq!(
+                super::contains_lowercase_needle(haystack, needle),
+                expected,
+                "contains mismatch for ({haystack:?}, {needle:?})"
+            );
+        }
     }
 }

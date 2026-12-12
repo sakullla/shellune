@@ -772,12 +772,18 @@ impl ResolvedTerminalFont {
 /// behind the switch's back.
 #[must_use]
 pub fn ligature_features(on: bool) -> gpui::FontFeatures {
-    let value = u32::from(on);
-    gpui::FontFeatures(std::sync::Arc::new(vec![
-        ("liga".to_owned(), value),
-        ("clig".to_owned(), value),
-        ("calt".to_owned(), value),
-    ]))
+    static LIGATURES_ON: std::sync::OnceLock<gpui::FontFeatures> = std::sync::OnceLock::new();
+    static LIGATURES_OFF: std::sync::OnceLock<gpui::FontFeatures> = std::sync::OnceLock::new();
+    let slot = if on { &LIGATURES_ON } else { &LIGATURES_OFF };
+    slot.get_or_init(|| {
+        let value = u32::from(on);
+        gpui::FontFeatures(std::sync::Arc::new(vec![
+            ("liga".to_owned(), value),
+            ("clig".to_owned(), value),
+            ("calt".to_owned(), value),
+        ]))
+    })
+    .clone()
 }
 
 /// Checks whether a font family name is present in the platform's installed font list.
@@ -1922,6 +1928,13 @@ pub struct TerminalPane {
     resolved_font: ResolvedTerminalFont,
     /// Whether `resolved_font` has been checked against the window's installed fonts.
     font_validated: bool,
+    /// Monotonic revision bumped whenever `resolved_font` (faces or ligatures) changes (R13).
+    font_revision: u64,
+    /// Cached [`gpui::Font`] built from `resolved_font`, reused across frames in O(1) (R13).
+    cached_gpui_font: std::cell::RefCell<Option<(u64, gpui::Font)>>,
+    /// Cache key `(font_revision, font_size_bits, line_height_bits, scale_factor_bits)` for
+    /// `self.cell`, avoiding redundant font resolution & glyph measurement on steady frames (R13).
+    measured_cell_key: Option<(u64, u32, u32, u32)>,
     /// The button a program is being told is held, while it asked for the mouse.
     mouse_held: Option<TerminalMouseButton>,
     /// The cell the last motion report named, so moving inside one cell does not
@@ -2540,6 +2553,9 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_revision: 0,
+            cached_gpui_font: std::cell::RefCell::new(None),
+            measured_cell_key: None,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -2688,6 +2704,9 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_revision: 0,
+            cached_gpui_font: std::cell::RefCell::new(None),
+            measured_cell_key: None,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -2836,6 +2855,9 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_revision: 0,
+            cached_gpui_font: std::cell::RefCell::new(None),
+            measured_cell_key: None,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -2981,6 +3003,9 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_revision: 0,
+            cached_gpui_font: std::cell::RefCell::new(None),
+            measured_cell_key: None,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -3161,6 +3186,9 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_revision: 0,
+            cached_gpui_font: std::cell::RefCell::new(None),
+            measured_cell_key: None,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -3401,6 +3429,9 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_revision: 0,
+            cached_gpui_font: std::cell::RefCell::new(None),
+            measured_cell_key: None,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -3947,6 +3978,9 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_revision: 0,
+            cached_gpui_font: std::cell::RefCell::new(None),
+            measured_cell_key: None,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -4147,6 +4181,7 @@ impl TerminalPane {
 
         let fonts_changed = self.style_config.font_family != config.font_family
             || self.style_config.cjk_font_family != config.cjk_font_family;
+        let ligatures_changed = self.resolved_font.ligatures != config.ligatures;
         // Ligatures change how a run is shaped, not which faces are installed, so the
         // resolved faces stay and only the features follow the switch (R9).
         self.resolved_font.ligatures = config.ligatures;
@@ -4162,6 +4197,10 @@ impl TerminalPane {
                 &[],
             );
         }
+        if fonts_changed || ligatures_changed {
+            self.font_revision = self.font_revision.wrapping_add(1);
+            self.measured_cell_key = None;
+        }
         self.core.set_scrollback(config.scrollback);
         self.core
             .set_default_cursor_style(shellune_terminal::CursorStyle {
@@ -4175,6 +4214,7 @@ impl TerminalPane {
             .set_shown_palette(shown_palette_for_scheme(config.scheme, window_appearance));
         self.style_config = config;
         if line_height_changed {
+            self.measured_cell_key = None;
             self.cell = CellSize::for_font_size_with_line_height(
                 self.font_size,
                 self.style_config.line_height,
@@ -8527,13 +8567,39 @@ impl TerminalPane {
             &installed,
         );
         self.font_validated = true;
+        self.font_revision = self.font_revision.wrapping_add(1);
+        self.measured_cell_key = None;
     }
 
-    /// Recomputes the cell size from the font the window resolved.
+    /// Returns the cached [`gpui::Font`] for [`Self::resolved_font`], rebuilding only
+    /// when `font_revision` advances (R13).
+    fn gpui_font(&self) -> gpui::Font {
+        let mut cache = self.cached_gpui_font.borrow_mut();
+        if let Some((rev, font)) = cache.as_ref()
+            && *rev == self.font_revision
+        {
+            return font.clone();
+        }
+        let font = self.resolved_font.to_gpui_font();
+        *cache = Some((self.font_revision, font.clone()));
+        font
+    }
+
+    /// Recomputes the cell size from the font the window resolved, reusing the cached
+    /// measurement when font revision, size, line height, and scale factor are unchanged (R13).
     fn measure_cell(&mut self, window: &Window) -> CellSize {
         self.ensure_font_resolved(window);
+        let key = (
+            self.font_revision,
+            self.font_size.to_bits(),
+            self.style_config.line_height.to_bits(),
+            window.scale_factor().to_bits(),
+        );
+        if self.measured_cell_key == Some(key) {
+            return self.cell;
+        }
         let text_system = window.text_system().clone();
-        let font_id = text_system.resolve_font(&self.resolved_font.to_gpui_font());
+        let font_id = text_system.resolve_font(&self.gpui_font());
         let advance = text_system
             .em_advance(font_id, px(self.font_size))
             .unwrap_or_else(|_| px(self.font_size * shellune_terminal::MONOSPACE_ADVANCE_RATIO));
@@ -8553,6 +8619,7 @@ impl TerminalPane {
             height: f32::from(height),
         };
         self.cell = cell;
+        self.measured_cell_key = Some(key);
         // Images are measured in these units, so their rows match the text (R4).
         self.core.set_cell_pixels(cell.width, cell.height);
         cell
@@ -8615,6 +8682,7 @@ impl TerminalPane {
             return;
         }
         self.font_size = size;
+        self.measured_cell_key = None;
         self.cell = CellSize::for_font_size_with_line_height(size, self.style_config.line_height);
         self.core.set_cell_pixels(self.cell.width, self.cell.height);
         if let Some(bounds) = self.viewport {
@@ -12854,6 +12922,17 @@ impl TerminalPane {
     /// keep them all. Sixel images and Kitty placements share the cache and the
     /// layers: a Sixel image is a placement with `z` 0 drawn at its own size.
     fn image_layers(&self, snapshot: &Snapshot, window: &mut Window) -> FrameImages {
+        if snapshot.images.is_empty() {
+            #[cfg(test)]
+            self.painted_images.set(0);
+            let mut cache = self.image_cache.borrow_mut();
+            if !cache.is_empty() {
+                for (_, image) in cache.drain() {
+                    let _ = window.drop_image(image.render);
+                }
+            }
+            return FrameImages::default();
+        }
         let mut cache = self.image_cache.borrow_mut();
         let visible: std::collections::HashSet<usize> = snapshot
             .images
@@ -12873,9 +12952,6 @@ impl TerminalPane {
         #[cfg(test)]
         self.painted_images.set(snapshot.images.len());
         let mut frame = FrameImages::default();
-        if snapshot.images.is_empty() {
-            return frame;
-        }
         let mut under_backgrounds = Vec::new();
         let mut under_text = Vec::new();
         let mut over_text = Vec::new();
@@ -13143,7 +13219,7 @@ impl TerminalPane {
             .flex_col()
             .absolute()
             .inset_0()
-            .font(self.resolved_font.to_gpui_font())
+            .font(self.gpui_font())
             .debug_selector(|| "terminal.viewport".to_owned());
         // A terminal whose session is over keeps its last screen, but its cursor is
         // drawn as an outline that does not blink: nothing typed there reaches a
@@ -17056,5 +17132,16 @@ mod console_title_tests {
         ));
         assert!(!is_console_default_title("vim notes.txt"));
         assert!(!is_console_default_title("~/src: zsh"));
+    }
+
+    #[test]
+    fn ligature_features_reuses_cached_arc_for_each_state() {
+        let off_a = super::ligature_features(false);
+        let off_b = super::ligature_features(false);
+        let on_a = super::ligature_features(true);
+        let on_b = super::ligature_features(true);
+        assert!(std::sync::Arc::ptr_eq(&off_a.0, &off_b.0));
+        assert!(std::sync::Arc::ptr_eq(&on_a.0, &on_b.0));
+        assert!(!std::sync::Arc::ptr_eq(&off_a.0, &on_a.0));
     }
 }

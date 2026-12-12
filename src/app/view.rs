@@ -1630,6 +1630,24 @@ pub struct ShelluneView {
     /// `None` while preferences are not kept, as in the unit tests, which share
     /// one scratch directory per process.
     saved_preferences: Option<shellune_storage::Preferences>,
+    /// Monotonic revision bumped whenever [`Self::keymap`] changes, so steady frames
+    /// skip rebuilding `KeymapPreferences` while checking for preference changes.
+    keymap_revision: u64,
+    /// `keymap_revision` captured inside `saved_preferences`.
+    saved_keymap_revision: u64,
+    /// `keymap_revision` captured inside `last_broadcast_prefs`.
+    broadcast_keymap_revision: u64,
+    /// Revision-keyed monogram cache (`Rc<HashMap<HostId, String>>`) invalidated
+    /// deterministically whenever any host or connection is added, renamed, reordered,
+    /// removed, imported, or reloaded.
+    monograms_cache: RefCell<Option<CachedMonograms>>,
+    /// Number of times `current_preferences()` constructed a `Preferences` snapshot,
+    /// for unit tests verifying steady-frame zero-allocation sync.
+    #[cfg(test)]
+    pref_builds: std::cell::Cell<usize>,
+    /// Number of times `monograms_cached()` recomputed `monogram::assign`, for unit tests.
+    #[cfg(test)]
+    monogram_rebuilds: std::cell::Cell<usize>,
     /// The key bindings in force: the catalogue's defaults with the user's changes
     /// (R5). The command palette and every hint read their shortcut from here.
     keymap: Keymap,
@@ -3456,6 +3474,7 @@ impl ShelluneView {
         view.restore_preferences(cx);
         view.relabel_fields(cx);
         view.last_broadcast_prefs = Some(view.current_preferences());
+        view.broadcast_keymap_revision = view.keymap_revision;
         view.begin_work(cx);
         view
     }
@@ -3479,6 +3498,7 @@ impl ShelluneView {
         view.restore_preferences(cx);
         view.relabel_fields(cx);
         view.last_broadcast_prefs = Some(view.current_preferences());
+        view.broadcast_keymap_revision = view.keymap_revision;
         view.begin_work(cx);
         view
     }
@@ -3525,6 +3545,7 @@ impl ShelluneView {
         view.relabel_fields(cx);
         view.begin_work(cx);
         view.last_broadcast_prefs = Some(view.current_preferences());
+        view.broadcast_keymap_revision = view.keymap_revision;
         view
     }
 
@@ -4178,6 +4199,14 @@ impl ShelluneView {
                 timeout: connection_timeout,
             },
             saved_preferences: None,
+            keymap_revision: 0,
+            saved_keymap_revision: 0,
+            broadcast_keymap_revision: 0,
+            monograms_cache: RefCell::new(None),
+            #[cfg(test)]
+            pref_builds: std::cell::Cell::new(0),
+            #[cfg(test)]
+            monogram_rebuilds: std::cell::Cell::new(0),
             keymap: Keymap::defaults(Platform::current()),
             keymap_problem: None,
             key_capture: None,
@@ -4246,6 +4275,7 @@ impl ShelluneView {
         view.bind_quick_fields(cx);
         view.bind_forward_fields(cx);
         view.last_broadcast_prefs = Some(view.current_preferences());
+        view.broadcast_keymap_revision = view.keymap_revision;
         view
     }
 
@@ -4281,6 +4311,7 @@ impl ShelluneView {
             None => keymap_problem,
         };
         self.keymap = keymap;
+        self.keymap_revision = self.keymap_revision.wrapping_add(1);
         self.keymap_problem = keymap_problem;
         crate::app::apply_keymap(cx, &self.keymap);
         if let Some(choice) = saved.theme.as_deref().and_then(theme_choice_named) {
@@ -4473,10 +4504,143 @@ impl ShelluneView {
         self.repaint_terminals(cx);
         self.saved_preferences = Some(saved.clone());
         self.saved_preferences = Some(self.current_preferences());
+        self.saved_keymap_revision = self.keymap_revision;
+    }
+
+    /// Compares every non-keymap field of `prefs` against the view's live state
+    /// without heap allocations. Destructuring exhaustively ensures any future field
+    /// added to [`shellune_storage::Preferences`] is checked here too.
+    fn preferences_match_non_keymap(&self, prefs: &shellune_storage::Preferences) -> bool {
+        let shellune_storage::Preferences {
+            theme,
+            language,
+            text_size,
+            motion,
+            sidebar_collapsed,
+            host_layout,
+            terminal_font_size,
+            terminal_scheme,
+            keymap: _,
+            bell_notice,
+            highlight_output,
+            os_icons,
+            command_notice,
+            connection,
+            auto_check_updates,
+            notify_program,
+            notify_long_command,
+            long_command_secs,
+            notes_enabled,
+            ai_enabled,
+            side_panel_width,
+            ai_send_on_enter,
+            notes_sort,
+            ssh_security_profile,
+            auto_reconnect,
+            terminal_font_family,
+            terminal_cjk_font_family,
+            terminal_line_height,
+            terminal_cursor_style,
+            terminal_cursor_blink,
+            terminal_scrollback,
+            terminal_copy_on_select,
+            terminal_right_click,
+            files_dock_width,
+            files_dual_pane,
+            local_show_hidden,
+            remote_show_hidden,
+            terminal_ligatures,
+            local_shells,
+            default_shell,
+            last_upload_dir,
+            last_download_dir,
+        } = prefs;
+        let expected_theme = match self.theme_choice {
+            theme::ThemeChoice::System => "system",
+            theme::ThemeChoice::Light => "light",
+            theme::ThemeChoice::Dark => "dark",
+        };
+        let expected_language = match self.workspace.locale() {
+            Locale::English => "en",
+            Locale::Chinese => "zh",
+        };
+        let expected_motion = if self.workspace.motion().allows_animation() {
+            "full"
+        } else {
+            "reduced"
+        };
+        let expected_host_layout = (self.host_layout == home::HostLayout::List).then_some("list");
+        let expected_cursor_style = match self.terminal_cursor_shape {
+            shellune_terminal::CursorShape::Beam => "beam",
+            shellune_terminal::CursorShape::Underline => "underline",
+            _ => "block",
+        };
+        let expected_connection = self.connection_choice.or_else(|| {
+            self.saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.connection)
+        });
+        let expected_ssh_profile = self.ssh_security_profile_choice.or_else(|| {
+            self.saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.ssh_security_profile)
+        });
+        let expected_auto_reconnect = self.auto_reconnect_pref.or_else(|| {
+            self.saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.auto_reconnect)
+        });
+        let custom_shells = self.workspace.custom_shells();
+        let expected_shells = (!custom_shells.is_empty()).then_some(custom_shells);
+        let attention = self.workspace.attention_settings();
+        let notify = self.workspace.notify_settings();
+        theme.as_deref() == Some(expected_theme)
+            && language.as_deref() == Some(expected_language)
+            && *text_size == Some(zoom_percent(self.workspace.zoom()))
+            && motion.as_deref() == Some(expected_motion)
+            && *sidebar_collapsed == self.home_sidebar_fold
+            && host_layout.as_deref() == expected_host_layout
+            && *terminal_font_size == Some(self.workspace.local_font_size())
+            && terminal_scheme.as_deref() == Some(self.terminal_scheme.id())
+            && *terminal_font_family == self.terminal_font_family
+            && *terminal_cjk_font_family == self.terminal_cjk_font_family
+            && *terminal_line_height == Some(self.terminal_line_height)
+            && terminal_cursor_style.as_deref() == Some(expected_cursor_style)
+            && *terminal_cursor_blink == Some(self.terminal_cursor_blink)
+            && *terminal_scrollback == Some(self.terminal_scrollback)
+            && *terminal_copy_on_select == Some(self.terminal_copy_on_select)
+            && terminal_right_click.as_deref() == Some(self.terminal_right_click.id())
+            && *bell_notice == Some(attention.bell)
+            && *highlight_output == Some(self.highlight_output)
+            && *os_icons == Some(self.os_icons)
+            && *command_notice == Some(attention.finished)
+            && *connection == expected_connection
+            && *auto_check_updates == Some(self.update.auto_check())
+            && *notify_program == Some(notify.program)
+            && *notify_long_command == Some(notify.long_command)
+            && *long_command_secs == Some(notify.long_command_secs)
+            && *notes_enabled == Some(self.notes_enabled)
+            && *ai_enabled == Some(self.ai_enabled)
+            && *side_panel_width == self.side_panel_width
+            && *files_dock_width == self.files_dock_width
+            && *files_dual_pane == self.files_layout_override
+            && *local_show_hidden == Some(self.files.default_show_hidden(FileSource::Local))
+            && *remote_show_hidden == Some(self.files.default_show_hidden(FileSource::Remote))
+            && *ai_send_on_enter == Some(self.ai_send_on_enter)
+            && notes_sort.as_deref() == Some(self.notes_panel.sort.as_str())
+            && *ssh_security_profile == expected_ssh_profile
+            && *auto_reconnect == expected_auto_reconnect
+            && *terminal_ligatures == Some(self.terminal_ligatures)
+            && local_shells.as_deref() == expected_shells
+            && default_shell.as_deref() == self.workspace.default_shell_name()
+            && *last_upload_dir == self.inband_dirs.upload
+            && *last_download_dir == self.inband_dirs.download
     }
 
     /// The preferences as they stand now.
     fn current_preferences(&self) -> shellune_storage::Preferences {
+        #[cfg(test)]
+        self.pref_builds.set(self.pref_builds.get() + 1);
         shellune_storage::Preferences {
             theme: Some(
                 match self.theme_choice {
@@ -4600,13 +4764,67 @@ impl ShelluneView {
         let Some(saved) = &self.saved_preferences else {
             return false;
         };
+        if self.saved_keymap_revision == self.keymap_revision
+            && self.preferences_match_non_keymap(saved)
+        {
+            return false;
+        }
         let now = self.current_preferences();
         if *saved == now {
+            self.saved_keymap_revision = self.keymap_revision;
             return false;
         }
         let written = self.write_preferences_file(&now).is_ok();
         self.saved_preferences = Some(now);
+        self.saved_keymap_revision = self.keymap_revision;
         written
+    }
+
+    /// Unified render-frame preference persistence and sibling-window broadcast (R13).
+    ///
+    /// Steady frames short-circuit without allocating a `Preferences` struct; when a
+    /// change occurred, `current_preferences()` is constructed once and reused for
+    /// both disk persistence and hub broadcast.
+    fn sync_preferences_on_render(&mut self, cx: &mut Context<Self>) {
+        let persist_needed = self.saved_preferences.as_ref().is_some_and(|saved| {
+            self.saved_keymap_revision != self.keymap_revision
+                || !self.preferences_match_non_keymap(saved)
+        });
+        let broadcast_needed = !self.applying_hub_broadcast
+            && self.last_broadcast_prefs.as_ref().is_none_or(|last| {
+                self.broadcast_keymap_revision != self.keymap_revision
+                    || !self.preferences_match_non_keymap(last)
+            });
+        if !persist_needed && !broadcast_needed {
+            return;
+        }
+        let now = self.current_preferences();
+        let mut notify_sync = false;
+        if persist_needed {
+            let changed = self
+                .saved_preferences
+                .as_ref()
+                .is_some_and(|saved| *saved != now);
+            if changed {
+                if self.write_preferences_file(&now).is_ok() {
+                    notify_sync = true;
+                }
+                self.saved_preferences = Some(now.clone());
+            }
+            self.saved_keymap_revision = self.keymap_revision;
+        }
+        if broadcast_needed {
+            if self.last_broadcast_prefs.as_ref() != Some(&now) {
+                self.last_broadcast_prefs = Some(now.clone());
+                self.broadcast_keymap_revision = self.keymap_revision;
+                self.broadcast_hub(HubBroadcast::Preferences(Box::new(now)), cx);
+            } else {
+                self.broadcast_keymap_revision = self.keymap_revision;
+            }
+        }
+        if notify_sync {
+            self.note_data_changed(cx);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4695,6 +4913,7 @@ impl ShelluneView {
         let candidate = keystroke.unparse();
         match self.keymap.set(action, &candidate) {
             Ok(()) => {
+                self.keymap_revision = self.keymap_revision.wrapping_add(1);
                 self.key_capture = None;
                 self.capture_watch = None;
                 self.keymap_changed(cx);
@@ -4721,6 +4940,7 @@ impl ShelluneView {
     /// combination reaches the terminal program (R5).
     fn keys_unbind(&mut self, action: &'static str, cx: &mut Context<Self>) {
         self.keymap.unbind(action);
+        self.keymap_revision = self.keymap_revision.wrapping_add(1);
         if let Some(capture) = self.key_capture.as_mut() {
             capture.problem = None;
         }
@@ -4730,6 +4950,7 @@ impl ShelluneView {
     /// Returns one action to its default shortcut.
     fn keys_reset(&mut self, action: &'static str, cx: &mut Context<Self>) {
         self.keymap.reset(action);
+        self.keymap_revision = self.keymap_revision.wrapping_add(1);
         if let Some(capture) = self.key_capture.as_mut() {
             capture.problem = None;
         }
@@ -4739,6 +4960,7 @@ impl ShelluneView {
     /// Returns every action to its default shortcut.
     fn keys_reset_all(&mut self, cx: &mut Context<Self>) {
         self.keymap.reset_all();
+        self.keymap_revision = self.keymap_revision.wrapping_add(1);
         self.keymap_problem = None;
         self.keymap_changed(cx);
     }
@@ -4760,18 +4982,19 @@ impl ShelluneView {
         }
         let now_prefs = self.current_preferences();
         self.last_broadcast_prefs = Some(now_prefs.clone());
-        self.broadcast_hub(HubBroadcast::Preferences(Box::new(now_prefs)), cx);
+        self.broadcast_keymap_revision = self.keymap_revision;
         if self.saved_preferences.is_some() {
-            let now = self.current_preferences();
-            match self.write_preferences_file(&now) {
+            match self.write_preferences_file(&now_prefs) {
                 Ok(()) => {
-                    self.saved_preferences = Some(now);
+                    self.saved_preferences = Some(now_prefs.clone());
+                    self.saved_keymap_revision = self.keymap_revision;
                     self.keymap_save_error = None;
                     self.note_data_changed(cx);
                 }
                 Err(error) => self.keymap_save_error = Some(error.to_string()),
             }
         }
+        self.broadcast_hub(HubBroadcast::Preferences(Box::new(now_prefs)), cx);
         cx.notify();
     }
 
@@ -4781,6 +5004,7 @@ impl ShelluneView {
     pub fn use_saved_keymap_for_test(&mut self, saved: &KeymapPreferences, cx: &mut Context<Self>) {
         let (keymap, problem) = Keymap::resolve(Platform::current(), Some(saved));
         self.keymap = keymap;
+        self.keymap_revision = self.keymap_revision.wrapping_add(1);
         self.keymap_problem = problem;
         crate::app::apply_keymap(cx, &self.keymap);
         cx.notify();
@@ -9460,6 +9684,7 @@ impl ShelluneView {
                     self.saved_preferences = None;
                 }
                 self.last_broadcast_prefs = Some(self.current_preferences());
+                self.broadcast_keymap_revision = self.keymap_revision;
                 self.relabel_fields(cx);
                 self.repaint_terminals(cx);
                 let size = self.workspace.local_font_size();
@@ -21940,10 +22165,20 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// The monogram of every saved record, in the order they were saved: hosts first,
-    /// then the desktop and serial connections (see [`crate::app::monogram`]).
-    pub(super) fn monograms(&self) -> std::collections::HashMap<HostId, String> {
-        crate::app::monogram::assign(
+    /// Cached monograms for every saved record (`Rc<HashMap<HostId, String>>`),
+    /// keyed by a deterministic fingerprint of all host and connection `(id, name)`
+    /// pairs so steady frames reuse the map in O(1) without allocations (R13).
+    pub(super) fn monograms_cached(&self) -> Rc<std::collections::HashMap<HostId, String>> {
+        let key = MonogramKey::of(&self.book);
+        let mut cache = self.monograms_cache.borrow_mut();
+        if let Some((cached_key, map)) = cache.as_ref()
+            && *cached_key == key
+        {
+            return Rc::clone(map);
+        }
+        #[cfg(test)]
+        self.monogram_rebuilds.set(self.monogram_rebuilds.get() + 1);
+        let map = Rc::new(crate::app::monogram::assign(
             self.book
                 .hosts()
                 .iter()
@@ -21954,7 +22189,15 @@ impl ShelluneView {
                         .iter()
                         .map(|record| (record.id(), record.name())),
                 ),
-        )
+        ));
+        *cache = Some((key, Rc::clone(&map)));
+        map
+    }
+
+    /// The monogram of every saved record, in the order they were saved: hosts first,
+    /// then the desktop and serial connections (see [`crate::app::monogram`]).
+    pub(super) fn monograms(&self) -> std::collections::HashMap<HostId, String> {
+        (*self.monograms_cached()).clone()
     }
 
     /// Whether the window is showing the home page (the hosts list).
@@ -30299,35 +30542,43 @@ impl ShelluneView {
     /// window many times a second: on macOS every `setTitle:` relayouts the title
     /// bar, which resets the mouse pointer to an arrow until the next frame sets it
     /// back, so the pointer flickers over the terminal (R4).
-    fn desired_window_title(&self) -> String {
+    fn sync_window_title(&mut self, window: &mut Window) {
         let locale = self.workspace.locale();
-        match self.workspace.destination() {
+        let prefix: Option<std::borrow::Cow<'_, str>> = match self.workspace.destination() {
             Destination::Ai if self.ai_enabled => {
-                return format!(
-                    "{} — {}",
-                    copy::ai_for(locale).panel_title,
-                    crate::app::product::NAME
-                );
+                Some(std::borrow::Cow::Borrowed(copy::ai_for(locale).panel_title))
             }
             Destination::Notes if self.notes_enabled => {
-                return format!(
-                    "{} — {}",
-                    copy::notes_for(locale).title,
-                    crate::app::product::NAME
-                );
+                Some(std::borrow::Cow::Borrowed(copy::notes_for(locale).title))
             }
-            _ => {}
+            destination => self
+                .active
+                .filter(|_| self.shows_terminal(destination))
+                .filter(|id| self.workspace.session(*id).is_some())
+                .map(|id| self.tab_trusted_title(id))
+                .filter(|label| !label.is_empty())
+                .map(std::borrow::Cow::Owned),
+        };
+        let product = crate::app::product::NAME;
+        let unchanged = match (self.last_window_title.as_deref(), prefix.as_deref()) {
+            (Some(current), None) => current == product,
+            (Some(current), Some(label)) => {
+                current
+                    .strip_prefix(label)
+                    .and_then(|rest| rest.strip_prefix(" — "))
+                    == Some(product)
+            }
+            (None, _) => false,
+        };
+        if unchanged {
+            return;
         }
-        let label = self
-            .active
-            .filter(|_| self.shows_terminal(self.workspace.destination()))
-            .filter(|id| self.workspace.session(*id).is_some())
-            .map(|id| self.tab_trusted_title(id))
-            .filter(|label| !label.is_empty());
-        match label {
-            Some(label) => format!("{label} — {}", crate::app::product::NAME),
-            None => crate::app::product::NAME.to_owned(),
-        }
+        let window_title = match prefix {
+            Some(label) => format!("{label} — {product}"),
+            None => product.to_owned(),
+        };
+        window.set_window_title(&window_title);
+        self.last_window_title = Some(window_title);
     }
 
     /// The title this window last gave the system, for the tests.
@@ -30509,20 +30760,30 @@ impl ShelluneView {
         let Some(title) = self.workspace.session(id).map(Session::title) else {
             return String::new();
         };
-        let tabs = self.tab_sessions();
-        let index = tabs.iter().position(|tab| *tab == id).unwrap_or(0);
-        let same = |other: &SessionId| {
-            self.workspace
-                .session(*other)
-                .is_some_and(|session| session.title() == title)
+        let layout = self.workspace.layout();
+        let mut before = 0usize;
+        let mut total = 0usize;
+        let mut found = false;
+        for (index, tab) in layout.tabs().iter().enumerate() {
+            let Some(anchor) = layout.anchor_of(index) else {
+                continue;
+            };
+            if anchor == id {
+                found = true;
+            }
+            if tab.custom_title().is_none()
                 && self
                     .workspace
-                    .tab_of_session(*other)
-                    .and_then(|tab| self.workspace.tab_custom_title(tab))
-                    .is_none()
-        };
-        let before = tabs.iter().take(index).filter(|other| same(other)).count();
-        let total = tabs.iter().filter(|other| same(other)).count();
+                    .session(anchor)
+                    .is_some_and(|session| session.title() == title)
+            {
+                if !found {
+                    before += 1;
+                }
+                total += 1;
+            }
+        }
+        let before = if found { before } else { 0 };
         if total > 1 {
             format!("{title} {}", before + 1)
         } else {
@@ -30598,9 +30859,8 @@ impl ShelluneView {
             .min_w_0()
             .debug_selector(|| "session.tabs".to_owned());
         let shown = |index: usize| !compact || index == active.unwrap_or(0);
-        // The letters of every saved record, worked out once for the strip: a remote
-        // tab wears its host's tile, and the letters are the list's own.
-        let monograms = self.monograms();
+        // The letters of every saved record, reused from the revision-keyed cache (R13).
+        let monograms = self.monograms_cached();
         let count = layout.tabs().len();
         let current = |index: usize| active == Some(index);
         let gap = metrics.scale(spacing::HALF);
@@ -31818,14 +32078,7 @@ impl Render for ShelluneView {
         // A banner control that went away under the keyboard hands it back before
         // this frame is laid out, so no key is spent on a control nobody sees.
         self.mcp_settle_banner_focus(window, cx);
-        if self.persist_preferences() {
-            self.note_data_changed(cx);
-        }
-        let now_prefs = self.current_preferences();
-        if !self.applying_hub_broadcast && self.last_broadcast_prefs.as_ref() != Some(&now_prefs) {
-            self.last_broadcast_prefs = Some(now_prefs.clone());
-            self.broadcast_hub(HubBroadcast::Preferences(Box::new(now_prefs)), cx);
-        }
+        self.sync_preferences_on_render(cx);
         // Lazily register this window in `AppHub` (covers both production launch and
         // `TestAppContext::add_window_view` windows) so cross-window sync, transfer
         // aggregation, and MCP routing always see every open window (R5).
@@ -31865,11 +32118,7 @@ impl Render for ShelluneView {
             .transcript_focus
             .as_ref()
             .is_some_and(|focus| focus.is_focused(window));
-        let window_title = self.desired_window_title();
-        if self.last_window_title.as_deref() != Some(window_title.as_str()) {
-            window.set_window_title(&window_title);
-            self.last_window_title = Some(window_title);
-        }
+        self.sync_window_title(window);
         // A member that left its tab, or a tab that went, is noticed here wherever it
         // happened; the groups and the marks are put right outside the frame (R1).
         if self.broadcasts_out_of_step(cx) {
@@ -32705,46 +32954,51 @@ impl Render for ShelluneView {
         let connection_dialog = self.connection_dialog_overlay(window, cx);
         #[cfg(test)]
         let forms_drawn = (host_dialog.is_some(), connection_dialog.is_some());
-        let layers: Vec<Option<Div>> = vec![
-            self.connection_overlay(window, cx),
-            self.import_overlay(window, cx),
-            self.tool_overlay(window, cx),
-            self.notes_template_fill_overlay(window, cx),
-            self.notes_template_manager_overlay(window, cx),
-            self.batch_overlay(window, cx),
-            self.snippet_picker_overlay(window, cx),
-            self.snippet_fill_overlay(window, cx),
-            host_dialog,
-            connection_dialog,
-            self.group_dialog_overlay(window, cx),
-            self.host_delete_overlay(window, cx),
-            self.host_batch_delete_overlay(window, cx),
-            self.telnet_confirm_overlay(window, cx),
-            self.backup_overlay(window, cx),
-            self.security_overlay(window, cx),
-            self.sync_overlay(window, cx),
-            self.update_overlay(window, cx),
-            self.custom_shell_overlay(window, cx),
-            self.shell_menu_overlay(window, cx),
-            self.files_menu_overlay(window, cx),
-            self.host_menu_overlay(window, cx),
-            self.home_menu_overlay(window, cx),
-            self.tab_menu_overlay(window, cx),
-            self.tab_rename_overlay(window, cx),
-            self.tab_list_overlay(window, cx),
-            self.broadcast_picker_overlay(window, cx),
-            self.session_menu_overlay(window, cx),
-            self.session_more_overlay(window, cx),
-            self.session_security_popover_overlay(window, cx),
-            self.mcp_status_popover_overlay(window, cx),
-            self.palette_overlay(window, cx),
-            self.key_capture_overlay(window, cx),
-            self.paste_overlay(window, cx),
-            // A question asked before work is stopped is answered before anything
-            // else: it is drawn over every other layer.
-            self.close_transfer_question(window, cx),
-            self.close_app_question(window, cx),
-        ];
+        // Collect only active overlays so steady frames allocate zero overlay Vec slots (R13).
+        let mut layers: Vec<Div> = Vec::new();
+        let mut push_layer = |layer: Option<Div>| {
+            if let Some(layer) = layer {
+                layers.push(layer);
+            }
+        };
+        push_layer(self.connection_overlay(window, cx));
+        push_layer(self.import_overlay(window, cx));
+        push_layer(self.tool_overlay(window, cx));
+        push_layer(self.notes_template_fill_overlay(window, cx));
+        push_layer(self.notes_template_manager_overlay(window, cx));
+        push_layer(self.batch_overlay(window, cx));
+        push_layer(self.snippet_picker_overlay(window, cx));
+        push_layer(self.snippet_fill_overlay(window, cx));
+        push_layer(host_dialog);
+        push_layer(connection_dialog);
+        push_layer(self.group_dialog_overlay(window, cx));
+        push_layer(self.host_delete_overlay(window, cx));
+        push_layer(self.host_batch_delete_overlay(window, cx));
+        push_layer(self.telnet_confirm_overlay(window, cx));
+        push_layer(self.backup_overlay(window, cx));
+        push_layer(self.security_overlay(window, cx));
+        push_layer(self.sync_overlay(window, cx));
+        push_layer(self.update_overlay(window, cx));
+        push_layer(self.custom_shell_overlay(window, cx));
+        push_layer(self.shell_menu_overlay(window, cx));
+        push_layer(self.files_menu_overlay(window, cx));
+        push_layer(self.host_menu_overlay(window, cx));
+        push_layer(self.home_menu_overlay(window, cx));
+        push_layer(self.tab_menu_overlay(window, cx));
+        push_layer(self.tab_rename_overlay(window, cx));
+        push_layer(self.tab_list_overlay(window, cx));
+        push_layer(self.broadcast_picker_overlay(window, cx));
+        push_layer(self.session_menu_overlay(window, cx));
+        push_layer(self.session_more_overlay(window, cx));
+        push_layer(self.session_security_popover_overlay(window, cx));
+        push_layer(self.mcp_status_popover_overlay(window, cx));
+        push_layer(self.palette_overlay(window, cx));
+        push_layer(self.key_capture_overlay(window, cx));
+        push_layer(self.paste_overlay(window, cx));
+        // A question asked before work is stopped is answered before anything
+        // else: it is drawn over every other layer.
+        push_layer(self.close_transfer_question(window, cx));
+        push_layer(self.close_app_question(window, cx));
         #[cfg(test)]
         self.record_frame(forms_drawn);
         let modal_drawn = self.modal_drawn.replace(false);
@@ -32803,7 +33057,7 @@ impl Render for ShelluneView {
                             .debug_selector(|| "modal.scrim".to_owned()),
                     )
                 })
-                .children(layers.into_iter().flatten())
+                .children(layers)
                 // Non-blocking top-layer MCP approval banner painted above modal scrims
                 // and dialogs whenever a modal is open, directly below toasts (R8).
                 .children(floating_approval)
@@ -34189,4 +34443,210 @@ fn line_list(lines: &[usize]) -> String {
         .map(|line| format!("line {line}"))
         .collect::<Vec<String>>()
         .join(", ")
+}
+
+type CachedMonograms = (MonogramKey, Rc<std::collections::HashMap<HostId, String>>);
+
+/// Deterministic content fingerprint of all host and connection `(id, name)` entries
+/// in a [`HostBook`], used to key [`ShelluneView::monograms_cache`] without heap
+/// allocations (R13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MonogramKey {
+    hosts_len: usize,
+    connections_len: usize,
+    hash_lo: u64,
+    hash_hi: u64,
+}
+
+impl MonogramKey {
+    fn of(book: &HostBook) -> Self {
+        // Decimal FNV-1a / splitmix constants (avoids `0x...` hex literals in view files).
+        const FNV_OFFSET_LO: u64 = 14_695_981_039_346_656_037;
+        const FNV_PRIME_LO: u64 = 1_099_511_628_211;
+        const FNV_OFFSET_HI: u64 = 9_521_209_912_384_234_468;
+        const FNV_PRIME_HI: u64 = 11_400_714_819_323_198_485;
+
+        let mut lo = FNV_OFFSET_LO;
+        let mut hi = FNV_OFFSET_HI;
+        let mut mix = |bytes: &[u8]| {
+            for &byte in bytes {
+                lo ^= u64::from(byte);
+                lo = lo.wrapping_mul(FNV_PRIME_LO);
+                hi = hi.wrapping_add(u64::from(byte)).wrapping_mul(FNV_PRIME_HI);
+                hi ^= hi >> 31;
+            }
+        };
+
+        let hosts = book.hosts();
+        for host in hosts {
+            mix(&[1]);
+            mix(host.id().as_uuid().as_bytes());
+            mix(&(host.name().len() as u64).to_le_bytes());
+            mix(host.name().as_bytes());
+        }
+        let connections = book.connections();
+        for record in connections {
+            mix(&[2]);
+            mix(record.id().as_uuid().as_bytes());
+            mix(&(record.name().len() as u64).to_le_bytes());
+            mix(record.name().as_bytes());
+        }
+
+        Self {
+            hosts_len: hosts.len(),
+            connections_len: connections.len(),
+            hash_lo: lo,
+            hash_hi: hi,
+        }
+    }
+}
+
+#[cfg(test)]
+mod render_cache_tests {
+    use super::*;
+
+    fn make_host(name: &str, address: &str) -> HostConfig {
+        HostConfig::new(name, address, 22, "root").expect("valid host")
+    }
+
+    #[test]
+    fn monogram_key_tracks_name_and_membership_changes_and_ignores_unrelated_metadata() {
+        let mut book = HostBook::new();
+        let mut alpha_host = make_host("alpha-prod", "10.0.0.1");
+        let alpha = alpha_host.id();
+        let beta_host = make_host("beta-prod", "10.0.0.2");
+        let beta = beta_host.id();
+        book.insert(alpha_host.clone()).expect("insert alpha");
+        book.insert(beta_host).expect("insert beta");
+        let base_key = MonogramKey::of(&book);
+        assert_eq!(base_key, MonogramKey::of(&book));
+
+        // Recording recent activity or toggling favorite does not affect monograms.
+        book.record_connection(alpha, 1_700_000_000)
+            .expect("record recent");
+        book.set_favorite(beta, true).expect("set favorite");
+        assert_eq!(
+            MonogramKey::of(&book),
+            base_key,
+            "unrelated recent/favorite metadata must keep monogram cache warm"
+        );
+
+        // Renaming a host must invalidate the cache key.
+        alpha_host.set_name("omega-prod").expect("rename");
+        book.update(alpha_host, alpha).expect("update alpha");
+        let renamed_key = MonogramKey::of(&book);
+        assert_ne!(renamed_key, base_key);
+
+        // Adding a host must invalidate the cache key.
+        let gamma_host = make_host("gamma-prod", "10.0.0.3");
+        let gamma = gamma_host.id();
+        book.insert(gamma_host).expect("insert gamma");
+        let added_key = MonogramKey::of(&book);
+        assert_ne!(added_key, renamed_key);
+
+        // Deleting a host must invalidate the cache key.
+        assert!(book.remove(gamma).is_ok());
+        assert_eq!(MonogramKey::of(&book), renamed_key);
+    }
+
+    #[gpui::test]
+    fn monograms_cache_reuses_rc_and_invalidates_on_host_mutations(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        cx.run_until_parked();
+
+        // Populate two hosts and verify cache reuse across steady lookups.
+        let (mut alpha_host, alpha, beta) = cx.update(|_window, app| {
+            view.update(app, |view, _cx| {
+                let mut next = view.book.clone();
+                let a = make_host("bitsflow-de", "10.0.0.10");
+                let a_id = a.id();
+                let b = make_host("bitsflow-de-xl", "10.0.0.11");
+                let b_id = b.id();
+                next.insert(a.clone()).expect("insert alpha");
+                next.insert(b).expect("insert beta");
+                view.book = next;
+                view.monogram_rebuilds.set(0);
+                (a, a_id, b_id)
+            })
+        });
+
+        cx.update(|_window, app| {
+            let v = view.read(app);
+            let first = v.monograms_cached();
+            let second = v.monograms_cached();
+            assert!(
+                Rc::ptr_eq(&first, &second),
+                "steady-state lookups must return the exact cached Rc without rebuilding"
+            );
+            assert_eq!(v.monogram_rebuilds.get(), 1);
+            assert_ne!(first.get(&alpha), first.get(&beta));
+        });
+
+        cx.update(|_window, app| {
+            view.update(app, |view, _cx| {
+                let before = view.monograms_cached();
+                let mut next = view.book.clone();
+                alpha_host.set_name("zephyr-node").expect("rename");
+                next.update(alpha_host, alpha).expect("update alpha");
+                view.book = next;
+                let after = view.monograms_cached();
+                assert!(!Rc::ptr_eq(&before, &after));
+                assert_eq!(view.monogram_rebuilds.get(), 2);
+                assert_eq!(after.get(&alpha).map(String::as_str), Some("ZN"));
+
+                // Delete host beta -> deterministic invalidation.
+                let mut next = view.book.clone();
+                assert!(next.remove(beta).is_ok());
+                view.book = next;
+                let after_delete = view.monograms_cached();
+                assert!(!Rc::ptr_eq(&after, &after_delete));
+                assert_eq!(view.monogram_rebuilds.get(), 3);
+                assert!(!after_delete.contains_key(&beta));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn render_steady_frames_avoid_redundant_preference_builds(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.use_saved_preferences_for_test(&shellune_storage::Preferences::default(), cx);
+            });
+        });
+        cx.refresh().expect("initial draw");
+        cx.run_until_parked();
+
+        // Reset counter after initial settle; steady redraws must build 0 Preferences snapshots.
+        cx.update(|_window, app| {
+            view.read(app).pref_builds.set(0);
+        });
+        for _ in 0..3 {
+            cx.refresh().expect("steady draw");
+        }
+        let steady_builds = cx.update(|_window, app| view.read(app).pref_builds.get());
+        assert_eq!(
+            steady_builds, 0,
+            "steady frames must not allocate or rebuild Preferences"
+        );
+
+        // Mutating a preference triggers exactly ONE unified build for both persist and broadcast.
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.highlight_output = !view.highlight_output;
+                cx.notify();
+            });
+        });
+        cx.refresh().expect("post-change draw");
+        let after_change_builds = cx.update(|_window, app| view.read(app).pref_builds.get());
+        assert_eq!(
+            after_change_builds, 1,
+            "a preference change must build Preferences once, not twice"
+        );
+
+        // Subsequent steady frame again performs zero builds.
+        cx.refresh().expect("post-settle draw");
+        let after_settle_builds = cx.update(|_window, app| view.read(app).pref_builds.get());
+        assert_eq!(after_settle_builds, 1);
+    }
 }

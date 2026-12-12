@@ -4453,13 +4453,13 @@ impl ShelluneView {
                 }
                 if conv
                     .display_title()
-                    .is_some_and(|t| t.to_ascii_lowercase().contains(&query))
+                    .is_some_and(|t| contains_ascii_case_insensitive(&t, &query))
                 {
                     return true;
                 }
                 conv.messages
                     .iter()
-                    .any(|m| m.content.to_ascii_lowercase().contains(&query))
+                    .any(|m| contains_ascii_case_insensitive(&m.content, &query))
             })
             .collect();
         threads.sort_by_key(|a| std::cmp::Reverse(a.updated_unix));
@@ -13047,6 +13047,21 @@ fn block_duration(duration: Duration) -> String {
     }
 }
 
+/// Zero-allocation equivalent of `haystack.to_ascii_lowercase().contains(needle_lower)`
+/// where `needle_lower` is already ASCII-lowercased (R13).
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.as_bytes().windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+    })
+}
+
 #[cfg(test)]
 mod note_title_tests {
     use std::collections::HashMap;
@@ -13169,5 +13184,25 @@ mod note_title_tests {
             updated_unix: 0,
             messages: Vec::new(),
         };
+    }
+
+    #[test]
+    fn ascii_case_insensitive_search_matches_allocating_lowercase() {
+        for (haystack, needle) in [
+            ("Nginx 502 Bad Gateway", "bad gateway"),
+            ("检查 NGINX 配置", "nginx"),
+            ("检查 NGINX 配置", "配置"),
+            ("short", "longer-needle"),
+            ("anything", ""),
+            ("", "x"),
+            ("UTF-8 🚀 Docker", "docker"),
+        ] {
+            let expected = haystack.to_ascii_lowercase().contains(needle);
+            assert_eq!(
+                super::contains_ascii_case_insensitive(haystack, needle),
+                expected,
+                "mismatch for ({haystack:?}, {needle:?})"
+            );
+        }
     }
 }
