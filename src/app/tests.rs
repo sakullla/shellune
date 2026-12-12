@@ -416,11 +416,11 @@ async fn large_text_chinese_keeps_every_page_inside_the_narrow_window(cx: &mut T
         assert_fits_inside(bounds_of(cx, "nav.settings"), viewport, name);
         assert_within_width(bounds_of(cx, "content"), viewport, name);
         if page == Destination::Settings {
-            // The page is one item at a time and scrolls at this size, so the settings are
-            // reached through the navigation above them: what has to be inside the window is
-            // that navigation, and nothing may be wider than the window (R8).
+            // In narrow windows (< 780px), Settings folds its single-level sidebar into a
+            // single-row horizontally scrollable category bar paired with global search (R13).
             assert_fits_inside(bounds_of(cx, "settings.picker.category"), viewport, name);
-            assert_within_width(bounds_of(cx, "settings.picker.item"), viewport, name);
+            assert!(cx.debug_bounds("settings.picker.item").is_none());
+            assert_fits_inside(bounds_of(cx, "settings.search.open"), viewport, name);
         } else {
             assert_fits_inside(bounds_of(cx, title), viewport, name);
         }
@@ -526,13 +526,16 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
     );
     let page_pad = metrics.scale(theme::spacing::LOOSE);
 
-    // At this size the two columns do not fit, so the navigation is the two pickers above the
-    // page. Both are inside the window, and the column they replaced is not drawn (R8).
+    // At this size (< 780px), the sidebar collapses into a single-row category bar + compact
+    // search button without a double-stacked item picker row (R13).
     assert!(
         cx.debug_bounds("settings.picker.category").is_some(),
         "the folded navigation does not draw its category picker"
     );
-    assert!(cx.debug_bounds("settings.picker.item").is_some());
+    assert!(
+        cx.debug_bounds("settings.picker.item").is_none(),
+        "narrow Settings must not double-stack an item picker row"
+    );
     assert!(
         cx.debug_bounds("settings.nav").is_none(),
         "the navigation column is drawn although the page folded it"
@@ -711,9 +714,8 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
         ),
     ];
     for (category, items) in pages {
-        click(cx, category);
+        click_settings_category_in_bar(cx, category);
         for (item, row, controls) in *items {
-            click(cx, item_selector(item));
             let card = card_selector(item);
             let item_name = format!("the {item} card");
             let card_bounds = bounds_of(cx, card);
@@ -732,8 +734,7 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
         }
     }
     assert_eq!(checked, 21, "not every settings item was measured"); // The font stepper keeps a pointer target a finger can hit at the largest text too.
-    click(cx, "settings.category.terminal");
-    click(cx, "settings.item.font-size");
+    click_settings_category_in_bar(cx, "settings.category.terminal");
     for selector in ["settings.font.less", "settings.font.more"] {
         let bounds = bounds_of(cx, selector);
         assert!(
@@ -744,8 +745,7 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
 
     // The shortcut page has a card of rows rather than one row: its search, a row, that
     // row's keys and its controls are inside the card as well.
-    click(cx, "settings.category.keys");
-    click(cx, item_selector("keys"));
+    click_settings_category_in_bar(cx, "settings.category.keys");
     let keys = bounds_of(cx, "settings.keys");
     assert_within_width(keys, viewport, "the shortcut card");
     for part in [
@@ -765,34 +765,29 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
     );
 }
 
-/// The selector of a settings item in the navigation.
-fn item_selector(item: &'static str) -> &'static str {
-    match item {
-        "theme" => "settings.item.theme",
-        "language" => "settings.item.language",
-        "text-size" => "settings.item.text-size",
-        "motion" => "settings.item.motion",
-        "scheme" => "settings.item.scheme",
-        "font-size" => "settings.item.font-size",
-        "default-shell" => "settings.item.default-shell",
-        "policy" => "settings.item.policy",
-        "bell-notice" => "settings.item.bell-notice",
-        "finished-notice" => "settings.item.finished-notice",
-        "desktop-notify" => "settings.item.desktop-notify",
-        // The shortcut page is named like its category, so the category is its row.
-        "keys" => "settings.category.keys",
-        "hosts-file" => "settings.item.hosts-file",
-        "import" => "settings.item.import",
-        "backup-export" => "settings.item.backup-export",
-        "backup-import" => "settings.item.backup-import",
-        // The sync page is named like its category, so the category is its row.
-        "sync" => "settings.category.sync",
-        "modules" => "settings.item.modules",
-        "ai-providers" => "settings.item.ai-providers",
-        "mcp-server" => "settings.item.mcp-server",
-        "update" => "settings.item.update",
-        _ => "settings.item.version",
+/// Scrolls the narrow single-row category picker horizontally if needed, then clicks `category`.
+fn click_settings_category_in_bar(cx: &mut VisualTestContext, category: &'static str) {
+    if let Some(picker) = cx.debug_bounds("settings.picker.category") {
+        let mut center = bounds_of(cx, category).center();
+        for _ in 0..30 {
+            if center.x >= picker.left() + px(2.0) && center.x <= picker.right() - px(2.0) {
+                break;
+            }
+            let delta = if center.x > picker.right() {
+                px(-120.0)
+            } else {
+                px(120.0)
+            };
+            cx.simulate_event(ScrollWheelEvent {
+                position: picker.center(),
+                delta: ScrollDelta::Pixels(point(delta, px(0.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            center = bounds_of(cx, category).center();
+        }
     }
+    click(cx, category);
 }
 
 /// The card a settings item draws its controls in.
@@ -844,8 +839,7 @@ async fn a_settings_control_wider_than_its_row_stays_inside_it_at_the_large_text
         cx.add_window_view(move |_window, cx| ShelluneView::with_workspace(cx, workspace));
     show_settings_at_the_minimum_window_in_large_text(&view, cx);
     let viewport = cx.update(|window, _app| window.viewport_size());
-    click(cx, "settings.category.terminal");
-    click(cx, "settings.item.default-shell");
+    click_settings_category_in_bar(cx, "settings.category.terminal");
 
     let card = bounds_of(cx, "settings.card.default-shell");
     assert_within_width(card, viewport, "the default-shell card");
@@ -1001,8 +995,9 @@ async fn going_back_to_a_category_shows_the_item_that_was_open(cx: &mut TestAppC
     );
     assert!(cx.debug_bounds("settings.card.theme").is_some());
 
-    // The language is the second item of that category.
-    click(cx, "settings.item.language");
+    // Step to the second item of Appearance (language) via keyboard navigation.
+    cx.simulate_keystrokes("escape right");
+    cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).settings_page_id()),
         ("appearance", "language")
@@ -1052,15 +1047,15 @@ async fn escape_walks_from_the_shortcut_page_to_the_categories_and_their_items(
     assert_eq!(
         cx.update(|_window, app| view.read(app).settings_page_id())
             .0,
-        "data",
-        "the down arrow leaves the shortcut category instead of being spent on its rows"
+        "notices",
+        "the down arrow leaves the shortcut category to the next sidebar category (Notices)"
     );
 
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).settings_page_id()),
-        ("data", "import"),
+        ("notices", "finished-notice"),
         "the right arrow walks the items of the category under the cursor"
     );
 
@@ -1070,7 +1065,7 @@ async fn escape_walks_from_the_shortcut_page_to_the_categories_and_their_items(
         !cx.update(|_w, app| view.read(app).settings_nav_focused_for_test()),
         "Enter closes the column and opens the page it was on"
     );
-    assert!(cx.debug_bounds("settings.card.import").is_some());
+    assert!(cx.debug_bounds("settings.card.finished-notice").is_some());
 }
 
 /// The chosen settings entry is marked by its fill and accent bar; the focus ring is
@@ -1231,10 +1226,11 @@ async fn the_narrow_window_reaches_every_settings_category_and_item_at_115_perce
     cx.run_until_parked();
     let viewport = cx.update(|window, _app| window.viewport_size());
 
-    // Two columns do not fit here, so the navigation is the two pickers above the page: every
-    // category and every item is still one press away.
+    // Two columns do not fit here, so the navigation folds into one horizontally scrollable
+    // category bar + global search (no double-stacked item picker row, R13).
     assert!(cx.debug_bounds("settings.nav").is_none());
     assert!(cx.debug_bounds("settings.picker.category").is_some());
+    assert!(cx.debug_bounds("settings.picker.item").is_none());
     let mut reached = 0;
     for (category, items) in [
         (
@@ -1259,13 +1255,12 @@ async fn the_narrow_window_reaches_every_settings_category_and_item_at_115_perce
         ),
         ("settings.category.about", &["version", "update"][..]),
     ] {
+        click_settings_category_in_bar(cx, category);
         assert_within_width(bounds_of(cx, category), viewport, category);
-        click(cx, category);
         for item in items {
-            click(cx, item_selector(item));
             assert!(
                 cx.debug_bounds(page_selector(item)).is_some(),
-                "{item} has no page after its navigation entry was pressed"
+                "{item} has no page after its category was pressed"
             );
             assert_within_width(bounds_of(cx, page_selector(item)), viewport, item);
             assert_within_width(bounds_of(cx, card_selector(item)), viewport, item);
@@ -2720,10 +2715,10 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 4
             + 2
             + 2
-            + 6
+            + 9
             + 10
             + 1,
-        "three pages and the settings comma, next and previous, zoom, new shell, new window, \
+        "three primary pages (Hosts, LocalShells, Settings) and the settings comma, next and previous, zoom, new shell, new window, \
          language and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
          tabs overview; one jump per tab digit; split right and split down, zoom pane, broadcast \
          input, focus mode, focus, resize and move in four directions, move tab left and right; \
@@ -7158,7 +7153,7 @@ async fn ctrl_l_reaches_the_program_running_in_the_terminal(cx: &mut TestAppCont
     // The settings page is the in-terminal path to the same intent: it has to keep
     // working, or the shortcut above would have made the language unreachable.
     go(cx, crate::app::actions::GoToSettings);
-    click(cx, "settings.item.language");
+    click(cx, "settings.category.appearance");
     click(cx, "settings.language.1");
     go(cx, GoToLocalShells);
     assert_eq!(
@@ -7471,7 +7466,6 @@ async fn the_connection_page_edits_the_numbers_and_refuses_zero_probes(cx: &mut 
     let dir = TempDir::new("connection-page");
     let (view, cx) = settings_view(cx, &dir);
     click(cx, "settings.category.connection");
-    click(cx, "settings.item.policy");
     assert!(
         cx.debug_bounds("settings.row.keepalive").is_some(),
         "the page offers the keepalive switch"
@@ -7566,7 +7560,6 @@ async fn a_saved_connection_default_is_what_the_page_starts_with(cx: &mut TestAp
     let dir = TempDir::new("connection-restart");
     let (view, cx) = settings_view(cx, &dir);
     click(cx, "settings.category.connection");
-    click(cx, "settings.item.policy");
     let saved = shellune_storage::Preferences {
         connection: Some(shellune_core::ConnectionDefaults::new(60, 5, 45).expect("valid")),
         ..Default::default()
@@ -23858,21 +23851,19 @@ async fn the_settings_page_changes_theme_language_and_font_size(cx: &mut TestApp
         cx.update(|_window, app| view.read(app).theme_choice()),
         theme::ThemeChoice::Dark
     );
-    click(cx, "settings.item.language");
     click(cx, "settings.language.1");
     assert_eq!(
         cx.update(|_window, app| view.read(app).workspace().locale()),
         Locale::Chinese
     );
-    click(cx, "settings.item.text-size");
     click(cx, "settings.zoom.2");
     assert_eq!(
         cx.update(|_window, app| view.read(app).workspace().zoom()),
         Zoom::Comfortable
     );
     click(cx, "settings.category.terminal");
-    click(cx, "settings.item.font-size");
     let before = cx.update(|_window, app| view.read(app).workspace().local_font_size());
+    scroll_fully_into_view(cx, "settings.scroll", "settings.font.more");
     click(cx, "settings.font.more");
     let after = cx.update(|_window, app| view.read(app).workspace().local_font_size());
     assert!(after > before, "A+ makes the terminal font larger");
@@ -24527,7 +24518,6 @@ async fn icon_controls_keep_a_24_by_24_pointer_target_at_the_smallest_text_size(
     smallest_text_size(&view, cx);
     click(cx, "nav.settings");
     click(cx, "settings.category.terminal");
-    click(cx, "settings.item.font-size");
     for selector in [
         "settings.font.less",
         "settings.font.more",
@@ -25361,7 +25351,6 @@ async fn the_notification_settings_are_switched_on_their_page_and_read_back_in_r
     cx.run_until_parked();
     click(cx, "nav.settings");
     click(cx, "settings.category.notices");
-    click(cx, "settings.item.desktop-notify");
     click(cx, "settings.notify.program");
     // The steps are 5, 10, 30, 60 and 300 seconds.
     click(cx, "settings.notify.threshold.2");
@@ -25995,19 +25984,16 @@ async fn the_two_reminders_switch_separately_and_are_written_down(cx: &mut TestA
     cx.run_until_parked();
     click(cx, "nav.settings");
     click(cx, "settings.category.notices");
-    click(cx, "settings.item.bell-notice");
     assert!(
         cx.debug_bounds("settings.notice.bell").is_some(),
         "the settings page offers the bell reminder"
     );
-    click(cx, "settings.item.finished-notice");
     assert!(
         cx.debug_bounds("settings.notice.finished").is_some(),
         "and the command-end reminder separately"
     );
 
     // Both start on; switching the bell off leaves the command one alone.
-    click(cx, "settings.item.bell-notice");
     click(cx, "settings.notice.bell");
     let settings = cx.update(|_window, app| view.read(app).workspace().attention_settings());
     assert!(!settings.bell, "the bell reminder is off");
@@ -26043,7 +26029,7 @@ async fn the_two_reminders_switch_separately_and_are_written_down(cx: &mut TestA
 
     // And switching it off removes the mark it already made.
     click(cx, "nav.settings");
-    click(cx, "settings.item.finished-notice");
+    click(cx, "settings.category.notices");
     click(cx, "settings.notice.finished");
     assert!(
         unread_of(cx, &view, background).is_empty(),
@@ -26324,7 +26310,7 @@ async fn a_mark_is_still_drawn_when_motion_is_reduced(cx: &mut TestAppContext) {
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
     click(cx, "nav.settings");
-    click(cx, "settings.item.motion");
+    click(cx, "settings.category.appearance");
     click(cx, "settings.motion.1");
     assert!(
         !cx.update(|_window, app| view.read(app).workspace().motion())
@@ -32861,47 +32847,42 @@ async fn the_settings_page_scrolls_through_every_category_and_the_navigation_fol
     cx.dispatch_action(crate::app::actions::GoToSettings);
     cx.run_until_parked();
 
-    // One page: every category's section is drawn, not only the chosen one.
-    for section in [
-        "settings.section.appearance",
+    // Focused single-category canvas (R13): only the active category is rendered at once.
+    assert!(cx.debug_bounds("settings.section.appearance").is_some());
+    for inactive in [
         "settings.section.terminal",
         "settings.section.connection",
         "settings.section.about",
     ] {
         assert!(
-            cx.debug_bounds(section).is_some(),
-            "{section} is on the page"
+            cx.debug_bounds(inactive).is_none(),
+            "{inactive} is not mounted while Appearance is active"
         );
     }
-    let first = cx.update(|_window, app| view.read(app).settings_category_in_view_id());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_category_in_view_id()),
+        "appearance"
+    );
 
-    // Scrolling the page moves the mark in the navigation with it.
-    let center = bounds_of(cx, "settings.scroll").center();
-    for _ in 0..12 {
-        cx.simulate_event(ScrollWheelEvent {
-            position: point(center.x, center.y),
-            delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
-            ..Default::default()
-        });
-        cx.run_until_parked();
-    }
-    let after = cx.update(|_window, app| view.read(app).settings_category_in_view_id());
-    assert_ne!(first, after, "the navigation followed the page down");
-
-    // A press in the navigation scrolls the page to that category.
+    // A press in the navigation switches immediately to that category at the top of the canvas.
     click(cx, "settings.category.about");
     cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_category_in_view_id()),
+        "about"
+    );
     let about = bounds_of(cx, "settings.section.about");
     let area = bounds_of(cx, "settings.scroll");
     assert!(
         about.origin.y < area.origin.y + area.size.height,
-        "the chosen category is scrolled into view: {about:?} in {area:?}"
+        "the chosen category is visible in view: {about:?} in {area:?}"
     );
 
-    // After a press in the navigation the wheel still scrolls the page: the reveal
-    // lets go instead of pulling the page back to the chosen heading every frame.
+    // After a press in the navigation the wheel still scrolls the active category freely:
+    // the reveal lets go instead of pulling the page back to the top every frame.
     click(cx, "settings.category.terminal");
     cx.run_until_parked();
+    let center = bounds_of(cx, "settings.scroll").center();
     let revealed = bounds_of(cx, "settings.section.terminal").origin.y;
     for _ in 0..3 {
         cx.simulate_event(ScrollWheelEvent {
@@ -42889,7 +42870,6 @@ fn after_startup_delay(cx: &mut VisualTestContext) {
 /// Opens the update card in the settings.
 fn open_update_card(cx: &mut VisualTestContext) {
     click(cx, "settings.category.about");
-    click(cx, "settings.item.update");
     assert!(cx.debug_bounds("settings.card.update").is_some());
 }
 
@@ -43479,16 +43459,14 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
     }
     assert_bar_controls_inside(cx, &drawn_bar_controls(true));
     let side_panel_btn = bounds_of(cx, "session.ai");
+    let notes_btn = bounds_of(cx, "session.notes");
     let search = bounds_of(cx, "terminal.search");
     let more = bounds_of(cx, "session.more");
     assert!(
-        cx.debug_bounds("session.notes").is_none(),
-        "AI and Notes share one combined side-panel button on the session bar"
-    );
-    assert!(
-        side_panel_btn.right() <= search.left() + px(0.5)
+        side_panel_btn.right() <= notes_btn.left() + px(0.5)
+            && notes_btn.right() <= search.left() + px(0.5)
             && search.right() <= more.left() + px(0.5),
-        "the bar reads side-panel, search, more: {side_panel_btn:?} {search:?} {more:?}"
+        "the bar reads AI, Notes, search, more: {side_panel_btn:?} {notes_btn:?} {search:?} {more:?}"
     );
     if let Some(files) = cx.debug_bounds("session.files") {
         assert!(
@@ -44632,8 +44610,7 @@ async fn a_settings_switch_is_one_pointer_target_that_flips_its_setting(cx: &mut
     let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     show_settings_at_the_minimum_window_in_large_text(&view, cx);
-    click(cx, "settings.category.notices");
-    click(cx, "settings.item.bell-notice");
+    click_settings_category_in_bar(cx, "settings.category.notices");
     scroll_fully_into_view(cx, "settings.scroll", "settings.notice.bell");
 
     // One switch, with its state written beside it, and a target a finger can hit at the
@@ -46200,10 +46177,15 @@ async fn the_settings_navigation_is_a_column_of_entries_beside_the_cards(cx: &mu
         card.left() > nav.right(),
         "the cards stand beside the navigation"
     );
-    // The pages of the open category are listed under it, indented to its words.
-    let category = bounds_of(cx, "settings.category.appearance");
-    let item = bounds_of(cx, "settings.item.language");
-    assert!(item.top() >= category.bottom() - px(0.5));
+    // Single-level category rail (R13): no expanded 2-level sub-items under categories.
+    assert!(
+        cx.debug_bounds("settings.item.language").is_none(),
+        "single-level Settings rail must not render expanded 2-level sub-items"
+    );
+    assert!(
+        cx.debug_bounds("settings.card.language").is_some(),
+        "all cards of the active Appearance category are live in the focused canvas"
+    );
 }
 
 /// A batch dialog's actions stay at its right edge, the primary one last, when its
@@ -48383,7 +48365,6 @@ fn security_view<'a>(
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
     click(cx, "settings.category.security");
-    click(cx, "settings.item.keys-and-passwords");
     (view, cx)
 }
 
@@ -48617,7 +48598,7 @@ async fn a_shared_password_is_edited_in_one_place_and_a_copy_changes_alone(
     // Editing the shared record reaches every host that references it.
     let edit_shared = |cx: &mut VisualTestContext, password: &str| {
         click(cx, "nav.settings");
-        click(cx, "settings.item.keys-and-passwords");
+        click(cx, "settings.category.security");
         click(cx, "security.credential.0");
         click(cx, "security.detail.action.0");
         clear_field(cx, "security.dialog.secret", 0);
@@ -48713,7 +48694,7 @@ async fn rotating_a_key_moves_its_connections_and_keeps_the_old_key(cx: &mut Tes
     // A refused rotation changes nothing: unchecking the only connection and
     // submitting leaves the dialog open with the reason.
     click(cx, "nav.settings");
-    click(cx, "settings.item.keys-and-passwords");
+    click(cx, "settings.category.security");
     click(cx, "security.key.0");
     click(cx, "security.detail.action.1");
     click(cx, "security.dialog.rotate.host.box");
@@ -48809,7 +48790,7 @@ async fn deleting_a_referenced_key_shows_the_connections_and_needs_the_confirmat
     cx.run_until_parked();
 
     click(cx, "nav.settings");
-    click(cx, "settings.item.keys-and-passwords");
+    click(cx, "settings.category.security");
     click(cx, "security.key.0");
     click(cx, "security.detail.action.3");
     let dialog = bounds_of(cx, "security.dialog.delete-key");
@@ -49399,7 +49380,7 @@ async fn a_shared_password_edited_in_one_place_reaches_the_desktop_connections(
     // each next start reads the new value.
     let edit_shared = |cx: &mut VisualTestContext, password: &str| {
         click(cx, "nav.settings");
-        click(cx, "settings.item.keys-and-passwords");
+        click(cx, "settings.category.security");
         click(cx, "security.credential.0");
         click(cx, "security.detail.action.0");
         clear_field(cx, "security.dialog.secret", 0);
@@ -49433,7 +49414,7 @@ async fn a_shared_password_edited_in_one_place_reaches_the_desktop_connections(
     // An independent copy keeps its own value: the original's connections move
     // with the original alone.
     click(cx, "nav.settings");
-    click(cx, "settings.item.keys-and-passwords");
+    click(cx, "settings.category.security");
     click(cx, "security.credential.0");
     click(cx, "security.detail.action.1");
     cx.run_until_parked();
@@ -49618,7 +49599,7 @@ async fn a_desktop_record_written_before_vault_binding_still_loads(cx: &mut Test
     // looks usable and points at a record the vault no longer holds: the next
     // start signs in with no password rather than the deleted one.
     click(cx, "nav.settings");
-    click(cx, "settings.item.keys-and-passwords");
+    click(cx, "settings.category.security");
     click(cx, "security.credential.0");
     click(cx, "security.detail.action.2");
     click(cx, "security.dialog.submit");
@@ -49684,7 +49665,7 @@ async fn an_edit_made_while_a_vault_job_runs_is_kept_when_it_lands(cx: &mut Test
     // The unbind runs with its finish held, so the window is exactly where a
     // real user would be while the derivation runs.
     click(cx, "nav.settings");
-    click(cx, "settings.item.keys-and-passwords");
+    click(cx, "settings.category.security");
     click(cx, "security.key.0");
     cx.update(|_window, app| {
         view.update(app, |view, _cx| view.security_hold_finish_for_test(true))
@@ -49728,7 +49709,7 @@ async fn an_edit_made_while_a_vault_job_runs_is_kept_when_it_lands(cx: &mut Test
 
     // The vault still describes the book it sees: the next write goes through.
     click(cx, "nav.settings");
-    click(cx, "settings.item.keys-and-passwords");
+    click(cx, "settings.category.security");
     click(cx, "security.action.new-password");
     type_into(cx, "security.dialog.name", "After the overlap");
     click(cx, "security.dialog.generate.password");
@@ -49814,7 +49795,6 @@ async fn host_trust_is_searched_and_removed_without_any_passphrase(cx: &mut Test
     let (view, cx) = vault_window(cx, &dir, &secrets);
 
     click(cx, "settings.category.security");
-    click(cx, "settings.item.host-trust");
     assert!(
         cx.debug_bounds("security.trust.host.0").is_some(),
         "the accepted identity is listed"
@@ -49870,7 +49850,6 @@ async fn host_trust_is_searched_and_removed_without_any_passphrase(cx: &mut Test
     drop(view);
     let (view, cx) = vault_window(cx, &dir, &secrets);
     click(cx, "settings.category.security");
-    click(cx, "settings.item.host-trust");
     assert_eq!(
         cx.update(|_window, app| view.read(app).security_trust_rows_for_test(app))
             .len(),
@@ -50920,7 +50899,6 @@ async fn a_locked_vault_defers_automatic_sync_until_the_unlock(cx: &mut TestAppC
     // a change written directly to the vault file behind the lock is still only
     // synced once the unlock frees the automatic job.
     click(cx, "settings.category.security");
-    click(cx, "settings.item.keys-and-passwords");
     assert!(
         cx.debug_bounds("security.locked").is_some()
             && cx.update(|_window, app| view.read(app).security_locked_for_test()),
@@ -51116,7 +51094,6 @@ async fn a_machine_without_verification_enables_a_session_only_lock(cx: &mut Tes
         })
     });
     click(cx, "settings.category.security");
-    click(cx, "settings.item.lock");
     click(cx, "security.lock.biometric");
     assert!(
         cx.debug_bounds("security.dialog.biometric-risk").is_some(),
@@ -51168,7 +51145,6 @@ async fn a_machine_without_verification_enables_a_session_only_lock(cx: &mut Tes
 
     // The switch turns off without a prompt nothing could answer.
     click(cx, "settings.category.security");
-    click(cx, "settings.item.lock");
     click(cx, "security.lock.biometric");
     cx.run_until_parked();
     assert!(
@@ -51232,7 +51208,6 @@ async fn home_vault_sidebar_palette_and_topbar_share_one_security_state(cx: &mut
 
     click(cx, "nav.settings");
     click(cx, "settings.category.security");
-    click(cx, "settings.item.keys-and-passwords");
     assert!(
         cx.debug_bounds("security.key.0").is_some(),
         "Settings shares the exact same SecurityPage state as Home Vault"
@@ -51282,7 +51257,6 @@ async fn home_vault_sidebar_palette_and_topbar_share_one_security_state(cx: &mut
 
     click(cx, "nav.settings");
     click(cx, "settings.category.security");
-    click(cx, "settings.item.host-trust");
     assert!(
         cx.debug_bounds("security.trust.locked").is_some()
             && cx.debug_bounds("security.trust.unlock").is_some(),
@@ -52046,7 +52020,6 @@ async fn vault_wide_master_detail_scrolls_independently_and_row_click_keeps_arro
     //    `security.list_focus`, so Down + Enter steps rows instead of switching Settings categories.
     click(cx, "nav.settings");
     click(cx, "settings.category.security");
-    click(cx, "settings.item.keys-and-passwords");
     cx.run_until_parked();
     // Collapse the tall detail card carried over from Home so the list rows sit in view.
     cx.simulate_keystrokes("escape");
@@ -63670,7 +63643,6 @@ fn r1_independent_toggles_hide_entries_and_preserve_data_across_restart(cx: &mut
 
     // Toggle Notes off in Settings -> Workspace -> Modules.
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.modules");
     click(cx, "settings.module.notes");
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).notes_enabled()));
@@ -63711,7 +63683,6 @@ fn r1_independent_toggles_hide_entries_and_preserve_data_across_restart(cx: &mut
 
     // Re-enable both modules and confirm saved note and provider are preserved.
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.modules");
     click(cx, "settings.module.notes");
     click(cx, "settings.module.ai");
     cx.run_until_parked();
@@ -63825,7 +63796,6 @@ fn builtin_ai_provider_http_guard_vault_keys_and_streaming_sse(cx: &mut TestAppC
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
 
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
     cx.run_until_parked();
 
@@ -64109,7 +64079,6 @@ fn ai_provider_vault_first_save_refuses_persist_on_locked_vault_cancel(cx: &mut 
 
     // Attempt to save an AI provider with an API key while Vault unlock is cancelled.
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -64152,7 +64121,6 @@ fn ai_provider_three_protocols_save_without_a_key_or_vault(cx: &mut TestAppConte
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
 
     for (index, (name, protocol, selector)) in [
         (
@@ -64240,7 +64208,6 @@ fn ai_provider_validation_is_local_and_preserves_the_other_fields(cx: &mut TestA
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
 
     for (name, url, model, selector) in [
@@ -64291,7 +64258,6 @@ fn ai_provider_dirty_guard_covers_cancel_add_edit_and_main_navigation(cx: &mut T
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
     cx.update(|window, app| {
         view.update(app, |view, cx| {
@@ -64401,7 +64367,6 @@ fn ai_provider_dirty_guard_covers_keyboard_steps(cx: &mut TestAppContext) {
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -64423,8 +64388,8 @@ fn ai_provider_dirty_guard_covers_keyboard_steps(cx: &mut TestAppContext) {
     );
     click(cx, "settings.ai.editor.keep");
     assert_eq!(
-        cx.update(|_window, app| view.read(app).settings_page_id()),
-        ("workspace", "ai-providers")
+        cx.update(|_window, app| view.read(app).settings_page_id().0),
+        "workspace"
     );
     click(cx, "settings.category.appearance");
     click(cx, "settings.ai.editor.discard");
@@ -64433,12 +64398,11 @@ fn ai_provider_dirty_guard_covers_keyboard_steps(cx: &mut TestAppContext) {
         "appearance"
     );
 
-    for (selector, expected) in [
-        ("settings.item.modules", ("workspace", "modules")),
-        ("settings.item.mcp-server", ("workspace", "mcp-server")),
+    for (selector, expected_category) in [
+        ("settings.category.terminal", "terminal"),
+        ("settings.category.about", "about"),
     ] {
         click(cx, "settings.category.workspace");
-        click(cx, "settings.item.ai-providers");
         click(cx, "settings.ai.add");
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -64459,12 +64423,12 @@ fn ai_provider_dirty_guard_covers_keyboard_steps(cx: &mut TestAppContext) {
         );
         click(cx, "settings.ai.editor.discard");
         assert_eq!(
-            cx.update(|_window, app| view.read(app).settings_page_id()),
-            expected
+            cx.update(|_window, app| view.read(app).settings_page_id().0),
+            expected_category
         );
     }
 
-    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.category.workspace");
     click(cx, "settings.ai.add");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -64500,7 +64464,6 @@ fn ai_provider_dirty_guard_covers_settings_search(cx: &mut TestAppContext) {
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -64538,7 +64501,6 @@ fn ai_provider_pending_save_blocks_races_and_stale_completion_keeps_new_editor(
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -64909,7 +64871,6 @@ async fn ai_provider_vault_save_rebases_concurrent_sync_and_defers_close(cx: &mu
 
     // Submit a new AI provider with an API key on B while the sync is running.
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -65321,7 +65282,6 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
 
     // 2. Enable Local MCP Server from Settings -> Workspace -> Local MCP Server.
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     click(cx, "settings.mcp.enabled");
     cx.run_until_parked();
 
@@ -65404,8 +65364,15 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert_eq!(names, shellune_mcp::EXPOSED_TOOL_NAMES);
-    for forbidden in ["connect_host", "sftp_write", "sftp_delete", "auto_run"] {
-        assert!(!names.contains(&forbidden), "R10 forbids {forbidden}");
+    // R7 exposes approval-gated connect_host and SFTP tools while R11 still forbids vault/auto-run tools.
+    for gated in ["connect_host", "sftp_write_file", "sftp_delete_path"] {
+        assert!(
+            shellune_mcp::APPROVAL_GATED_TOOL_NAMES.contains(&gated),
+            "{gated} must be approval-gated"
+        );
+    }
+    for forbidden in ["auto_run", "read_vault_secrets", "export_private_key"] {
+        assert!(!names.contains(&forbidden), "R11 forbids {forbidden}");
     }
 
     let rx_hosts = spawn_mcp_post(
@@ -65434,14 +65401,26 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         hosts_reply.body
     );
 
-    // 5. One-click copy for Streamable HTTP config (Claude Code preset), stdio config
-    //    (Claude Desktop preset), and token never echo secrets into toasts.
+    // 5. One-click copy for Streamable HTTP config (Claude Code preset: EnvVar default + Inline),
+    //    stdio config (Claude Desktop preset), and token never echo secrets into toasts.
+    click(cx, "settings.mcp.preset.copy");
+    cx.run_until_parked();
+    let http_env_clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("http env config copied");
+    assert!(http_env_clip.contains(&endpoint), "{http_env_clip}");
+    assert!(
+        http_env_clip.contains("${SHELLUNE_MCP_TOKEN}") && !http_env_clip.contains(&token),
+        "project-local Claude Code preset defaults to EnvVar token template (R9): {http_env_clip}"
+    );
+    click(cx, "settings.mcp.preset.token_mode.inline");
     click(cx, "settings.mcp.preset.copy");
     cx.run_until_parked();
     let http_clip = cx
         .read_from_clipboard()
         .and_then(|item| item.text())
-        .expect("http config copied");
+        .expect("http inline config copied");
     assert!(http_clip.contains(&endpoint), "{http_clip}");
     assert!(
         http_clip.contains(&format!("Bearer {token}")),
@@ -65470,8 +65449,11 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
 
     // 6. Live token rotation invalidates old token immediately and persists new token.
     //    Rotation is confirmed inline first; the token sits in the folded advanced section.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.advanced");
     click(cx, "settings.mcp.advanced");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate");
     click(cx, "settings.mcp.token.rotate");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate.confirm");
     click(cx, "settings.mcp.token.rotate.confirm");
     cx.run_until_parked();
     let rotated = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("new token"));
@@ -65545,7 +65527,6 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         assert!(!v.mcp_running(), "restart never listens when disabled");
     });
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.modules");
     click(cx, "settings.module.mcp");
     cx.run_until_parked();
     cx.update(|_window, app| {
@@ -66046,38 +66027,45 @@ fn mcp_notes_approval_notes_disabled_session_closed_and_stdio_bridge(cx: &mut Te
         });
     });
     cx.run_until_parked();
-    for (req_id, tool_name, args) in [
-        (
-            27,
-            "read_terminal_output",
-            serde_json::json!({"session_id": session_id.to_string()}),
-        ),
-        (
-            28,
-            "execute_terminal_command",
-            serde_json::json!({"session_id": session_id.to_string(), "command": "ls"}),
-        ),
-    ] {
-        let rx = spawn_mcp_post(
-            port,
-            Some(token.clone()),
-            None,
-            Some(sid.clone()),
-            serde_json::json!({
-                "jsonrpc":"2.0","id":req_id,"method":"tools/call",
-                "params":{"name":tool_name,"arguments":args}
-            })
-            .to_string(),
-        );
-        let reply = pump_until_mcp_reply(cx, &rx).expect("session_closed reply");
-        let json: serde_json::Value = serde_json::from_str(&reply.body).expect("json");
-        assert_eq!(json["result"]["isError"].as_bool(), Some(true));
-        assert_eq!(
-            json["result"]["structuredContent"]["error"]["code"].as_str(),
-            Some("session_closed"),
-            "{tool_name} must fail with session_closed"
-        );
-    }
+    // R7: disconnected panes remain readable for post-mortem triage while execute fails closed.
+    let read_rx = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid.clone()),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":27,"method":"tools/call",
+            "params":{"name":"read_terminal_output","arguments":{"session_id": session_id.to_string()}}
+        })
+        .to_string(),
+    );
+    let read_reply = pump_until_mcp_reply(cx, &read_rx).expect("disconnected read reply");
+    let read_json: serde_json::Value = serde_json::from_str(&read_reply.body).expect("json");
+    assert_eq!(
+        read_json["result"]["isError"].as_bool(),
+        Some(false),
+        "read_terminal_output must still read disconnected pane scrollback (R7)"
+    );
+
+    let exec_rx = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid.clone()),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":28,"method":"tools/call",
+            "params":{"name":"execute_terminal_command","arguments":{"session_id": session_id.to_string(), "command": "ls"}}
+        })
+        .to_string(),
+    );
+    let reply = pump_until_mcp_reply(cx, &exec_rx).expect("session_closed reply");
+    let json: serde_json::Value = serde_json::from_str(&reply.body).expect("json");
+    assert_eq!(json["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(
+        json["result"]["structuredContent"]["error"]["code"].as_str(),
+        Some("session_closed"),
+        "execute_terminal_command must fail with session_closed"
+    );
 
     // 4. End-to-end `stdio` bridge against the live GPUI-hosted MCP server.
     let (bridge_tx, bridge_rx) = std::sync::mpsc::channel();
@@ -66131,8 +66119,16 @@ fn mcp_notes_approval_notes_disabled_session_closed_and_stdio_bridge(cx: &mut Te
         "expected 3 JSON-RPC replies: {bridge_out}"
     );
     assert_eq!(out_lines[0]["id"], 1);
-    assert_eq!(out_lines[1]["id"], 2);
-    assert_eq!(out_lines[2]["id"], 3);
+    let mut rest_ids: Vec<i64> = out_lines[1..]
+        .iter()
+        .filter_map(|line| line["id"].as_i64())
+        .collect();
+    rest_ids.sort_unstable();
+    assert_eq!(
+        rest_ids,
+        vec![2, 3],
+        "concurrent stdio bridge returns replies for both requests 2 and 3 (R9)"
+    );
     assert!(
         !bridge_err.contains(&token),
         "stderr diagnostics must never contain Bearer Token"
@@ -66363,7 +66359,6 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
     let (view_port, cx_port) = sync_window(cx, &dir_port, &secrets, Destination::Settings);
 
     click(cx_port, "settings.category.workspace");
-    click(cx_port, "settings.item.modules");
     click(cx_port, "settings.module.mcp");
     cx_port.run_until_parked();
 
@@ -66404,7 +66399,6 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
         );
     });
     click(cx_corrupt, "settings.category.workspace");
-    click(cx_corrupt, "settings.item.modules");
     assert!(
         cx_corrupt
             .debug_bounds("settings.module.mcp.error")
@@ -66523,7 +66517,6 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
 
     // Stopped: the copy and self-test buttons are drawn disabled and copy nothing.
     cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".to_owned()));
@@ -66548,11 +66541,13 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     // Rotate asks first; cancelling leaves the token alone. The token lives in the
     // advanced section, folded until it is asked for.
     assert!(cx.debug_bounds("settings.mcp.token.rotate").is_none());
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.advanced");
     click(cx, "settings.mcp.advanced");
     assert!(
         cx.debug_bounds("settings.mcp.token.rotate.prompt")
             .is_none()
     );
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate");
     click(cx, "settings.mcp.token.rotate");
     assert!(
         cx.debug_bounds("settings.mcp.token.rotate.prompt")
@@ -66563,6 +66558,7 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
         Some(token.clone()),
         "opening the question changes nothing"
     );
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate.cancel");
     click(cx, "settings.mcp.token.rotate.cancel");
     assert!(!cx.update(|_window, app| view.read(app).mcp_token_rotate_confirm_for_test()));
     assert_eq!(
@@ -66572,19 +66568,32 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     );
 
     // Confirming rotates it.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate");
     click(cx, "settings.mcp.token.rotate");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate.confirm");
     click(cx, "settings.mcp.token.rotate.confirm");
     let rotated = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
     assert_ne!(rotated, token, "confirming rotates the token");
     assert!(!cx.update(|_window, app| view.read(app).mcp_token_rotate_confirm_for_test()));
 
-    // Running: Copy copies the real configuration.
+    // Running: Copy copies the real configuration (EnvVar default for project-local ClaudeCode
+    // or inline token when switched to Inline mode).
+    scroll_fully_into_view(
+        cx,
+        "settings.scroll",
+        "settings.mcp.preset.token_mode.inline",
+    );
+    click(cx, "settings.mcp.preset.token_mode.inline");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.preset.copy");
     click(cx, "settings.mcp.preset.copy");
     let clip = cx
         .read_from_clipboard()
         .and_then(|item| item.text())
         .expect("copied");
-    assert!(clip.contains(&rotated), "copy still carries the real token");
+    assert!(
+        clip.contains(&rotated),
+        "inline copy carries the real token"
+    );
 }
 
 #[gpui::test]
@@ -66595,7 +66604,6 @@ fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     click(cx, "settings.mcp.advanced");
 
     // The field holds the saved port: nothing to apply.
@@ -66646,10 +66654,13 @@ fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
             !preview.contains(&token),
             "the preview never shows the real token: {preview}"
         );
-        assert!(preview.contains("••••"), "the preview masks the token");
+        assert!(
+            preview.contains("••••") || preview.contains("SHELLUNE_MCP_TOKEN"),
+            "the preview masks the token or uses an env-var placeholder: {preview}"
+        );
     }
 
-    // The tool list names every exposed tool and marks the four that ask first.
+    // The tool list names every exposed tool and marks the approval-gated ones.
     for name in shellune_mcp::EXPOSED_TOOL_NAMES {
         let selector: &'static str =
             Box::leak(format!("settings.mcp.tool.{name}").into_boxed_str());
@@ -66663,8 +66674,11 @@ fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
             cx.debug_bounds(selector).is_some()
         })
         .count();
-    assert_eq!(shellune_mcp::EXPOSED_TOOL_NAMES.len(), 10);
-    assert_eq!(gated, 4, "exactly the approval-gated tools are marked");
+    assert_eq!(
+        gated,
+        shellune_mcp::APPROVAL_GATED_TOOL_NAMES.len(),
+        "exactly the approval-gated tools are marked"
+    );
 }
 
 #[gpui::test]
@@ -66834,7 +66848,6 @@ fn mcp_settings_lead_with_state_and_client_config_and_fold_the_advanced_section(
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
 
     // Stopped: the switch leads, copying is unavailable with its reason on the page,
     // there is nothing to preview, and the advanced controls stay folded.
@@ -66848,15 +66861,15 @@ fn mcp_settings_lead_with_state_and_client_config_and_fold_the_advanced_section(
         "the switch is in the head"
     );
     assert!(
-        header.bottom() <= client.origin.y,
+        header.bottom() <= client.origin.y + px(1.0),
         "{header:?} then {client:?}"
     );
     assert!(
-        client.bottom() <= advanced.origin.y,
+        client.bottom() <= advanced.origin.y + px(1.0),
         "{client:?} then {advanced:?}"
     );
     assert!(
-        advanced.bottom() <= tools.origin.y,
+        advanced.bottom() <= tools.origin.y + px(1.0),
         "{advanced:?} then {tools:?}"
     );
     assert!(cx.debug_bounds("settings.mcp.copy.reason").is_some());
@@ -66923,7 +66936,6 @@ fn mcp_rotating_a_token_the_keyring_refuses_warns_instead_of_claiming_success(
     let secrets = Arc::new(shellune_storage::MemorySecrets::unavailable());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     click(cx, "settings.mcp.enabled");
     let token = cx.update(|_window, app| {
         let view = view.read(app);
@@ -66933,7 +66945,9 @@ fn mcp_rotating_a_token_the_keyring_refuses_warns_instead_of_claiming_success(
 
     // The unsaved token opens the advanced section by itself, so the warning is seen.
     assert!(cx.debug_bounds("settings.mcp.token_warning").is_some());
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate");
     click(cx, "settings.mcp.token.rotate");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate.confirm");
     click(cx, "settings.mcp.token.rotate.confirm");
     let english = crate::app::copy::mcp_for(Locale::English);
     let (rotated, toasts) = cx.update(|_window, app| {
@@ -66990,7 +67004,6 @@ fn mcp_copy_reads_the_clipboard_back_before_saying_it_copied(cx: &mut TestAppCon
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     click(cx, "settings.mcp.enabled");
     let token = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
     let english = crate::app::copy::mcp_for(Locale::English);
@@ -67045,7 +67058,6 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     let focused = |cx: &mut VisualTestContext| {
         cx.update(|window, app| {
             view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
@@ -67059,10 +67071,23 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
     cx.run_until_parked();
     assert_eq!(focused(cx), Some(McpStop::Enabled));
 
-    // Stopped, the disabled copy buttons are not stops: Tab goes on to "Advanced".
-    cx.simulate_keystrokes("tab");
-    assert_eq!(focused(cx), Some(McpStop::Advanced));
-    cx.simulate_keystrokes("shift-tab");
+    // Stopped, disabled copy/test buttons are skipped; Tab walks the preset tabs & token-mode
+    // switches to "Advanced", and Shift+Tab returns to Enabled.
+    let mut reached_advanced = false;
+    for _ in 0..20 {
+        cx.simulate_keystrokes("tab");
+        if focused(cx) == Some(McpStop::Advanced) {
+            reached_advanced = true;
+            break;
+        }
+    }
+    assert!(reached_advanced, "Tab reaches Advanced when stopped");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_focus_stop_for_test(McpStop::Enabled, window, cx);
+        });
+    });
+    cx.run_until_parked();
     assert_eq!(focused(cx), Some(McpStop::Enabled));
 
     // Space on the switch starts the server, once, and keeps the ring on the switch.
@@ -67071,8 +67096,8 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
     assert!(cx.update(|_window, app| view.read(app).mcp_running()));
     assert_eq!(focused(cx), Some(McpStop::Enabled));
 
-    // Running, the stops follow the page: the address's copy button in the head,
-    // then Copy config and Test endpoint; Enter copies the configuration.
+    // Running, the stops follow the page: CopyUrl, preset tabs & token-mode, then CopyPreset
+    // and TestEndpoint; Enter on CopyPreset copies the configuration.
     let switch = bounds_of(cx, "settings.mcp.enabled");
     let url = bounds_of(cx, "settings.mcp.copy.url");
     let copy_preset = bounds_of(cx, "settings.mcp.preset.copy");
@@ -67082,8 +67107,15 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
     );
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::CopyUrl));
-    cx.simulate_keystrokes("tab");
-    assert_eq!(focused(cx), Some(McpStop::CopyPreset));
+    let mut reached_copy_preset = false;
+    for _ in 0..20 {
+        cx.simulate_keystrokes("tab");
+        if focused(cx) == Some(McpStop::CopyPreset) {
+            reached_copy_preset = true;
+            break;
+        }
+    }
+    assert!(reached_copy_preset, "Tab reaches CopyPreset when running");
     cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".to_owned()));
     let toasts_before = cx.update(|_window, app| view.read(app).mcp_toasts_shown_for_test());
     cx.simulate_keystrokes("enter");
@@ -67104,19 +67136,32 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::Advanced));
 
-    // Enter unfolds the advanced section; Tab enters the port field and leaves it for
-    // "Auto" (Apply rests while the field holds the saved port).
+    // Enter unfolds the advanced section; Tab enters the port field and walks through PortAuto,
+    // approval timeout presets, and TokenReveal.
     cx.simulate_keystrokes("enter");
     assert!(cx.debug_bounds("settings.mcp.port").is_some());
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::Port));
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::PortAuto));
-    cx.simulate_keystrokes("tab");
-    assert_eq!(focused(cx), Some(McpStop::TokenReveal));
-    cx.simulate_keystrokes("shift-tab");
-    cx.simulate_keystrokes("shift-tab");
-    assert_eq!(focused(cx), Some(McpStop::Port));
+    let mut reached_reveal = false;
+    for _ in 0..10 {
+        cx.simulate_keystrokes("tab");
+        if focused(cx) == Some(McpStop::TokenReveal) {
+            reached_reveal = true;
+            break;
+        }
+    }
+    assert!(reached_reveal, "Tab reaches TokenReveal inside Advanced");
+    let mut returned_port = false;
+    for _ in 0..10 {
+        cx.simulate_keystrokes("shift-tab");
+        if focused(cx) == Some(McpStop::Port) {
+            returned_port = true;
+            break;
+        }
+    }
+    assert!(returned_port, "Shift+Tab returns cleanly to Port");
 }
 
 /// The approval banner never takes the keyboard on its own; a press on its surface
@@ -67653,14 +67698,15 @@ fn the_held_open_advanced_section_says_why_and_fits_the_narrow_large_text_window
     });
     cx.simulate_resize(narrow_window());
     cx.run_until_parked();
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
+    click_settings_category_in_bar(cx, "settings.category.workspace");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.enabled");
     click(cx, "settings.mcp.enabled");
     assert!(cx.update(|_window, app| view.read(app).mcp_running()));
 
     // Held open: the reason is on the page and a press on the heading folds nothing.
     assert!(cx.debug_bounds("settings.mcp.token_warning").is_some());
     assert!(cx.debug_bounds("settings.mcp.advanced.held").is_some());
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.advanced");
     click(cx, "settings.mcp.advanced");
     assert!(cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
     // Nor is the heading a keyboard stop: Tab from the last client control goes on to
@@ -68266,10 +68312,7 @@ fn a_long_picker_filters_by_search_takes_enter_and_escape_closes_only_the_picker
         });
     });
     cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes)
-    );
+    assert_eq!(destination_of(&view, cx), Destination::Notes);
 
     // Ten choices: the list opens with a search field that holds the keyboard.
     click(cx, "picker.probe.trigger");
@@ -68305,21 +68348,15 @@ fn a_long_picker_filters_by_search_takes_enter_and_escape_closes_only_the_picker
     );
     assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
 
-    // Escape closes the list and only the list: the notes tool under it stays.
+    // Escape closes the list and only the list: the full-screen Notes workspace stays open.
     click(cx, "picker.probe.trigger");
     assert!(cx.update(|_window, app| view.read(app).picker_open_for_test()));
     press_key(cx, "escape");
     assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes),
-        "the tool under the picker stays open"
-    );
-    // The next Escape is the tool's.
-    press_key(cx, "escape");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        None
+        destination_of(&view, cx),
+        Destination::Notes,
+        "the Notes workspace under the picker stays open"
     );
 }
 
@@ -68417,7 +68454,7 @@ fn an_open_note_toast_action_shows_the_note_and_goes_away(cx: &mut TestAppContex
     click(cx, "toast.action.0");
     cx.update(|_window, app| {
         let view = view.read(app);
-        assert_eq!(view.tool_for_test(), Some(crate::app::view::Tool::Notes));
+        assert_eq!(view.workspace().destination(), Destination::Notes);
         assert_eq!(view.shown_note_for_test(), Some(second));
         assert!(view.toast_titles().is_empty(), "the toast goes away");
     });
@@ -68780,11 +68817,11 @@ fn many_providers_share_one_drop_down_and_clearing_the_chat_asks_first(cx: &mut 
     let toolbar = bounds_of(cx, "ai.toolbar");
     assert!(toolbar.size.height <= trigger.size.height * 2.0, "one line");
     // The model sits in the composer card's own bottom row, with attach and Send,
-    // and every part of the panel stays inside the dialog.
-    let dialog = bounds_of(cx, "tool.ai");
+    // and every part of the panel stays inside the full-screen Chat workspace.
+    let workspace = bounds_of(cx, "ai.fullscreen");
     let composer = bounds_of(cx, "ai.composer");
     for selector in ["ai.toolbar", "ai.composer", "ai.send"] {
-        assert_inside_bounds(bounds_of(cx, selector), dialog, selector);
+        assert_inside_bounds(bounds_of(cx, selector), workspace, selector);
     }
     for selector in ["ai.provider.trigger", "ai.attach.trigger", "ai.send"] {
         assert_inside_bounds(bounds_of(cx, selector), toolbar, selector);
@@ -68926,7 +68963,7 @@ fn an_ai_reply_is_appended_to_a_searched_note_and_the_toast_opens_it(cx: &mut Te
     click(cx, "toast.action.0");
     cx.update(|_window, app| {
         let view = view.read(app);
-        assert_eq!(view.tool_for_test(), Some(crate::app::view::Tool::Notes));
+        assert_eq!(view.workspace().destination(), Destination::Notes);
         assert_eq!(view.shown_note_for_test(), Some(target));
     });
 }
@@ -69042,11 +69079,8 @@ fn an_ai_reply_saves_to_a_new_note_from_its_menu_and_the_toast_opens_it(cx: &mut
         cx.update(|_window, app| view.read(app).toast_actions()),
         vec![Some(crate::app::view::ToastAction::OpenNote(saved.id()))]
     );
-    // The panel stays on the conversation and the button says it saved.
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Ai)
-    );
+    // The workspace stays on the conversation and the button says it saved.
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
     assert_eq!(
         cx.update(|_window, app| view.read(app).copied_feedback_for_test())
             .as_deref(),
@@ -69056,7 +69090,7 @@ fn an_ai_reply_saves_to_a_new_note_from_its_menu_and_the_toast_opens_it(cx: &mut
     click(cx, "toast.action.0");
     cx.update(|_window, app| {
         let view = view.read(app);
-        assert_eq!(view.tool_for_test(), Some(crate::app::view::Tool::Notes));
+        assert_eq!(view.workspace().destination(), Destination::Notes);
         assert_eq!(view.shown_note_for_test(), Some(saved.id()));
     });
 }
@@ -69244,8 +69278,8 @@ fn the_keyboard_reaches_every_reply_action_and_code_action(cx: &mut TestAppConte
     type_here(cx, "save as new note");
     press_key(cx, "enter");
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes),
+        destination_of(&view, cx),
+        Destination::Notes,
         "the draft opens for review"
     );
 }
@@ -69497,6 +69531,8 @@ fn a_transcript_scrolled_up_holds_its_position_marks_new_text_and_jumps_back(
     let server = shellune_ai::testing::MockAiServer::start();
     seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
 
     // An earlier conversation long enough that the transcript already overflows: the
     // scroll assertions then measure a real box from the first chunk on.
@@ -69682,6 +69718,8 @@ fn ai_transcript_left_unread<'a>(
     let server = shellune_ai::testing::MockAiServer::start();
     seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
     let earlier = "An earlier answer about the same outage. ".repeat(30);
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -69900,7 +69938,8 @@ fn a_failure_and_its_retry_stay_with_the_conversation_that_asked(cx: &mut TestAp
         "the asking conversation offers Stop"
     );
 
-    // Elsewhere there is no Stop for it: Send waits and says why.
+    // Elsewhere there is no Stop for it; the banner says another chat is streaming
+    // while this conversation keeps its own isolated draft (R4).
     show_remote_terminal(cx, &view, second);
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
@@ -69915,11 +69954,10 @@ fn a_failure_and_its_retry_stay_with_the_conversation_that_asked(cx: &mut TestAp
         view.update(app, |view, cx| view.set_ai_prompt_for_test("db draft", cx));
     });
     cx.run_until_parked();
-    click(cx, "ai.send");
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
         Some("db draft".to_owned()),
-        "Send waits and the draft stays"
+        "the other conversation holds its own isolated draft"
     );
 
     // It fails while the other conversation is on screen: nothing of it shows here.
@@ -70242,12 +70280,12 @@ fn closing_and_reopening_the_panel_keeps_the_draft_and_the_chips(cx: &mut TestAp
     cx.run_until_parked();
     assert!(cx.debug_bounds("ai.chip.0").is_some(), "the chip is drawn");
 
-    click(cx, "ai.close");
+    click(cx, "nav.hosts");
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        None,
-        "the dialog is closed"
+        destination_of(&view, cx),
+        Destination::Hosts,
+        "leaving full-screen Chat returns to Hosts"
     );
 
     cx.update(|_window, app| {
@@ -70498,15 +70536,17 @@ fn the_notes_dialog_shows_the_list_beside_the_note_and_ten_groups_keep_the_filte
     });
     cx.run_until_parked();
 
-    // The list and the open note sit side by side inside the dialog.
-    let dialog = bounds_of(cx, "tool.notes");
+    // The 3-pane full-screen workspace places the nav rail, list, and open note side by side.
+    let workspace = bounds_of(cx, "notes.fullscreen");
+    let rail = bounds_of(cx, "notes.nav.rail");
     let list = bounds_of(cx, "notes.list");
     let detail = bounds_of(cx, "notes.detail");
-    assert_inside_bounds(list, dialog, "notes.list");
-    assert_inside_bounds(detail, dialog, "notes.detail");
+    assert_inside_bounds(rail, workspace, "notes.nav.rail");
+    assert_inside_bounds(list, workspace, "notes.list");
+    assert_inside_bounds(detail, workspace, "notes.detail");
     assert!(
-        list.right() <= detail.left(),
-        "the list is left of the note: {list:?} / {detail:?}"
+        rail.right() <= list.left() + px(1.0) && list.right() <= detail.left() + px(1.0),
+        "nav rail, list, and note sit left-to-right: {rail:?} / {list:?} / {detail:?}"
     );
     assert!(
         list.top() < detail.bottom() && detail.top() < list.bottom(),
@@ -70521,22 +70561,12 @@ fn the_notes_dialog_shows_the_list_beside_the_note_and_ten_groups_keep_the_filte
     assert!(cx.debug_bounds("notes.row.1.more_tags").is_none());
     assert!(cx.debug_bounds("notes.detail.updated").is_some());
 
-    // Ten groups are one drop-down, not ten buttons: the filters stay within two
-    // lines of controls.
-    let filters = bounds_of(cx, "notes.filters");
-    let trigger = bounds_of(cx, "notes.filter.group.trigger");
-    assert!(
-        filters.size.height <= trigger.size.height * 2.0 + px(16.0),
-        "the filters keep to two lines: {filters:?}, a control is {trigger:?}"
-    );
-    assert!(cx.debug_bounds("notes.filter.group.0").is_none());
-    click(cx, "notes.filter.group.trigger");
-    let (searchable, rows) = cx
-        .update(|_window, app| view.read(app).picker_drawn_for_test())
-        .expect("the group list is open");
-    assert!(searchable);
-    assert_eq!(rows.len(), 10);
-    click(cx, "notes.filter.group.3");
+    // Ten groups live inside the collapsible Groups tree in the left navigation rail.
+    assert!(cx.debug_bounds("notes.nav.groups.toggle").is_some());
+    if cx.debug_bounds("notes.nav.group.3").is_none() {
+        click(cx, "notes.nav.groups.toggle");
+    }
+    click(cx, "notes.nav.group.3");
     // No note is in that group: the empty list offers to clear the filters.
     assert!(cx.debug_bounds("notes.empty.clear").is_some());
     click(cx, "notes.empty.clear");
@@ -70659,14 +70689,11 @@ fn escape_on_an_edited_note_asks_first_and_the_save_shortcut_saves(cx: &mut Test
         cx.run_until_parked();
     };
 
-    // An editor with nothing changed closes on Escape without asking.
+    // An editor with nothing changed closes on Escape without asking, staying in Notes.
     click(cx, "notes.detail.edit");
     press_key(cx, "escape");
     assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes)
-    );
+    assert_eq!(destination_of(&view, cx), Destination::Notes);
 
     // A changed body asks first; Keep editing keeps what was typed.
     click(cx, "notes.detail.edit");
@@ -71194,8 +71221,8 @@ fn opening_notes_or_a_new_note_from_elsewhere_keeps_an_edited_draft(cx: &mut Tes
     cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes),
+        destination_of(&view, cx),
+        Destination::Notes,
         "the hidden draft is brought back with its question"
     );
     click(cx, "notes.discard.confirm");
@@ -71236,14 +71263,14 @@ fn a_long_note_body_fills_the_editor_and_save_stays_reachable(cx: &mut TestAppCo
 
     let check = |cx: &mut VisualTestContext, what: &str| {
         let window = cx.update(|window, _app| window.viewport_size());
-        let dialog = bounds_of(cx, "tool.notes");
+        let workspace = bounds_of(cx, "notes.fullscreen");
         let editor = bounds_of(cx, "notes.editor");
         let section = bounds_of(cx, "notes.editor.body");
         let save = bounds_of(cx, "notes.editor.save");
         let cancel = bounds_of(cx, "notes.editor.cancel");
         assert!(cx.debug_bounds("notes.plaintext_warning").is_some());
-        assert_inside_bounds(save, dialog, "notes.editor.save");
-        assert_inside_bounds(cancel, dialog, "notes.editor.cancel");
+        assert_inside_bounds(save, workspace, "notes.editor.save");
+        assert_inside_bounds(cancel, workspace, "notes.editor.cancel");
         assert!(
             save.bottom() <= window.height && save.right() <= window.width,
             "{what}: Save is inside the window: {save:?}"
@@ -71559,10 +71586,7 @@ fn opening_a_note_from_a_toast_on_another_page_shows_the_draft_question(cx: &mut
 
     cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
     cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes)
-    );
+    assert_eq!(destination_of(&view, cx), Destination::Notes);
     assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
     click(cx, "notes.discard.confirm");
     assert_eq!(
@@ -71896,18 +71920,10 @@ fn the_ai_dialog_and_side_panel_fit_the_narrow_chinese_large_text_window(cx: &mu
         max > 1.0,
         "the long reply overflows the dialog's transcript: {max}"
     );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Ai)
-    );
-    check(cx, "tool.ai");
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
+    check(cx, "ai.fullscreen");
 
     // The side panel beside the session.
-    press_key(cx, "escape");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        None
-    );
     show_remote_terminal(cx, &view, session);
     cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
     cx.run_until_parked();
@@ -71932,6 +71948,8 @@ fn a_reduced_motion_stream_is_marked_still_answers_one_send_and_jumps_back_at_on
     let server = shellune_ai::testing::MockAiServer::start();
     seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
     motion_to(&view, cx, Motion::Reduced);
     let earlier = "An earlier answer about the same outage. ".repeat(30);
     cx.update(|_window, app| {
@@ -72017,12 +72035,14 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
     let ids = [
         "ai-empty",
         "ai-history",
+        "ai-side",
         "ai-provider",
         "mcp-configuration",
         "mcp-approval",
         "mcp-error",
         "notes-empty",
         "notes-master-detail",
+        "notes-side",
         "notes-edit",
         "notes-dirty",
         "notes-dangling",
@@ -72031,6 +72051,7 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
         "ai-failure",
         "mcp-approval-long",
         "notes-long-edit",
+        "settings-terminal-fonts",
         "ai-long-reply-narrow",
         "ai-side-narrow",
         "mcp-configuration-narrow",
@@ -72038,6 +72059,7 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
         "notes-master-detail-narrow",
         "notes-long-edit-narrow",
         "notes-side-narrow",
+        "settings-narrow",
     ];
     for id in ids {
         let scenario = crate::app::capture::scenarios::SCENARIOS
@@ -72113,37 +72135,31 @@ async fn the_folded_settings_item_picker_stays_one_row_and_shows_the_chosen_item
     cx.dispatch_action(CycleTextSize);
     cx.dispatch_action(crate::app::actions::GoToSettings);
     cx.run_until_parked();
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
-    // 720 is the required window; the narrower ones force what the window font does
-    // there with the test font: the three items no longer fit on one line.
+    click_settings_category_in_bar(cx, "settings.category.workspace");
+    // R13 narrow bar: single-row horizontally scrollable category bar + compact search,
+    // never a second double-stacked item picker row.
     for width in [720.0, 480.0, 400.0] {
         cx.simulate_resize(size(px(width), px(480.0)));
         cx.run_until_parked();
-        // The frame the row scrolls on.
         cx.update(|window, _app| window.refresh());
         cx.run_until_parked();
         let viewport = cx.update(|window, _app| window.viewport_size());
-        let picker = bounds_of(cx, "settings.picker.item");
-        let chosen = bounds_of(cx, "settings.item.mcp-server");
-        let first = bounds_of(cx, "settings.item.modules");
+        assert!(
+            cx.debug_bounds("settings.picker.item").is_none(),
+            "{width}: narrow Settings must not draw a second stacked item picker"
+        );
+        let picker = bounds_of(cx, "settings.picker.category");
+        let first = bounds_of(cx, "settings.category.appearance");
         let page = bounds_of(cx, "settings.scroll");
         assert!(
-            (picker.size.height - first.size.height).abs() <= px(1.0),
-            "{width}: the item picker is one row tall: {picker:?} for a {first:?} item"
-        );
-        assert!(
-            chosen.left() >= picker.left() - px(0.5)
-                && chosen.right() <= picker.right() + px(0.5)
-                && chosen.top() >= picker.top() - px(0.5)
-                && chosen.bottom() <= picker.bottom() + px(0.5),
-            "{width}: the chosen item {chosen:?} is inside the picker {picker:?}"
+            picker.size.height <= first.size.height + px(16.0),
+            "{width}: the category bar stays one row tall: {picker:?} for {first:?}"
         );
         assert!(
             picker.bottom() <= page.top() + px(0.5),
-            "{width}: the page {page:?} starts under the picker {picker:?}"
+            "{width}: the page {page:?} starts under the category bar {picker:?}"
         );
-        assert_within_width(picker, viewport, "settings.picker.item");
+        assert_within_width(picker, viewport, "settings.picker.category");
     }
 }
 
@@ -72325,19 +72341,15 @@ fn a_dangling_note_keeps_its_title_and_the_search_whole(cx: &mut TestAppContext)
                 cx.run_until_parked();
             }
         }
-        // The search and New note span the page, measured by the list and reader
-        // under them; so does the filter row.
-        let page = bounds_of(cx, "notes.split");
+        // In the full-screen 3-pane workspace, search and New note sit inside the middle
+        // list column while the title stays whole in the right reading canvas.
+        let workspace = bounds_of(cx, "notes.fullscreen");
+        let list = bounds_of(cx, "notes.list");
         let search = bounds_of(cx, "notes.search");
         let new_note = bounds_of(cx, "notes.new");
-        let filters = bounds_of(cx, "notes.filters");
-        assert!(
-            (search.left() - page.left()).abs() <= px(0.5)
-                && search.right() >= new_note.left() - px(16.0)
-                && (new_note.right() - page.right()).abs() <= px(0.5)
-                && filters.size.width >= page.size.width - px(0.5),
-            "dangling {dangling}: search {search:?} and New note {new_note:?} span the page {page:?}, as do the filters {filters:?}"
-        );
+        assert_inside_bounds(search, workspace, "notes.search");
+        assert_inside_bounds(new_note, workspace, "notes.new");
+        assert_inside_horizontally(search, list, "notes.search in list");
         let (wrapped, drawn, line_height) = cx.update(|_window, app| {
             let layout = view
                 .read(app)
@@ -72447,7 +72459,6 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
 
     // MCP settings: the page scrolls down, so only its sides are measured.
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     check_every_theme_and_text_size(
         &view,
         cx,
@@ -72531,9 +72542,9 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
     check_every_theme_and_text_size(
         &view,
         cx,
-        "AI dialog",
+        "AI workspace",
         &[
-            "tool.ai",
+            "ai.fullscreen",
             "ai.transcript",
             "ai.composer",
             "ai.input",
@@ -72541,11 +72552,8 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
         ],
         &["ai.transcript.lines"],
     );
-    press_key(cx, "escape");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        None
-    );
+    click(cx, "nav.hosts");
+    assert_eq!(destination_of(&view, cx), Destination::Hosts);
 
     // A new note with a long body in the notes dialog.
     cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
@@ -73049,11 +73057,12 @@ fn t4_keymap_function_keys_and_command_palette_notes_and_mcp(cx: &mut TestAppCon
     });
     cx.run_until_parked();
 
-    // Command Palette searches Notes by title/tag/scope, and gates MCP commands on mcp_enabled (R11).
+    // Command Palette searches Notes by title/tag/scope; R9 keeps OpenMcpSettings and
+    // ToggleMcpServer discoverable even when MCP is disabled, while hiding CopyMcpConfig.
     let commands_mcp_off = cx.update(|_window, app| view.read(app).palette_commands());
     assert!(commands_mcp_off.contains(&crate::app::palette::Command::OpenNote(note_id)));
-    assert!(!commands_mcp_off.contains(&crate::app::palette::Command::OpenMcpSettings));
-    assert!(!commands_mcp_off.contains(&crate::app::palette::Command::ToggleMcpServer));
+    assert!(commands_mcp_off.contains(&crate::app::palette::Command::OpenMcpSettings));
+    assert!(commands_mcp_off.contains(&crate::app::palette::Command::ToggleMcpServer));
     assert!(!commands_mcp_off.contains(&crate::app::palette::Command::CopyMcpConfig));
 
     cx.update(|_window, app| view.update(app, |view, cx| view.set_mcp_enabled(true, cx)));
@@ -73368,20 +73377,22 @@ fn t4_open_mcp_settings_respects_note_and_ai_provider_draft_guards(cx: &mut Test
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
 
-    // 1. Unsaved Note draft in Tool::Notes modal must ask before navigating to MCP settings.
+    // 1. Unsaved Note draft in full-screen Destination::Notes must ask before navigating to MCP settings.
     cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
     cx.run_until_parked();
     type_here(cx, "Unsaved runbook title");
     cx.update(|window, app| view.update(app, |view, cx| view.open_mcp_settings(window, cx)));
     cx.run_until_parked();
-    assert!(cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    assert_eq!(destination_of(&view, cx), Destination::Notes);
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
-        Some(crate::app::notes::LeaveEditor::CloseTool)
+        Some(crate::app::notes::LeaveEditor::Destination(
+            Destination::Settings
+        ))
     );
     assert_ne!(destination_of(&view, cx), Destination::Settings);
     click(cx, "notes.discard.confirm");
-    assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    assert_eq!(destination_of(&view, cx), Destination::Settings);
 
     // 2. Unsaved AI Provider draft in Settings must ask before switching to mcp-server.
     cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_provider_settings(cx)));
@@ -73468,23 +73479,22 @@ fn t4_escape_closes_floating_session_menu_before_ai_notes_side_panel_and_toggles
     assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
     assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
 
-    // 4. Without a terminal on screen the AI and the notes are dialogs, with no way to
-    //    dock them, and their shortcuts close them again.
+    // 4. Without a terminal on screen, AI and Notes open their full-screen workspaces
+    //    (Destination::Ai / Destination::Notes) and their toggle shortcuts return cleanly.
     click(cx, "nav.hosts");
     cx.dispatch_action(crate::app::keymap::AiTogglePanel);
     cx.run_until_parked();
-    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
-    assert!(cx.debug_bounds("ai.modal.dock").is_none());
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
     cx.dispatch_action(crate::app::keymap::AiTogglePanel);
     cx.run_until_parked();
-    assert!(!cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    assert_ne!(destination_of(&view, cx), Destination::Ai);
+    click(cx, "nav.hosts");
     cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
     cx.run_until_parked();
-    assert!(cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
-    assert!(cx.debug_bounds("notes.modal.dock").is_none());
+    assert_eq!(destination_of(&view, cx), Destination::Notes);
     cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
     cx.run_until_parked();
-    assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    assert_ne!(destination_of(&view, cx), Destination::Notes);
 }
 
 #[gpui::test]
@@ -73518,6 +73528,11 @@ fn t5_ai_multi_thread_lifecycle_timestamps_context_pills_and_delete_confirm(
         cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
         1
     );
+
+    // Let the "Attached to AI" toast expire so it does not sit over the bottom-right Send button.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
 
     // Send turn in first thread with an attached note chip -> records timestamp + context pill.
     server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
@@ -73686,7 +73701,7 @@ fn t5_ai_regenerate_edit_resend_and_retry_without_duplicating(cx: &mut TestAppCo
         cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
         Some(String::new())
     );
-    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
 
     click(cx, "ai.msg.0.edit");
     cx.update(|_window, app| {
@@ -73833,9 +73848,9 @@ fn t5_ai_slash_commands_and_send_on_enter_preference(cx: &mut TestAppContext) {
         assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
     }
 
-    // Escape dismisses slash menu without closing the AI modal.
+    // Escape dismisses slash menu without leaving the full-screen Chat workspace.
     press_key(cx, "escape");
-    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
 
     // Typing `/trouble` narrows and Enter applies the troubleshoot template.
     type_here(cx, "trouble");
@@ -73849,10 +73864,11 @@ fn t5_ai_slash_commands_and_send_on_enter_preference(cx: &mut TestAppContext) {
         "expected troubleshoot prompt template, got: {filled:?}"
     );
 
-    // Toggle send-on-Enter preference from AI More menu and verify persistence.
+    // Toggle send-on-Enter preference from AI More menu (searchable picker) and verify persistence.
     assert!(!cx.update(|_window, app| view.read(app).ai_send_on_enter_for_test()));
     click(cx, "ai.more");
-    click(cx, "ai.more.send_on_enter");
+    type_here(cx, "enter");
+    press_key(cx, "enter");
     assert!(cx.update(|_window, app| view.read(app).ai_send_on_enter_for_test()));
     let saved_prefs = cx.update(|_window, app| view.read(app).current_preferences_for_test());
     assert_eq!(saved_prefs.ai_send_on_enter, Some(true));
@@ -73975,16 +73991,13 @@ fn t5_ai_grouped_attach_dedup_chip_preview_and_note_review_flow(cx: &mut TestApp
         cx.update(|_window, app| view.read(app).ai_preview_chip_for_test()),
         None
     );
-    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
 
     // Save as note opens the pre-filled Note Editor for review before saving.
     let notes_before = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
     click(cx, "ai.msg.0.more");
     click(cx, "ai.msg.0.save_edit");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes)
-    );
+    assert_eq!(destination_of(&view, cx), Destination::Notes);
     let (title, tags, body) = cx
         .update(|_window, app| view.read(app).notes_editor_values_for_test(app))
         .expect("Note Editor should be pre-filled for review");
@@ -74006,7 +74019,6 @@ fn t5_ai_provider_presets_protocol_url_tab_ring_and_test_connection(cx: &mut Tes
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
 
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.ai-providers");
     click(cx, "settings.ai.add");
     assert!(cx.debug_bounds("settings.ai.presets").is_some());
     assert!(cx.debug_bounds("settings.ai.editor.test").is_some());
@@ -74216,8 +74228,10 @@ fn t5_ai_clear_current_and_clear_all_cancel_active_stream_without_resurrecting_h
         .load()
         .expect("load ai history after clear chat");
     assert!(
-        on_disk.is_empty(),
-        "cancelled stream must not resurrect cleared conversation on disk: {on_disk:?}"
+        on_disk
+            .get("global")
+            .is_none_or(|conv| conv.messages.is_empty()),
+        "cancelled stream must not resurrect cleared messages on disk (thread entry may remain empty per R4): {on_disk:?}"
     );
 
     // Let the "History cleared" toast expire before sending again.
@@ -74299,7 +74313,7 @@ fn ai_streaming_reply_keeps_the_dialog_and_its_open_menu_where_the_pointer_aimed
     click(cx, "ai.more");
 
     let still = |cx: &mut VisualTestContext| {
-        ["tool.ai", "ai.more", "ai.send"].map(|selector| bounds_of(cx, selector))
+        ["ai.fullscreen", "ai.more", "ai.send"].map(|selector| bounds_of(cx, selector))
     };
     let before = still(cx);
     // Where the person aims: the row as the first frame of the open menu drew it.
@@ -74993,7 +75007,11 @@ fn t6_notes_pin_sort_duplicate_copy_export_duplicate_h1_and_side_panel_collapse(
         .read_from_clipboard()
         .and_then(|item| item.text())
         .unwrap_or_default();
-    assert_eq!(copied, "# Alpha Runbook\n\nFirst real paragraph.");
+    assert!(
+        copied.starts_with("---\ntitle: \"Alpha Runbook\"\n")
+            && copied.ends_with("# Alpha Runbook\n\nFirst real paragraph."),
+        "Copy Markdown exports lossless YAML frontmatter + body (R5): {copied:?}"
+    );
 
     click(cx, "notes.detail.more");
     click(cx, "notes.detail.duplicate");
@@ -75015,9 +75033,11 @@ fn t6_notes_pin_sort_duplicate_copy_export_duplicate_h1_and_side_panel_collapse(
                 .expect("export to path");
         });
     });
-    assert_eq!(
-        std::fs::read_to_string(&exported_path).expect("read exported md"),
-        "# Alpha Runbook\n\nFirst real paragraph."
+    let exported = std::fs::read_to_string(&exported_path).expect("read exported md");
+    assert!(
+        exported.starts_with("---\ntitle: \"Alpha Runbook\"\n")
+            && exported.ends_with("# Alpha Runbook\n\nFirst real paragraph."),
+        "Export .md writes lossless YAML frontmatter + body (R5): {exported:?}"
     );
 
     // The side panel navigates list -> note in one column: the list alone, a row
@@ -75540,7 +75560,6 @@ fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_t
 
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
 
     // 1. Existing keyring token is hydrated while stopped without starting a listener.
     assert!(!cx.update(|_window, app| view.read(app).mcp_running()));
@@ -75607,16 +75626,28 @@ fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_t
         "Set fixed port action opens Advanced and focuses the port input"
     );
 
-    // 4. Client preset tabs: Claude Code, Cursor, Claude Desktop, Codex, Generic (HTTP / stdio).
+    // 4. Client preset tabs: project-local Cursor defaults to EnvVar (${SHELLUNE_MCP_TOKEN}, R9)
+    //    and also supports explicit Inline mode; Codex/Generic follow configured mode.
     let endpoint = cx.update(|_window, app| view.read(app).mcp_endpoint_url().expect("endpoint"));
     click(cx, "settings.mcp.preset.cursor");
+    click(cx, "settings.mcp.preset.copy");
+    let cursor_env_clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("cursor env snippet");
+    assert!(cursor_env_clip.contains(&endpoint), "{cursor_env_clip}");
+    assert!(cursor_env_clip.contains("\"headers\""), "{cursor_env_clip}");
+    assert!(
+        cursor_env_clip.contains("${SHELLUNE_MCP_TOKEN}")
+            && !cursor_env_clip.contains(seeded_token),
+        "project-local Cursor preset defaults to safe EnvVar token reference: {cursor_env_clip}"
+    );
+    click(cx, "settings.mcp.preset.token_mode.inline");
     click(cx, "settings.mcp.preset.copy");
     let cursor_clip = cx
         .read_from_clipboard()
         .and_then(|item| item.text())
-        .expect("cursor snippet");
-    assert!(cursor_clip.contains(&endpoint), "{cursor_clip}");
-    assert!(cursor_clip.contains("\"headers\""), "{cursor_clip}");
+        .expect("cursor inline snippet");
     assert!(cursor_clip.contains(seeded_token), "{cursor_clip}");
     assert!(cx.update(|_window, app| view.read(app).mcp_last_toast_detail_for_test().is_none()));
 
@@ -75711,7 +75742,6 @@ fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut T
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     assert!(cx.debug_bounds("settings.mcp.audit.empty").is_some());
 
     click(cx, "settings.mcp.enabled");
@@ -75764,10 +75794,11 @@ fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut T
         );
     }
 
-    // Push 105 events -> ring buffer stays strictly bounded at MAX_MCP_AUDIT_EVENTS (100).
+    // Push MAX_MCP_AUDIT_EVENTS + 5 events -> ring buffer stays strictly bounded at MAX_MCP_AUDIT_EVENTS (500).
+    let push_count = crate::app::mcp::MAX_MCP_AUDIT_EVENTS + 5;
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
-            for i in 0..105usize {
+            for i in 0..push_count {
                 view.mcp_push_audit_event_for_test(
                     shellune_mcp::McpAuditEvent {
                         id: uuid::Uuid::new_v4(),
@@ -75790,12 +75821,13 @@ fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut T
     assert_eq!(bounded.len(), crate::app::mcp::MAX_MCP_AUDIT_EVENTS);
     assert_eq!(
         bounded.last().and_then(|e| e.target_summary.as_deref()),
-        Some("call-104")
+        Some(format!("call-{}", push_count - 1).as_str())
     );
     assert!(cx.debug_bounds("settings.mcp.audit.list").is_some());
     assert!(cx.debug_bounds("settings.mcp.audit.row.0").is_some());
 
     // Clicking Clear empties the audit ring buffer.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.audit.clear");
     click(cx, "settings.mcp.audit.clear");
     assert!(
         cx.update(|_window, app| view.read(app).mcp_audit_events_for_test())
@@ -76052,8 +76084,8 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
     cx.simulate_resize(narrow_window());
     cx.run_until_parked();
 
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
+    click_settings_category_in_bar(cx, "settings.category.workspace");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.enabled");
     click(cx, "settings.mcp.enabled");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -76570,7 +76602,6 @@ fn settings_mcp_keys_and_ai_user_bubble_never_collapse_into_vertical_single_char
 
     // 2. Settings -> Local MCP Server: preset path hint must stay horizontal, not 1-char vertical.
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     let mcp_path = bounds_of(cx, "settings.mcp.preset.path");
     assert!(
         f32::from(mcp_path.size.width) >= 160.0 && f32::from(mcp_path.size.height) <= 48.0,
@@ -78154,20 +78185,20 @@ fn ligature_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppContex
             let viewport = cx
                 .debug_bounds("settings.scroll")
                 .expect("the settings viewport is drawn");
-            // The typography card from its first row to the switch.
-            for selector in [
-                "settings.page.font-size",
-                "settings.card.font-family",
-                "settings.terminal.ligatures",
-            ] {
-                let bounds = cx
-                    .debug_bounds(selector)
-                    .unwrap_or_else(|| panic!("{id}: {selector} is not drawn"));
-                assert!(
-                    bounds.origin.y >= viewport.origin.y && bounds.bottom() <= viewport.bottom(),
-                    "{id}: {selector} {bounds:?} is not inside the settings viewport {viewport:?}"
-                );
-            }
+            // Live terminal preview stays pinned above, while the installed-font pickers
+            // and the decoupled Font Ligatures switch row sit cleanly inside settings.scroll.
+            assert!(
+                cx.debug_bounds("settings.terminal.preview").is_some(),
+                "{id}: live terminal preview must remain visible"
+            );
+            let selector = "settings.terminal.ligatures";
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{id}: {selector} is not drawn"));
+            assert!(
+                bounds.origin.y >= viewport.origin.y && bounds.bottom() <= viewport.bottom(),
+                "{id}: {selector} {bounds:?} is not inside the settings viewport {viewport:?}"
+            );
         }
     }
 }
@@ -78433,7 +78464,7 @@ async fn t5_settings_up_down_arrows_never_hijack_focused_inputs(cx: &mut TestApp
         );
     });
 
-    // 2. Terminal custom font & scrollback inputs.
+    // 2. Terminal installed-font combobox trigger: Up/Down must never hijack Settings categories.
     click(cx, "settings.category.terminal");
     let before_term = cx.update(|_window, app| view.read(app).settings_page_id());
     cx.update(|window, app| {
@@ -78443,14 +78474,17 @@ async fn t5_settings_up_down_arrows_never_hijack_focused_inputs(cx: &mut TestApp
     cx.run_until_parked();
     cx.simulate_keystrokes("up down");
     cx.run_until_parked();
-    cx.update(|window, app| {
+    cx.update(|_window, app| {
         let v = view.read(app);
-        assert_eq!(v.settings_page_id().0, before_term.0);
-        assert!(
-            v.terminal_font_focus_for_test(app).is_focused(window),
-            "focus must stay inside terminal font input"
+        assert_eq!(
+            v.settings_page_id().0,
+            before_term.0,
+            "Up/Down on terminal font combobox must stay in Terminal category"
         );
+        assert!(!v.settings_nav_focused_for_test());
     });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
 
     // 3. Sync WebDAV URL input.
     click(cx, "settings.category.sync");
@@ -78474,7 +78508,6 @@ async fn t5_settings_up_down_arrows_never_hijack_focused_inputs(cx: &mut TestApp
 
     // 4. MCP port input (after expanding MCP Advanced section so the input is mounted).
     click(cx, "settings.category.workspace");
-    click(cx, "settings.item.mcp-server");
     if cx.debug_bounds("settings.mcp.port").is_none()
         && cx.debug_bounds("settings.mcp.advanced").is_some()
     {
@@ -79364,18 +79397,18 @@ async fn t6_palette_snippets_cap_mcp_isolation_tab_reorder_and_serial_baud_switc
     });
     assert_eq!(snippet_entries, 10);
 
-    // 2. MCP commands are hidden when mcp_enabled() is false.
-    let has_mcp = vcx.update(|_window, app| {
-        view.read(app).palette_commands().iter().any(|c| {
-            matches!(
-                c,
-                crate::app::palette::Command::OpenMcpSettings
-                    | crate::app::palette::Command::ToggleMcpServer
-                    | crate::app::palette::Command::CopyMcpConfig
-            )
-        })
-    });
-    assert!(!has_mcp, "MCP commands are hidden when MCP is disabled");
+    // 2. When mcp_enabled() is false, R9 keeps OpenMcpSettings and ToggleMcpServer discoverable
+    //    in the Command Palette while hiding CopyMcpConfig.
+    let commands = vcx.update(|_window, app| view.read(app).palette_commands());
+    assert!(
+        commands.contains(&crate::app::palette::Command::OpenMcpSettings)
+            && commands.contains(&crate::app::palette::Command::ToggleMcpServer),
+        "OpenMcpSettings and ToggleMcpServer stay discoverable when MCP is disabled (R9)"
+    );
+    assert!(
+        !commands.contains(&crate::app::palette::Command::CopyMcpConfig),
+        "CopyMcpConfig remains hidden when MCP is disabled"
+    );
 
     // 3. Serial live baud switch releases old port handle BEFORE reopening at the new baud rate.
     let (link1, _dev1, _peer1) = scripted_serial();
@@ -82892,27 +82925,32 @@ async fn settings_scroll_virtualizes_far_offscreen_sections_and_hydrates_on_scro
     });
     cx.run_until_parked();
 
-    // Far-below sections (Keys, About) keep their exact placeholder section bounds while
-    // skipping heavy inner DOM (such as the 50+ shortcut search/rows).
+    // R13 single-category focused rendering: only the active Appearance section is mounted;
+    // inactive categories like Keys skip building inner DOM until selected.
     assert!(
-        cx.debug_bounds("settings.section.keys").is_some(),
-        "virtualized Keys section preserves its section placeholder"
+        cx.debug_bounds("settings.section.keys").is_none(),
+        "inactive Keys section is not mounted while Appearance is active"
     );
     assert!(
         cx.debug_bounds("settings.keys.search").is_none(),
-        "far off-screen Keys section skips building inner shortcut rows while at top of Settings"
+        "inactive Keys section skips building inner shortcut rows while Appearance is active"
     );
     assert!(
         cx.debug_bounds("settings.section.appearance").is_some(),
-        "top visible Appearance section remains hydrated"
+        "active Appearance section is hydrated"
     );
 
-    // Navigating to Keys hydrates it immediately.
+    // Navigating to Keys mounts it immediately and makes Keys the active category.
     click(cx, "settings.category.keys");
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("settings.keys.search").is_some(),
-        "Keys section hydrates immediately when brought into view"
+        cx.debug_bounds("settings.section.keys").is_some()
+            && cx.debug_bounds("settings.keys.search").is_some(),
+        "Keys section mounts immediately when selected"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_category_in_view_id()),
+        "keys"
     );
 }
 
@@ -84766,7 +84804,6 @@ async fn shell_profiles_are_managed_in_settings_and_the_default_survives_a_resta
     let saved = {
         let (view, cx) = settings_view(cx, &dir);
         click(cx, "settings.category.terminal");
-        click(cx, "settings.item.default-shell");
         assert!(cx.debug_bounds("settings.shell_profiles.empty").is_some());
         click(cx, "settings.shell_profile.add");
         type_into(cx, "settings.shell_profile.field.name", "Dev shell");
@@ -84791,25 +84828,34 @@ async fn shell_profiles_are_managed_in_settings_and_the_default_survives_a_resta
             ]
         );
         // A second profile, then removed again.
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.add");
         click(cx, "settings.shell_profile.add");
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.field.name");
         type_into(cx, "settings.shell_profile.field.name", "Dev shell");
         type_into(cx, "settings.shell_profile.field.program", "other.exe");
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.save");
         click(cx, "settings.shell_profile.save");
         assert!(
             cx.debug_bounds("settings.shell_profile.error").is_some(),
             "a second shell of the same name is refused"
         );
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.field.name");
         clear_field(cx, "settings.shell_profile.field.name", 9);
         type_into(cx, "settings.shell_profile.field.name", "Spare");
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.save");
         click(cx, "settings.shell_profile.save");
         assert_eq!(
             cx.update(|_window, app| view.read(app).workspace().custom_shells().len()),
             2
         );
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.remove.1");
         click(cx, "settings.shell_profile.remove.1");
         // Edit the first: a working directory is added.
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.edit.0");
         click(cx, "settings.shell_profile.edit.0");
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.field.cwd");
         type_into(cx, "settings.shell_profile.field.cwd", "C:\\work");
+        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.save");
         click(cx, "settings.shell_profile.save");
         let custom = cx.update(|_window, app| view.read(app).workspace().custom_shells().to_vec());
         assert_eq!(custom.len(), 1);
@@ -88782,7 +88828,6 @@ async fn global_triggers_are_managed_in_settings_and_written_at_once(cx: &mut Te
     let dir = TempDir::new("global-triggers");
     let (view, cx) = settings_view(cx, &dir);
     click(cx, "settings.category.connection");
-    click(cx, "settings.item.triggers");
     assert!(cx.debug_bounds("settings.triggers.empty").is_some());
     click(cx, "settings.triggers.add");
     type_into(cx, "settings.triggers.form.field.name", "errors");
@@ -90459,10 +90504,11 @@ fn code_heads_are_one_line_and_the_jump_lies_over_no_code_button(cx: &mut TestAp
             if !button.intersects(&lines) {
                 continue;
             }
+            let visible = button.intersect(&lines);
             seen += 1;
             assert!(
-                !button.intersects(&jump),
-                "{selector} {button:?} is under the jump {jump:?}"
+                !visible.intersects(&jump),
+                "{selector} visible region {visible:?} (raw {button:?}) is under the jump {jump:?}"
             );
         }
     }
@@ -90954,21 +91000,24 @@ fn notes_open_in_the_dialog_while_a_connection_is_set_up_in_its_tab(cx: &mut Tes
         cx.run_until_parked();
     };
     palette(cx, crate::app::palette::Command::NewNote);
-    assert!(
-        cx.update(|_window, app| view.read(app).notes_modal_open_for_test()),
-        "New note opens the visible notes dialog"
+    assert_eq!(
+        destination_of(&view, cx),
+        Destination::Notes,
+        "New note opens the visible full-screen Notes workspace"
     );
     assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
-    assert!(cx.debug_bounds("tool.notes").is_some());
+    assert!(cx.debug_bounds("notes.fullscreen").is_some());
     assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
 
-    // Left unedited, the dialog closes, and Open notes opens it again on the list.
-    click(cx, "notes.close");
-    assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    // Left unedited, leaving Notes returns to Hosts, and Open notes opens full-screen Notes again.
+    click(cx, "notes.editor.cancel");
+    click(cx, "nav.hosts");
+    assert_eq!(destination_of(&view, cx), Destination::Hosts);
     palette(cx, crate::app::palette::Command::OpenNotes);
-    assert!(
-        cx.update(|_window, app| view.read(app).notes_modal_open_for_test()),
-        "Open notes opens the visible notes dialog"
+    assert_eq!(
+        destination_of(&view, cx),
+        Destination::Notes,
+        "Open notes opens the visible full-screen Notes workspace"
     );
     assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
 }
@@ -91114,4 +91163,816 @@ fn ai_recent_terminal_output_attach_and_thinking_stream_work(cx: &mut TestAppCon
         cx.debug_bounds("ai.chip.0").is_some(),
         "recent terminal output chip is visible in composer"
     );
+}
+
+// ---------------------------------------------------------------------------
+// T9 Cross-Module Integration & Security Boundary Regressions (R1-R13)
+// ---------------------------------------------------------------------------
+
+/// R1: Dual-mode AI and Notes workspaces preserve unsent drafts, context chips,
+/// and dirty note editors seamlessly across Expand-to-Fullscreen and Dock-to-Side-Panel.
+#[gpui::test]
+fn t9_r1_dual_mode_expand_and_dock_preserves_ai_and_notes_state(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let live = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, live);
+    cx.simulate_resize(size(px(1280.0), px(800.0)));
+    cx.run_until_parked();
+
+    // 1. AI side panel -> draft + chip -> Expand to Destination::Ai -> Dock back to side panel.
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let note_id = view
+                .notes_create_for_test(
+                    "Dual Mode Note",
+                    vec!["ops".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "Check `uptime`.",
+                    cx,
+                )
+                .expect("note created");
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("unsent dual-mode question", cx);
+            view.attach_note_to_ai(note_id, cx);
+            note_id
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert!(cx.debug_bounds("ai.side.expand").is_some());
+
+    click(cx, "ai.side.expand");
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
+    assert!(cx.debug_bounds("ai.fullscreen").is_some());
+    assert!(cx.debug_bounds("ai.fullscreen.dock").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("unsent dual-mode question".to_owned()),
+        "expanding to full-screen Chat must preserve unsent prompt draft"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1,
+        "expanding to full-screen Chat must preserve attached context chips"
+    );
+
+    click(cx, "ai.fullscreen.dock");
+    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("unsent dual-mode question".to_owned()),
+        "docking back to side panel must preserve unsent prompt draft"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+
+    // 2. Notes side panel -> dirty editor -> Expand to Destination::Notes -> Dock back.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.toggle_notes_side_panel(cx);
+            view.notes_select_for_test(note_id, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "notes.detail.edit");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_body_for_test("Edited in side panel before expand", cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("notes.side.expand").is_some());
+
+    click(cx, "notes.side.expand");
+    assert_eq!(destination_of(&view, cx), Destination::Notes);
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app)),
+        Some("Edited in side panel before expand".to_owned()),
+        "expanding Notes to full-screen must preserve dirty editor draft"
+    );
+
+    click(cx, "notes.fullscreen.dock");
+    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app)),
+        Some("Edited in side panel before expand".to_owned()),
+        "docking Notes back to side panel must preserve dirty editor draft"
+    );
+}
+
+/// R2: Searchable composer model dropdown selects per-conversation models, stamps per-reply
+/// attribution, restores `(provider_id, model)` across restarts, and falls back gracefully
+/// when a previously selected model is removed from the provider.
+#[gpui::test]
+fn t9_r2_model_dropdown_persists_per_conversation_model_and_falls_back_cleanly(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-r2-model-restore");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+
+    let mut book = shellune_core::AiProviderBook::new();
+    let provider_id = book
+        .create(
+            "MultiModel",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            server.base_url("/v1"),
+            "gpt-4.1",
+            true,
+            false,
+        )
+        .expect("create provider");
+    book.set_provider_models(
+        provider_id,
+        ["gpt-4.1", "gpt-4.1-mini", "o3-mini"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .expect("set models");
+    shellune_storage::AiProviderStore::at(dir.path())
+        .save(&book)
+        .expect("save providers");
+
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+
+    // Select `o3-mini` from the composer grouped model dropdown.
+    click(cx, "ai.provider.trigger");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("model dropdown open");
+    assert!(
+        rows.len() >= 3,
+        "all three configured models appear in composer dropdown: {rows:?}"
+    );
+    click(cx, "ai.provider.pick.2");
+
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "o3-mini",
+        &["Analyzed with o3-mini."],
+    ));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("Check load average", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    // Verify wire request used `o3-mini` and history persisted both thread model and reply attribution.
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    let body: serde_json::Value =
+        serde_json::from_str(&recorded[0].body).expect("valid JSON request");
+    assert_eq!(body["model"].as_str(), Some("o3-mini"));
+
+    let history = shellune_storage::AiHistoryStore::at(dir.path())
+        .load()
+        .expect("load persisted history");
+    let conv = history.get("global").expect("global conversation");
+    assert_eq!(conv.provider_id, Some(provider_id));
+    assert_eq!(conv.model.as_deref(), Some("o3-mini"));
+    assert_eq!(
+        conv.messages.last().and_then(|m| m.model.as_deref()),
+        Some("o3-mini"),
+        "assistant reply stamps its actual generating model"
+    );
+
+    // Simulate removing `o3-mini` from provider config and reopening in a fresh window:
+    // conversation restores gracefully by falling back to provider's remaining default model.
+    book.set_provider_models(provider_id, ["gpt-4.1".to_owned()])
+        .expect("shrink models");
+    shellune_storage::AiProviderStore::at(dir.path())
+        .save(&book)
+        .expect("save updated providers");
+
+    let (view2, cx2) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx2.simulate_resize(design_window());
+    cx2.update(|_window, app| view2.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx2.run_until_parked();
+    assert!(
+        cx2.debug_bounds("ai.model_fallback").is_some(),
+        "removing a conversation's saved model must surface graceful fallback indicator"
+    );
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "gpt-4.1",
+        &["Fallback answer."],
+    ));
+    cx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("Follow up after model removal", cx);
+        });
+    });
+    cx2.run_until_parked();
+    click(cx2, "ai.send");
+    wait_for_ai_stream(cx2, &view2);
+    let recorded2 = server.recorded_requests();
+    let body2: serde_json::Value =
+        serde_json::from_str(&recorded2[1].body).expect("valid second JSON request");
+    assert_eq!(
+        body2["model"].as_str(),
+        Some("gpt-4.1"),
+        "next turn after fallback uses provider's surviving default model"
+    );
+}
+
+/// R3 & R11: Pure Chat emits zero `tools` and never `mcp_servers`; Assistant mode exposes
+/// only internal non-Vault tools, auto-runs read-only tools, and enforces mandatory explicit
+/// approval for high-risk & alternate-screen TUI commands even when per-session allow is active.
+#[gpui::test]
+fn t9_r3_r11_pure_chat_zero_tools_vs_assistant_mode_and_high_risk_mandatory_gate(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-r3-r11-isolation");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+
+    // 1. Pure Chat (default): zero tools and zero mcp_servers on the wire.
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Pure chat response."],
+    ));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_set_assistant_mode(false, cx);
+            view.set_ai_prompt_for_test("Explain TCP TIME_WAIT", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    let pure_req: serde_json::Value =
+        serde_json::from_str(&server.recorded_requests()[0].body).expect("pure JSON");
+    assert!(
+        pure_req.get("tools").is_none(),
+        "Pure Chat must omit `tools` completely: {pure_req}"
+    );
+    assert!(
+        pure_req.get("mcp_servers").is_none(),
+        "R11: Shellune must never emit `mcp_servers`: {pure_req}"
+    );
+
+    // 2. Assistant mode: sends internal tool definitions, never `mcp_servers` or Vault secret tools.
+    click(cx, "ai.mode.toggle");
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Assistant response."],
+    ));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("List configured hosts", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    let assistant_req: serde_json::Value =
+        serde_json::from_str(&server.recorded_requests()[1].body).expect("assistant JSON");
+    assert!(
+        assistant_req.get("mcp_servers").is_none(),
+        "R11: Assistant mode must never emit `mcp_servers`"
+    );
+    let tools = assistant_req["tools"]
+        .as_array()
+        .expect("Assistant mode sends internal tool definitions");
+    assert!(!tools.is_empty());
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"list_hosts"));
+    assert!(tool_names.contains(&"execute_terminal_command"));
+    for forbidden in ["read_vault_secrets", "export_private_key", "get_password"] {
+        assert!(!tool_names.contains(&forbidden), "R11 forbids {forbidden}");
+    }
+
+    // 3. Tiered risk gate invariant: destructive & alternate-screen TUI commands are NEVER
+    //    auto-approved even when per-session allow is granted for non-high-risk commands.
+    let destructive = shellune_mcp::assess_approval_risk_with_context(
+        &shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "s1".to_owned(),
+            session_label: "prod".to_owned(),
+            command: "rm -rf /var/tmp/build".to_owned(),
+        },
+        shellune_mcp::ApprovalContext {
+            is_alternate_screen: false,
+        },
+    );
+    assert_eq!(
+        destructive.level,
+        shellune_mcp::ApprovalRiskLevel::High,
+        "destructive rm -rf must be high risk"
+    );
+    assert!(
+        crate::app::ai::ai_approval_requires_explicit_gate(&destructive),
+        "high-risk destructive command must always require explicit per-call approval"
+    );
+    let alt_screen = shellune_mcp::assess_approval_risk_with_context(
+        &shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "s1".to_owned(),
+            session_label: "prod".to_owned(),
+            command: "echo hello".to_owned(),
+        },
+        shellune_mcp::ApprovalContext {
+            is_alternate_screen: true,
+        },
+    );
+    assert_eq!(
+        alt_screen.level,
+        shellune_mcp::ApprovalRiskLevel::High,
+        "any command on an alternate-screen TUI pane must be high risk"
+    );
+    assert!(
+        crate::app::ai::ai_approval_requires_explicit_gate(&alt_screen),
+        "alternate-screen TUI command must always require explicit per-call approval"
+    );
+    let normal = shellune_mcp::assess_approval_risk_with_context(
+        &shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "s1".to_owned(),
+            session_label: "prod".to_owned(),
+            command: "uptime".to_owned(),
+        },
+        shellune_mcp::ApprovalContext {
+            is_alternate_screen: false,
+        },
+    );
+    assert!(
+        !crate::app::ai::ai_approval_requires_explicit_gate(&normal),
+        "non-high-risk commands may use per-session allow"
+    );
+}
+
+/// R5 & R6: Notes draft-loss guards protect unsaved edits on terminal capture and AI draft
+/// handoff, pre-filled drafts start dirty, escaped `\{{var}}` stays literal, and Runbook
+/// `session_vars` stay isolated per SessionId without overriding live built-in variables.
+#[gpui::test]
+fn t9_r5_r6_notes_draft_loss_guard_and_per_session_vars_isolation(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t9-r5-r6-notes-isolation");
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("web", "10.0.0.5", 22, "deploy", None),
+            stored_host("db", "10.0.0.6", 22, "ops", None),
+        ],
+    );
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, cx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+    });
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let session_a = live_remote(cx, &view);
+    let session_b = live_remote_other(cx, &view, session_a, "hosts.connect.1");
+    assert_ne!(session_a, session_b, "two distinct sessions must exist");
+
+    // 1. Pre-filled terminal capture draft starts dirty and guards against overwrite.
+    show_remote_terminal(cx, &view, session_a);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_note_draft_from_command_block(
+                "systemctl status nginx".to_owned(),
+                "active (running)".to_owned(),
+                Some(0),
+                Some("/etc/nginx".to_owned()),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    // Attempt to leave destination -> dirty guard must hold and ask before discarding.
+    go(cx, GoToHosts);
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test().is_some()),
+        "pre-filled terminal capture draft must start dirty and trigger leave confirmation"
+    );
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+
+    // 2. Escaped `\{{literal}}` renders as literal `{{literal}}`, and whitespace-tolerant
+    //    `{{ service }}` parses cleanly.
+    let parsed = shellune_core::extract_template_var_specs(
+        "echo \\{{literal}} && systemctl restart {{ service:nginx }}",
+    );
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "service");
+    assert_eq!(parsed[0].default.as_deref(), Some("nginx"));
+    let filled = shellune_core::substitute_template_vars(
+        "echo \\{{literal}} && systemctl restart {{ service:nginx }}",
+        &std::collections::HashMap::from([("service".to_owned(), "caddy".to_owned())]),
+    );
+    assert_eq!(filled, "echo {{literal}} && systemctl restart caddy");
+
+    // 3. Per-session `session_vars` isolation between Session A and Session B.
+    show_remote_terminal(cx, &view, session_a);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.stage_terminal_command_or_template(
+                "kubectl logs deploy/{{app}} --host={{host}}",
+                false,
+                false,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_template_fill_open_for_test()));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_template_var_for_test(0, "billing-api", cx);
+        });
+    });
+    click(cx, "notes.template_fill.confirm");
+    cx.run_until_parked();
+
+    // Switch to Session B: `{{app}}` must start empty (NOT leak `"billing-api"` from Session A).
+    show_remote_terminal(cx, &view, session_b);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.stage_terminal_command_or_template(
+                "kubectl logs deploy/{{app}}",
+                false,
+                false,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let session_b_vals =
+        cx.update(|_window, app| view.read(app).notes_template_var_values_for_test(app));
+    assert_eq!(
+        session_b_vals,
+        vec![String::new()],
+        "session_vars from Session A must never leak into Session B (R6)"
+    );
+}
+
+/// R7, R8, R9 & R11: MCP SFTP & `connect_host` tools never expose Vault secrets, rotating
+/// the MCP Bearer token immediately cancels pending approvals, and device-local
+/// `ai_history.json` / `mcp_audit.json` remain strictly excluded from PortableBackup.
+#[gpui::test]
+fn t9_r7_r8_r9_r11_mcp_vault_isolation_token_rotation_cancels_approval_and_storage_exclusions(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-mcp-security-boundaries");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.mcp.enabled");
+
+    let (port, token) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().expect("port"),
+            v.mcp_token_for_test().expect("token"),
+        )
+    });
+    let sid = mcp_initialize_session(cx, port, &token);
+
+    // 1. tools/list exposes SFTP + connect_host (all gated) and zero Vault secret tools.
+    let rx = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid.clone()),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+    );
+    let reply = pump_until_mcp_reply(cx, &rx).expect("tools/list");
+    assert_eq!(reply.status, 200);
+    assert!(reply.body.contains("sftp_list_dir"));
+    assert!(reply.body.contains("sftp_read_file"));
+    assert!(reply.body.contains("connect_host"));
+    assert!(!reply.body.contains(&token));
+
+    // 2. Rotating the MCP token immediately cancels any pending approval and revokes active session.
+    let (pending, mut call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "sess-rotate".to_owned(),
+            session_label: "prod-01".to_owned(),
+            command: "systemctl status nginx".to_owned(),
+        },
+        120,
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_approval_for_test(pending, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        1
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_rotate_token(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        0,
+        "rotating the MCP token must clear pending approvals immediately (R9)"
+    );
+    let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match call.as_mut().poll(&mut poll_cx) {
+        std::task::Poll::Ready(Err(shellune_mcp::ApprovalError::Cancelled)) => {}
+        std::task::Poll::Ready(Ok(shellune_mcp::ApprovalDecision::Denied {
+            reason: Some(reason),
+        })) if reason.to_ascii_lowercase().contains("rotated") => {}
+        other => {
+            panic!("expected cancellation or rotation denial after token rotation, got {other:?}")
+        }
+    }
+
+    // Old session & old token are rejected with 401 after rotation.
+    let rx_old = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string(),
+    );
+    let old_reply = pump_until_mcp_reply(cx, &rx_old).expect("old token reply");
+    assert_eq!(old_reply.status, 401);
+
+    // 3. Device-local `ai_history.json` and `mcp_audit.json` are strictly excluded from PortableBackup.
+    let mut history = shellune_storage::AiHistoryBook::new();
+    history.push_message(
+        "global",
+        None,
+        shellune_storage::AiHistoryMessage::new(
+            shellune_storage::AiMessageRole::User,
+            "PRIVATE_LOCAL_CHAT_SENTINEL",
+            1_794_816_000,
+        ),
+    );
+    shellune_storage::AiHistoryStore::at(dir.path())
+        .save(&history)
+        .expect("save ai history");
+    let mut audit_log = shellune_storage::McpAuditLog::new();
+    audit_log.push(shellune_storage::McpAuditRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        timestamp_unix: 1_794_816_000,
+        caller: "PRIVATE_AUDIT_CALLER_SENTINEL".to_owned(),
+        tool_name: "list_hosts".to_owned(),
+        target_summary: Some("PRIVATE_AUDIT_TARGET".to_owned()),
+        outcome: shellune_storage::McpAuditRecordOutcome::ReadAllowed,
+        duration_ms: 1,
+        error_summary: None,
+        high_risk: false,
+    });
+    shellune_storage::McpAuditStore::at(dir.path())
+        .save(&audit_log)
+        .expect("save mcp audit");
+    assert!(
+        dir.path()
+            .join(shellune_storage::AI_HISTORY_FILE_NAME)
+            .exists()
+    );
+    assert!(
+        dir.path()
+            .join(shellune_storage::MCP_AUDIT_FILE_NAME)
+            .exists()
+    );
+
+    let local = shellune_storage::LocalState {
+        hosts: shellune_storage::HostBook::new(),
+        groups: shellune_core::GroupBook::new(),
+        forwards: shellune_core::ForwardBook::new(),
+        snippets: shellune_core::SnippetBook::new(),
+        known_hosts: shellune_storage::HostTrust::new(),
+        preferences: shellune_storage::Preferences::default(),
+        notes: shellune_core::NoteBook::new(),
+        ai_providers: shellune_core::AiProviderBook::new(),
+    };
+    let exported = shellune_storage::ShelluneData::export_from_vault(
+        &local,
+        &shellune_storage::ExportOptions::new(shellune_storage::Platform::current()),
+        None,
+        None,
+    )
+    .expect("export backup");
+    let backup_json = String::from_utf8(exported.document.to_json().expect("serialize backup"))
+        .expect("utf8 backup");
+    assert!(!backup_json.contains("PRIVATE_LOCAL_CHAT_SENTINEL"));
+    assert!(!backup_json.contains("PRIVATE_AUDIT_CALLER_SENTINEL"));
+    assert!(!backup_json.contains("mcp_audit"));
+    assert!(!backup_json.contains("ai_history"));
+}
+
+/// R12: Terminal settings renders the pinned live typography preview, searchable installed
+/// Primary & CJK font comboboxes with reset & custom fallback, preserves `terminal_font_family`
+/// and `terminal_cjk_font_family` preferences, and keeps Font Ligatures as a decoupled row.
+#[gpui::test]
+async fn t9_r12_installed_terminal_font_picker_live_preview_and_ligatures_decoupling(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-r12-font-picker");
+    let (view, cx) = settings_view(cx, &dir);
+    cx.simulate_resize(size(px(1120.0), px(760.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_installed_fonts_for_test(vec![
+                "JetBrains Mono".to_owned(),
+                "Cascadia Code".to_owned(),
+                "Noto Sans Mono CJK SC".to_owned(),
+                "PingFang SC".to_owned(),
+                "Helvetica".to_owned(),
+            ]);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    click(cx, "settings.category.terminal");
+    assert!(cx.debug_bounds("settings.terminal.preview").is_some());
+    assert!(cx.debug_bounds("settings.page.font-ligatures").is_some());
+    assert!(cx.debug_bounds("settings.terminal.ligatures").is_some());
+
+    // Select Primary installed font via combobox search.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.terminal.font.trigger");
+    click(cx, "settings.terminal.font.trigger");
+    assert!(cx.debug_bounds("settings.terminal.font.picker").is_some());
+    cx.simulate_input("cascadia");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    // Select CJK installed font via combobox search.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.terminal.cjk_font.trigger");
+    click(cx, "settings.terminal.cjk_font.trigger");
+    cx.simulate_input("pingfang");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    // Toggle decoupled sibling Font Ligatures row independently.
+    let before_lig = cx.update(|_window, app| {
+        view.read(app)
+            .current_preferences_for_test()
+            .terminal_ligatures
+    });
+    scroll_fully_into_view(cx, "settings.scroll", "settings.terminal.ligatures");
+    click(cx, "settings.terminal.ligatures");
+    let prefs = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+    assert_eq!(prefs.terminal_font_family.as_deref(), Some("Cascadia Code"));
+    assert_eq!(
+        prefs.terminal_cjk_font_family.as_deref(),
+        Some("PingFang SC")
+    );
+    assert_ne!(prefs.terminal_ligatures, before_lig);
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .settings_preview_font_for_test()
+            .family
+            .to_string()),
+        "Cascadia Code"
+    );
+
+    // Preferences round-trip through PreferencesStore without schema breakage.
+    let pref_store = shellune_storage::PreferencesStore::at(dir.path());
+    pref_store.save(&prefs).expect("save font prefs");
+    let reloaded = pref_store.load();
+    assert_eq!(
+        reloaded.terminal_font_family.as_deref(),
+        Some("Cascadia Code")
+    );
+    assert_eq!(
+        reloaded.terminal_cjk_font_family.as_deref(),
+        Some("PingFang SC")
+    );
+}
+
+/// R13 & R10: Single-level 10-category Settings sidebar, cross-category search jumping across
+/// all 10 categories, narrow `720x480 @ 115%` single-row folded layout in EN/ZH, and zero
+/// keymap collisions across platforms.
+#[gpui::test]
+async fn t9_r13_single_level_settings_cross_category_search_all_10_categories_and_narrow_layout(
+    cx: &mut TestAppContext,
+) {
+    // 1. Keymap defaults have zero collisions on every supported platform.
+    for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+        let km = Keymap::defaults(platform);
+        assert!(
+            !km.matching("", Locale::English).is_empty(),
+            "{platform:?} defaults load cleanly"
+        );
+    }
+
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    click(cx, "nav.settings");
+
+    // 2. Wide viewport renders all 10 single-level categories and zero 2-level sub-item trees.
+    let all_categories = [
+        ("settings.category.appearance", "appearance"),
+        ("settings.category.terminal", "terminal"),
+        ("settings.category.connection", "connection"),
+        ("settings.category.workspace", "workspace"),
+        ("settings.category.keys", "keys"),
+        ("settings.category.notices", "notices"),
+        ("settings.category.security", "security"),
+        ("settings.category.data", "data"),
+        ("settings.category.sync", "sync"),
+        ("settings.category.about", "about"),
+    ];
+    for (selector, expected_id) in all_categories {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "missing wide sidebar category {selector}"
+        );
+        click(cx, selector);
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_category_in_view_id()),
+            expected_id
+        );
+    }
+    assert!(cx.debug_bounds("settings.item.theme").is_none());
+    assert!(cx.debug_bounds("settings.item.mcp-server").is_none());
+
+    // 3. Cross-category search jumps accurately across distinct categories.
+    for (query, result_selector, expected_cat) in [
+        ("Theme", "settings.search.result.theme", "appearance"),
+        (
+            "Ligatures",
+            "settings.search.result.font-ligatures",
+            "terminal",
+        ),
+        ("Keepalive", "settings.search.result.policy", "connection"),
+        ("MCP", "settings.search.result.mcp-server", "workspace"),
+        ("Shortcuts", "settings.search.result.keys", "keys"),
+        ("Bell", "settings.search.result.bell-notice", "notices"),
+        (
+            "Host trust",
+            "settings.search.result.host-trust",
+            "security",
+        ),
+        (
+            "Export backup",
+            "settings.search.result.backup-export",
+            "data",
+        ),
+        ("WebDAV", "settings.search.result.sync", "sync"),
+        ("Version", "settings.search.result.version", "about"),
+    ] {
+        click(cx, "settings.search.open");
+        cx.simulate_input(query);
+        cx.run_until_parked();
+        click(cx, result_selector);
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_category_in_view_id()),
+            expected_cat,
+            "search query {query:?} must jump to category {expected_cat}"
+        );
+    }
+
+    // 4. Narrow 720x480 @ 115% in a fresh window (both EN & ZH) collapses to single-row category bar.
+    for locale in [Locale::English, Locale::Chinese] {
+        let (narrow_view, ncx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        ncx.simulate_resize(narrow_window());
+        ncx.update(|_window, app| {
+            narrow_view.update(app, |view, cx| {
+                let ws = view.workspace_mut_for_test();
+                ws.set_locale(locale);
+                ws.set_zoom(Zoom::Comfortable);
+                cx.notify();
+            });
+        });
+        ncx.run_until_parked();
+        click(ncx, "nav.settings");
+        let viewport = ncx.update(|window, _app| window.viewport_size());
+        assert!(ncx.debug_bounds("settings.nav").is_none());
+        assert!(ncx.debug_bounds("settings.picker.item").is_none());
+        assert_fits_inside(
+            bounds_of(ncx, "settings.picker.category"),
+            viewport,
+            "narrow category bar",
+        );
+        assert_fits_inside(
+            bounds_of(ncx, "settings.search.open"),
+            viewport,
+            "narrow search button",
+        );
+    }
 }

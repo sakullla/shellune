@@ -5337,6 +5337,32 @@ impl ShelluneView {
             .update(cx, |field, cx| field.set_text(query, cx));
         cx.notify();
     }
+
+    /// Opens the Terminal category scrolled to the installed-font pickers and opens the
+    /// Primary monospace combobox, for a capture (R12).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_settings_terminal_font_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_settings_item(Item::FontFamily, Item::FontFamily, cx);
+        if self.terminal_font_picker.open_target != Some(TerminalFontPickerTarget::Primary) {
+            self.open_terminal_font_picker(TerminalFontPickerTarget::Primary, window, cx);
+        }
+    }
+
+    /// Whether the Terminal installed-font combobox is open, for capture readiness (R12).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_settings_terminal_font_picker_open(&self) -> bool {
+        self.terminal_font_picker.is_open()
+    }
+
+    /// Whether Settings is currently using the narrow single-row folded navigation bar (R13).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_settings_folded(&self) -> bool {
+        self.settings_folded()
+    }
 }
 
 #[cfg(test)]

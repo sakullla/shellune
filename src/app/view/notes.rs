@@ -9025,7 +9025,7 @@ impl ShelluneView {
     /// Cmd/Ctrl+S and Cmd/Ctrl+Enter save the draft; Cmd/Ctrl+B/I/E/K apply Markdown
     /// formatting when the body editor is focused. Preview toggling is dispatched via
     /// the configurable `notes.toggle_preview` keymap action.
-    fn notes_save_shortcut(
+    pub(super) fn notes_save_shortcut(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,

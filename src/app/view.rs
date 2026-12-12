@@ -10974,9 +10974,10 @@ impl ShelluneView {
             other => other,
         };
         self.shell_menu_open = false;
-        if destination == Destination::LocalShells {
+        if destination == Destination::LocalShells || self.connection_inline() {
             self.showing_connection_form = false;
-        } else if self.focus_mode {
+        }
+        if destination != Destination::LocalShells && self.focus_mode {
             // Leaving the session workspace always exits focus mode so Hosts/Settings/AI/Notes
             // never open without navigation chrome (ADR-1, R1).
             self.focus_mode = false;
@@ -11055,6 +11056,9 @@ impl ShelluneView {
             self.forget_home_pull();
         }
         self.shell_menu_open = false;
+        if self.connection_inline() {
+            self.showing_connection_form = false;
+        }
         self.tool = None;
         self.remember_tool_focus_pending = false;
         self.drop_ai_pickers();
@@ -21746,6 +21750,9 @@ impl ShelluneView {
                     frame.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.notes_list_key(event, false, window, cx);
                     }))
+                })
+                .when(self.notes_panel.editor.is_some(), |frame| {
+                    frame.capture_key_down(cx.listener(Self::notes_save_shortcut))
                 })
                 .flex()
                 .flex_col()

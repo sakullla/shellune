@@ -3167,6 +3167,7 @@ impl ShelluneView {
         let content = self.security.content.as_ref()?;
         let busy = self.security.busy() || self.security.dialog.is_some();
         let mut card = components::settings_surface_card(metrics)
+            .flex_none()
             .p(px(0.0))
             .gap(px(0.0))
             .overflow_hidden()

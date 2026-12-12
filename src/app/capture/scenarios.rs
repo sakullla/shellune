@@ -210,12 +210,13 @@ impl Scenario {
                 variant.zoom = Zoom::Comfortable;
                 (720.0, 480.0)
             }
-            // The AI, MCP and Runbook states at the smallest window and the largest
-            // text; the language comes from the run (ADR-6).
+            // The AI, MCP, Runbook and Settings narrow states at the smallest window and
+            // the largest text; the language comes from the run (ADR-6, R13).
             id if id.ends_with("-narrow")
                 && (id.starts_with("ai-")
                     || id.starts_with("mcp-")
-                    || id.starts_with("notes-")) =>
+                    || id.starts_with("notes-")
+                    || id.starts_with("settings-")) =>
             {
                 variant.zoom = Zoom::Comfortable;
                 (720.0, 480.0)
@@ -2268,21 +2269,51 @@ fn terminal_ligatures_off_ready(view: &ShelluneView, cx: &App) -> Result<(), Str
 /// The terminal preview with its ligature sample heads the whole category, more than
 /// the window's height above the switch, so it is not in this shot; the terminal
 /// ligature shots are what show the joined glyphs.
+/// The typography card scrolled to the installed-font pickers, with the live terminal
+/// preview pinned above and the decoupled Font Ligatures row on screen in its on state
+/// (R9, R12).
 fn show_settings_typography_ligatures(
     view: &mut ShelluneView,
     window: &mut Window,
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
     use_ligature_face(view, window, cx, true);
-    view.capture_settings_item(Item::FontFamily, Item::FontSize, cx);
+    view.capture_settings_item(Item::FontLigatures, Item::FontLigatures, cx);
     Ok(())
 }
 
 fn settings_typography_ligatures_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
-    settings_page_is_on(view, ("terminal", "font-family"))?;
-    view.capture_settings_item_visible(Item::FontSize)?;
-    view.capture_settings_item_visible(Item::FontFamily)?;
+    settings_page_is_on(view, ("terminal", "font-ligatures"))?;
+    view.capture_settings_item_visible(Item::FontLigatures)?;
     ligature_preference_is(view, true)
+}
+
+/// Terminal settings with the searchable installed-font combobox open beneath the pinned
+/// live typography preview (R12).
+fn show_settings_terminal_fonts(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_settings_terminal_font_picker(window, cx);
+    Ok(())
+}
+
+fn settings_terminal_fonts_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    settings_page_is_on(view, ("terminal", "font-family"))?;
+    view.capture_settings_item_visible(Item::FontFamily)?;
+    if !view.capture_settings_terminal_font_picker_open() {
+        return Err("the installed terminal font picker is not open".to_owned());
+    }
+    Ok(())
+}
+
+fn settings_narrow_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    settings_page_is_on(view, ("appearance", "theme"))?;
+    if !view.capture_settings_folded() {
+        return Err("the narrow settings layout did not fold to the single-row bar".to_owned());
+    }
+    Ok(())
 }
 
 fn terminal_search_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
@@ -5331,10 +5362,10 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "ai-empty",
-        title: "AI · 空对话",
+        title: "AI · 全屏空对话",
         category: Category::Overlay,
-        fixture: "two static provider records and no conversation history; no model or network client is started",
-        evidence: "shows the empty AI dialog and the composer card with attach, the quiet model drop-down and the send arrow in its bottom row; the provider records contain no API keys and no request was sent",
+        fixture: "two static provider records and no conversation history in the full-screen Chat workspace (Destination::Ai); no model or network client is started",
+        evidence: "shows the full-screen Chat workspace with collapsible thread sidebar, empty state, and integrated composer card with attach, searchable model drop-down and send control; no API keys are stored and no request was sent",
         start: || page(Destination::Hosts),
         prepare: seed_ai_providers,
         install: show_ai_empty,
@@ -5342,10 +5373,10 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "ai-history",
-        title: "AI · 历史对话与 Markdown",
+        title: "AI · 全屏历史对话与 Markdown",
         category: Category::Overlay,
-        fixture: "a fixed user question and assistant Markdown reply loaded from isolated ai_history.json",
-        evidence: "shows the existing transcript, the last reply's action row (copy, regenerate, save to note) and the code blocks' same-size icon buttons using static text; it is not evidence of a model response, streaming or command execution",
+        fixture: "a fixed user question and assistant Markdown reply loaded from isolated ai_history.json in the full-screen Chat workspace",
+        evidence: "shows the full-screen Chat transcript, the last reply's action row (copy, regenerate, save to note) and code blocks with icon buttons using static text; it is not evidence of a model response, streaming or command execution",
         start: || page(Destination::Hosts),
         prepare: seed_ai_history,
         install: show_ai_empty,
@@ -5397,10 +5428,10 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "notes-empty",
-        title: "Runbook · 空笔记库",
+        title: "Runbook · 全屏空笔记库",
         category: Category::Overlay,
-        fixture: "an empty isolated notes.json and the existing Runbook dialog",
-        evidence: "shows the empty-library guidance and new-note action; no note was created",
+        fixture: "an empty isolated notes.json in the full-screen 3-pane Runbook workspace (Destination::Notes)",
+        evidence: "shows the 3-pane workspace navigation rail, empty-library guidance and new-note action; no note was created",
         start: || page(Destination::Hosts),
         prepare: nothing,
         install: show_notes_empty,
@@ -5408,10 +5439,10 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "notes-master-detail",
-        title: "Runbook · 主从列表与 Markdown",
+        title: "Runbook · 全屏三栏与 Markdown",
         category: Category::Overlay,
-        fixture: "four fixed notes with stable content and timestamps, loaded before the view starts",
-        evidence: "shows the existing list and selected Markdown detail; timestamps are fixtures and no note was edited or command run",
+        fixture: "four fixed notes with stable content and timestamps, loaded in the full-screen 3-pane Runbook workspace",
+        evidence: "shows the navigation rail, searchable note list and selected Markdown canvas; timestamps are fixtures and no note was edited or command run",
         start: || page(Destination::Hosts),
         prepare: seed_notes,
         install: show_notes_browse,
@@ -5421,10 +5452,10 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "notes-edit",
-        title: "Runbook · 编辑笔记",
+        title: "Runbook · 全屏原地编辑",
         category: Category::Overlay,
-        fixture: "the fixed note library with the first note open unchanged in the existing editor",
-        evidence: "shows the clean editing form and plaintext warning; no save was attempted",
+        fixture: "the fixed note library with the first note open unchanged in the full-screen in-place editor",
+        evidence: "shows the frameless editing canvas, formatting toolbar and plaintext warning; no save was attempted",
         start: || page(Destination::Hosts),
         prepare: seed_notes,
         install: show_notes_edit,
@@ -5434,7 +5465,7 @@ pub const SCENARIOS: &[Scenario] = &[
         id: "notes-dirty",
         title: "Runbook · 未保存修改离开确认",
         category: Category::Overlay,
-        fixture: "the fixed note editor plus one in-memory unsaved paragraph and its real leave guard",
+        fixture: "the full-screen note editor plus one in-memory unsaved paragraph and its real leave guard",
         evidence: "shows the dirty draft and discard/keep question; the addition was not persisted and no product guard was bypassed",
         start: || page(Destination::Hosts),
         prepare: seed_notes,
@@ -5445,7 +5476,7 @@ pub const SCENARIOS: &[Scenario] = &[
         id: "notes-dangling",
         title: "Runbook · 悬挂作用域",
         category: Category::Overlay,
-        fixture: "one fixed note bound to an absent documentation host, selected by the existing dangling filter",
+        fixture: "one fixed note bound to an absent documentation host, selected by the dangling filter in the full-screen workspace",
         evidence: "shows the dangling notice and explicit rebinding controls; no host or group was created and the note was not rebound",
         start: || page(Destination::Hosts),
         prepare: seed_notes,
@@ -5518,11 +5549,37 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
+        id: "ai-side",
+        title: "AI · 会话侧栏停靠态",
+        category: Category::Terminal,
+        fixture: "one display-only terminal session with the docked AI side panel holding the long conversation copied in memory at the regular window size",
+        evidence: "shows the docked AI side panel beside the terminal with its Expand-to-Fullscreen control, thread menu, transcript and composer; no PTY, model or request ran",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_long,
+        install: show_ai_side,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, true, 4)
+        },
+    },
+    Scenario {
+        id: "notes-side",
+        title: "Runbook · 会话侧栏停靠态",
+        category: Category::Terminal,
+        fixture: "one display-only terminal session with the long note open unchanged in the docked Runbook side panel at the regular window size",
+        evidence: "shows the docked Runbook side panel beside the terminal with its Expand-to-Fullscreen control and editor footer; no PTY ran and no save was attempted",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_long_and_notes_long,
+        install: show_notes_side_long_edit,
+        ready: |view, cx| {
+            view.capture_notes_ready(crate::app::notes::NotesCaptureState::SideLongEdit, cx)
+        },
+    },
+    Scenario {
         id: "ai-long-reply-narrow",
-        title: "AI · 长回复（窄窗口大字号）",
+        title: "AI · 全屏长回复（窄窗口大字号）",
         category: Category::Overlay,
-        fixture: "the ai-long-reply fixture at 720×480 and 115% text",
-        evidence: "shows the long reply wrapping inside the dialog with the composer reachable; static text only",
+        fixture: "the ai-long-reply fixture in full-screen Destination::Ai at 720×480 and 115% text",
+        evidence: "shows the narrow full-screen Chat workspace with collapsible sidebar drawer closed and composer reachable; static text only",
         start: || page(Destination::Hosts),
         prepare: seed_ai_long,
         install: show_ai_conversation,
@@ -5606,15 +5663,37 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "settings",
-        title: "设置 · 分类导航与外观",
+        title: "设置 · 一级分类导航与外观",
         category: Category::Settings,
         fixture: "default preferences; nothing is saved",
-        evidence: "shows the category and item navigation and the one page it opens; the values \
+        evidence: "shows the redesigned single-level grouped category rail, pinned global search and focused Appearance canvas; the values \
                    are this build's defaults and no preference was written",
         start: || page(Destination::Settings),
         prepare: nothing,
         install: no_state,
         ready: settings_ready,
+    },
+    Scenario {
+        id: "settings-narrow",
+        title: "设置 · 窄屏单行分类栏（720×480 @ 115%）",
+        category: Category::Settings,
+        fixture: "default preferences at 720×480 and 115% text; nothing is saved",
+        evidence: "shows the folded single-row horizontally scrollable category bar and compact search button without double-stacked pickers",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: no_state,
+        ready: settings_narrow_ready,
+    },
+    Scenario {
+        id: "settings-terminal-fonts",
+        title: "设置 · 终端已安装字体搜索下拉与预览",
+        category: Category::Settings,
+        fixture: "Terminal settings with the pinned live typography preview and the Primary monospace installed-font combobox open",
+        evidence: "shows the live terminal preview (ASCII, ligatures, CJK) pinned above the searchable installed-font dropdown and quick presets",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_settings_terminal_fonts,
+        ready: settings_terminal_fonts_ready,
     },
     Scenario {
         id: "settings-item-search",
@@ -5643,12 +5722,10 @@ pub const SCENARIOS: &[Scenario] = &[
         fixture: "the terminal font set to Cascadia Code (JetBrains Mono when it is missing) \
                   and ligatures switched on through the same setters the card uses, written \
                   only to the run's temporary preferences",
-        evidence: "shows the typography card with its heading, the font fields holding the \
-                   chosen face and the ligature switch in its on state with its label and \
-                   hint; the preview with the ligature sample heads the category above the \
-                   fold and is not in the frame; the switch was set by the capture, so \
-                   keyboard and pointer use of it are proved by the GPUI tests, not by this \
-                   frame",
+        evidence: "shows the pinned live terminal preview with its ligature sample above the \
+                   installed-font pickers and the decoupled Font Ligatures switch row in its \
+                   on state; the switch was set by the capture, so keyboard and pointer use \
+                   of it are proved by the GPUI tests, not by this frame",
         start: || page(Destination::Settings),
         prepare: nothing,
         install: show_settings_typography_ligatures,
@@ -7002,12 +7079,14 @@ mod ai_mcp_notes_registry_tests {
         let expected = [
             "ai-empty",
             "ai-history",
+            "ai-side",
             "ai-provider",
             "mcp-configuration",
             "mcp-approval",
             "mcp-error",
             "notes-empty",
             "notes-master-detail",
+            "notes-side",
             "notes-edit",
             "notes-dirty",
             "notes-dangling",
@@ -7016,6 +7095,7 @@ mod ai_mcp_notes_registry_tests {
             "ai-failure",
             "mcp-approval-long",
             "notes-long-edit",
+            "settings-terminal-fonts",
         ];
         for id in expected {
             let scenario = SCENARIOS
@@ -7040,6 +7120,7 @@ mod ai_mcp_notes_registry_tests {
             "notes-master-detail-narrow",
             "notes-long-edit-narrow",
             "notes-side-narrow",
+            "settings-narrow",
         ];
         for id in narrow {
             let scenario = SCENARIOS

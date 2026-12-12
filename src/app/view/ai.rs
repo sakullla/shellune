@@ -9528,6 +9528,8 @@ impl ShelluneView {
                                     .gap(metrics.scale(spacing::TIGHT))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_size(metrics.body_size())
                                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -11518,8 +11520,10 @@ impl ShelluneView {
             if self.session_side_panel != Some(super::SessionSidePanel::Ai) {
                 return Err("the AI side panel is not open".to_owned());
             }
-        } else if self.capture_overlay() != Some("ai") {
-            return Err("the AI dialog is not open".to_owned());
+        } else if self.workspace.destination() != Destination::Ai
+            && self.capture_overlay() != Some("ai")
+        {
+            return Err("the AI workspace is not open".to_owned());
         }
         let conversation = self.ai_conversation_id();
         let stored = self
@@ -11568,8 +11572,10 @@ impl ShelluneView {
     #[cfg(feature = "ui-capture")]
     pub fn capture_ai_ready(&self, messages: Option<usize>, cx: &App) -> Result<(), String> {
         if let Some(expected) = messages {
-            if self.capture_overlay() != Some("ai") {
-                return Err("the AI dialog is not open".to_owned());
+            if self.workspace.destination() != Destination::Ai
+                && self.capture_overlay() != Some("ai")
+            {
+                return Err("the AI workspace is not open".to_owned());
             }
             let actual = self
                 .ai_history
