@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use futures_channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, FontWeight, KeyDownEvent, MouseButton, ScrollWheelEvent, SharedString,
-    Window, div, px, relative,
+    App, ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton, ScrollWheelEvent,
+    SharedString, Window, div, px, relative,
 };
 
 use shellune_ai::{
@@ -43,11 +43,12 @@ use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::ai::{
     AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState, AiLastRequest, AiModelsFetchState,
     AiPendingToolApproval, AiProviderEditor, AiProviderOriginal, AiProviderPreset,
-    AiProviderSaveError, AiScopeFilter, AiStreamState, AiVaultKeyError, OPENAI_DEFAULT_BASE_URL,
-    ai_approval_requires_explicit_gate, ai_error_looks_like_unsupported_tools,
-    ai_tool_is_read_only, default_base_url_for_protocol, estimate_tokens, filter_model_candidates,
-    format_conversation_markdown, is_protocol_default_base_url, new_draft_thread_id,
-    parse_optional_output_limit, parse_optional_temperature,
+    AiProviderSaveError, AiScopeFilter, AiStreamState, AiSurfaceMode, AiVaultKeyError,
+    OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
+    ai_error_looks_like_unsupported_tools, ai_tool_is_read_only, default_base_url_for_protocol,
+    estimate_tokens, filter_model_candidates, format_conversation_markdown,
+    is_protocol_default_base_url, new_draft_thread_id, parse_optional_output_limit,
+    parse_optional_temperature,
 };
 use crate::app::components::{self, ButtonSize, ControlState, Variant};
 use crate::app::copy;
@@ -60,7 +61,7 @@ use crate::app::nav::Destination;
 use crate::app::notes::now_unix;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
-use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
+use crate::app::theme::{self, Elevated as _, Elevation, Metrics, Tone, palette, radius, spacing};
 
 /// Maximum height of the AI prompt input box before scrolling, before zoom.
 const AI_PROMPT_MAX_HEIGHT: f32 = 120.0;
@@ -68,14 +69,20 @@ const AI_PROMPT_MAX_HEIGHT: f32 = 120.0;
 /// Maximum height of the AI transcript in modal form, before zoom.
 const AI_MODAL_CHAT_MAX_HEIGHT: f32 = 360.0;
 const AI_EMPTY_PROMPTS_MAX_WIDTH: f32 = 340.0;
+const AI_EMPTY_PROMPTS_FULL_WIDTH: f32 = 560.0;
 const AI_EMPTY_COPY_MAX_WIDTH: f32 = 300.0;
+const AI_EMPTY_COPY_FULL_WIDTH: f32 = 440.0;
 const AI_EMPTY_EMBLEM_SIZE: f32 = 40.0;
 const AI_EMPTY_EMBLEM_ICON_SIZE: f32 = 20.0;
+const AI_EMPTY_EMBLEM_FULL_SIZE: f32 = 48.0;
+const AI_EMPTY_EMBLEM_FULL_ICON_SIZE: f32 = 22.0;
 const AI_COMPOSER_MIN_HEIGHT: f32 = 48.0;
+const AI_COMPOSER_FULL_MIN_HEIGHT: f32 = 56.0;
 const AI_THINKING_MAX_HEIGHT: f32 = 140.0;
-const AI_SIDEBAR_WIDTH: f32 = 260.0;
+const AI_SIDEBAR_WIDTH: f32 = 252.0;
 const AI_SIDEBAR_BREAKPOINT: f32 = 760.0;
-const AI_FULLSCREEN_CONTENT_MAX_WIDTH: f32 = 820.0;
+const AI_SIDEBAR_ROW_ACTION_SIZE: f32 = 22.0;
+const AI_FULLSCREEN_CONTENT_MAX_WIDTH: f32 = 760.0;
 const AI_MODEL_DROPDOWN_MAX_HEIGHT: f32 = 200.0;
 const AI_RULE_AREA_MAX_HEIGHT: f32 = 120.0;
 const AI_APPROVAL_PAYLOAD_MAX_HEIGHT: f32 = 140.0;
@@ -4289,7 +4296,7 @@ impl ShelluneView {
         );
         let dismiss = cx.listener(move |this, _event, _window, cx| close(this, cx));
         let chat_max = self.ai_modal_chat_max_height(window);
-        let body = self.ai_panel_body(false, chat_max, cx);
+        let body = self.ai_panel_body(AiSurfaceMode::Modal, chat_max, Some(window), cx);
         self.modal_with(
             window,
             "tool.ai",
@@ -4316,114 +4323,34 @@ impl ShelluneView {
     }
 
     /// Renders the full-screen Built-in AI workspace (`Destination::Ai`) with a
-    /// collapsible cross-scope thread sidebar (global search + scope filter + closed
-    /// local sessions) and centered comfortable-width conversation canvas (R1, R4).
+    /// collapsible Chrome conversation sidebar (prominent new-chat action, global
+    /// search, segmented scope filter) beside a single `workspace_inset_sheet` chat
+    /// canvas and narrow-viewport overlay drawer fallback (R3, R4).
     pub(super) fn ai_fullscreen_page(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let strings = copy::ai_for(locale);
-        let shared = copy::shared_for(locale);
-        let can_dock = self.can_dock_to_side_panel();
         let narrow = window.viewport_size().width < metrics.scale(AI_SIDEBAR_BREAKPOINT);
-
-        let sidebar_toggle = components::icon_only_button(Icon::TabList, metrics)
-            .flex_none()
-            .id("ai.fullscreen.sidebar.toggle")
-            .debug_selector(|| "ai.fullscreen.sidebar.toggle".to_owned())
-            .tooltip(components::tooltip(strings.sidebar_toggle))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                if narrow {
-                    this.ai_panel.sidebar_drawer_open = !this.ai_panel.sidebar_drawer_open;
-                } else {
-                    this.ai_panel.sidebar_open = !this.ai_panel.sidebar_open;
-                }
-                cx.notify();
-            }));
-
-        let find_button = components::icon_only_button(Icon::Search, metrics)
-            .flex_none()
-            .id("ai.fullscreen.find")
-            .debug_selector(|| "ai.fullscreen.find".to_owned())
-            .tooltip(components::tooltip(strings.in_chat_find_open))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                if this.ai_panel.in_chat_find_open {
-                    this.ai_close_in_chat_find(cx);
-                } else {
-                    this.ai_open_in_chat_find(cx);
-                }
-            }));
-
-        let dock_button = components::icon_only_button_with_state(
-            Icon::Sidebar,
-            if can_dock {
-                components::ControlState::Resting
-            } else {
-                components::ControlState::Disabled
-            },
-            metrics,
-        )
-        .flex_none()
-        .id("ai.fullscreen.dock")
-        .debug_selector(|| "ai.fullscreen.dock".to_owned())
-        .tooltip(components::tooltip(if can_dock {
-            shared.dock_side_panel
-        } else {
-            shared.dock_no_terminal
-        }))
-        .when(can_dock, |btn| {
-            btn.on_click(cx.listener(|this, _event, window, cx| {
-                this.ai_panel.fullscreen_thread_override = None;
-                this.dock_fullscreen_to_side_panel(super::SessionSidePanel::Ai, window, cx);
-            }))
-        });
-
-        let header = div()
+        let sidebar_visible = !narrow && self.ai_panel.sidebar_open;
+        let mode = AiSurfaceMode::Fullscreen {
+            sidebar_visible,
+            narrow,
+        };
+        let canvas = div()
             .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::LOOSE))
-            .py(metrics.scale(spacing::SNUG))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(|| "ai.fullscreen.header".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(sidebar_toggle)
-                    .child(icons::icon(
-                        Icon::Sparkle,
-                        metrics.icon_size(),
-                        theme::swatch(palette::ACCENT),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.title_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.panel_title),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .child(find_button)
-                    .child(dock_button),
-            );
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(self.ai_panel_body(mode, px(0.0), Some(window), cx));
+        let sheet = super::workspace_inset_sheet(
+            canvas,
+            !sidebar_visible,
+            Some("ai.fullscreen.sheet"),
+            metrics,
+        );
 
         let workspace_row = if narrow {
-            // On narrow viewports, sidebar opens as an overlay drawer over the canvas.
             let overlay_sidebar = self
                 .ai_panel
                 .sidebar_drawer_open
@@ -4437,7 +4364,8 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
-                .child(self.ai_fullscreen_narrow_canvas(cx))
+                .bg(theme::swatch(palette::CHROME))
+                .child(sheet)
                 .when_some(overlay_sidebar, |row, drawer| {
                     row.child(
                         div()
@@ -4456,31 +4384,7 @@ impl ShelluneView {
                     )
                 })
         } else {
-            let sidebar = self
-                .ai_panel
-                .sidebar_open
-                .then(|| self.ai_fullscreen_sidebar(false, cx));
-            let main_canvas = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .items_center()
-                .px(metrics.scale(spacing::LOOSE))
-                .py(metrics.scale(spacing::SNUG))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(self.ai_panel_body(true, px(0.0), cx)),
-                );
+            let sidebar = sidebar_visible.then(|| self.ai_fullscreen_sidebar(false, cx));
             div()
                 .relative()
                 .flex()
@@ -4490,8 +4394,9 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
+                .bg(theme::swatch(palette::CHROME))
                 .children(sidebar)
-                .child(main_canvas)
+                .child(sheet)
         };
 
         div()
@@ -4500,6 +4405,7 @@ impl ShelluneView {
             .size_full()
             .min_w_0()
             .min_h_0()
+            .bg(theme::swatch(palette::CHROME))
             .debug_selector(|| "ai.fullscreen".to_owned())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let m = &event.keystroke.modifiers;
@@ -4508,31 +4414,16 @@ impl ShelluneView {
                     this.ai_open_in_chat_find(cx);
                 }
             }))
-            .child(header)
             .child(workspace_row)
     }
 
-    fn ai_fullscreen_narrow_canvas(&mut self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::SNUG))
-            .child(self.ai_panel_body(true, px(0.0), cx))
-    }
-
-    /// Collapsible cross-scope conversation sidebar for the full-screen Chat workspace (R4).
+    /// Collapsible cross-scope conversation sidebar for the full-screen Chat workspace (R3, R4).
     fn ai_fullscreen_sidebar(&mut self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
         let active_conv_id = self.ai_conversation_id();
-        let search_placeholder = strings.sidebar_search_placeholder;
+        let search_placeholder = strings.sidebar_search_short;
         let search_field = self
             .ai_panel
             .sidebar_search
@@ -4576,11 +4467,62 @@ impl ShelluneView {
             .collect();
         threads.sort_by_key(|a| std::cmp::Reverse(a.updated_unix));
 
-        let mut scope_pills = div()
+        let new_hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.5);
+        let new_chat_button = div()
+            .id("ai.sidebar.new")
+            .debug_selector(|| "ai.sidebar.new".to_owned())
             .flex()
-            .flex_wrap()
+            .flex_1()
+            .min_w_0()
             .items_center()
+            .justify_center()
             .gap(metrics.scale(spacing::HAIRLINE))
+            .h(metrics.control_height())
+            .px(metrics.scale(spacing::SNUG))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::ACCENT_TINT))
+            .border_1()
+            .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.25))
+            .text_size(metrics.label_size())
+            .font_weight(metrics.medium_weight())
+            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+            .cursor_pointer()
+            .hover(move |style| style.border_color(new_hover_border))
+            .tooltip(components::tooltip(strings.new_conversation))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                let _ = this.ai_new_thread(cx);
+                if as_drawer {
+                    this.ai_panel.sidebar_drawer_open = false;
+                }
+            }))
+            .child(
+                icons::icon(
+                    Icon::Plus,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::ACCENT_ON_TINT),
+                )
+                .flex_none(),
+            )
+            .child(div().min_w_0().truncate().child(strings.new_conversation));
+
+        let collapse_button = components::icon_only_button(Icon::Sidebar, metrics)
+            .flex_none()
+            .id("ai.fullscreen.sidebar.toggle")
+            .debug_selector(|| "ai.fullscreen.sidebar.toggle".to_owned())
+            .tooltip(components::tooltip(strings.sidebar_collapse))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                if as_drawer {
+                    this.ai_panel.sidebar_drawer_open = false;
+                } else {
+                    this.ai_panel.sidebar_open = false;
+                }
+                cx.notify();
+            }));
+
+        let hover_seg_text = theme::swatch(palette::TEXT_PRIMARY);
+        let mut scope_pills = components::segmented(metrics)
+            .w_full()
+            .flex_nowrap()
             .debug_selector(|| "ai.sidebar.scopes".to_owned());
         for (filter, label, sel) in [
             (
@@ -4600,32 +4542,51 @@ impl ShelluneView {
             ),
             (
                 AiScopeFilter::Sessions,
-                strings.scope_sessions,
+                strings.scope_sessions_short,
                 "ai.sidebar.scope.sessions",
             ),
         ] {
             let active = scope_filter == filter;
-            scope_pills = scope_pills.child(
-                components::compact_button(
-                    label,
-                    if active {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
+            let seg = div()
                 .id(sel)
                 .debug_selector(move || sel.to_owned())
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .justify_center()
+                .h(metrics.compact_control_height())
+                .px(metrics.scale(spacing::HAIRLINE))
+                .rounded(px(radius::SMALL))
+                .text_size(metrics.caption_size())
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.ai_panel.sidebar_scope = filter;
                     cx.notify();
-                })),
-            );
+                }))
+                .child(div().min_w_0().truncate().child(label));
+            let seg = if active {
+                seg.bg(theme::swatch(palette::SEGMENT_THUMB))
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .font_weight(metrics.medium_weight())
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER_STRONG))
+                    .elevation(Elevation::Raised)
+            } else {
+                seg.text_color(theme::swatch(palette::TEXT_MUTED))
+                    .border_1()
+                    .border_color(theme::clear())
+                    .hover(move |style| style.text_color(hover_seg_text))
+            };
+            scope_pills = scope_pills.child(seg);
         }
 
         let now = now_unix();
         let hover_bg = theme::swatch(palette::SURFACE_HOVER);
+        let action_hover_bg = theme::swatch(palette::SURFACE_HOVER);
+        let action_hover_ink = theme::swatch(palette::TEXT_PRIMARY);
+        let delete_hover_ink = theme::swatch(palette::DANGER);
+        let action_size = metrics.scale(AI_SIDEBAR_ROW_ACTION_SIZE);
         let mut list = div()
             .id("ai.sidebar.list")
             .debug_selector(|| "ai.sidebar.list".to_owned())
@@ -4636,12 +4597,13 @@ impl ShelluneView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.ai_panel.sidebar_scroll)
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.scale(spacing::HALF));
 
         if threads.is_empty() {
             list = list.child(
                 div()
-                    .p(metrics.scale(spacing::SNUG))
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::LOOSE))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .whitespace_normal()
@@ -4654,8 +4616,11 @@ impl ShelluneView {
         } else {
             for (idx, conv) in threads.into_iter().enumerate() {
                 let tid = conv.id.clone();
+                let rename_tid = tid.clone();
+                let delete_tid = tid.clone();
                 let is_active = tid == active_conv_id;
                 let is_streaming = self.ai_panel.is_streaming_conversation(&tid);
+                let row_group = SharedString::from(format!("ai-sidebar-row-{idx}"));
                 let title = conv
                     .display_title()
                     .unwrap_or_else(|| strings.new_chat.to_owned());
@@ -4670,22 +4635,112 @@ impl ShelluneView {
                 } else {
                     scope_label
                 };
+                let title_ink = if is_active {
+                    theme::swatch(palette::ACCENT_ON_TINT)
+                } else {
+                    theme::swatch(palette::TEXT_PRIMARY)
+                };
+                let meta_ink = if is_active {
+                    theme::faded(theme::swatch(palette::ACCENT_ON_TINT), 0.78)
+                } else {
+                    theme::swatch(palette::TEXT_MUTED)
+                };
+
+                let row_actions = div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .px(metrics.scale(spacing::HALF))
+                    .rounded(px(radius::SMALL))
+                    .bg(theme::swatch(palette::RAISED))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .opacity(0.0)
+                    .group_hover(row_group.clone(), |style| style.opacity(1.0))
+                    .child(
+                        div()
+                            .id(("ai.sidebar.item.rename", idx))
+                            .debug_selector(move || format!("ai.sidebar.item.{idx}.rename"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(action_size)
+                            .rounded(px(radius::SMALL))
+                            .cursor_pointer()
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .hover(move |style| {
+                                style.bg(action_hover_bg).text_color(action_hover_ink)
+                            })
+                            .tooltip(components::tooltip(strings.rename_thread))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.ai_select_thread(rename_tid.clone(), cx);
+                                this.ai_start_rename_thread(cx);
+                                if as_drawer {
+                                    this.ai_panel.sidebar_drawer_open = false;
+                                }
+                            }))
+                            .child(icons::icon(
+                                Icon::Pencil,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::TEXT_MUTED),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(("ai.sidebar.item.delete", idx))
+                            .debug_selector(move || format!("ai.sidebar.item.{idx}.delete"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(action_size)
+                            .rounded(px(radius::SMALL))
+                            .cursor_pointer()
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .hover(move |style| {
+                                style.bg(action_hover_bg).text_color(delete_hover_ink)
+                            })
+                            .tooltip(components::tooltip(strings.delete_thread))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.ai_select_thread(delete_tid.clone(), cx);
+                                this.ai_panel.pending_delete_thread = Some(delete_tid.clone());
+                                this.ai_panel.renaming_thread = None;
+                                this.ai_panel.pending_clear = false;
+                                if as_drawer {
+                                    this.ai_panel.sidebar_drawer_open = false;
+                                }
+                                cx.notify();
+                            }))
+                            .child(icons::icon(
+                                Icon::Trash,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::TEXT_MUTED),
+                            )),
+                    );
+
                 list = list.child(
                     div()
                         .id(("ai.sidebar.item", idx))
                         .debug_selector(move || format!("ai.sidebar.item.{idx}"))
+                        .group(row_group)
+                        .relative()
                         .flex()
                         .flex_col()
                         .w_full()
                         .min_w_0()
-                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .gap(metrics.scale(spacing::HALF))
                         .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HALF))
-                        .rounded(px(radius::SMALL))
+                        .py(metrics.scale(spacing::NARROW))
+                        .rounded(px(radius::MEDIUM))
                         .cursor_pointer()
-                        .when(is_active, |row| {
-                            row.bg(theme::swatch(palette::SURFACE_SELECTED))
-                        })
+                        .when(is_active, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
                         .when(!is_active, |row| row.hover(move |style| style.bg(hover_bg)))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.ai_select_thread(tid.clone(), cx);
@@ -4695,6 +4750,7 @@ impl ShelluneView {
                         }))
                         .child(
                             div()
+                                .relative()
                                 .flex()
                                 .items_center()
                                 .gap(metrics.scale(spacing::HALF))
@@ -4717,15 +4773,16 @@ impl ShelluneView {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(metrics.caption_size())
+                                        .text_size(metrics.label_size())
                                         .font_weight(if is_active {
-                                            FontWeight::SEMIBOLD
+                                            metrics.medium_weight()
                                         } else {
-                                            FontWeight::NORMAL
+                                            metrics.body_weight()
                                         })
-                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .text_color(title_ink)
                                         .child(SharedString::from(title)),
-                                ),
+                                )
+                                .child(row_actions),
                         )
                         .child(
                             div()
@@ -4733,7 +4790,7 @@ impl ShelluneView {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .text_color(meta_ink)
                                 .child(SharedString::from(meta)),
                         ),
                 );
@@ -4748,38 +4805,38 @@ impl ShelluneView {
             .h_full()
             .min_h_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::SNUG))
-            .border_r_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::SURFACE))
+            .p(metrics.scale(if as_drawer {
+                spacing::SNUG
+            } else {
+                spacing::TIGHT
+            }))
+            .when(as_drawer, |bar| {
+                bar.bg(theme::swatch(palette::OVERLAY))
+                    .border_r_1()
+                    .border_color(theme::swatch(palette::BORDER_STRONG))
+                    .rounded_r(px(radius::XLARGE))
+                    .elevation(Elevation::Overlay)
+            })
+            .when(!as_drawer, |bar| bar.bg(theme::swatch(palette::CHROME)))
             .debug_selector(|| "ai.sidebar".to_owned())
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(metrics.scale(spacing::HALF))
+                    .gap(metrics.scale(spacing::HAIRLINE))
                     .w_full()
                     .min_w_0()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .debug_selector(|| "ai.sidebar.search".to_owned())
-                            .child(search_field),
-                    )
-                    .child(
-                        components::icon_only_button(Icon::Plus, metrics)
-                            .flex_none()
-                            .id("ai.sidebar.new")
-                            .debug_selector(|| "ai.sidebar.new".to_owned())
-                            .tooltip(components::tooltip(strings.new_chat))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                let _ = this.ai_new_thread(cx);
-                                if as_drawer {
-                                    this.ai_panel.sidebar_drawer_open = false;
-                                }
-                            })),
-                    ),
+                    .child(new_chat_button)
+                    .child(collapse_button),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "ai.sidebar.search".to_owned())
+                    .child(search_field),
             )
             .child(scope_pills)
             .child(list)
@@ -4828,7 +4885,7 @@ impl ShelluneView {
                     .min_h_0()
                     .overflow_hidden()
                     .p(metrics.scale(spacing::SNUG))
-                    .child(self.ai_panel_body(true, px(0.0), cx)),
+                    .child(self.ai_panel_body(AiSurfaceMode::SidePanel, px(0.0), None, cx)),
             )
     }
 
@@ -4842,16 +4899,25 @@ impl ShelluneView {
             .max(metrics.scale(AI_MODAL_CHAT_MIN_HEIGHT) * 0.75)
     }
 
-    /// The panel's body. `modal_chat_max` bounds the dialog's transcript; the side
-    /// panel's fills the panel instead.
+    /// The panel's body. `mode` selects full-screen sheet layout, docked side panel, or
+    /// modal dialog; `modal_chat_max` bounds only the dialog's transcript.
     fn ai_panel_body(
         &mut self,
-        in_side_panel: bool,
+        mode: AiSurfaceMode,
         modal_chat_max: gpui::Pixels,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
+        let fills = mode.fills_height();
+        let fullscreen = mode.is_fullscreen();
+        let narrow = matches!(mode, AiSurfaceMode::Fullscreen { narrow: true, .. });
+        let h_pad = metrics.scale(if narrow {
+            spacing::SNUG
+        } else {
+            spacing::LOOSE
+        });
         let conv_id = self.ai_conversation_id();
         // Keep composer draft strictly isolated per conversation even after tab switches (R4).
         self.ai_sync_composer_draft(&conv_id, cx);
@@ -4871,8 +4937,8 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .when(in_side_panel, |d| d.h_full().min_h_0())
+            .when(!fullscreen, |d| d.gap(metrics.scale(spacing::TIGHT)))
+            .when(fills, |d| d.h_full().min_h_0())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let m = &event.keystroke.modifiers;
                 if event.keystroke.key == "f" && m.number_of_modifiers() == 1 && m.secondary() {
@@ -4881,7 +4947,9 @@ impl ShelluneView {
                 }
             }));
 
-        root = root.child(self.ai_thread_bar(&conv_id, cx));
+        root = root.child(self.ai_thread_bar(&conv_id, mode, cx));
+
+        let mut banners: Vec<Div> = Vec::new();
         if self.ai_panel.in_chat_find_open {
             let total_matches: usize = match in_chat_find_query.as_deref() {
                 Some(q) => messages
@@ -4893,22 +4961,18 @@ impl ShelluneView {
                     .sum(),
                 None => 0,
             };
-            root = root.child(self.ai_in_chat_find_bar(
-                total_matches,
-                in_chat_find_query.is_some(),
-                cx,
-            ));
+            banners.push(self.ai_in_chat_find_bar(total_matches, in_chat_find_query.is_some(), cx));
         }
         if let Some((ref target_id, ref rename_field)) = self.ai_panel.renaming_thread
             && target_id == &conv_id
         {
-            root = root.child(self.ai_thread_rename_bar(rename_field.clone(), cx));
+            banners.push(self.ai_thread_rename_bar(rename_field.clone(), cx));
         }
         if self.ai_panel.pending_delete_thread.as_deref() == Some(conv_id.as_str()) {
-            root = root.child(self.ai_thread_delete_confirm_bar(&conv_id, cx));
+            banners.push(self.ai_thread_delete_confirm_bar(&conv_id, cx));
         }
         if self.ai_panel.pending_clear && !messages.is_empty() {
-            root = root.child(self.ai_clear_confirm_bar(cx));
+            banners.push(self.ai_clear_confirm_bar(cx));
         }
 
         // Gentle non-blocking notice when a conversation's persisted provider/model was removed (R2).
@@ -4916,7 +4980,7 @@ impl ShelluneView {
             .as_ref()
             .and_then(|r| r.fallback_notice.clone())
         {
-            root = root.child(
+            banners.push(
                 components::banner(Tone::Info, metrics)
                     .debug_selector(|| "ai.model_fallback".to_owned())
                     .child(
@@ -4938,7 +5002,7 @@ impl ShelluneView {
                 &[("tools", &allowed_tools.join(", "))],
             );
             let revoke_conv = conv_id.clone();
-            root = root.child(
+            banners.push(
                 components::banner(Tone::Info, metrics)
                     .flex_row()
                     .items_center()
@@ -4973,7 +5037,7 @@ impl ShelluneView {
 
         // Read error banners for providers or local history.
         if let Some(problem) = self.ai_providers.read_problem() {
-            root = root.child(
+            banners.push(
                 components::banner(Tone::Danger, metrics).child(
                     div()
                         .flex_1()
@@ -4985,7 +5049,7 @@ impl ShelluneView {
             );
         }
         if let Some(problem) = self.ai_history.read_problem() {
-            root = root.child(
+            banners.push(
                 components::banner(Tone::Warning, metrics).child(
                     div()
                         .flex_1()
@@ -4998,7 +5062,7 @@ impl ShelluneView {
         }
 
         if let Some(problem) = self.ai_history.write_problem() {
-            root = root.child(
+            banners.push(
                 components::banner(Tone::Warning, metrics).child(
                     div()
                         .flex_1()
@@ -5015,7 +5079,7 @@ impl ShelluneView {
             && provider.has_api_key()
             && self.vault_locked()
         {
-            root = root.child(
+            banners.push(
                 components::banner(Tone::Warning, metrics)
                     .debug_selector(|| "ai.vault_locked".to_owned())
                     .flex_wrap()
@@ -5052,6 +5116,34 @@ impl ShelluneView {
             );
         }
 
+        if !banners.is_empty() {
+            if fullscreen {
+                root = root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .px(h_pad)
+                        .pt(metrics.scale(spacing::TIGHT))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
+                                .min_w_0()
+                                .gap(metrics.scale(spacing::TIGHT))
+                                .children(banners),
+                        ),
+                );
+            } else {
+                root = root.children(banners);
+            }
+        }
+
         // Transcript: the panel's main surface. The conversation sits straight on the
         // canvas - no card and no second border - so a reply's Markdown and code get the
         // whole width; it scrolls on its own and follows new text down until the reader
@@ -5078,11 +5170,16 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .pr(metrics.scale(spacing::TIGHT))
-            .when(in_side_panel, |d| d.flex_1().min_h_0().overflow_y_scroll())
-            .when(!in_side_panel, |d| {
+            .when(fullscreen, |d| {
+                d.items_center().py(metrics.scale(spacing::TIGHT))
+            })
+            .when(!fullscreen, |d| {
+                d.gap(metrics.scale(spacing::SNUG))
+                    .py(metrics.scale(spacing::TIGHT))
+                    .pr(metrics.scale(spacing::TIGHT))
+            })
+            .when(fills, |d| d.flex_1().min_h_0().overflow_y_scroll())
+            .when(!fills, |d| {
                 d.min_h(modal_chat_min)
                     .max_h(modal_chat_max)
                     .overflow_y_scroll()
@@ -5154,14 +5251,16 @@ impl ShelluneView {
                     .min_w_0()
                     .items_center()
                     .justify_center()
-                    .when(in_side_panel, |wrap| wrap.flex_1())
-                    .child(self.ai_empty_state(cx)),
+                    .when(fills, |wrap| wrap.flex_1())
+                    .when(fullscreen, |wrap| wrap.px(h_pad))
+                    .child(self.ai_empty_state(mode, cx)),
             );
         } else {
             let last_reply = messages
                 .iter()
                 .rposition(|msg| msg.role == AiMessageRole::Assistant);
             let keyboard = self.ai_keyboard_reply();
+            let mut rendered_messages: Vec<Div> = Vec::with_capacity(messages.len() + 1);
             for (idx, msg) in messages.iter().enumerate() {
                 let pinned = self.ai_reply_actions_pinned(idx, last_reply, keyboard);
                 let msg_id = self
@@ -5169,7 +5268,7 @@ impl ShelluneView {
                     .get(&conv_id)
                     .and_then(|c| c.message_id_at(idx))
                     .unwrap_or(idx as u64);
-                lines = lines.child(self.render_ai_message(
+                rendered_messages.push(self.render_ai_message(
                     idx,
                     msg_id,
                     msg,
@@ -5180,9 +5279,25 @@ impl ShelluneView {
                     cx,
                 ));
             }
-        }
-        if let Some(stream) = self.ai_panel.streams.get(&conv_id) {
-            lines = lines.child(self.ai_streaming_bubble(stream, cx));
+            if let Some(stream) = self.ai_panel.streams.get(&conv_id) {
+                rendered_messages.push(self.ai_streaming_bubble(stream, cx));
+            }
+            if fullscreen {
+                lines = lines.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::LOOSE))
+                        .px(h_pad)
+                        .py(metrics.scale(spacing::SNUG))
+                        .children(rendered_messages),
+                );
+            } else {
+                lines = lines.children(rendered_messages);
+            }
         }
         // The way back to the newest text has a strip of its own under the scrolled
         // text, so it never lies over a reply or a code block's buttons (ADR-2).
@@ -5195,7 +5310,7 @@ impl ShelluneView {
                 .flex_col()
                 .w_full()
                 .min_w_0()
-                .when(in_side_panel, |d| d.flex_1().min_h_0())
+                .when(fills, |d| d.flex_1().min_h_0())
                 .when(way_down.is_some(), |d| d.pb(jump_strip))
                 .child(lines)
                 // Dragging the bar moves only the handle; the render-time sync above
@@ -5211,28 +5326,39 @@ impl ShelluneView {
 
         // The last turn failed or was stopped: say so, and offer to send it again.
         if let Some(problem) = self.ai_retry_banner(&conv_id, cx) {
-            root = root.child(problem);
+            if fullscreen {
+                root = root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .px(h_pad)
+                        .pt(metrics.scale(spacing::TIGHT))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
+                                .min_w_0()
+                                .child(problem),
+                        ),
+                );
+            } else {
+                root = root.child(problem);
+            }
         }
 
-        // Bottom dock: integrated composer card, full-width provider/actions row,
-        // and compact keyboard hint under one hairline rule.
-        let mut input = div()
-            .debug_selector(|| "ai.input".to_owned())
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .pt(metrics.scale(spacing::TIGHT))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER));
+        // Bottom dock: floating rounded composer card centered to the reading column in
+        // full-screen mode (no full-width divider line), with streaming/editing notices.
+        let mut dock_items: Vec<Div> = Vec::new();
 
         // A reply streaming into another conversation keeps its Stop and its outcome
         // there; offer direct Jump and Stop controls so the user is never stuck (R4).
         if self.ai_panel.streaming_elsewhere(&conv_id) {
             let can_jump = self.ai_streaming_jump_target().is_some();
-            input = input.child(
+            dock_items.push(
                 components::banner(Tone::Info, metrics)
                     .flex_none()
                     .gap(metrics.scale(spacing::HALF))
@@ -5307,7 +5433,7 @@ impl ShelluneView {
             .as_ref()
             .is_some_and(|(target_conv, _)| target_conv == &conv_id)
         {
-            input = input.child(
+            dock_items.push(
                 components::banner(Tone::Info, metrics)
                     .flex_row()
                     .flex_none()
@@ -5335,7 +5461,45 @@ impl ShelluneView {
             );
         }
 
-        root.child(input.child(self.ai_composer(&conv_id, active_provider.is_some(), cx)))
+        dock_items.push(self.ai_composer(&conv_id, active_provider.is_some(), mode, window, cx));
+
+        let input = if fullscreen {
+            div()
+                .debug_selector(|| "ai.input".to_owned())
+                .flex()
+                .flex_col()
+                .flex_none()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .px(h_pad)
+                .pt(metrics.scale(spacing::TIGHT))
+                .pb(metrics.scale(if narrow { spacing::SNUG } else { spacing::BASE }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w_full()
+                        .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .children(dock_items),
+                )
+        } else {
+            div()
+                .debug_selector(|| "ai.input".to_owned())
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::TIGHT))
+                .pt(metrics.scale(spacing::HALF))
+                .children(dock_items)
+        };
+
+        root.child(input)
     }
 
     /// The way back to the newest text, drawn over the bottom of the transcript: it
@@ -5466,49 +5630,23 @@ impl ShelluneView {
         )
     }
 
-    /// Compact per-scope conversation thread switcher row: current thread selector,
-    /// token usage indicator, New chat, and More actions (Find, Export, Rename, Delete, Clear) (R2, R4).
-    fn ai_thread_bar(&self, conv_id: &str, cx: &mut Context<Self>) -> Div {
+    /// Single-row conversation header: in full-screen mode with an open sidebar, shows
+    /// the conversation title (double-click to rename) + optional host badge, conditional
+    /// in-chat find and dock controls, and the `⋯` menu without duplicating the sidebar's
+    /// thread list or `+ New conversation` button. When the sidebar is hidden/collapsed or
+    /// in SidePanel/Modal mode, keeps the compact thread switcher and `+` button (R2, R4, R6).
+    fn ai_thread_bar(&self, conv_id: &str, mode: AiSurfaceMode, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
+        let shared = copy::shared_for(locale);
         let scope = self.ai_scope_for_conversation(conv_id);
-        let threads = self.ai_history.threads_for_scope(&scope);
         let stored_active = self.ai_history.get(conv_id);
         let active_title = stored_active
             .and_then(shellune_storage::AiConversation::display_title)
             .unwrap_or_else(|| strings.new_chat.to_owned());
-        let thread_count_badge =
-            (threads.len() > 1).then(|| SharedString::from(threads.len().to_string()));
-        let now = now_unix();
-
-        let mut thread_ids: Vec<String> = Vec::with_capacity(threads.len().max(1));
-        let mut items: Vec<PickerItem> = Vec::with_capacity(threads.len().max(1));
-        for (idx, conv) in threads.iter().enumerate() {
-            let label = conv
-                .display_title()
-                .unwrap_or_else(|| strings.new_chat.to_owned());
-            let count_str = conv.messages.len().to_string();
-            let detail = if conv.updated_unix > 0 {
-                format!(
-                    "{} · {}",
-                    copy::fill(strings.thread_message_count, &[("count", &count_str)]),
-                    copy::relative_time(conv.updated_unix, now, locale)
-                )
-            } else {
-                copy::fill(strings.thread_message_count, &[("count", &count_str)])
-            };
-            items.push(
-                PickerItem::new(format!("ai.thread.pick.{idx}"), label)
-                    .detail(detail)
-                    .chosen(conv.id == conv_id),
-            );
-            thread_ids.push(conv.id.clone());
-        }
-        if items.is_empty() {
-            items.push(PickerItem::new("ai.thread.pick.0", strings.new_chat).chosen(true));
-            thread_ids.push(conv_id.to_owned());
-        }
+        let has_stored_thread = stored_active.is_some();
+        let has_messages = stored_active.is_some_and(|conv| !conv.messages.is_empty());
 
         // Token usage summary badge for the active conversation (real reported total, or clearly-labelled estimate, R2).
         let usage_badge = stored_active.and_then(|conv| {
@@ -5547,8 +5685,6 @@ impl ShelluneView {
             }
         });
 
-        let has_stored_thread = stored_active.is_some();
-        let has_messages = stored_active.is_some_and(|conv| !conv.messages.is_empty());
         let mut more = vec![
             (
                 PickerItem::new("ai.more.find", strings.in_chat_find_open)
@@ -5614,48 +5750,266 @@ impl ShelluneView {
         let more_count = more_items.len();
         let delete_target = conv_id.to_owned();
 
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .w_full()
-            .min_w_0()
-            .pb(metrics.scale(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-            .debug_selector(|| "ai.thread_bar".to_owned())
-            .child(
-                div()
-                    .id("ai.thread.select_wrap")
-                    .flex_1()
-                    .min_w_0()
-                    .tooltip(components::tooltip(strings.thread_picker_hint))
-                    .child(self.select_control(
-                        PickerKind::AiThread,
-                        "ai.thread.trigger",
-                        active_title,
-                        thread_count_badge,
-                        true,
-                        items,
-                        move |this, index, _window, cx| {
-                            if let Some(target_id) = thread_ids.get(index) {
-                                this.ai_select_thread(target_id.clone(), cx);
-                            }
-                        },
-                        cx,
-                    )),
-            )
-            .when_some(usage_badge, |row, badge| {
-                row.child(
-                    div()
+        let more_button = components::icon_only_button(Icon::More, metrics)
+            .id("ai.more")
+            .debug_selector(|| "ai.more".to_owned())
+            .tooltip(components::tooltip(strings.conversation_actions))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                cx.stop_propagation();
+                this.toggle_picker(PickerKind::AiMore, more_count, window, cx);
+            }));
+        let more_popover = self.picker_popover(
+            PickerKind::AiMore,
+            more_items,
+            move |this, index, _window, cx| match more_actions.get(index) {
+                Some(AiMoreAction::FindInChat) => this.ai_open_in_chat_find(cx),
+                Some(AiMoreAction::ExportMarkdown) => this.ai_export_conversation_markdown(cx),
+                Some(AiMoreAction::ExportAsNote) => this.ai_export_conversation_as_note(cx),
+                Some(AiMoreAction::Rename) => this.ai_start_rename_thread(cx),
+                Some(AiMoreAction::Delete) => {
+                    this.ai_panel.pending_delete_thread = Some(delete_target.clone());
+                    this.ai_panel.renaming_thread = None;
+                    this.ai_panel.pending_clear = false;
+                    cx.notify();
+                }
+                Some(AiMoreAction::Clear) => {
+                    this.ai_panel.pending_clear = true;
+                    cx.notify();
+                }
+                Some(AiMoreAction::SendOnEnter) => {
+                    this.set_ai_send_on_enter(!this.ai_send_on_enter, cx);
+                }
+                Some(AiMoreAction::Settings) => this.open_ai_provider_settings(cx),
+                None => {}
+            },
+            cx,
+        );
+
+        let inline_thread_picker = mode.shows_inline_thread_switcher().then(|| {
+            let threads = self.ai_history.threads_for_scope(&scope);
+            let thread_count_badge =
+                (threads.len() > 1).then(|| SharedString::from(threads.len().to_string()));
+            let now = now_unix();
+            let mut thread_ids: Vec<String> = Vec::with_capacity(threads.len().max(1));
+            let mut items: Vec<PickerItem> = Vec::with_capacity(threads.len().max(1));
+            for (idx, conv) in threads.iter().enumerate() {
+                let label = conv
+                    .display_title()
+                    .unwrap_or_else(|| strings.new_chat.to_owned());
+                let count_str = conv.messages.len().to_string();
+                let detail = if conv.updated_unix > 0 {
+                    format!(
+                        "{} · {}",
+                        copy::fill(strings.thread_message_count, &[("count", &count_str)]),
+                        copy::relative_time(conv.updated_unix, now, locale)
+                    )
+                } else {
+                    copy::fill(strings.thread_message_count, &[("count", &count_str)])
+                };
+                items.push(
+                    PickerItem::new(format!("ai.thread.pick.{idx}"), label)
+                        .detail(detail)
+                        .chosen(conv.id == conv_id),
+                );
+                thread_ids.push(conv.id.clone());
+            }
+            if items.is_empty() {
+                items.push(PickerItem::new("ai.thread.pick.0", strings.new_chat).chosen(true));
+                thread_ids.push(conv_id.to_owned());
+            }
+            div()
+                .id("ai.thread.select_wrap")
+                .flex_1()
+                .min_w_0()
+                .tooltip(components::tooltip(strings.thread_picker_hint))
+                .child(self.select_control(
+                    PickerKind::AiThread,
+                    "ai.thread.trigger",
+                    active_title.clone(),
+                    thread_count_badge,
+                    true,
+                    items,
+                    move |this, index, _window, cx| {
+                        if let Some(target_id) = thread_ids.get(index) {
+                            this.ai_select_thread(target_id.clone(), cx);
+                        }
+                    },
+                    cx,
+                ))
+        });
+
+        match mode {
+            AiSurfaceMode::Fullscreen {
+                sidebar_visible,
+                narrow,
+            } => {
+                let show_expand =
+                    !sidebar_visible && !(narrow && self.ai_panel.sidebar_drawer_open);
+                let expand_button = show_expand.then(|| {
+                    components::icon_only_button(Icon::Sidebar, metrics)
                         .flex_none()
-                        .debug_selector(|| "ai.thread.usage".to_owned())
-                        .child(components::tag(badge, metrics)),
-                )
-            })
-            .child(
+                        .id("ai.fullscreen.sidebar.toggle")
+                        .debug_selector(|| "ai.fullscreen.sidebar.toggle".to_owned())
+                        .tooltip(components::tooltip(strings.sidebar_expand))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            if narrow {
+                                this.ai_panel.sidebar_drawer_open = true;
+                            } else {
+                                this.ai_panel.sidebar_open = true;
+                            }
+                            cx.notify();
+                        }))
+                });
+
+                let host_badge = scope.starts_with("host:").then(|| {
+                    let label = self.ai_scope_display_label(&scope);
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HALF))
+                        .rounded_full()
+                        .bg(theme::swatch(palette::SURFACE_SELECTED))
+                        .debug_selector(|| "ai.thread.host_badge".to_owned())
+                        .child(
+                            icons::icon(
+                                Icon::Server,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::TEXT_MUTED),
+                            )
+                            .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(label)),
+                        )
+                });
+
+                let title_slot = if let Some(picker) = inline_thread_picker {
+                    picker
+                } else {
+                    div()
+                        .id("ai.thread.title")
+                        .debug_selector(|| "ai.thread.title".to_owned())
+                        .flex_shrink()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics.emphasis_size())
+                        .font_weight(metrics.title_weight())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .when(has_stored_thread, |title| {
+                            title
+                                .cursor_pointer()
+                                .tooltip(components::tooltip(strings.rename_thread_hint))
+                                .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
+                                    if event.click_count() >= 2 {
+                                        this.ai_start_rename_thread(cx);
+                                    }
+                                }))
+                        })
+                        .child(SharedString::from(active_title))
+                };
+
+                let show_find = has_messages || self.ai_panel.in_chat_find_open;
+                let find_button = show_find.then(|| {
+                    components::icon_only_button(Icon::Search, metrics)
+                        .flex_none()
+                        .id("ai.fullscreen.find")
+                        .debug_selector(|| "ai.fullscreen.find".to_owned())
+                        .tooltip(components::tooltip(strings.in_chat_find_open))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            if this.ai_panel.in_chat_find_open {
+                                this.ai_close_in_chat_find(cx);
+                            } else {
+                                this.ai_open_in_chat_find(cx);
+                            }
+                        }))
+                });
+
+                let can_dock = self.can_dock_to_side_panel();
+                let dock_button = can_dock.then(|| {
+                    components::icon_only_button(Icon::SplitRight, metrics)
+                        .flex_none()
+                        .id("ai.fullscreen.dock")
+                        .debug_selector(|| "ai.fullscreen.dock".to_owned())
+                        .tooltip(components::tooltip(shared.dock_side_panel))
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.ai_panel.fullscreen_thread_override = None;
+                            this.dock_fullscreen_to_side_panel(
+                                super::SessionSidePanel::Ai,
+                                window,
+                                cx,
+                            );
+                        }))
+                });
+
+                let inline_new = mode.shows_inline_thread_switcher().then(|| {
+                    components::icon_only_button(Icon::Plus, metrics)
+                        .id("ai.thread.new")
+                        .debug_selector(|| "ai.thread.new".to_owned())
+                        .tooltip(components::tooltip(strings.new_chat))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            let _ = this.ai_new_thread(cx);
+                        }))
+                });
+
+                let trailing = div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(metrics.compact_control_height())
+                    .gap(metrics.scale(spacing::HALF))
+                    .when_some(usage_badge, |row, badge| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "ai.thread.usage".to_owned())
+                                .child(components::tag(badge, metrics)),
+                        )
+                    })
+                    .children(inline_new)
+                    .children(find_button)
+                    .children(dock_button)
+                    .child(more_button)
+                    .children(more_popover);
+
                 div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(if narrow {
+                        spacing::SNUG
+                    } else {
+                        spacing::LOOSE
+                    }))
+                    .py(metrics.scale(spacing::TIGHT))
+                    .border_b_1()
+                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                    .debug_selector(|| "ai.thread_bar".to_owned())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .children(expand_button)
+                            .child(title_slot)
+                            .children(host_badge),
+                    )
+                    .child(trailing)
+            }
+            AiSurfaceMode::SidePanel | AiSurfaceMode::Modal => {
+                let trailing = div()
                     .relative()
                     .flex()
                     .flex_none()
@@ -5671,47 +6025,32 @@ impl ShelluneView {
                                 let _ = this.ai_new_thread(cx);
                             })),
                     )
-                    .child(
-                        components::icon_only_button(Icon::More, metrics)
-                            .id("ai.more")
-                            .debug_selector(|| "ai.more".to_owned())
-                            .tooltip(components::tooltip(strings.conversation_actions))
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_picker(PickerKind::AiMore, more_count, window, cx);
-                            })),
-                    )
-                    .children(self.picker_popover(
-                        PickerKind::AiMore,
-                        more_items,
-                        move |this, index, _window, cx| match more_actions.get(index) {
-                            Some(AiMoreAction::FindInChat) => this.ai_open_in_chat_find(cx),
-                            Some(AiMoreAction::ExportMarkdown) => {
-                                this.ai_export_conversation_markdown(cx)
-                            }
-                            Some(AiMoreAction::ExportAsNote) => {
-                                this.ai_export_conversation_as_note(cx)
-                            }
-                            Some(AiMoreAction::Rename) => this.ai_start_rename_thread(cx),
-                            Some(AiMoreAction::Delete) => {
-                                this.ai_panel.pending_delete_thread = Some(delete_target.clone());
-                                this.ai_panel.renaming_thread = None;
-                                this.ai_panel.pending_clear = false;
-                                cx.notify();
-                            }
-                            Some(AiMoreAction::Clear) => {
-                                this.ai_panel.pending_clear = true;
-                                cx.notify();
-                            }
-                            Some(AiMoreAction::SendOnEnter) => {
-                                this.set_ai_send_on_enter(!this.ai_send_on_enter, cx);
-                            }
-                            Some(AiMoreAction::Settings) => this.open_ai_provider_settings(cx),
-                            None => {}
-                        },
-                        cx,
-                    )),
-            )
+                    .child(more_button)
+                    .children(more_popover);
+
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .w_full()
+                    .min_w_0()
+                    .pb(metrics.scale(spacing::TIGHT))
+                    .border_b_1()
+                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                    .debug_selector(|| "ai.thread_bar".to_owned())
+                    .children(inline_thread_picker)
+                    .when_some(usage_badge, |row, badge| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "ai.thread.usage".to_owned())
+                                .child(components::tag(badge, metrics)),
+                        )
+                    })
+                    .child(trailing)
+            }
+        }
     }
 
     /// Inline rename bar for the active conversation thread (R4).
@@ -5788,11 +6127,12 @@ impl ShelluneView {
             )
     }
 
-    /// The composer card's bottom row: `+ Attach`, Pure Chat / Assistant mode toggle,
-    /// searchable provider-grouped model drop-down, and Send (or Stop) on the right (R2, R3).
+    /// The composer card's bottom row: `+ Attach`, high-contrast Pure Chat / Assistant
+    /// mode pill, searchable provider-grouped model drop-down, and Send (or Stop) on the right (R2, R3, R4).
     fn ai_composer_bar(
         &self,
         conversation: &str,
+        mode: AiSurfaceMode,
         action_button: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -5801,45 +6141,92 @@ impl ShelluneView {
         let strings = copy::ai_for(locale);
         let assistant_mode = self.ai_assistant_mode_for(conversation);
 
-        let mode_button = components::icon_label_button_sized(
-            if assistant_mode {
+        let mode_button = {
+            let icon = if assistant_mode {
                 Icon::Terminal
             } else {
                 Icon::Sparkle
-            },
-            if assistant_mode {
+            };
+            let label = if assistant_mode {
                 strings.mode_assistant
             } else {
                 strings.mode_pure_chat
-            },
+            };
+            let base = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .h(metrics.compact_control_height())
+                .px(metrics.scale(spacing::TIGHT))
+                .rounded_full()
+                .border_1()
+                .text_size(metrics.caption_size())
+                .cursor_pointer()
+                .id("ai.mode.toggle")
+                .debug_selector(|| "ai.mode.toggle".to_owned())
+                .tooltip(components::tooltip(if assistant_mode {
+                    strings.mode_assistant_hint
+                } else {
+                    strings.mode_pure_chat_hint
+                }))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.ai_set_assistant_mode(!assistant_mode, cx);
+                }));
             if assistant_mode {
-                Variant::Secondary
+                let hover_border = theme::swatch(palette::ACCENT);
+                base.bg(theme::swatch(palette::ACCENT_TINT))
+                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.45))
+                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                    .font_weight(metrics.medium_weight())
+                    .hover(move |style| style.border_color(hover_border))
+                    .child(
+                        icons::icon(
+                            icon,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::ACCENT_ON_TINT),
+                        )
+                        .flex_none(),
+                    )
+                    .child(label)
             } else {
-                Variant::Ghost
-            },
-            ButtonSize::Compact,
-            metrics,
-        )
-        .flex_none()
-        .id("ai.mode.toggle")
-        .debug_selector(|| "ai.mode.toggle".to_owned())
-        .tooltip(components::tooltip(if assistant_mode {
-            strings.mode_assistant_hint
-        } else {
-            strings.mode_pure_chat_hint
-        }))
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            this.ai_set_assistant_mode(!assistant_mode, cx);
-        }));
+                let hover_bg = theme::swatch(palette::SURFACE_PRESSED);
+                let hover_border = theme::swatch(palette::BORDER_STRONG);
+                let hover_text = theme::swatch(palette::TEXT_PRIMARY);
+                base.bg(theme::swatch(palette::SURFACE_SELECTED))
+                    .border_color(theme::swatch(palette::BORDER))
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .hover(move |style| {
+                        style
+                            .bg(hover_bg)
+                            .border_color(hover_border)
+                            .text_color(hover_text)
+                    })
+                    .child(
+                        icons::icon(
+                            icon,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        )
+                        .flex_none(),
+                    )
+                    .child(label)
+            }
+        };
 
         let mut bar = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.scale(if mode.is_fullscreen() {
+                spacing::TIGHT
+            } else {
+                spacing::NARROW
+            }))
             .w_full()
             .min_w_0()
-            .px(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::SNUG))
+            .pt(metrics.scale(spacing::HAIRLINE))
             .pb(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "ai.toolbar".to_owned())
             .child(self.ai_attach_button(cx))
@@ -5966,18 +6353,24 @@ impl ShelluneView {
 
     /// What an empty conversation shows: a centered Sparkle emblem, concise privacy
     /// reassurance, an optional one-click failed-command diagnosis card when the active
-    /// terminal's last command failed, and three starter prompt cards.
-    fn ai_empty_state(&self, cx: &mut Context<Self>) -> Div {
+    /// terminal's last command failed, and three starter prompt cards with comfortable
+    /// 8px gaps (R4, R6).
+    fn ai_empty_state(&self, mode: AiSurfaceMode, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
+        let fullscreen = mode.is_fullscreen();
         let mut prompts = div()
             .flex()
             .flex_col()
             .w_full()
-            .max_w(metrics.scale(AI_EMPTY_PROMPTS_MAX_WIDTH))
+            .max_w(metrics.scale(if fullscreen {
+                AI_EMPTY_PROMPTS_FULL_WIDTH
+            } else {
+                AI_EMPTY_PROMPTS_MAX_WIDTH
+            }))
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .mt(metrics.scale(spacing::TIGHT));
+            .gap(metrics.scale(spacing::TIGHT))
+            .mt(metrics.scale(spacing::SNUG));
 
         // Contextual quick action when the active terminal's latest completed command failed.
         let latest_failed = self
@@ -6022,8 +6415,8 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::SNUG))
-                    .py(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::MEDIUM))
+                    .py(metrics.scale(spacing::SNUG))
+                    .rounded(px(radius::LARGE))
                     .border_1()
                     .border_color(theme::faded(theme::swatch(palette::DANGER), 0.45))
                     .bg(theme::swatch(palette::DANGER_TINT))
@@ -6079,23 +6472,30 @@ impl ShelluneView {
         .into_iter()
         .enumerate()
         {
-            let hover_bg = theme::swatch(palette::RAISED);
-            let hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.5);
+            let card_group = SharedString::from(format!("ai-example-card-{idx}"));
+            let hover_bg = theme::swatch(palette::SURFACE_HOVER);
+            let hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.45);
+            let arrow_hover = theme::swatch(palette::ACCENT);
             prompts = prompts.child(
                 div()
                     .id(("ai.example", idx))
                     .debug_selector(move || format!("ai.example.{idx}"))
+                    .group(card_group.clone())
                     .flex()
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::SNUG))
-                    .py(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::MEDIUM))
+                    .py(metrics.scale(if fullscreen {
+                        spacing::SNUG
+                    } else {
+                        spacing::TIGHT
+                    }))
+                    .rounded(px(radius::LARGE))
                     .border_1()
                     .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::CANVAS))
+                    .bg(theme::swatch(palette::CARD))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover_bg).border_color(hover_border))
                     .on_click(cx.listener(move |this, _event, window, cx| {
@@ -6107,19 +6507,51 @@ impl ShelluneView {
                             metrics.small_icon_size(),
                             theme::swatch(palette::TEXT_MUTED),
                         )
-                        .flex_none(),
+                        .flex_none()
+                        .group_hover(card_group.clone(), move |style| {
+                            style.text_color(arrow_hover)
+                        }),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(metrics.caption_size())
+                            .text_size(if fullscreen {
+                                metrics.label_size()
+                            } else {
+                                metrics.caption_size()
+                            })
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .whitespace_normal()
                             .child(example),
+                    )
+                    .child(
+                        icons::icon(
+                            Icon::ArrowRight,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        )
+                        .flex_none()
+                        .group_hover(card_group, move |style| style.text_color(arrow_hover)),
                     ),
             );
         }
+
+        let copy_max = metrics.scale(if fullscreen {
+            AI_EMPTY_COPY_FULL_WIDTH
+        } else {
+            AI_EMPTY_COPY_MAX_WIDTH
+        });
+        let emblem_size = metrics.scale(if fullscreen {
+            AI_EMPTY_EMBLEM_FULL_SIZE
+        } else {
+            AI_EMPTY_EMBLEM_SIZE
+        });
+        let emblem_icon_size = metrics.scale(if fullscreen {
+            AI_EMPTY_EMBLEM_FULL_ICON_SIZE
+        } else {
+            AI_EMPTY_EMBLEM_ICON_SIZE
+        });
 
         div()
             .flex()
@@ -6137,19 +6569,21 @@ impl ShelluneView {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(metrics.scale(AI_EMPTY_EMBLEM_SIZE))
-                    .rounded(px(radius::XLARGE))
+                    .size(emblem_size)
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.25))
                     .bg(theme::swatch(palette::ACCENT_TINT))
                     .child(icons::icon(
                         Icon::Sparkle,
-                        metrics.scale(AI_EMPTY_EMBLEM_ICON_SIZE),
+                        emblem_icon_size,
                         theme::swatch(palette::ACCENT_ON_TINT),
                     )),
             )
             .child(
                 div()
                     .w_full()
-                    .max_w(metrics.scale(AI_EMPTY_COPY_MAX_WIDTH))
+                    .max_w(copy_max)
                     .min_w_0()
                     .text_center()
                     .whitespace_normal()
@@ -6161,7 +6595,7 @@ impl ShelluneView {
             .child(
                 div()
                     .w_full()
-                    .max_w(metrics.scale(AI_EMPTY_COPY_MAX_WIDTH))
+                    .max_w(copy_max)
                     .min_w_0()
                     .text_center()
                     .text_size(metrics.caption_size())
@@ -6248,9 +6682,9 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HALF))
-            .rounded(px(radius::SMALL))
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
+            .rounded(px(radius::MEDIUM))
             .border_1()
             .border_color(theme::faded(theme::swatch(palette::BORDER), 0.75))
             .bg(theme::swatch(palette::RAISED))
@@ -6416,7 +6850,7 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
             .p(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::MEDIUM))
+            .rounded(px(radius::LARGE))
             .border_1()
             .border_color(border_col)
             .bg(bg_col)
@@ -6618,9 +7052,9 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HALF))
-                .rounded(px(radius::SMALL))
+                .px(metrics.scale(spacing::SNUG))
+                .py(metrics.scale(spacing::TIGHT))
+                .rounded(px(radius::MEDIUM))
                 .border_1()
                 .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
                 .bg(theme::swatch(palette::RAISED))
@@ -6887,7 +7321,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HALF))
-            .px(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::SNUG))
             .pt(metrics.scale(spacing::TIGHT))
             .pb(metrics.scale(spacing::HALF))
             .border_b_1()
@@ -7227,8 +7661,15 @@ impl ShelluneView {
 
     /// The prompt, `/` slash command popover, Send or Stop, and the live send-key
     /// hints. Stop belongs to the conversation the reply streams into; elsewhere
-    /// Send says it waits (R2, R4).
-    fn ai_composer(&self, conversation: &str, has_provider: bool, cx: &mut Context<Self>) -> Div {
+    /// Send says it waits (R2, R4, R6).
+    fn ai_composer(
+        &self,
+        conversation: &str,
+        has_provider: bool,
+        mode: AiSurfaceMode,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let has_text = self
@@ -7236,6 +7677,12 @@ impl ShelluneView {
             .prompt
             .as_ref()
             .is_some_and(|area| !area.read(cx).text().trim().is_empty());
+        let prompt_focused = window.is_some_and(|w| {
+            self.ai_panel
+                .prompt
+                .as_ref()
+                .is_some_and(|area| area.read(cx).focus_handle().is_focused(w))
+        });
         let slash_matches = self.ai_slash_matches(cx);
         let slash_open = !slash_matches.is_empty();
         let slash_marked = self
@@ -7315,6 +7762,7 @@ impl ShelluneView {
                 ControlState::Resting,
                 metrics,
             )
+            .rounded_full()
             .id("ai.cancel")
             .debug_selector(|| "ai.cancel".to_owned())
             .tooltip(components::tooltip(strings.stop))
@@ -7329,6 +7777,7 @@ impl ShelluneView {
                 ControlState::Resting
             };
             let send = components::primary_icon_button_with_state(Icon::ArrowUp, state, metrics)
+                .rounded_full()
                 .id("ai.send")
                 .debug_selector(|| "ai.send".to_owned());
             match blocked {
@@ -7341,27 +7790,51 @@ impl ShelluneView {
             }
         };
 
+        let hover_border = theme::faded(theme::swatch(palette::TEXT_MUTED), 0.7);
         let mut card = div()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
             .min_w_0()
-            .rounded(px(radius::LARGE))
+            .rounded(px(radius::XLARGE))
             .border_1()
-            .border_color(theme::swatch(palette::BORDER_STRONG))
-            .bg(theme::swatch(palette::CANVAS))
+            .border_color(if prompt_focused {
+                theme::swatch(palette::FOCUS_RING)
+            } else {
+                theme::swatch(palette::BORDER_STRONG)
+            })
+            .bg(theme::swatch(palette::CARD))
+            .when(prompt_focused, |card| card.elevation(Elevation::Raised))
+            .when(!prompt_focused, |card| {
+                card.hover(move |style| style.border_color(hover_border))
+            })
             .children(self.ai_context_chips_section(cx));
         if let Some(area) = self.ai_panel.prompt.as_ref() {
             card = card.child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .min_h(metrics.scale(AI_COMPOSER_MIN_HEIGHT))
+                    .px(metrics.scale(spacing::HAIRLINE))
+                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .min_h(metrics.scale(if mode.is_fullscreen() {
+                        AI_COMPOSER_FULL_MIN_HEIGHT
+                    } else {
+                        AI_COMPOSER_MIN_HEIGHT
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, cx| {
+                            if let Some(area) = this.ai_panel.prompt.as_ref() {
+                                window.focus(area.read(cx).focus_handle());
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(area.clone()),
             );
         }
-        card = card.child(self.ai_composer_bar(conversation, action_button, cx));
+        card = card.child(self.ai_composer_bar(conversation, mode, action_button, cx));
 
         div()
             .flex()
@@ -7683,9 +8156,9 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HALF))
-                .rounded(px(radius::SMALL))
+                .px(metrics.scale(spacing::SNUG))
+                .py(metrics.scale(spacing::TIGHT))
+                .rounded(px(radius::MEDIUM))
                 .border_1()
                 .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
                 .bg(theme::swatch(palette::RAISED))
@@ -12509,8 +12982,9 @@ fn ai_bubble(is_assistant: bool, metrics: Metrics) -> Div {
     } else {
         bubble
             .w(relative(AI_BUBBLE_SHARE))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
+            .rounded(px(radius::LARGE))
             .bg(theme::swatch(palette::ACCENT_TINT))
     }
 }

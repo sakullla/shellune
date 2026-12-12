@@ -1005,6 +1005,56 @@ pub enum AiScopeFilter {
     Sessions,
 }
 
+/// Presentation surface for the Built-in AI Assistant body (R4, R6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiSurfaceMode {
+    /// Full-screen `Destination::Ai` workspace rendered inside `workspace_inset_sheet`.
+    Fullscreen {
+        /// Whether the wide Chrome conversation sidebar is currently visible beside the sheet.
+        sidebar_visible: bool,
+        /// Whether the viewport is below the sidebar breakpoint (uses an overlay drawer).
+        narrow: bool,
+    },
+    /// Right-side docked panel beside an active terminal session.
+    SidePanel,
+    /// Standalone modal dialog (`Tool::Ai`).
+    Modal,
+}
+
+impl AiSurfaceMode {
+    /// Whether the transcript stretches to fill the available vertical height.
+    #[must_use]
+    pub const fn fills_height(self) -> bool {
+        matches!(self, Self::Fullscreen { .. } | Self::SidePanel)
+    }
+
+    /// Whether the body is rendering inside the full-screen workspace sheet.
+    #[must_use]
+    pub const fn is_fullscreen(self) -> bool {
+        matches!(self, Self::Fullscreen { .. })
+    }
+
+    /// Whether the wide conversation sidebar is visible beside the canvas.
+    #[must_use]
+    pub const fn sidebar_visible(self) -> bool {
+        matches!(
+            self,
+            Self::Fullscreen {
+                sidebar_visible: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether the canvas header should offer the inline thread switcher dropdown
+    /// and compact `+` new-thread button (suppressed in fullscreen whenever the
+    /// Chrome conversation sidebar is visible to avoid duplicate controls).
+    #[must_use]
+    pub const fn shows_inline_thread_switcher(self) -> bool {
+        !self.sidebar_visible()
+    }
+}
+
 /// Isolated composer draft preserved per conversation across thread/host switches (R4).
 #[derive(Clone, Debug, Default)]
 pub struct AiComposerDraft {
@@ -1868,5 +1918,41 @@ mod tests {
             !state.sidebar_drawer_open,
             "narrow overlay drawer defaults closed"
         );
+    }
+
+    #[test]
+    fn surface_mode_suppresses_duplicate_thread_controls_when_fullscreen_sidebar_visible() {
+        let wide_open = AiSurfaceMode::Fullscreen {
+            sidebar_visible: true,
+            narrow: false,
+        };
+        assert!(wide_open.fills_height());
+        assert!(wide_open.is_fullscreen());
+        assert!(wide_open.sidebar_visible());
+        assert!(!wide_open.shows_inline_thread_switcher());
+
+        let wide_collapsed = AiSurfaceMode::Fullscreen {
+            sidebar_visible: false,
+            narrow: false,
+        };
+        assert!(wide_collapsed.fills_height());
+        assert!(wide_collapsed.is_fullscreen());
+        assert!(!wide_collapsed.sidebar_visible());
+        assert!(wide_collapsed.shows_inline_thread_switcher());
+
+        let narrow = AiSurfaceMode::Fullscreen {
+            sidebar_visible: false,
+            narrow: true,
+        };
+        assert!(narrow.is_fullscreen());
+        assert!(narrow.shows_inline_thread_switcher());
+
+        assert!(AiSurfaceMode::SidePanel.fills_height());
+        assert!(!AiSurfaceMode::SidePanel.is_fullscreen());
+        assert!(AiSurfaceMode::SidePanel.shows_inline_thread_switcher());
+
+        assert!(!AiSurfaceMode::Modal.fills_height());
+        assert!(!AiSurfaceMode::Modal.is_fullscreen());
+        assert!(AiSurfaceMode::Modal.shows_inline_thread_switcher());
     }
 }
