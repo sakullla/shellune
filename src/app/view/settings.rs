@@ -672,6 +672,11 @@ impl SettingsNav {
         self.category.items()[self.item_of(self.category)]
     }
 
+    /// Whether `item` is currently rendered live in the focused single-category Settings page.
+    pub(super) fn shows_item(&self, item: Item) -> bool {
+        self.category == item.category()
+    }
+
     /// Leaves category-column keyboard mode when focus enters an inner page control.
     pub(super) fn clear_nav_focus(&mut self) {
         self.nav_focus = false;
@@ -2441,9 +2446,34 @@ impl ShelluneView {
                     let selector = selector.clone();
                     move || selector.clone()
                 })
-                .when_some(self.settings_target_focus(&selector), |button, focus| {
-                    button.track_focus(&focus).focus(super::files_focus_ring)
-                })
+                .when_some(
+                    self.settings_target_focus("settings.scheme")
+                        .filter(|_| active),
+                    |button, focus| {
+                        button
+                            .track_focus(&focus)
+                            .focus(super::files_focus_ring)
+                            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
+                                if event.keystroke.modifiers.modified() {
+                                    return;
+                                }
+                                let delta = match event.keystroke.key.as_str() {
+                                    "left" | "up" => -1isize,
+                                    "right" | "down" => 1isize,
+                                    _ => return,
+                                };
+                                let all = crate::app::theme::TerminalScheme::ALL;
+                                let current_idx = all
+                                    .iter()
+                                    .position(|s| *s == view.terminal_scheme())
+                                    .unwrap_or(0);
+                                let next_idx =
+                                    crate::app::palette::step(current_idx, delta, all.len());
+                                view.set_terminal_scheme(all[next_idx], cx);
+                                cx.stop_propagation();
+                            }))
+                    },
+                )
                 .flex()
                 .flex_col()
                 .min_w(metrics.scale(if compact_base {
@@ -2642,13 +2672,25 @@ impl ShelluneView {
                 cx.stop_propagation();
                 true
             }
+            "tab" => {
+                let stops = self.terminal_typography_tab_stops();
+                let trigger = self.terminal_font_picker.trigger_focus(target).clone();
+                self.terminal_font_picker.close();
+                if let Some(index) = stops.iter().position(|stop| stop.is_control(&trigger)) {
+                    TabStop::step(&stops, index, modifiers.shift, window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
             "up" => {
                 if total > 0 {
                     let current = self.terminal_font_picker.highlighted_index.min(total - 1);
                     self.terminal_font_picker.highlighted_index = current.saturating_sub(1);
-                    self.terminal_font_picker
-                        .scroll
-                        .scroll_to_item(self.terminal_font_picker.highlighted_index);
+                    let child_idx =
+                        catalog.scroll_child_index(self.terminal_font_picker.highlighted_index);
+                    self.terminal_font_picker.scroll.scroll_to_item(child_idx);
                     cx.notify();
                 }
                 window.prevent_default();
@@ -2659,9 +2701,9 @@ impl ShelluneView {
                 if total > 0 {
                     let current = self.terminal_font_picker.highlighted_index.min(total - 1);
                     self.terminal_font_picker.highlighted_index = (current + 1).min(total - 1);
-                    self.terminal_font_picker
-                        .scroll
-                        .scroll_to_item(self.terminal_font_picker.highlighted_index);
+                    let child_idx =
+                        catalog.scroll_child_index(self.terminal_font_picker.highlighted_index);
+                    self.terminal_font_picker.scroll.scroll_to_item(child_idx);
                     cx.notify();
                 }
                 window.prevent_default();
@@ -2821,15 +2863,29 @@ impl ShelluneView {
                             .child(SharedString::from(display_label)),
                     ),
             )
-            .child(icons::icon(
-                if open {
-                    Icon::ChevronUp
-                } else {
-                    Icon::ChevronDown
-                },
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_MUTED),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::NARROW))
+                    .when(missing, |row| {
+                        row.child(components::settings_pill_badge(
+                            ux.settings_font_not_installed_badge,
+                            Tone::Warning,
+                            metrics,
+                        ))
+                    })
+                    .child(icons::icon(
+                        if open {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_MUTED),
+                    )),
+            )
     }
 
     /// Searchable, independently scrollable installed-font dropdown panel (R12).
@@ -3481,7 +3537,28 @@ impl ShelluneView {
                     .id("settings.line_height.more")
                     .when_some(
                         self.settings_target_focus("settings.line_height.more"),
-                        |button, focus| button.track_focus(&focus).focus(super::files_focus_ring),
+                        |button, focus| {
+                            button
+                                .track_focus(&focus)
+                                .focus(super::files_focus_ring)
+                                .on_key_down(cx.listener(
+                                    |view, event: &gpui::KeyDownEvent, _, cx| {
+                                        if event.keystroke.modifiers.modified() {
+                                            return;
+                                        }
+                                        let step = match event.keystroke.key.as_str() {
+                                            "left" | "down" => -0.05,
+                                            "right" | "up" => 0.05,
+                                            _ => return,
+                                        };
+                                        view.set_terminal_line_height(
+                                            view.terminal_line_height + step,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                        },
                     )
                     .debug_selector(|| "settings.line_height.more".to_owned())
                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -4257,10 +4334,16 @@ impl ShelluneView {
             .overflow_hidden()
             .debug_selector(move || format!("settings.card.{id}"));
         for (index, row) in rows.into_iter().enumerate() {
-            card = card.child(row.when(index + 1 < count, |row| {
-                row.border_b_1()
-                    .border_color(theme::swatch(palette::BORDER))
-            }));
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when(index + 1 < count, |slot| {
+                        slot.border_b_1()
+                            .border_color(theme::swatch(palette::BORDER))
+                    })
+                    .child(row),
+            );
         }
         card
     }
@@ -4863,6 +4946,9 @@ impl ShelluneView {
         if changed {
             self.settings_item_offsets.borrow_mut().clear();
         }
+        if category == Category::Workspace {
+            self.mcp_hydrate_token();
+        }
         self.settings_reveal(category);
         cx.notify();
     }
@@ -4902,7 +4988,7 @@ impl ShelluneView {
         if changed {
             self.settings_item_offsets.borrow_mut().clear();
         }
-        if target_item == Item::McpServer {
+        if category == Category::Workspace || target_item == Item::McpServer {
             self.mcp_hydrate_token();
         }
         self.settings_nav.nav_focus = false;
@@ -4940,6 +5026,9 @@ impl ShelluneView {
         self.settings_nav.category = all[crate::app::palette::step(at, delta, all.len())];
         self.settings_nav.highlighted_item = None;
         self.settings_item_offsets.borrow_mut().clear();
+        if self.settings_nav.category == Category::Workspace {
+            self.mcp_hydrate_token();
+        }
         self.settings_reveal(self.settings_nav.category);
         cx.notify();
     }
@@ -5085,8 +5174,7 @@ impl ShelluneView {
                 cx.stop_propagation();
                 return;
             }
-            if self.settings_nav.current() == Item::KeysAndPassword
-                && self.security_close_detail(cx)
+            if self.settings_nav.shows_item(Item::KeysAndPassword) && self.security_close_detail(cx)
             {
                 cx.stop_propagation();
                 return;
@@ -5417,5 +5505,86 @@ mod tests {
             assert!(!v.terminal_font_picker.is_open());
             assert!(!v.settings_nav_focused_for_test());
         });
+    }
+
+    #[gpui::test]
+    async fn r13_search_focuses_scheme_and_line_height_and_category_shows_all_sibling_items(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(760.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::English);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Choosing Workspace from the single-level sidebar makes Modules, AiProviders, and
+        // McpServer all live on screen, so `shows_item` is true for every sibling item.
+        click(cx, "settings.category.workspace");
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert!(v.settings_nav.shows_item(Item::Modules));
+            assert!(v.settings_nav.shows_item(Item::AiProviders));
+            assert!(v.settings_nav.shows_item(Item::McpServer));
+        });
+
+        // Choosing Security after visiting HostTrust keeps `is_security_keys_surface_visible()` true.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let trust_idx = Category::Security
+                    .items()
+                    .iter()
+                    .position(|item| *item == Item::HostTrust)
+                    .unwrap();
+                v.settings_select_item(Category::Security, trust_idx, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert!(v.is_security_keys_surface_visible());
+        });
+
+        // Searching for a color scheme attaches focus to the active scheme tile and allows Right arrow stepping.
+        click(cx, "settings.search.open");
+        cx.simulate_input("Tokyo Night");
+        cx.run_until_parked();
+        click(cx, "settings.search.result.scheme");
+        let before_scheme = cx.update(|window, app| {
+            let v = view.read(app);
+            assert!(
+                v.settings_target_focus("settings.scheme")
+                    .unwrap()
+                    .is_focused(window),
+                "active scheme tile must own focus after jumping from search"
+            );
+            v.terminal_scheme()
+        });
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        let after_scheme = cx.update(|_, app| view.read(app).terminal_scheme());
+        assert_ne!(after_scheme, before_scheme);
+
+        // Searching for line height attaches focus to the stepper and allows Right arrow stepping.
+        click(cx, "settings.search.open");
+        cx.simulate_input("line height");
+        cx.run_until_parked();
+        click(cx, "settings.search.result.line-height");
+        let before_lh = cx.update(|window, app| {
+            let v = view.read(app);
+            assert!(
+                v.settings_target_focus("settings.line_height.more")
+                    .unwrap()
+                    .is_focused(window)
+            );
+            v.terminal_line_height
+        });
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        let after_lh = cx.update(|_, app| view.read(app).terminal_line_height);
+        assert!(after_lh > before_lh);
     }
 }

@@ -911,6 +911,41 @@ impl FontPickerCatalog {
         }
         None
     }
+
+    /// Maps a flat selectable `option_index` to its child index inside the scrollable
+    /// font-picker list, accounting for non-selectable group header divs rendered before
+    /// `recommended` and `other` (R12).
+    #[must_use]
+    pub fn scroll_child_index(&self, option_index: usize) -> usize {
+        let mut opt_cursor = option_index;
+        let mut child_cursor = 0usize;
+        if self.include_system_default {
+            if opt_cursor == 0 {
+                return child_cursor;
+            }
+            opt_cursor -= 1;
+            child_cursor += 1;
+        }
+        if !self.recommended.is_empty() {
+            // Account for the "Recommended" section header child.
+            child_cursor += 1;
+            if opt_cursor < self.recommended.len() {
+                return child_cursor + opt_cursor;
+            }
+            opt_cursor -= self.recommended.len();
+            child_cursor += self.recommended.len();
+        }
+        if !self.other.is_empty() {
+            // Account for the "Other installed fonts" section header child.
+            child_cursor += 1;
+            if opt_cursor < self.other.len() {
+                return child_cursor + opt_cursor;
+            }
+            opt_cursor -= self.other.len();
+            child_cursor += self.other.len();
+        }
+        child_cursor + opt_cursor
+    }
 }
 
 /// Deduplicates (case-insensitively) and sorts installed system font family names (R12).
@@ -1012,7 +1047,10 @@ pub fn is_recommended_cjk_font(name: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     const KEYWORDS: &[&str] = &[
         "cjk",
-        "han",
+        "source han",
+        "hanwang",
+        "hanzipen",
+        "hanzi",
         "pingfang",
         "hiragino",
         "yahei",
@@ -1106,13 +1144,11 @@ pub fn filter_font_candidates(
     let tokens: Vec<&str> = query_lower.split_whitespace().collect();
 
     let include_system_default = trimmed_query.is_empty()
-        || "system default".contains(&query_lower)
-        || "跟随系统默认".contains(trimmed_query)
-        || "默认".contains(trimmed_query)
-        || (kind == TerminalFontKind::Primary
-            && monospace_family()
-                .to_ascii_lowercase()
-                .contains(&query_lower));
+        || (query_lower.len() >= 3
+            && ("system default".starts_with(&query_lower)
+                || "default".starts_with(&query_lower)
+                || query_lower == "system"))
+        || "跟随系统默认".contains(trimmed_query) && trimmed_query.chars().count() >= 2;
 
     let mut recommended = Vec::new();
     let mut other = Vec::new();
@@ -16728,6 +16764,9 @@ mod search_isolation_tests {
         let installed = vec![
             "Arial".to_owned(),
             "Info Sans".to_owned(),
+            "Bradley Hand".to_owned(),
+            "Apple Chancery".to_owned(),
+            "Hanken Grotesk".to_owned(),
             "JetBrains Mono".to_owned(),
             "MesloLGS NF".to_owned(),
             "Iosevka Term".to_owned(),
@@ -16762,14 +16801,29 @@ mod search_isolation_tests {
             primary.option_at(1),
             Some(FontPickerOption::Installed("JetBrains Mono".to_owned()))
         );
+        // scroll_child_index accounts for section headers before recommended (+1) and other (+2).
+        assert_eq!(primary.scroll_child_index(0), 0);
+        assert_eq!(primary.scroll_child_index(1), 2);
+        let first_other_opt = 1 + primary.recommended.len();
+        assert_eq!(
+            primary.scroll_child_index(first_other_opt),
+            first_other_opt + 2
+        );
 
-        // CJK groups CJK fonts ahead of non-CJK fonts.
+        // CJK groups CJK fonts ahead of non-CJK fonts and does not misclassify Latin "han" names.
         let cjk = filter_font_candidates(&installed, "", TerminalFontKind::Cjk);
         assert!(cjk.include_system_default);
         assert!(cjk.recommended.iter().any(|f| f == "PingFang SC"));
         assert!(cjk.recommended.iter().any(|f| f == "Noto Sans CJK SC"));
         assert!(cjk.recommended.iter().any(|f| f == "Sarasa Mono SC"));
         assert!(!cjk.recommended.iter().any(|f| f == "JetBrains Mono"));
+        for latin in ["Bradley Hand", "Apple Chancery", "Hanken Grotesk"] {
+            assert!(
+                !cjk.recommended.iter().any(|f| f == latin),
+                "{latin} must not be classified as CJK"
+            );
+            assert!(cjk.other.iter().any(|f| f == latin));
+        }
         assert!(cjk.other.iter().any(|f| f == "Arial"));
     }
 
@@ -16781,6 +16835,24 @@ mod search_isolation_tests {
             "Maple Mono NF CN".to_owned(),
             "Arial".to_owned(),
         ];
+
+        // Short queries and "mono" do not hijack index 0 with SystemDefault.
+        for query in ["m", "de", "mono"] {
+            let res = filter_font_candidates(&installed, query, TerminalFontKind::Primary);
+            assert!(
+                !res.include_system_default,
+                "query {query:?} must not prepend SystemDefault"
+            );
+        }
+        // Explicit "default" or "默认" queries still surface SystemDefault.
+        assert!(
+            filter_font_candidates(&installed, "default", TerminalFontKind::Primary)
+                .include_system_default
+        );
+        assert!(
+            filter_font_candidates(&installed, "默认", TerminalFontKind::Primary)
+                .include_system_default
+        );
 
         // Multi-token search matches installed font and offers custom entry only when not an exact match.
         let filtered = filter_font_candidates(&installed, "noto sc", TerminalFontKind::Cjk);
@@ -16797,6 +16869,9 @@ mod search_isolation_tests {
             filtered.option_at(1),
             Some(FontPickerOption::Custom("noto sc".to_owned()))
         );
+        // Header before recommended shifts option 0 -> child 1 and custom option 1 -> child 2.
+        assert_eq!(filtered.scroll_child_index(0), 1);
+        assert_eq!(filtered.scroll_child_index(1), 2);
 
         // Exact case-insensitive match suppresses redundant custom fallback row.
         let exact = filter_font_candidates(&installed, "jetbrains mono", TerminalFontKind::Primary);

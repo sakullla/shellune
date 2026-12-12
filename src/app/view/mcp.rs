@@ -411,7 +411,9 @@ fn notify_mcp_ui_windows(
             let _ = handle.update(app, |view, _window, cx| {
                 if view.mcp.status_popover_open
                     || (view.workspace.destination() == crate::app::nav::Destination::Settings
-                        && view.settings_nav.current() == super::settings::Item::McpServer)
+                        && view
+                            .settings_nav
+                            .shows_item(super::settings::Item::McpServer))
                 {
                     cx.notify();
                 }
@@ -421,7 +423,9 @@ fn notify_mcp_ui_windows(
         let _ = fallback.update(app, |view, cx| {
             if view.mcp.status_popover_open
                 || (view.workspace.destination() == crate::app::nav::Destination::Settings
-                    && view.settings_nav.current() == super::settings::Item::McpServer)
+                    && view
+                        .settings_nav
+                        .shows_item(super::settings::Item::McpServer))
             {
                 cx.notify();
             }
@@ -1402,7 +1406,9 @@ impl ShelluneView {
     /// Resets Bearer Token reveal when leaving the MCP Settings page.
     pub(super) fn mcp_reset_reveal_if_hidden(&mut self) {
         let visible = self.workspace.destination() == crate::app::nav::Destination::Settings
-            && self.settings_nav.current() == super::settings::Item::McpServer;
+            && self
+                .settings_nav
+                .shows_item(super::settings::Item::McpServer);
         if !visible {
             self.mcp.token_revealed = false;
             self.mcp.token_reveal_timer = None;

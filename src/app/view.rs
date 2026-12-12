@@ -19758,7 +19758,9 @@ impl ShelluneView {
     pub(crate) fn is_security_keys_surface_visible(&self) -> bool {
         (self.home_shown() && self.hosts.section() == crate::app::hosts::HomeSection::Vault)
             || (self.workspace.destination() == Destination::Settings
-                && self.settings_nav.current() == settings::Item::KeysAndPassword)
+                && self
+                    .settings_nav
+                    .shows_item(settings::Item::KeysAndPassword))
     }
 
     /// Whether `handle` belongs to a persistent overlay/modal control rather than page content.

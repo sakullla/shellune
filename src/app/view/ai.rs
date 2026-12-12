@@ -674,7 +674,9 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.workspace.destination() != Destination::Settings
-            || self.settings_nav.current() != super::settings::Item::AiProviders
+            || !self
+                .settings_nav
+                .shows_item(super::settings::Item::AiProviders)
         {
             return false;
         }
