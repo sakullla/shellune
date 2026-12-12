@@ -2108,6 +2108,85 @@ pub fn card(metrics: Metrics) -> Div {
         .elevation(Elevation::Raised)
 }
 
+/// Quiet section heading above a Settings group card, with optional concise subtitle (R13).
+pub fn settings_section_heading(
+    title: impl Into<SharedString>,
+    subtitle: Option<&str>,
+    metrics: Metrics,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .px(metrics.scale(spacing::HAIRLINE))
+        .gap(metrics.scale(spacing::HAIRLINE))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(metrics.caption_size())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(title.into()),
+        )
+        .when_some(subtitle.filter(|text| !text.is_empty()), |column, text| {
+            column.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(SharedString::from(text.to_owned())),
+            )
+        })
+}
+
+/// Clean flat-hairline card container for Settings sub-pages (R13).
+///
+/// Shares the Settings surface layer, subtle border, and comfortable padding without
+/// adding nested shadow clutter so complex panels (Security, Sync, AI, MCP) stay calm.
+pub fn settings_surface_card(metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .gap(metrics.scale(spacing::SNUG))
+        .p(metrics.scale(spacing::BASE))
+        .rounded(px(radius::LARGE))
+        .bg(theme::swatch(palette::CARD))
+        .border_1()
+        .border_color(theme::swatch(palette::BORDER))
+}
+
+/// Compact quiet pill badge for Settings metadata (polarity tags, installed state, counts) (R12, R13).
+pub fn settings_pill_badge(label: impl Into<SharedString>, tone: Tone, metrics: Metrics) -> Div {
+    let (bg, fg) = match tone {
+        Tone::Accent => (
+            theme::swatch(palette::ACCENT_TINT),
+            theme::swatch(palette::ACCENT_ON_TINT),
+        ),
+        Tone::Neutral => (
+            theme::swatch(palette::SURFACE_SELECTED),
+            theme::swatch(palette::TEXT_SECONDARY),
+        ),
+        other => (other.chip_background(), other.text()),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .px(metrics.scale(spacing::NARROW))
+        .py(px(HAIRLINE_WIDTH))
+        .rounded(px(radius::SMALL))
+        .bg(bg)
+        .text_size(kbd_text_size(metrics))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(label.into())
+}
+
 /// The card a session's state is laid over its terminal in: why it ended, or that it is
 /// on its way (R3).
 ///

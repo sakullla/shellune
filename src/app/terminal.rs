@@ -843,6 +843,333 @@ pub fn resolve_terminal_font(
     }
 }
 
+/// Which terminal font slot a picker is choosing for (R12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalFontKind {
+    /// Primary monospace / Nerd Font family.
+    Primary,
+    /// Optional CJK fallback font family.
+    Cjk,
+}
+
+/// One selectable row in the terminal font picker dropdown (R12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontPickerOption {
+    /// Follow the platform system default (clears the custom preference).
+    SystemDefault,
+    /// One installed font family discovered from the operating system.
+    Installed(String),
+    /// Manual custom font family name fallback when the query matches no installed font.
+    Custom(String),
+}
+
+/// Filtered and smartly grouped installed-font candidates for the terminal font combobox (R12).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontPickerCatalog {
+    /// Whether the leading "System default" option is included in the current list.
+    pub include_system_default: bool,
+    /// Prioritized installed fonts (recommended monospace/Nerd Fonts for Primary; CJK fonts for CJK).
+    pub recommended: Vec<String>,
+    /// Remaining installed fonts matching the search query.
+    pub other: Vec<String>,
+    /// Optional manual fallback entry when `query` is non-empty and not an exact installed font match.
+    pub custom_entry: Option<String>,
+}
+
+impl FontPickerCatalog {
+    /// Total number of selectable options across system default, installed groups, and custom fallback.
+    #[must_use]
+    pub fn total_selectable(&self) -> usize {
+        usize::from(self.include_system_default)
+            + self.recommended.len()
+            + self.other.len()
+            + usize::from(self.custom_entry.is_some())
+    }
+
+    /// Resolves a flat keyboard-navigation index to its corresponding [`FontPickerOption`].
+    #[must_use]
+    pub fn option_at(&self, index: usize) -> Option<FontPickerOption> {
+        let mut cursor = index;
+        if self.include_system_default {
+            if cursor == 0 {
+                return Some(FontPickerOption::SystemDefault);
+            }
+            cursor -= 1;
+        }
+        if cursor < self.recommended.len() {
+            return Some(FontPickerOption::Installed(
+                self.recommended[cursor].clone(),
+            ));
+        }
+        cursor -= self.recommended.len();
+        if cursor < self.other.len() {
+            return Some(FontPickerOption::Installed(self.other[cursor].clone()));
+        }
+        cursor -= self.other.len();
+        if cursor == 0 {
+            return self.custom_entry.clone().map(FontPickerOption::Custom);
+        }
+        None
+    }
+}
+
+/// Deduplicates (case-insensitively) and sorts installed system font family names (R12).
+#[must_use]
+pub fn normalize_installed_fonts(installed: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut unique = Vec::with_capacity(installed.len());
+    for raw in installed {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            unique.push(trimmed.to_owned());
+        }
+    }
+    unique.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    unique
+}
+
+/// Returns whether a font family name matches common monospace, coding, or Nerd Font families (R12).
+#[must_use]
+pub fn is_recommended_primary_font(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if TERMINAL_FONT_PRESETS
+        .iter()
+        .any(|preset| lower == preset.to_ascii_lowercase())
+        || lower == monospace_family().to_ascii_lowercase()
+    {
+        return true;
+    }
+    const KEYWORDS: &[&str] = &[
+        "mono",
+        "nerd font",
+        "nerd",
+        "code",
+        "consolas",
+        "menlo",
+        "monaco",
+        "hack",
+        "iosevka",
+        "courier",
+        "meslo",
+        "cascadia",
+        "caskaydia",
+        "jetbrains",
+        "fira",
+        "maple",
+        "sarasa",
+        "inconsolata",
+        "victor",
+        "fantasque",
+        "pragmata",
+        "anonymous pro",
+        "fixedsys",
+        "terminal",
+        "andale",
+        "recursive",
+        "lilex",
+        "monaspace",
+        "0xproto",
+        "agave",
+        "blex",
+        "hasklig",
+        "hermit",
+        "hurmit",
+        "intel one",
+        "monoid",
+        "mononoki",
+        "operator",
+        "profont",
+        "proggy",
+        "terminus",
+    ];
+    if KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    // Check standalone Nerd Font suffix/token (`NF`, `NFM`, `NFP`) without matching words like "Info".
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "nf" | "nfm" | "nfp"))
+}
+
+/// Returns whether a font family name matches common CJK (Chinese/Japanese/Korean) font families (R12).
+#[must_use]
+pub fn is_recommended_cjk_font(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "cjk",
+        "han",
+        "pingfang",
+        "hiragino",
+        "yahei",
+        "simhei",
+        "simsun",
+        "nsimsun",
+        "fangsong",
+        "kaiti",
+        "heiti",
+        "songti",
+        "yuanti",
+        "sarasa",
+        "lxgw",
+        "wenquanyi",
+        "wqy",
+        "noto sans sc",
+        "noto sans tc",
+        "noto sans hk",
+        "noto sans jp",
+        "noto sans kr",
+        "noto serif sc",
+        "noto serif tc",
+        "noto serif jp",
+        "noto serif kr",
+        "yu gothic",
+        "yugothic",
+        "yu mincho",
+        "meiryo",
+        "malgun",
+        "gulim",
+        "dotum",
+        "batang",
+        "ms gothic",
+        "ms mincho",
+        "ms pgothic",
+        "ms pmincho",
+        "jhenghei",
+        "dengxian",
+        "stheiti",
+        "stsong",
+        "stkaiti",
+        "stfangsong",
+        "apple sd gothic",
+        "nanum",
+        "pretendard",
+        "spoqa",
+        "harmonyos",
+        "mi sans",
+        "misans",
+        "oppo sans",
+        "alibaba",
+        "smiley sans",
+        "maple mono cn",
+        "maple mono sc",
+        "maple mono nf cn",
+        "更纱",
+        "思源",
+        "微软雅黑",
+        "黑体",
+        "宋体",
+        "楷体",
+        "苹方",
+        "霞鹜",
+        "文泉驿",
+        "仿宋",
+        "冬青",
+        "华文",
+        "方正",
+        "等线",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Filters and groups installed system fonts for the searchable terminal font combobox (R12).
+///
+/// - For [`TerminalFontKind::Primary`], prioritizes recommended / installed monospace and Nerd Fonts
+///   (with built-in presets and the platform default first), followed by all other installed fonts.
+/// - For [`TerminalFontKind::Cjk`], prioritizes installed CJK fonts, followed by all other installed fonts.
+/// - Supports multi-token case-insensitive matching (e.g. `"jet mono"` or `"noto sc"`).
+/// - When `query` is non-empty and does not match any installed font exactly (case-insensitively),
+///   provides a `custom_entry` fallback so cross-device or not-yet-installed names remain usable.
+#[must_use]
+pub fn filter_font_candidates(
+    installed: &[String],
+    query: &str,
+    kind: TerminalFontKind,
+) -> FontPickerCatalog {
+    let normalized = normalize_installed_fonts(installed);
+    let trimmed_query = query.trim();
+    let query_lower = trimmed_query.to_ascii_lowercase();
+    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+
+    let include_system_default = trimmed_query.is_empty()
+        || "system default".contains(&query_lower)
+        || "跟随系统默认".contains(trimmed_query)
+        || "默认".contains(trimmed_query)
+        || (kind == TerminalFontKind::Primary
+            && monospace_family()
+                .to_ascii_lowercase()
+                .contains(&query_lower));
+
+    let mut recommended = Vec::new();
+    let mut other = Vec::new();
+    let mut exact_match = false;
+
+    for font in normalized {
+        let lower = font.to_ascii_lowercase();
+        if !trimmed_query.is_empty() && lower == query_lower {
+            exact_match = true;
+        }
+        if !tokens.is_empty() && !tokens.iter().all(|tok| lower.contains(tok)) {
+            continue;
+        }
+        let is_rec = match kind {
+            TerminalFontKind::Primary => is_recommended_primary_font(&font),
+            TerminalFontKind::Cjk => is_recommended_cjk_font(&font),
+        };
+        if is_rec {
+            recommended.push(font);
+        } else {
+            other.push(font);
+        }
+    }
+
+    if kind == TerminalFontKind::Primary {
+        let default_mono = monospace_family();
+        recommended.sort_by(|a, b| {
+            let rank = |name: &str| -> usize {
+                if let Some(pos) = TERMINAL_FONT_PRESETS
+                    .iter()
+                    .position(|preset| name.eq_ignore_ascii_case(preset))
+                {
+                    pos
+                } else if name.eq_ignore_ascii_case(default_mono) {
+                    TERMINAL_FONT_PRESETS.len()
+                } else {
+                    TERMINAL_FONT_PRESETS.len() + 1
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+                .then_with(|| a.cmp(b))
+        });
+    }
+
+    let custom_entry =
+        (!trimmed_query.is_empty() && !exact_match).then(|| trimmed_query.to_owned());
+
+    FontPickerCatalog {
+        include_system_default,
+        recommended,
+        other,
+        custom_entry,
+    }
+}
+
 /// What a close left behind, said where a person can still read it (R7, R21).
 ///
 /// The closes whose result a person has to read share one shape: a serial driver
@@ -16370,6 +16697,122 @@ mod search_isolation_tests {
             features(&ResolvedTerminalFont::default().to_gpui_font()),
             all(0),
             "a fresh pane draws without ligatures"
+        );
+    }
+
+    #[test]
+    fn r12_normalize_installed_fonts_dedups_and_sorts_case_insensitively() {
+        let raw = vec![
+            "  JetBrains Mono ".to_owned(),
+            "".to_owned(),
+            "   ".to_owned(),
+            "arial".to_owned(),
+            "jetbrains mono".to_owned(),
+            "PingFang SC".to_owned(),
+            "Cascadia Code".to_owned(),
+        ];
+        let normalized = normalize_installed_fonts(&raw);
+        assert_eq!(
+            normalized,
+            vec![
+                "arial".to_owned(),
+                "Cascadia Code".to_owned(),
+                "JetBrains Mono".to_owned(),
+                "PingFang SC".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn r12_font_catalog_classifies_primary_and_cjk_without_false_positives() {
+        let installed = vec![
+            "Arial".to_owned(),
+            "Info Sans".to_owned(),
+            "JetBrains Mono".to_owned(),
+            "MesloLGS NF".to_owned(),
+            "Iosevka Term".to_owned(),
+            "PingFang SC".to_owned(),
+            "Noto Sans CJK SC".to_owned(),
+            "Sarasa Mono SC".to_owned(),
+            "Times New Roman".to_owned(),
+            monospace_family().to_owned(),
+        ];
+
+        // Primary groups monospace / Nerd Fonts ahead of general system fonts, with presets first.
+        let primary = filter_font_candidates(&installed, "", TerminalFontKind::Primary);
+        assert!(primary.include_system_default);
+        assert_eq!(primary.custom_entry, None);
+        assert_eq!(
+            primary.recommended.first().map(String::as_str),
+            Some("JetBrains Mono")
+        );
+        assert!(primary.recommended.iter().any(|f| f == "MesloLGS NF"));
+        assert!(primary.recommended.iter().any(|f| f == "Iosevka Term"));
+        assert!(primary.recommended.iter().any(|f| f == "Sarasa Mono SC"));
+        assert!(primary.recommended.iter().any(|f| f == monospace_family()));
+        assert!(
+            !primary.recommended.iter().any(|f| f == "Info Sans"),
+            "\"Info Sans\" must not false-positive on the NF token"
+        );
+        assert!(primary.other.iter().any(|f| f == "Arial"));
+        assert!(primary.other.iter().any(|f| f == "Info Sans"));
+        assert!(primary.other.iter().any(|f| f == "Times New Roman"));
+        assert_eq!(primary.option_at(0), Some(FontPickerOption::SystemDefault));
+        assert_eq!(
+            primary.option_at(1),
+            Some(FontPickerOption::Installed("JetBrains Mono".to_owned()))
+        );
+
+        // CJK groups CJK fonts ahead of non-CJK fonts.
+        let cjk = filter_font_candidates(&installed, "", TerminalFontKind::Cjk);
+        assert!(cjk.include_system_default);
+        assert!(cjk.recommended.iter().any(|f| f == "PingFang SC"));
+        assert!(cjk.recommended.iter().any(|f| f == "Noto Sans CJK SC"));
+        assert!(cjk.recommended.iter().any(|f| f == "Sarasa Mono SC"));
+        assert!(!cjk.recommended.iter().any(|f| f == "JetBrains Mono"));
+        assert!(cjk.other.iter().any(|f| f == "Arial"));
+    }
+
+    #[test]
+    fn r12_font_catalog_multi_token_filtering_and_custom_fallback() {
+        let installed = vec![
+            "JetBrains Mono".to_owned(),
+            "Noto Sans CJK SC".to_owned(),
+            "Maple Mono NF CN".to_owned(),
+            "Arial".to_owned(),
+        ];
+
+        // Multi-token search matches installed font and offers custom entry only when not an exact match.
+        let filtered = filter_font_candidates(&installed, "noto sc", TerminalFontKind::Cjk);
+        assert!(!filtered.include_system_default);
+        assert_eq!(filtered.recommended, vec!["Noto Sans CJK SC".to_owned()]);
+        assert!(filtered.other.is_empty());
+        assert_eq!(filtered.custom_entry, Some("noto sc".to_owned()));
+        assert_eq!(filtered.total_selectable(), 2);
+        assert_eq!(
+            filtered.option_at(0),
+            Some(FontPickerOption::Installed("Noto Sans CJK SC".to_owned()))
+        );
+        assert_eq!(
+            filtered.option_at(1),
+            Some(FontPickerOption::Custom("noto sc".to_owned()))
+        );
+
+        // Exact case-insensitive match suppresses redundant custom fallback row.
+        let exact = filter_font_candidates(&installed, "jetbrains mono", TerminalFontKind::Primary);
+        assert_eq!(exact.recommended, vec!["JetBrains Mono".to_owned()]);
+        assert_eq!(exact.custom_entry, None);
+        assert_eq!(exact.total_selectable(), 1);
+
+        // Uninstalled query exposes only the custom fallback row.
+        let missing =
+            filter_font_candidates(&installed, "Berkeley Mono", TerminalFontKind::Primary);
+        assert!(missing.recommended.is_empty());
+        assert!(missing.other.is_empty());
+        assert_eq!(missing.custom_entry, Some("Berkeley Mono".to_owned()));
+        assert_eq!(
+            missing.option_at(0),
+            Some(FontPickerOption::Custom("Berkeley Mono".to_owned()))
         );
     }
 

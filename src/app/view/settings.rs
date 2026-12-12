@@ -1,140 +1,263 @@
-//! The settings page: two levels of navigation on the left, and the one page being
-//! edited on the right (R7, R16).
+//! The settings page: a calm single-level grouped category sidebar on the left and a
+//! focused single-category canvas on the right (R12, R13).
 //!
-//! A category is a group a person would name out loud - appearance, terminal,
-//! connection, background notices, shortcuts, data, about - and an item is one of the
-//! settings inside it. Only the chosen item is drawn, so the shortcut catalogue can no
-//! longer push every other setting below the fold, and the search, the bindings in
-//! force and their conflicts are the first thing the shortcut page shows.
-//!
-//! A window too narrow for two columns folds the navigation into two pickers above the
-//! page and keeps navigating from there; nothing is clipped (R8).
+//! Narrow windows (`< 780px`) collapse the sidebar into a single-row horizontally
+//! scrollable category pill bar paired with a compact global search button — never
+//! double-stacked pickers. Cross-category search (`Cmd/Ctrl+F`) jumps directly to any
+//! setting, highlights it, and focuses its live control.
 
 use gpui::prelude::*;
-use gpui::{App, Context, Div, FontWeight, SharedString, Stateful, Window, div, px};
+use gpui::{
+    App, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful,
+    Window, div, px,
+};
 
 use super::ShelluneView;
 use crate::app::components;
-use crate::app::copy::{self, Locale};
+use crate::app::copy::{self, Locale, UxStrings};
 use crate::app::hosts::{ConnectionField, connection_problem_text};
-use crate::app::icons::Icon;
+use crate::app::icons::{self, Icon};
 use crate::app::keymap;
 use crate::app::nav::Destination;
-use crate::app::terminal;
-use crate::app::text_field::TabStop;
-use crate::app::theme::{self, Motion, Zoom, palette, radius, spacing};
+use crate::app::terminal::{self, FontPickerOption, TerminalFontKind};
+use crate::app::text_field::{TabStop, TextField};
+use crate::app::theme::{self, Elevated, Elevation, Motion, Tone, Zoom, palette, radius, spacing};
 use crate::app::workspace::{AttentionKind, NotifyKind};
 
 mod search;
 use search::SettingsSearch;
 
-/// Width below which the navigation column and the page no longer fit side by side, in
-/// logical pixels before the text scale is applied (R8).
+/// Width below which the sidebar collapses into the compact top category bar (R13).
 const TWO_COLUMN_WIDTH: f32 = 780.0;
 
-/// Width of the navigation column, in logical pixels before the text scale.
-const NAV_WIDTH: f32 = 200.0;
+/// Width of the single-level grouped navigation sidebar, before zoom scaling.
+const NAV_WIDTH: f32 = 224.0;
 
-/// The widest the column of settings sections grows, before the text scale: a line of
-/// settings is read as one row, and a row much wider than this puts the control too far
-/// from its label.
-const SECTIONS_MAX_WIDTH: f32 = 680.0;
+/// Maximum reading width of the right-hand settings column, before zoom scaling.
+const SECTIONS_MAX_WIDTH: f32 = 780.0;
 
-/// The widest the whole page grows - the navigation, the gap and the sections - so a
-/// wide window centres it instead of stretching it.
-const PAGE_MAX_WIDTH: f32 = 980.0;
+/// Maximum total width of the centered Settings workspace container, before zoom scaling.
+const PAGE_MAX_WIDTH: f32 = 1080.0;
 
-/// The least width of a settings row's label column before the control moves under it.
+/// Minimum viewport height to pin the Terminal live preview above the scrolling controls.
+/// Below this height (e.g. 720×480), the preview scrolls at the top of the Terminal page so
+/// controls always retain comfortable vertical room.
+const TERMINAL_STICKY_PREVIEW_MIN_HEIGHT: f32 = 540.0;
+
+/// Least width of a settings row's label column before the control wraps underneath.
 const ROW_LABEL_MIN_WIDTH: f32 = 200.0;
 
-/// The least width of a shortcut row's name column before its keys move under it.
+/// Least width of a shortcut row's name column before its keys wrap underneath.
 const KEYS_NAME_MIN_WIDTH: f32 = 180.0;
 
-/// The widest the hosts file path is drawn before it ends in an ellipsis.
+/// Maximum width of the hosts file path before truncation.
 const PATH_MAX_WIDTH: f32 = 360.0;
 
-/// The width of the font size between its two buttons ("14 px").
-const FONT_VALUE_WIDTH: f32 = 44.0;
+/// Width of the value cell inside unified settings steppers ("14 px", "1.25×").
+const STEPPER_VALUE_WIDTH: f32 = 60.0;
 
-/// What the terminal preview shows of a face's ligatures (R9).
+/// Width of one stepper +/- button so Font Size and Line Height match pixel-for-pixel.
+const STEPPER_BUTTON_WIDTH: f32 = 34.0;
+
+/// What the terminal preview shows of a face's ligatures (R9, R12).
 const LIGATURE_SAMPLE: &str = "-> != => ===";
 
-/// The width of one number of the connection page.
+/// Mixed ASCII + CJK sample shown inside the live terminal preview (R12).
+const CJK_PREVIEW_SAMPLE: &str = "中文排版 · 0O 1lI · 状态正常";
+
+/// Short sample rendered inside each Primary font dropdown row (R12).
+const FONT_SAMPLE_PRIMARY: &str = "Aa 0O ->";
+
+/// Short sample rendered inside each CJK font dropdown row (R12).
+const FONT_SAMPLE_CJK: &str = "中文 Aa";
+
+/// Width of one number input on the Connection page.
 const NUMBER_FIELD_WIDTH: f32 = 84.0;
 
-/// The widest a refusal under a number of the connection page is drawn.
+/// Width of the scrollback line-limit input field.
+const SCROLLBACK_FIELD_WIDTH: f32 = 116.0;
+
+/// Maximum width of a validation refusal under a Connection number field.
 const NUMBER_PROBLEM_WIDTH: f32 = 220.0;
 
-/// How far past the visible part of the settings a section is still laid out, so a
-/// short scroll never shows an empty gap before it is drawn.
-const SECTION_OVERSCAN: f32 = 320.0;
-
-/// The corner of the cursor in the terminal preview.
+/// Corner radius of the cursor in the terminal preview.
 const PREVIEW_CURSOR_RADIUS: f32 = 1.0;
 
-/// The width of a beam and the height of an underline cursor in the terminal preview.
+/// Width of a beam and height of an underline cursor in the terminal preview.
 const PREVIEW_CURSOR_STROKE: f32 = 2.0;
 
-/// The room between the selected text of the terminal preview and the cursor after it.
+/// Gap between selected text and the cursor in the terminal preview.
 const PREVIEW_CURSOR_GAP: f32 = 2.0;
 
-/// The room either side of the selected text in the terminal preview.
+/// Horizontal padding around selected text in the terminal preview.
 const PREVIEW_SELECTION_PADDING: f32 = 3.0;
 
-/// The corner of the selected text in the terminal preview.
+/// Corner radius of selected text in the terminal preview.
 const PREVIEW_SELECTION_RADIUS: f32 = 2.0;
 
-/// The height of the sample strip of a terminal colour scheme.
-const SCHEME_SWATCH_HEIGHT: f32 = 26.0;
+/// Size of the decorative mini window dots in the live terminal preview chrome.
+const PREVIEW_WINDOW_DOT_SIZE: f32 = 7.0;
 
-/// The text size of the prompt mark in a scheme's sample and of its dark or light tag.
-const SCHEME_TAG_TEXT: f32 = 10.0;
+/// Height of the miniature terminal swatch strip inside each color scheme card (R13).
+const SCHEME_SWATCH_HEIGHT: f32 = 36.0;
 
-/// One colour dot in a scheme's sample.
-const SCHEME_DOT_SIZE: f32 = 6.0;
+/// Prompt glyph text size inside a color scheme swatch strip.
+const SCHEME_TAG_TEXT: f32 = 11.0;
 
-/// The room between the colour dots in a scheme's sample.
-const SCHEME_DOT_GAP: f32 = 3.0;
+/// Diameter of each ANSI color dot inside a color scheme swatch strip.
+const SCHEME_DOT_SIZE: f32 = 7.0;
 
-/// The narrowest a scheme tile is drawn in the compact row.
-const SCHEME_TILE_COMPACT_MIN_WIDTH: f32 = 132.0;
+/// Gap between ANSI color dots inside a color scheme swatch strip.
+const SCHEME_DOT_GAP: f32 = 4.0;
 
-/// The narrowest a scheme tile is drawn in the full row.
-const SCHEME_TILE_MIN_WIDTH: f32 = 142.0;
+/// Minimum width of a base scheme tile (Follow app / Dark / Light).
+const SCHEME_TILE_COMPACT_MIN_WIDTH: f32 = 148.0;
 
-/// The width of a scheme tile in the full row.
-const SCHEME_TILE_WIDTH: f32 = 152.0;
+/// Minimum width of a built-in theme tile in the responsive gallery (R13).
+const SCHEME_TILE_MIN_WIDTH: f32 = 164.0;
 
-/// The narrowest a column of the terminal font picker is drawn.
-const FONT_COLUMN_MIN_WIDTH: f32 = 220.0;
+/// Target width of a built-in theme tile in the responsive gallery (R13).
+const SCHEME_TILE_WIDTH: f32 = 172.0;
 
-/// One first-level group of the settings.
+/// Minimum width of each font picker trigger column before wrapping vertically.
+const FONT_COLUMN_MIN_WIDTH: f32 = 240.0;
+
+/// Maximum height of the independently scrolling installed-font candidate list (R12).
+const FONT_PICKER_LIST_MAX_HEIGHT: f32 = 240.0;
+
+/// Logical sidebar group in the redesigned single-level Settings rail (R13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavGroup {
+    General,
+    Workspace,
+    System,
+}
+
+impl NavGroup {
+    const ALL: [Self; 3] = [Self::General, Self::Workspace, Self::System];
+
+    fn label(self, locale: Locale) -> &'static str {
+        let ux = copy::ux_for(locale);
+        match self {
+            Self::General => ux.settings_group_general,
+            Self::Workspace => ux.settings_group_workspace,
+            Self::System => ux.settings_group_system,
+        }
+    }
+
+    fn categories(self) -> &'static [Category] {
+        match self {
+            Self::General => &[
+                Category::Appearance,
+                Category::Terminal,
+                Category::Connection,
+            ],
+            Self::Workspace => &[Category::Workspace, Category::Keys, Category::Notices],
+            Self::System => &[
+                Category::Security,
+                Category::Data,
+                Category::Sync,
+                Category::About,
+            ],
+        }
+    }
+}
+
+/// Which terminal font combobox dropdown is currently open (R12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TerminalFontPickerTarget {
+    Primary,
+    Cjk,
+}
+
+impl TerminalFontPickerTarget {
+    const fn kind(self) -> TerminalFontKind {
+        match self {
+            Self::Primary => TerminalFontKind::Primary,
+            Self::Cjk => TerminalFontKind::Cjk,
+        }
+    }
+}
+
+/// State of the searchable installed-font combobox pickers in Terminal settings (R12).
+pub(super) struct TerminalFontPickerState {
+    pub open_target: Option<TerminalFontPickerTarget>,
+    pub search_field: Entity<TextField>,
+    pub last_query: String,
+    pub highlighted_index: usize,
+    pub scroll: gpui::ScrollHandle,
+    pub primary_trigger_focus: FocusHandle,
+    pub cjk_trigger_focus: FocusHandle,
+}
+
+impl TerminalFontPickerState {
+    pub(super) fn new(ux: &UxStrings, cx: &mut Context<ShelluneView>) -> Self {
+        let search_field = cx.new(|cx| {
+            let mut field = TextField::new(ux.settings_font_search_placeholder, cx);
+            field.set_leading_icon(Icon::Search, cx);
+            field.set_clearable(true, cx);
+            field
+        });
+        Self {
+            open_target: None,
+            search_field,
+            last_query: String::new(),
+            highlighted_index: 0,
+            scroll: gpui::ScrollHandle::new(),
+            primary_trigger_focus: cx.focus_handle().tab_stop(true),
+            cjk_trigger_focus: cx.focus_handle().tab_stop(true),
+        }
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open_target.is_some()
+    }
+
+    pub(super) fn close(&mut self) {
+        self.open_target = None;
+        self.highlighted_index = 0;
+    }
+
+    pub(super) fn trigger_focus(&self, target: TerminalFontPickerTarget) -> &FocusHandle {
+        match target {
+            TerminalFontPickerTarget::Primary => &self.primary_trigger_focus,
+            TerminalFontPickerTarget::Cjk => &self.cjk_trigger_focus,
+        }
+    }
+
+    pub(super) fn any_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_field.read(cx).focus_handle().is_focused(window)
+            || self.primary_trigger_focus.is_focused(window)
+            || self.cjk_trigger_focus.is_focused(window)
+    }
+}
+
+/// One first-level category of the Settings sidebar (R13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
-    /// Theme, language, text size and motion.
+    /// Theme, language, text size, motion, and OS icons.
     Appearance,
-    /// Colours, font size and the shell the + button opens.
+    /// Palette, installed fonts, typography, cursor, scrollback, and default shell.
     Terminal,
-    /// The policy every connection is dialled with.
+    /// SSH security profile, reconnect, keepalive defaults, and global triggers.
     Connection,
-    /// The keys and passwords of the vault, and (later) its trust and lock
-    /// pages (R1, ADR-7).
-    Security,
-    /// The two background reminders.
-    Notices,
-    /// The action catalogue and the keys in force.
-    Keys,
-    /// Where the hosts are saved, the SSH import, and the backup export and import.
-    Data,
-    /// WebDAV sync: the server, automatic sync and the status (R7, R8).
-    Sync,
-    /// Workspace modules (R1 toggles) and built-in AI model providers (R5).
+    /// Workspace modules, built-in AI model providers, and local MCP server.
     Workspace,
-    /// Name, tagline and version, and the updates (R2, R3).
+    /// The action catalogue and active keyboard shortcuts.
+    Keys,
+    /// Background reminders and desktop notifications.
+    Notices,
+    /// Vault keys and passwords, SSH host trust, and lock policy.
+    Security,
+    /// Hosts file path, SSH config import, and backup export/import.
+    Data,
+    /// WebDAV sync configuration and status.
+    Sync,
+    /// Version identity and updates.
     About,
 }
 
-/// One settings item: the page the navigation opens.
+/// One settings item reachable by cross-category search and deep links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Item {
     Theme,
@@ -146,6 +269,7 @@ pub(crate) enum Item {
     FontFamily,
     FontSize,
     LineHeight,
+    FontLigatures,
     Cursor,
     Scrollback,
     Clipboard,
@@ -173,7 +297,7 @@ pub(crate) enum Item {
     Update,
 }
 
-/// The items of every category, in the order the navigation lists them.
+/// The items of every category, in display order.
 const APPEARANCE: [Item; 5] = [
     Item::Theme,
     Item::Language,
@@ -181,11 +305,12 @@ const APPEARANCE: [Item; 5] = [
     Item::Motion,
     Item::OsIcons,
 ];
-const TERMINAL: [Item; 9] = [
+const TERMINAL: [Item; 10] = [
     Item::Scheme,
     Item::FontSize,
     Item::FontFamily,
     Item::LineHeight,
+    Item::FontLigatures,
     Item::Cursor,
     Item::Scrollback,
     Item::Clipboard,
@@ -193,9 +318,10 @@ const TERMINAL: [Item; 9] = [
     Item::DefaultShell,
 ];
 const CONNECTION: [Item; 2] = [Item::Policy, Item::Triggers];
-const SECURITY: [Item; 3] = [Item::KeysAndPassword, Item::HostTrust, Item::Lock];
-const NOTICES: [Item; 3] = [Item::BellNotice, Item::FinishedNotice, Item::DesktopNotify];
+const WORKSPACE: [Item; 3] = [Item::Modules, Item::AiProviders, Item::McpServer];
 const KEYS: [Item; 1] = [Item::Shortcuts];
+const NOTICES: [Item; 3] = [Item::BellNotice, Item::FinishedNotice, Item::DesktopNotify];
+const SECURITY: [Item; 3] = [Item::KeysAndPassword, Item::HostTrust, Item::Lock];
 const DATA: [Item; 4] = [
     Item::HostsFile,
     Item::Import,
@@ -203,52 +329,51 @@ const DATA: [Item; 4] = [
     Item::ImportBackup,
 ];
 const SYNC: [Item; 1] = [Item::Sync];
-const WORKSPACE: [Item; 3] = [Item::Modules, Item::AiProviders, Item::McpServer];
 const ABOUT: [Item; 2] = [Item::Version, Item::Update];
 
 impl Category {
-    /// Every category, in the order the navigation lists them.
+    /// Every category, in sidebar order matching [`NavGroup::ALL`].
     pub(super) const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Terminal,
         Self::Connection,
-        Self::Security,
-        Self::Notices,
+        Self::Workspace,
         Self::Keys,
+        Self::Notices,
+        Self::Security,
         Self::Data,
         Self::Sync,
-        Self::Workspace,
         Self::About,
     ];
 
-    /// Stable identifier, used by the navigation selectors and the capture scenarios.
+    /// Stable identifier, used by selectors and capture scenarios.
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Appearance => "appearance",
             Self::Terminal => "terminal",
             Self::Connection => "connection",
-            Self::Security => "security",
-            Self::Notices => "notices",
+            Self::Workspace => "workspace",
             Self::Keys => "keys",
+            Self::Notices => "notices",
+            Self::Security => "security",
             Self::Data => "data",
             Self::Sync => "sync",
-            Self::Workspace => "workspace",
             Self::About => "about",
         }
     }
 
-    /// The icon the navigation draws beside the category's name (ADR-7).
+    /// The icon drawn beside the category name and in the category page header.
     pub(super) fn icon(self) -> Icon {
         match self {
             Self::Appearance => Icon::Sun,
             Self::Terminal => Icon::Terminal,
             Self::Connection => Icon::Plug,
-            Self::Security => Icon::Lock,
-            Self::Notices => Icon::Clock,
+            Self::Workspace => Icon::Layers,
             Self::Keys => Icon::Key,
+            Self::Notices => Icon::Clock,
+            Self::Security => Icon::Lock,
             Self::Data => Icon::Folder,
             Self::Sync => Icon::Refresh,
-            Self::Workspace => Icon::Layers,
             Self::About => Icon::Download,
         }
     }
@@ -261,18 +386,18 @@ impl Category {
             .unwrap_or_default()
     }
 
-    /// The category's items, in the order the navigation lists them.
+    /// The category's items in display order.
     pub(super) fn items(self) -> &'static [Item] {
         match self {
             Self::Appearance => &APPEARANCE,
             Self::Terminal => &TERMINAL,
             Self::Connection => &CONNECTION,
-            Self::Security => &SECURITY,
-            Self::Notices => &NOTICES,
+            Self::Workspace => &WORKSPACE,
             Self::Keys => &KEYS,
+            Self::Notices => &NOTICES,
+            Self::Security => &SECURITY,
             Self::Data => &DATA,
             Self::Sync => &SYNC,
-            Self::Workspace => &WORKSPACE,
             Self::About => &ABOUT,
         }
     }
@@ -284,13 +409,30 @@ impl Category {
             Self::Appearance => ux.settings_appearance,
             Self::Terminal => ux.settings_terminal,
             Self::Connection => ux.settings_connection,
-            Self::Security => copy::security_for(locale).settings_category,
-            Self::Notices => ux.settings_notices,
+            Self::Workspace => copy::ai_for(locale).settings_category,
             Self::Keys => ux.settings_keys,
+            Self::Notices => ux.settings_notices,
+            Self::Security => copy::security_for(locale).settings_category,
             Self::Data => ux.settings_data,
             Self::Sync => copy::sync_for(locale).settings_title,
-            Self::Workspace => copy::ai_for(locale).settings_category,
             Self::About => copy::update_for(locale).settings_title,
+        }
+    }
+
+    /// Concise 1-line subtitle displayed under the category page header (R13).
+    pub(super) fn subtitle(self, locale: Locale) -> &'static str {
+        let ux = copy::ux_for(locale);
+        match self {
+            Self::Appearance => ux.settings_sub_appearance,
+            Self::Terminal => ux.settings_sub_terminal,
+            Self::Connection => ux.settings_sub_connection,
+            Self::Workspace => ux.settings_sub_workspace,
+            Self::Keys => ux.settings_sub_keys,
+            Self::Notices => ux.settings_sub_notices,
+            Self::Security => ux.settings_sub_security,
+            Self::Data => ux.settings_sub_data,
+            Self::Sync => ux.settings_sub_sync,
+            Self::About => ux.settings_sub_about,
         }
     }
 }
@@ -306,26 +448,26 @@ impl Item {
             | Self::FontFamily
             | Self::FontSize
             | Self::LineHeight
+            | Self::FontLigatures
             | Self::Cursor
             | Self::Scrollback
             | Self::Clipboard
             | Self::DefaultShell
             | Self::Highlight => Category::Terminal,
             Self::Policy | Self::Triggers => Category::Connection,
-            Self::KeysAndPassword | Self::HostTrust | Self::Lock => Category::Security,
-            Self::BellNotice | Self::FinishedNotice | Self::DesktopNotify => Category::Notices,
+            Self::Modules | Self::AiProviders | Self::McpServer => Category::Workspace,
             Self::Shortcuts => Category::Keys,
+            Self::BellNotice | Self::FinishedNotice | Self::DesktopNotify => Category::Notices,
+            Self::KeysAndPassword | Self::HostTrust | Self::Lock => Category::Security,
             Self::HostsFile | Self::Import | Self::ExportBackup | Self::ImportBackup => {
                 Category::Data
             }
             Self::Sync => Category::Sync,
-            Self::Modules | Self::AiProviders | Self::McpServer => Category::Workspace,
             Self::Version | Self::Update => Category::About,
         }
     }
 
-    /// Whether the item is a page of several rows with a block of its own, rather than
-    /// one row of its category's shared card.
+    /// Whether the item renders its own structured block instead of a single row in a shared card.
     pub(super) fn own_page(self) -> bool {
         matches!(
             self,
@@ -343,7 +485,7 @@ impl Item {
         )
     }
 
-    /// Stable identifier, used by the page and card selectors.
+    /// Stable identifier, used by page/card/search selectors.
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Theme => "theme",
@@ -355,6 +497,7 @@ impl Item {
             Self::FontFamily => "font-family",
             Self::FontSize => "font-size",
             Self::LineHeight => "line-height",
+            Self::FontLigatures => "font-ligatures",
             Self::Cursor => "cursor",
             Self::Scrollback => "scrollback",
             Self::Clipboard => "clipboard",
@@ -395,6 +538,7 @@ impl Item {
             Self::FontFamily => ux.settings_terminal_font,
             Self::FontSize => ux.settings_font_size,
             Self::LineHeight => ux.settings_line_height,
+            Self::FontLigatures => ux.settings_terminal_ligatures,
             Self::Cursor => ux.settings_cursor,
             Self::Scrollback => ux.settings_scrollback,
             Self::Clipboard => ux.settings_clipboard,
@@ -422,7 +566,7 @@ impl Item {
         }
     }
 
-    /// The sentence under the item's name, when it has one.
+    /// The descriptive sentence under the item's name, when it has one.
     pub(super) fn hint(self, locale: Locale) -> &'static str {
         let ux = copy::ux_for(locale);
         match self {
@@ -435,6 +579,7 @@ impl Item {
             Self::FontFamily => ux.settings_terminal_font_hint,
             Self::FontSize => ux.settings_font_size_hint,
             Self::LineHeight => ux.settings_line_height_hint,
+            Self::FontLigatures => ux.settings_terminal_ligatures_hint,
             Self::Cursor => ux.settings_cursor_hint,
             Self::Scrollback => ux.settings_scrollback_hint,
             Self::Clipboard => ux.settings_clipboard_hint,
@@ -463,36 +608,27 @@ impl Item {
     }
 }
 
-/// Where the settings page is: the category, the item inside it, and the shortcut page's
-/// scope filter.
-///
-/// One item index per category is kept, so going back to a category shows the setting the
-/// user was on rather than its first one again (R16). The scope filter belongs to the
-/// page rather than to the keymap: it narrows what is listed and changes no binding.
+/// Navigation state of the Settings workspace: active category, remembered item per category,
+/// search highlight target, shortcut scope filter, and narrow category-bar scroll state.
 pub(super) struct SettingsNav {
     search: Option<SettingsSearch>,
     control_focus: Option<(&'static str, gpui::FocusHandle)>,
     consume_search_enter_release: bool,
     category: Category,
     item: [usize; Category::ALL.len()],
+    /// Specific item highlighted after a search result or deep-link jump (R13).
+    highlighted_item: Option<Item>,
     scope: Option<keymap::Context>,
-    /// Whether the category column has the keyboard.
-    ///
-    /// The shortcut page uses the arrows for its rows, so without this the categories were
-    /// a keyboard dead end: Escape hands the keyboard to the column, the arrows walk it,
-    /// and Enter opens the page the cursor is on (R16, R8).
+    /// Whether the category sidebar currently owns keyboard navigation.
     nav_focus: bool,
-    /// The folded item picker's horizontal scroll: the row never wraps, so a narrow
-    /// window scrolls it instead of growing it under the page (R1).
-    item_scroll: gpui::ScrollHandle,
-    /// The category, item and window width the item picker last brought the chosen
-    /// item into view for, so the reveal happens once per change and a reader's own
-    /// scroll is left alone.
-    item_revealed: std::rc::Rc<std::cell::Cell<Option<(Category, usize, gpui::Pixels)>>>,
+    /// Horizontal scroll handle for the narrow single-row category pill bar.
+    category_scroll: gpui::ScrollHandle,
+    /// Tracks the last `(category, viewport_width)` revealed in the narrow category bar.
+    category_revealed: std::rc::Rc<std::cell::Cell<Option<(Category, gpui::Pixels)>>>,
 }
 
 impl SettingsNav {
-    /// The page a fresh window opens on: the appearance category, its first item.
+    /// Fresh Settings navigation state starting at Appearance.
     pub(super) fn new() -> Self {
         Self {
             search: None,
@@ -500,10 +636,11 @@ impl SettingsNav {
             consume_search_enter_release: false,
             category: Category::Appearance,
             item: [0; Category::ALL.len()],
+            highlighted_item: None,
             scope: None,
             nav_focus: false,
-            item_scroll: gpui::ScrollHandle::new(),
-            item_revealed: std::rc::Rc::new(std::cell::Cell::new(None)),
+            category_scroll: gpui::ScrollHandle::new(),
+            category_revealed: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     }
 
@@ -517,19 +654,20 @@ impl SettingsNav {
             .unwrap_or(0);
         self.category = category;
         self.set_item(category, index);
+        self.highlighted_item = Some(item);
     }
 
-    /// The item the category is on.
+    /// The item index remembered for `category`.
     fn item_of(&self, category: Category) -> usize {
         self.item[category.index()].min(category.items().len().saturating_sub(1))
     }
 
-    /// Remembers an item of one category.
+    /// Remembers an item index inside `category`.
     fn set_item(&mut self, category: Category, index: usize) {
         self.item[category.index()] = index.min(category.items().len().saturating_sub(1));
     }
 
-    /// The item the page shows.
+    /// The currently active item inside the active category.
     pub(super) fn current(&self) -> Item {
         self.category.items()[self.item_of(self.category)]
     }
@@ -541,34 +679,29 @@ impl SettingsNav {
 }
 
 impl ShelluneView {
-    /// Whether the navigation has to fold into pickers above the page.
-    ///
-    /// The two columns need their own room at the text size in force; below it the page
-    /// would either squeeze its labels or push the controls past the window (R8).
+    /// Whether the sidebar folds into the single-row top category bar (`< 780px`) (R13).
     fn settings_folded(&self) -> bool {
         self.viewport_width < self.metrics().scale(TWO_COLUMN_WIDTH)
     }
 
-    /// The settings page: the navigation, then the one item it opens.
+    /// Whether the Terminal live preview stays pinned above the scrolling controls (R12).
+    fn settings_terminal_preview_pinned(&self) -> bool {
+        self.viewport_height >= self.metrics().scale(TERMINAL_STICKY_PREVIEW_MIN_HEIGHT)
+    }
+
+    /// The redesigned Settings workspace: grouped single-level category rail on the left,
+    /// focused single-category canvas on the right, and a single-row bar on narrow screens (R13).
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let metrics = self.metrics();
         let folded = self.settings_folded();
-        // Until the reader scrolls, the category they chose stays at the top: the
-        // reveal is asked again on every frame, so a page whose sections above settle to
-        // their final height a frame later (wrapped hints, measured segments) still shows
-        // the chosen category's heading instead of a line under it.
         if self.settings_pending_reveal.get() {
             self.apply_settings_reveal();
         }
-        // Compute the visible category once per frame and thread it into the navigation
-        // and every section instead of scanning all categories 12 times per scroll tick.
-        let in_view = self.settings_category_in_view();
+        let active = self.settings_nav.category;
+        let pin_terminal_preview =
+            active == Category::Terminal && self.settings_terminal_preview_pinned();
 
-        // Every category on one page that scrolls: settings are read the way a person
-        // reads a document, top to bottom, and the navigation is a table of contents -
-        // a press scrolls to a category, and scrolling moves the mark in the
-        // navigation. Only the sections scroll; the navigation stays where it is.
-        let mut sections = div()
+        let sections = div()
             .id("settings.scroll")
             .debug_selector(|| "settings.scroll".to_owned())
             .track_scroll(&self.settings_scroll)
@@ -579,10 +712,8 @@ impl ShelluneView {
                 }
             }))
             .on_scroll_wheel(cx.listener(|this, _event, _window, cx| {
-                // GPUI's overflow_y_scroll already notifies the view whenever the offset
-                // actually moves; only force an extra notify when releasing a pending
-                // navigation reveal so scrolling at the page ends stays idle.
                 if this.settings_pending_reveal.replace(false) {
+                    this.settings_pending_reveal_item.set(None);
                     cx.notify();
                 }
             }))
@@ -592,49 +723,52 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .min_h_0()
-            .max_w(metrics.scale(SECTIONS_MAX_WIDTH))
             .overflow_y_scroll()
             .overflow_x_hidden()
-            .gap(metrics.scale(spacing::LOOSE + spacing::BASE))
-            .pt(metrics.scale(spacing::LOOSE))
-            .pr(metrics.scale(spacing::HAIRLINE));
-        let layout_sig = (
-            self.viewport_width,
-            self.workspace.zoom(),
-            self.workspace.locale(),
-        );
-        let layout_changed =
-            self.settings_layout_signature.replace(Some(layout_sig)) != Some(layout_sig);
-        let can_virtualize = !layout_changed
-            && !self.settings_pending_reveal.get()
-            && self.settings_nav.search.is_none()
-            && self.settings_virtualization_enabled();
-        for (index, category) in Category::ALL.iter().copied().enumerate() {
-            if can_virtualize
-                && let Some(height) =
-                    self.settings_offscreen_placeholder_height(index, category, in_view, cx)
-            {
-                let selector = format!("settings.section.{}", category.id());
-                sections = sections.child(
+            .pt(metrics.scale(spacing::BASE))
+            .pb(metrics.scale(spacing::LOOSE + spacing::BASE))
+            .pr(metrics.scale(spacing::TIGHT))
+            .child(self.settings_section(active, !pin_terminal_preview, cx));
+
+        let scroll_area = div()
+            .flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .child(sections)
+            .child(crate::app::scrollbar::bar(
+                "settings.scrollbar",
+                self.settings_scroll.clone(),
+            ));
+
+        let right_pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .max_w(metrics.scale(SECTIONS_MAX_WIDTH))
+            .pt(metrics.scale(if folded {
+                spacing::SNUG
+            } else {
+                spacing::LOOSE
+            }))
+            .child(self.settings_page_header(active))
+            .when(pin_terminal_preview, |column| {
+                column.child(
                     div()
                         .flex_none()
                         .w_full()
                         .min_w_0()
-                        .h(height)
-                        .debug_selector(move || selector.clone()),
-                );
-            } else {
-                sections = sections.child(self.settings_section(category, in_view, cx));
-            }
-        }
-        // Room after the last section, so a press on any category - the last ones too -
-        // can bring its heading to the top instead of stopping at the end of the page.
-        sections = sections.child(
-            div()
-                .flex_none()
-                .h(self.viewport_height * 0.6)
-                .debug_selector(|| "settings.tail".to_owned()),
-        );
+                        .pt(metrics.scale(spacing::BASE))
+                        .pb(metrics.scale(spacing::TIGHT))
+                        .pr(metrics.scale(spacing::TIGHT))
+                        .child(self.settings_terminal_preview()),
+                )
+            })
+            .child(scroll_area);
 
         let body = if folded {
             div()
@@ -644,16 +778,8 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .min_h_0()
-                .child(
-                    div()
-                        .flex_none()
-                        .pt(metrics.scale(spacing::LOOSE))
-                        .pb(metrics.scale(spacing::TIGHT))
-                        .border_b_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .child(self.settings_pickers(cx)),
-                )
-                .child(sections)
+                .child(self.settings_narrow_bar(cx))
+                .child(right_pane)
         } else {
             div()
                 .flex()
@@ -662,20 +788,10 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .gap(metrics.scale(spacing::LOOSE))
-                .child(
-                    div()
-                        .flex_none()
-                        .pt(metrics.scale(spacing::LOOSE))
-                        .child(self.settings_navigation(in_view, cx)),
-                )
-                .child(sections)
+                .child(self.settings_navigation(active, cx))
+                .child(right_pane)
         };
-        // The sections scroll as one page; the bar sits on the page's own right edge
-        // so it reads as the page's, not the window's.
-        let body = body.child(crate::app::scrollbar::bar(
-            "settings.scrollbar",
-            self.settings_scroll.clone(),
-        ));
+
         let page = div()
             .relative()
             .flex()
@@ -686,7 +802,11 @@ impl ShelluneView {
             .min_h_0()
             .max_w(metrics.scale(PAGE_MAX_WIDTH))
             .mx_auto()
-            .px(metrics.scale(spacing::LOOSE))
+            .px(metrics.scale(if folded {
+                spacing::BASE
+            } else {
+                spacing::LOOSE
+            }))
             .debug_selector(|| "settings".to_owned())
             .child(body)
             .children(self.settings_search_results(cx));
@@ -707,10 +827,9 @@ impl ShelluneView {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 this.settings_page_key(event, window, cx);
             }))
-            // Any press on the page - the scrollbar's thumb too - hands the scroll back to
-            // the reader; a press on a category sets the reveal again on its click.
             .capture_any_mouse_down(cx.listener(|this, _event, _window, _cx| {
                 this.settings_pending_reveal.set(false);
+                this.settings_pending_reveal_item.set(None);
             }))
             .flex()
             .flex_col()
@@ -723,127 +842,53 @@ impl ShelluneView {
             .child(page)
     }
 
-    /// Whether off-screen settings category virtualization is active on this frame.
-    fn settings_virtualization_enabled(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.settings_virtualize_in_test
-        }
-        #[cfg(not(test))]
-        {
-            true
-        }
-    }
-
-    /// Enables or disables off-screen settings category virtualization in GPUI tests.
+    /// Retained for compatibility with legacy tests; single-category rendering no longer
+    /// needs off-screen category virtualization.
     #[cfg(test)]
     pub fn set_settings_virtualize_for_test(&mut self, enabled: bool) {
         self.settings_virtualize_in_test = enabled;
     }
 
-    /// Returns a measured placeholder height when `category` is far outside the visible
-    /// scroll viewport and carries no active editor/dialog, skipping hundreds of off-screen
-    /// DOM nodes, text shapes, and hitboxes per scroll frame without altering scroll height.
-    fn settings_offscreen_placeholder_height(
-        &self,
-        index: usize,
-        category: Category,
-        in_view: Category,
-        cx: &App,
-    ) -> Option<gpui::Pixels> {
-        if category == in_view {
-            return None;
-        }
-        let has_active_state = match category {
-            Category::Keys => {
-                self.key_capture.is_some() || !self.keys_search.read(cx).text().is_empty()
-            }
-            Category::Security => self.security_dialog_open(),
-            Category::Workspace => self.ai_provider_editor.is_some(),
-            _ => false,
-        };
-        if has_active_state {
-            return None;
-        }
-        let area = self.settings_scroll.bounds();
-        if area.size.height <= px(0.0) {
-            return None;
-        }
-        let bounds = self.settings_scroll.bounds_for_item(index)?;
-        if bounds.size.height <= px(0.0) {
-            return None;
-        }
-        let offset_y = self.settings_scroll.offset().y;
-        let vis_top = bounds.origin.y + offset_y;
-        let vis_bottom = vis_top + bounds.size.height;
-        let overscan = px(SECTION_OVERSCAN);
-        let offscreen = vis_bottom < area.origin.y - overscan
-            || vis_top > area.origin.y + area.size.height + overscan;
-        offscreen.then_some(bounds.size.height)
-    }
-
-    /// The category the reader is in: the last section whose heading has passed the top
-    /// of the scrolled area, or the last one once the page is scrolled to its end.
-    ///
-    /// Before the first layout there are no bounds, and the category chosen in the
-    /// navigation is the answer.
+    /// The category currently shown in the Settings canvas.
+    #[cfg(test)]
     pub(super) fn settings_category_in_view(&self) -> Category {
-        let handle = &self.settings_scroll;
-        let area = handle.bounds();
-        // A press in the navigation scrolls on the next layout; until the reader scrolls
-        // the page themselves, the category they chose is the one they are in.
-        if self.settings_pending_reveal.get() || area.size.height <= px(0.0) {
-            return self.settings_nav.category;
-        }
-        // The section at the top of the scrolled area is the one being read: the first
-        // whose end is still below the top edge. The handle keeps where each section was
-        // laid out before scrolling; the offset (negative as the page moves up) says
-        // where it is now.
-        let top = area.origin.y + self.metrics().scale(spacing::LOOSE);
-        let offset = handle.offset().y;
-        for (index, category) in Category::ALL.iter().enumerate() {
-            match handle.bounds_for_item(index) {
-                Some(bounds) if bounds.origin.y + bounds.size.height + offset > top => {
-                    return *category;
-                }
-                Some(_) => {}
-                None => return self.settings_nav.category,
-            }
-        }
-        Category::ALL[Category::ALL.len() - 1]
+        self.settings_nav.category
     }
 
-    /// The id of the category the page is scrolled to, for the tests.
+    /// The id of the active category, for tests.
     #[cfg(test)]
     pub fn settings_category_in_view_id(&self) -> &'static str {
         self.settings_category_in_view().id()
     }
 
-    /// Scrolls the page so a category's heading is at the top.
-    pub(super) fn settings_reveal(&self, category: Category) {
-        self.settings_pending_reveal.set(true);
+    /// Scrolls the active category back to the top.
+    pub(super) fn settings_reveal(&self, _category: Category) {
+        self.settings_pending_reveal.set(false);
         self.settings_pending_reveal_item.set(None);
-        self.settings_scroll.scroll_to_top_of_item(category.index());
+        self.settings_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
-    /// Scrolls the page so a specific item within `category` is brought into view.
+    /// Scrolls the active category so a specific item is brought clearly into view.
     pub(super) fn settings_reveal_item(&self, category: Category, item: Item) {
-        self.settings_pending_reveal.set(true);
         if category.items().first().copied() == Some(item) {
+            self.settings_pending_reveal.set(false);
             self.settings_pending_reveal_item.set(None);
-            self.settings_scroll.scroll_to_top_of_item(category.index());
+            self.settings_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
         } else {
+            self.settings_pending_reveal.set(true);
             self.settings_pending_reveal_item.set(Some(item));
             self.apply_settings_reveal();
         }
     }
 
-    /// Applies the pending category or item reveal to `settings_scroll`.
+    /// Applies the pending item scroll reveal inside the focused single-category scroll area.
     fn apply_settings_reveal(&self) {
         if let Some(item) = self.settings_pending_reveal_item.get() {
             let content_y = self.settings_item_offsets.borrow().get(&item).copied();
             if let Some(y) = content_y {
-                let pad = self.metrics().scale(spacing::LOOSE);
+                let pad = self.metrics().scale(spacing::BASE);
                 let target = (y - pad).max(px(0.0));
                 self.settings_scroll
                     .set_offset(gpui::point(px(0.0), -target));
@@ -851,16 +896,21 @@ impl ShelluneView {
             }
         }
         self.settings_scroll
-            .scroll_to_top_of_item(self.settings_nav.category.index());
+            .set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
-    /// Zero-height absolutely-positioned anchor that records an item's content-space Y
-    /// position inside `settings.scroll` without contributing flex layout gaps.
-    fn settings_item_anchor(&self, item: Item) -> gpui::AnyElement {
+    /// Zero-height anchor recording an item's content-space Y inside `settings.scroll`.
+    /// When a cross-category jump is waiting on this item's first layout measurement,
+    /// schedules a deferred notify so the scroll snaps immediately into view on the next frame.
+    fn settings_item_anchor(&self, item: Item, cx: &Context<Self>) -> gpui::AnyElement {
         let scroll = self.settings_scroll.clone();
         let offsets = self.settings_item_offsets.clone();
+        let is_pending_target = self.settings_pending_reveal.get()
+            && self.settings_pending_reveal_item.get() == Some(item);
+        let pad = self.metrics().scale(spacing::BASE);
+        let view = cx.entity().downgrade();
         gpui::canvas(
-            move |bounds, _window, _cx| {
+            move |bounds, _window, cx| {
                 let scroll_bounds = scroll.bounds();
                 if scroll_bounds.size.height > px(0.0) {
                     const ITEM_OFFSET_EPSILON: f32 = 0.5;
@@ -871,6 +921,15 @@ impl ShelluneView {
                         .is_some_and(|prev| (*prev - content_y).abs() < px(ITEM_OFFSET_EPSILON));
                     if !unchanged {
                         offsets.borrow_mut().insert(item, content_y);
+                        if is_pending_target {
+                            let target = (content_y - pad).max(px(0.0));
+                            scroll.set_offset(gpui::point(px(0.0), -target));
+                            if let Some(view) = view.upgrade() {
+                                cx.defer(move |cx| {
+                                    view.update(cx, |_, cx| cx.notify());
+                                });
+                            }
+                        }
                     }
                 }
             },
@@ -884,39 +943,43 @@ impl ShelluneView {
         .into_any_element()
     }
 
-    /// One category of the page: its title, then each of its settings under its own
-    /// small heading and card.
-    fn settings_section(
-        &self,
-        category: Category,
-        active_in_view: Category,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// Unified category page header: icon tile, title, and concise 1-line subtitle (R13).
+    fn settings_page_header(&self, category: Category) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
-        let in_view = active_in_view == category;
-        let shown = self.settings_nav.current();
-        let mut section = div()
+        div()
             .flex()
-            .flex_col()
             .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::SNUG))
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::BASE))
-            .debug_selector({
-                let selector = format!("settings.section.{}", category.id());
-                move || selector.clone()
-            })
-            // An element keeps one debug selector, the last one set, so the two names a
-            // title can have are on two boxes of the same size: the chosen category's
-            // title in view used to lose "header.title" to "settings.crumb".
+            .pb(metrics.scale(spacing::SNUG))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "settings.crumb".to_owned())
             .child(
                 div()
-                    .w_full()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(metrics.large_control_height())
+                    .rounded(px(radius::MEDIUM))
+                    .bg(theme::swatch(palette::ACCENT_TINT))
+                    .child(icons::icon(
+                        category.icon(),
+                        metrics.icon_size(),
+                        theme::swatch(palette::ACCENT_ON_TINT),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
                     .min_w_0()
-                    .when(in_view, |title| {
-                        title.debug_selector(|| "settings.crumb".to_owned())
-                    })
+                    .gap(metrics.scale(spacing::HAIRLINE))
                     .child(
                         div()
                             .w_full()
@@ -924,22 +987,127 @@ impl ShelluneView {
                             .text_size(metrics.heading_size())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .when(category == shown.category(), |title| {
-                                title.debug_selector(|| "header.title".to_owned())
-                            })
+                            .debug_selector(|| "header.title".to_owned())
                             .child(category.label(locale)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(category.subtitle(locale)),
                     ),
-            );
+            )
+    }
+
+    /// Reusable section heading above a Settings group card for T10 and T11 sub-pages (R13).
+    pub(super) fn settings_section_header(
+        &self,
+        title: impl Into<SharedString>,
+        subtitle: Option<&str>,
+    ) -> Div {
+        components::settings_section_heading(title, subtitle, self.metrics())
+    }
+
+    /// Reusable titled hairline-divided Settings group card for T10 and T11 sub-pages (R13).
+    pub(super) fn settings_group_card(
+        &self,
+        id: &'static str,
+        title: Option<&str>,
+        subtitle: Option<&str>,
+        rows: Vec<Div>,
+    ) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .when_some(title, |col, heading| {
+                col.child(
+                    self.settings_section_header(SharedString::from(heading.to_owned()), subtitle),
+                )
+            })
+            .child(self.settings_card(id, rows))
+    }
+
+    /// Reusable clean flat-hairline surface card for structured Settings panels (T11) (R13).
+    #[allow(dead_code)]
+    pub(super) fn settings_surface_card(&self, id: &'static str) -> Div {
+        components::settings_surface_card(self.metrics())
+            .debug_selector(move || format!("settings.card.{id}"))
+    }
+
+    /// Wraps a simple item row with its scroll anchor, hairline divider, and search highlight.
+    fn settings_item_row_slot(
+        &self,
+        item: Item,
+        has_divider: bool,
+        highlighted: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let page = format!("settings.page.{}", item.id());
+        let card_id = format!("settings.card.{}", item.id());
+        let highlight_wash = theme::faded(theme::swatch(palette::ACCENT_TINT), 0.55);
+        div()
+            .relative()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .debug_selector(move || page.clone())
+            .when(highlighted, |row| row.bg(highlight_wash))
+            .when(has_divider, |row| {
+                row.border_b_1()
+                    .border_color(theme::swatch(palette::BORDER))
+            })
+            .child(self.settings_item_anchor(item, cx))
+            .child(
+                components::accent_mark(highlighted, metrics)
+                    .h_auto()
+                    .my(metrics.scale(spacing::SNUG)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(move || card_id.clone())
+                    .child(self.settings_item_row(item, cx)),
+            )
+    }
+
+    /// Renders the focused content body for the active `category`.
+    fn settings_section(
+        &self,
+        category: Category,
+        include_terminal_preview: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let highlighted = self.settings_nav.highlighted_item;
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::LOOSE))
+            .debug_selector({
+                let selector = format!("settings.section.{}", category.id());
+                move || selector.clone()
+            });
+
         if category == Category::Terminal {
-            section = section
-                .child(self.settings_terminal_preview())
-                .child(self.settings_terminal_groups(shown, cx));
+            if include_terminal_preview {
+                section = section.child(self.settings_terminal_preview());
+            }
+            section = section.child(self.settings_terminal_groups(highlighted, cx));
             return section;
         }
-        // The settings that are one control each share one card, one labelled row per
-        // setting, like a system settings panel: a category reads as one block instead
-        // of a heading and a card for every switch. The pages with lists of their own
-        // (shortcuts, connection policy) keep their own block under it.
+
         let simple: Vec<Item> = category
             .items()
             .iter()
@@ -948,64 +1116,33 @@ impl ShelluneView {
             .collect();
         if !simple.is_empty() {
             let count = simple.len();
-            // The shared card: surface, hairline edge, the card radius and the low
-            // elevation. Its rows carry their own padding and separators.
-            let mut card = components::card(metrics)
-                .w_full()
+            let mut card = components::settings_surface_card(metrics)
                 .p(px(0.0))
                 .gap(px(0.0))
+                .overflow_hidden()
                 .debug_selector({
                     let selector = format!("settings.group.{}", category.id());
                     move || selector.clone()
                 });
             for (index, item) in simple.into_iter().enumerate() {
-                let chosen = item == shown;
-                let page = format!("settings.page.{}", item.id());
-                let card_id = format!("settings.card.{}", item.id());
-                card = card.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .w_full()
-                        .min_w_0()
-                        .debug_selector(move || page.clone())
-                        .when(index + 1 < count, |row| {
-                            row.border_b_1()
-                                .border_color(theme::swatch(palette::BORDER))
-                        })
-                        .child(self.settings_item_anchor(item))
-                        // The chosen setting carries the accent edge, so the place the
-                        // navigation points at is found on the page as well.
-                        .child(
-                            components::accent_mark(chosen, metrics)
-                                .h_auto()
-                                .my(metrics.scale(spacing::SNUG)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .debug_selector(move || card_id.clone())
-                                .child(self.settings_item_row(item, cx)),
-                        ),
-                );
+                card = card.child(self.settings_item_row_slot(
+                    item,
+                    index + 1 < count,
+                    highlighted == Some(item),
+                    cx,
+                ));
             }
             section = section.child(card);
         }
-        for item in category.items() {
-            let item = *item;
+
+        for &item in category.items() {
             if !item.own_page() {
                 continue;
             }
-            let chosen = item == shown;
+            let is_highlighted = highlighted == Some(item);
             let selector = format!("settings.page.{}", item.id());
-            // A category of one page named like the category needs no second heading.
             let named = !Self::single_named_item(category, locale);
-            let hint = if item.own_page() {
-                item.hint(locale)
-            } else {
-                ""
-            };
+            let hint = item.hint(locale);
             section = section.child(
                 div()
                     .relative()
@@ -1015,33 +1152,52 @@ impl ShelluneView {
                     .min_w_0()
                     .gap(metrics.scale(spacing::TIGHT))
                     .debug_selector(move || selector.clone())
-                    .child(self.settings_item_anchor(item))
+                    .child(self.settings_item_anchor(item, cx))
                     .when(named, |block| {
                         block.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(metrics.scale(spacing::TIGHT))
-                                .child(components::accent_mark(chosen, metrics))
+                                .child(components::accent_mark(is_highlighted, metrics))
                                 .child(
                                     div()
-                                        .text_size(metrics.body_size())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::swatch(if chosen {
-                                            palette::TEXT_PRIMARY
-                                        } else {
-                                            palette::TEXT_SECONDARY
-                                        }))
-                                        .child(item.label(locale)),
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(metrics.scale(spacing::HAIRLINE))
+                                        .child(
+                                            div()
+                                                .text_size(metrics.body_size())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::swatch(if is_highlighted {
+                                                    palette::ACCENT_ON_TINT
+                                                } else {
+                                                    palette::TEXT_PRIMARY
+                                                }))
+                                                .child(item.label(locale)),
+                                        )
+                                        .when(!hint.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_size(metrics.caption_size())
+                                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                                    .debug_selector(|| "settings.intro".to_owned())
+                                                    .child(hint),
+                                            )
+                                        }),
                                 ),
                         )
                     })
-                    .when(!hint.is_empty(), |block| {
+                    .when(!named && !hint.is_empty(), |block| {
                         block.child(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(metrics.label_size())
+                                .text_size(metrics.caption_size())
                                 .text_color(theme::swatch(palette::TEXT_MUTED))
                                 .debug_selector(|| "settings.intro".to_owned())
                                 .child(hint),
@@ -1053,74 +1209,100 @@ impl ShelluneView {
         section
     }
 
-    /// The navigation column: every category, with the items of the chosen one under it.
-    ///
-    /// It is a quiet column of [`components::nav_item`]s beside the page, like the
-    /// sidebar of the host list (ADR-7): each category has its icon, the chosen one the
-    /// selected fill, the accent bar and the medium weight, and its pages are listed under
-    /// it, indented to its words.
-    fn settings_navigation(&self, in_view: Category, cx: &mut Context<Self>) -> Div {
+    /// Quiet grouped single-level category rail on the left with pinned global search (R13).
+    fn settings_navigation(&self, active: Category, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let ringed = self.settings_nav_ringed();
-        let mut column = div()
+
+        let mut groups = div()
+            .id("settings.nav.scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(metrics.scale(spacing::BASE));
+
+        for group in NavGroup::ALL {
+            let mut section = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HALF))
+                .child(
+                    div()
+                        .px(metrics.scale(spacing::SNUG))
+                        .pb(metrics.scale(spacing::HAIRLINE))
+                        .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(group.label(locale)),
+                );
+
+            for &category in group.categories() {
+                let chosen = category == active;
+                let selector = format!("settings.category.{}", category.id());
+                section = section.child(
+                    components::nav_item(
+                        Some(category.icon()),
+                        category.label(locale),
+                        chosen,
+                        chosen && ringed,
+                        metrics,
+                    )
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.remember_ai_provider_editor_focus(_window, cx);
+                        this.settings_select_category(category, cx);
+                    })),
+                );
+            }
+            groups = groups.child(section);
+        }
+
+        div()
             .flex()
             .flex_col()
             .flex_none()
             .w(metrics.scale(NAV_WIDTH))
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
+            .min_h_0()
+            .h_full()
+            .pt(metrics.scale(spacing::LOOSE))
+            .pb(metrics.scale(spacing::BASE))
+            .pr(metrics.scale(spacing::BASE))
+            .border_r_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .gap(metrics.scale(spacing::BASE))
             .debug_selector(|| "settings.nav".to_owned())
-            .child(self.settings_search_button(cx));
-        // The mark follows what is on screen, so scrolling the page moves it.
-        for category in Category::ALL {
-            let chosen = category == in_view;
-            let selector = format!("settings.category.{}", category.id());
-            // With its pages listed under it, an open category hands the fill, the bar
-            // and the ring to its chosen page, so one mark says where the page is.
-            let expanded = chosen && !Self::single_named_item(category, locale);
-            column = column.child(
-                components::nav_item(
-                    Some(category.icon()),
-                    category.label(locale),
-                    chosen && !expanded,
-                    chosen && ringed && !expanded,
-                    metrics,
-                )
-                .when(expanded, |row| {
-                    row.text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .id(SharedString::from(selector.clone()))
-                .debug_selector({
-                    let selector = selector.clone();
-                    move || selector.clone()
-                })
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.remember_ai_provider_editor_focus(_window, cx);
-                    this.settings_select_category(category, cx);
-                })),
-            );
-            // A category whose only page carries its own name would put the same label
-            // twice in a row; the chosen category already says where the page is (R16).
-            if expanded {
-                for (index, item) in category.items().iter().enumerate() {
-                    column = column.child(self.settings_nav_item(category, index, *item, cx));
-                }
-            }
-        }
-        if self.settings_nav.nav_focus {
-            column = column.child(self.settings_nav_hint());
-        }
-        column
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .child(self.settings_search_button(cx)),
+            )
+            .child(groups)
+            .when(self.settings_nav.nav_focus, |column| {
+                column.child(self.settings_nav_hint())
+            })
     }
 
-    /// The keys that work while the category column has the keyboard.
+    /// Keyboard hint shown while the category sidebar holds keyboard navigation.
     fn settings_nav_hint(&self) -> Div {
         let metrics = self.metrics();
         div()
-            .mt(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::SNUG))
+            .flex_none()
+            .pt(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::TIGHT))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
             .w_full()
             .min_w_0()
             .whitespace_normal()
@@ -1130,104 +1312,31 @@ impl ShelluneView {
             .child(copy::ux().settings_nav_hint)
     }
 
-    /// One item under its category: the chosen one carries a bar and a fill, so the state
-    /// is not colour alone (R8).
-    fn settings_nav_item(
-        &self,
-        category: Category,
-        index: usize,
-        item: Item,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let picked = index == self.settings_nav.item_of(category);
-        let ringed = self.settings_nav_ringed();
-        let selector = format!("settings.item.{}", item.id());
-        components::nav_item(None, item.label(locale), picked, picked && ringed, metrics)
-            .id(SharedString::from(selector.clone()))
-            .debug_selector({
-                let selector = selector.clone();
-                move || selector.clone()
-            })
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.remember_ai_provider_editor_focus(_window, cx);
-                this.settings_select_item(category, index, cx);
-            }))
-    }
-
-    /// Whether the chosen navigation entry draws the focus ring.
-    ///
-    /// The chosen entry always says so with the selected fill and the accent bar, like
-    /// the host list's sidebar (ADR-7); the ring is the keyboard's alone and is drawn
-    /// only while the column itself holds the keyboard: after Escape, or once the arrows
-    /// walk it (T9), until Enter hands the keyboard back to the page.
+    /// Whether the active sidebar category draws the keyboard focus ring.
     fn settings_nav_ringed(&self) -> bool {
         self.settings_nav.nav_focus
     }
 
-    /// Whether a category has one page, named exactly like the category.
-    ///
-    /// Such a page is reached by its category: drawing a sub-item with the same words
-    /// only repeats the label (R16).
+    /// Whether a category has one item carrying the exact same name as the category.
     fn single_named_item(category: Category, locale: Locale) -> bool {
         matches!(category.items(), [only] if only.label(locale) == category.label(locale))
     }
 
-    /// The folded navigation: a category picker and the item picker of the category it
-    /// chose, both above the page (R8).
-    fn settings_pickers(&self, cx: &mut Context<Self>) -> Div {
+    /// Compact narrow-viewport top bar (`< 780px`): a single horizontally scrollable row of
+    /// first-level category pills paired with a compact search button — zero double-stacked pickers (R13).
+    fn settings_narrow_bar(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
-        let category = self.settings_nav.category;
-        let mut categories = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(|| "settings.picker.category".to_owned())
-            .child(self.settings_search_button(cx));
-        for candidate in Category::ALL {
-            let selector = format!("settings.category.{}", candidate.id());
-            let reserved = components::segment_reserved_width(candidate.label(locale), metrics);
-            categories = categories.child(
-                components::segment(candidate.label(locale), candidate == category, metrics)
-                    .min_w(reserved)
-                    .max_w_full()
-                    .flex_shrink()
-                    .whitespace_normal()
-                    .h(gpui::auto())
-                    .min_h(metrics.compact_control_height())
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector({
-                        let selector = selector.clone();
-                        move || selector.clone()
-                    })
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.settings_select_category(candidate, cx);
-                    })),
-            );
-        }
-        // The item row is one line that scrolls sideways when it is wider than the
-        // window. A wrapping row was measured one line tall by the header in the real
-        // window font while it painted two, and the page covered the chosen item (R1).
-        // The chosen item is brought into view whenever it, its category or the
-        // window width changes. The ask is made once the row is laid out at the new
-        // width, and the row scrolls on the frame after; a reader's own scroll in
-        // between is left alone.
-        let picked_index = self.settings_nav.item_of(category);
-        let reveal = (category, picked_index, self.viewport_width);
-        let revealed = self.settings_nav.item_revealed.clone();
-        let item_scroll = self.settings_nav.item_scroll.clone();
+        let active = self.settings_nav.category;
+        let active_index = active.index();
+        let reveal = (active, self.viewport_width);
+        let revealed = self.settings_nav.category_revealed.clone();
+        let category_scroll = self.settings_nav.category_scroll.clone();
         let reveal_chosen = gpui::canvas(
             move |_bounds, window, _cx| {
                 if revealed.get() != Some(reveal) {
                     revealed.set(Some(reveal));
-                    item_scroll.scroll_to_item(picked_index);
-                    // The row scrolls when it lays out again; a refresh asked for
-                    // while drawing is dropped, so the next frame asks for it.
+                    category_scroll.scroll_to_item(active_index);
                     window.on_next_frame(|window, _cx| window.refresh());
                 }
             },
@@ -1235,58 +1344,110 @@ impl ShelluneView {
         )
         .absolute()
         .size_0();
-        let mut items = div()
-            .id("settings.picker.item")
-            .track_scroll(&self.settings_nav.item_scroll)
+
+        let mut strip = div()
+            .id("settings.picker.category")
+            .track_scroll(&self.settings_nav.category_scroll)
             .flex()
             .flex_nowrap()
             .items_center()
             .w_full()
             .min_w_0()
             .overflow_x_scroll()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(|| "settings.picker.item".to_owned());
-        for (index, item) in category.items().iter().enumerate() {
-            let picked = index == picked_index;
-            let selector = format!("settings.item.{}", item.id());
-            let reserved = components::segment_reserved_width(item.label(locale), metrics);
-            items = items.child(
-                components::segment(item.label(locale), picked, metrics)
-                    .min_w(reserved)
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .min_h(metrics.compact_control_height())
+            .gap(metrics.scale(spacing::HALF))
+            .debug_selector(|| "settings.picker.category".to_owned());
+
+        for candidate in Category::ALL {
+            let selected = candidate == active;
+            let selector = format!("settings.category.{}", candidate.id());
+            let label = candidate.label(locale);
+            let hover_fill = theme::swatch(palette::SURFACE_HOVER);
+            let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
+            let ink = theme::swatch(if selected {
+                palette::ACCENT_ON_TINT
+            } else {
+                palette::TEXT_SECONDARY
+            });
+            strip = strip.child(
+                div()
                     .id(SharedString::from(selector.clone()))
                     .debug_selector({
                         let selector = selector.clone();
                         move || selector.clone()
                     })
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::NARROW))
+                    .h(metrics.compact_control_height())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .rounded(px(radius::MEDIUM))
+                    .border_1()
+                    .border_color(if selected {
+                        theme::swatch(palette::ACCENT)
+                    } else {
+                        theme::clear()
+                    })
+                    .when(selected, |pill| {
+                        pill.bg(theme::swatch(palette::ACCENT_TINT))
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |pill| {
+                        pill.hover(move |s| s.bg(hover_fill).text_color(hover_ink))
+                    })
+                    .text_size(metrics.caption_size())
+                    .text_color(ink)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.remember_ai_provider_editor_focus(_window, cx);
-                        this.settings_select_item(category, index, cx);
-                    })),
+                        this.settings_select_category(candidate, cx);
+                    }))
+                    .child(icons::icon(
+                        candidate.icon(),
+                        metrics.small_icon_size(),
+                        ink,
+                    ))
+                    .child(label),
             );
         }
-        let items = div()
+
+        let scroll_strip = div()
             .relative()
-            .w_full()
+            .flex_1()
             .min_w_0()
-            .child(items.child(reveal_chosen))
+            .child(strip.child(reveal_chosen))
             .child(crate::app::scrollbar::horizontal_bar(
-                "settings.picker.item.hbar",
-                self.settings_nav.item_scroll.clone(),
+                "settings.picker.category.hbar",
+                self.settings_nav.category_scroll.clone(),
             ));
+
         div()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
             .min_w_0()
+            .pt(metrics.scale(spacing::SNUG))
+            .pb(metrics.scale(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
             .gap(metrics.scale(spacing::TIGHT))
-            .child(categories)
-            .when(!Self::single_named_item(category, locale), |column| {
-                column.child(items)
-            })
+            .child(
+                div()
+                    .flex()
+                    .flex_nowrap()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(scroll_strip)
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(self.settings_search_button_compact(cx)),
+                    ),
+            )
             .when(self.settings_nav.nav_focus, |column| {
                 column.child(self.settings_nav_hint())
             })
@@ -1421,6 +1582,12 @@ impl ShelluneView {
                 ux.settings_line_height_hint,
                 self.settings_line_height_control(cx),
             ),
+            Item::FontLigatures => self.settings_row(
+                "font-ligatures",
+                label,
+                ux.settings_terminal_ligatures_hint,
+                self.settings_terminal_ligatures_switch(cx),
+            ),
             Item::Cursor => self.settings_stacked_row(
                 "cursor",
                 label,
@@ -1487,7 +1654,7 @@ impl ShelluneView {
                 ux.settings_finished_notice_hint,
                 self.settings_notice_control(AttentionKind::CommandFinished, cx),
             ),
-            Item::DesktopNotify => self.settings_row(
+            Item::DesktopNotify => self.settings_stacked_row(
                 "desktop-notify",
                 label,
                 ux.settings_desktop_notify_hint,
@@ -1726,8 +1893,9 @@ impl ShelluneView {
         )
     }
 
-    /// Live miniature terminal preview reflecting the current palette, font, size, line
-    /// height, and cursor shape so terminal settings changes are immediately legible.
+    /// Upgraded live terminal typography & theme preview card showing real primary + CJK
+    /// fonts, ligatures (`-> != => ===`), ASCII + CJK text, color scheme, size, line height,
+    /// selection highlight, and cursor style (R12, R13).
     fn settings_terminal_preview(&self) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -1746,18 +1914,23 @@ impl ShelluneView {
             crate::app::theme::TerminalScheme::Light => strings.theme_light,
             other => other.theme_name().unwrap_or(strings.theme_dark),
         };
+        let font_summary = match self.terminal_cjk_font_family.as_deref() {
+            Some(cjk) if !resolved.cjk_missing => format!("{} + {cjk}", resolved.primary),
+            _ => resolved.primary.clone(),
+        };
         let meta = format!(
-            "{} · {:.0} px · {:.2}×",
-            resolved.primary, font_size, self.terminal_line_height
+            "{font_summary} · {font_size:.0} px · {:.2}×",
+            self.terminal_line_height
         );
 
         let bg = gpui::rgb(pal.background);
         let fg = gpui::rgb(pal.foreground);
+        let red = gpui::rgb(pal.ansi[1]);
         let green = gpui::rgb(pal.ansi[2]);
         let yellow = gpui::rgb(pal.ansi[3]);
         let blue = gpui::rgb(pal.ansi[4]);
+        let magenta = gpui::rgb(pal.ansi[5]);
         let cyan = gpui::rgb(pal.ansi[6]);
-        let red = gpui::rgb(pal.ansi[1]);
         let muted = gpui::rgb(pal.ansi[8]);
         let selection_bg = gpui::rgb(pal.selection);
         let cursor_color = gpui::rgb(pal.cursor);
@@ -1792,15 +1965,39 @@ impl ShelluneView {
             shellune_terminal::CursorShape::Hidden => div().flex_none().size_0(),
         };
 
+        let window_dots = div()
+            .flex()
+            .items_center()
+            .gap(px(SCHEME_DOT_GAP))
+            .child(
+                div()
+                    .size(px(PREVIEW_WINDOW_DOT_SIZE))
+                    .rounded_full()
+                    .bg(red),
+            )
+            .child(
+                div()
+                    .size(px(PREVIEW_WINDOW_DOT_SIZE))
+                    .rounded_full()
+                    .bg(yellow),
+            )
+            .child(
+                div()
+                    .size(px(PREVIEW_WINDOW_DOT_SIZE))
+                    .rounded_full()
+                    .bg(green),
+            );
+
         div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .rounded(px(radius::MEDIUM))
+            .rounded(px(radius::LARGE))
             .border_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .border_color(theme::swatch(palette::BORDER_STRONG))
             .bg(theme::swatch(palette::CARD))
+            .elevation(Elevation::Raised)
             .overflow_hidden()
             .debug_selector(|| "settings.terminal.preview".to_owned())
             .child(
@@ -1820,24 +2017,26 @@ impl ShelluneView {
                             .flex()
                             .items_center()
                             .gap(metrics.scale(spacing::TIGHT))
+                            .child(window_dots)
                             .child(
                                 div()
                                     .text_size(metrics.caption_size())
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
                                     .child(ux.settings_terminal_preview_label),
                             )
-                            .child(
-                                div()
-                                    .px(metrics.scale(spacing::TIGHT))
-                                    .py(px(components::HAIRLINE_WIDTH))
-                                    .rounded(px(radius::SMALL))
-                                    .bg(theme::swatch(palette::ACCENT_TINT))
-                                    .text_size(metrics.caption_size())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                                    .child(SharedString::from(scheme_label)),
-                            ),
+                            .child(components::settings_pill_badge(
+                                scheme_label,
+                                Tone::Accent,
+                                metrics,
+                            ))
+                            .when(self.terminal_ligatures, |row| {
+                                row.child(components::settings_pill_badge(
+                                    ux.settings_font_ligatures_on_badge,
+                                    Tone::Positive,
+                                    metrics,
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -1858,8 +2057,6 @@ impl ShelluneView {
                     .px(metrics.scale(spacing::BASE))
                     .py(metrics.scale(spacing::SNUG))
                     .bg(bg)
-                    // The face, its fallbacks and its ligature features are the ones a
-                    // terminal is drawn in, so the preview shows what a pane will (R9).
                     .font(preview_font)
                     .text_size(px(preview_font_px))
                     .line_height(px(line_height_px))
@@ -1883,31 +2080,40 @@ impl ShelluneView {
                             .child(div().text_color(fg).child("src/app/terminal.rs  "))
                             .child(div().text_color(green).child("+42"))
                             .child(div().text_color(muted).child(" / "))
-                            .child(div().text_color(red).child("-8")),
+                            .child(div().text_color(red).child("-8  "))
+                            .child(div().text_color(magenta).child(CJK_PREVIEW_SAMPLE)),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .child(div().text_color(cyan).child("$ "))
-                            .child(div().text_color(fg).child("ssh "))
+                            .gap(metrics.scale(spacing::TIGHT))
                             .child(
                                 div()
-                                    .px(px(PREVIEW_SELECTION_PADDING))
-                                    .rounded(px(PREVIEW_SELECTION_RADIUS))
-                                    .bg(selection_bg)
-                                    .text_color(fg)
-                                    .child("prod-eu-1"),
+                                    .flex()
+                                    .items_center()
+                                    .child(div().text_color(cyan).child("$ "))
+                                    .child(div().text_color(fg).child("ssh "))
+                                    .child(
+                                        div()
+                                            .px(px(PREVIEW_SELECTION_PADDING))
+                                            .rounded(px(PREVIEW_SELECTION_RADIUS))
+                                            .bg(selection_bg)
+                                            .text_color(fg)
+                                            .child("prod-eu-1"),
+                                    )
+                                    .child(div().pl(px(PREVIEW_CURSOR_GAP)).child(cursor_el)),
                             )
-                            .child(div().pl(px(PREVIEW_CURSOR_GAP)).child(cursor_el)),
-                    )
-                    // One run, so a face with ligatures joins these when they are on.
-                    .child(
-                        div()
-                            .text_color(muted)
-                            .debug_selector(|| "settings.terminal.preview.ligatures".to_owned())
-                            .child(LIGATURE_SAMPLE),
+                            // Single contiguous text run so fonts with ligatures join them live.
+                            .child(
+                                div()
+                                    .text_color(muted)
+                                    .debug_selector(|| {
+                                        "settings.terminal.preview.ligatures".to_owned()
+                                    })
+                                    .child(LIGATURE_SAMPLE),
+                            ),
                     ),
             )
     }
@@ -1937,28 +2143,22 @@ impl ShelluneView {
         self.terminal_ligatures_focus.is_focused(window)
     }
 
-    /// The keyboard stops of the typography card, in drawn order: the primary font,
-    /// the CJK fallback and the ligature switch. Tab and Shift+Tab walk them as one
-    /// ring from any of the three (R9).
+    /// Keyboard Tab ring across the Typography font pickers and sibling Font Ligatures row (R9, R12).
     pub(super) fn terminal_typography_tab_stops(&self) -> Vec<TabStop> {
         vec![
-            TabStop::Field(self.terminal_font_field.clone()),
-            TabStop::Field(self.terminal_cjk_font_field.clone()),
+            TabStop::Control(self.terminal_font_picker.primary_trigger_focus.clone()),
+            TabStop::Control(self.terminal_font_picker.cjk_trigger_focus.clone()),
             TabStop::Control(self.terminal_ligatures_focus.clone()),
         ]
     }
 
-    /// The font ligature switch with its label and what it does (R9).
-    ///
-    /// It is a keyboard stop of the typography card: Tab reaches it from the font
-    /// fields, Enter and Space switch it, and it carries the focus ring while it has
-    /// the keyboard.
-    fn settings_terminal_ligatures_control(&self, cx: &mut Context<Self>) -> Div {
+    /// Decoupled sibling Font Ligatures switch control (R9, R12).
+    fn settings_terminal_ligatures_switch(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let metrics = self.metrics();
         let ux = copy::ux();
         let on = self.terminal_ligatures;
         let ring = theme::swatch(palette::FOCUS_RING);
-        let switch = components::labelled_switch(
+        components::labelled_switch(
             on,
             if on { ux.notice_on } else { ux.notice_off },
             "settings.terminal.ligatures",
@@ -2002,55 +2202,28 @@ impl ShelluneView {
             }
         }))
         .on_click(cx.listener(|view, event: &gpui::ClickEvent, _window, cx| {
-            // Enter and Space were answered on key down; their key-up click is not a
-            // second press.
             if matches!(event, gpui::ClickEvent::Keyboard(_)) {
                 return;
             }
             view.set_terminal_ligatures(!view.terminal_ligatures, cx);
-        }));
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(metrics.scale(spacing::SNUG))
-            .w_full()
-            .min_w_0()
-            .debug_selector(|| "settings.terminal.ligatures.row".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(ux.settings_terminal_ligatures),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(ux.settings_terminal_ligatures_hint),
-                    ),
-            )
-            .child(switch)
+        }))
     }
 
-    /// Renders the Terminal category as four focused, clearly titled setting cards while
-    /// preserving every per-item scroll anchor, focus accent mark, and debug selector.
-    fn settings_terminal_groups(&self, shown: Item, cx: &mut Context<Self>) -> Div {
+    /// Renders the Terminal category as four clearly titled, hairline-divided setting cards
+    /// with decoupled sibling Font Ligatures row (R12, R13).
+    fn settings_terminal_groups(&self, highlighted: Option<Item>, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
         let groups: [(&'static str, &[Item]); 4] = [
             (ux.settings_terminal_group_appearance, &[Item::Scheme]),
             (
                 ux.settings_terminal_group_typography,
-                &[Item::FontSize, Item::FontFamily, Item::LineHeight],
+                &[
+                    Item::FontSize,
+                    Item::FontFamily,
+                    Item::LineHeight,
+                    Item::FontLigatures,
+                ],
             ),
             (
                 ux.settings_terminal_group_cursor_buffer,
@@ -2067,41 +2240,22 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::BASE))
+            .gap(metrics.scale(spacing::LOOSE))
             .debug_selector(|| "settings.group.terminal".to_owned());
 
         for (heading, items) in groups {
             let count = items.len();
-            let mut card = components::card(metrics).w_full().p(px(0.0)).gap(px(0.0));
+            let mut card = components::settings_surface_card(metrics)
+                .p(px(0.0))
+                .gap(px(0.0))
+                .overflow_hidden();
             for (index, &item) in items.iter().enumerate() {
-                let chosen = item == shown;
-                let page = format!("settings.page.{}", item.id());
-                let card_id = format!("settings.card.{}", item.id());
-                card = card.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .w_full()
-                        .min_w_0()
-                        .debug_selector(move || page.clone())
-                        .when(index + 1 < count, |row| {
-                            row.border_b_1()
-                                .border_color(theme::swatch(palette::BORDER))
-                        })
-                        .child(self.settings_item_anchor(item))
-                        .child(
-                            components::accent_mark(chosen, metrics)
-                                .h_auto()
-                                .my(metrics.scale(spacing::SNUG)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .debug_selector(move || card_id.clone())
-                                .child(self.settings_item_row(item, cx)),
-                        ),
-                );
+                card = card.child(self.settings_item_row_slot(
+                    item,
+                    index + 1 < count,
+                    highlighted == Some(item),
+                    cx,
+                ));
             }
             stack = stack.child(
                 div()
@@ -2110,14 +2264,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div()
-                            .px(metrics.scale(spacing::HAIRLINE))
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(heading),
-                    )
+                    .child(self.settings_section_header(heading, None))
                     .child(card),
             );
         }
@@ -2125,8 +2272,9 @@ impl ShelluneView {
         stack
     }
 
-    /// The terminal's own palette: visual swatch cards grouped into base modes and built-in
-    /// themes so every scheme's dark/light polarity and ANSI mood are legible at a glance (R7).
+    /// Upgraded Terminal color scheme gallery: roomy responsive swatch cards with taller
+    /// terminal preview strips, ANSI palette dots, non-cramped polarity pills, and crisp
+    /// active check badges (R13).
     fn settings_scheme_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -2134,6 +2282,7 @@ impl ShelluneView {
         let current = self.terminal_scheme();
         let app_appearance = theme::appearance();
         let hover = theme::swatch(palette::SURFACE_HOVER);
+        let hover_border = theme::swatch(palette::BORDER_STRONG);
 
         let build_card = |index: usize,
                           candidate: crate::app::theme::TerminalScheme,
@@ -2174,8 +2323,9 @@ impl ShelluneView {
                                 div()
                                     .text_size(px(SCHEME_TAG_TEXT))
                                     .font_family(terminal::monospace_family())
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(gpui::rgb(dark_pal.ansi[2]))
-                                    .child(">_"),
+                                    .child("~ $"),
                             ),
                     )
                     .child(
@@ -2189,8 +2339,9 @@ impl ShelluneView {
                                 div()
                                     .text_size(px(SCHEME_TAG_TEXT))
                                     .font_family(terminal::monospace_family())
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(gpui::rgb(light_pal.ansi[4]))
-                                    .child(">_"),
+                                    .child("~ $"),
                             ),
                     )
             } else {
@@ -2216,23 +2367,75 @@ impl ShelluneView {
                     .justify_between()
                     .w_full()
                     .h(metrics.scale(SCHEME_SWATCH_HEIGHT))
-                    .px(metrics.scale(spacing::TIGHT))
+                    .px(metrics.scale(spacing::SNUG))
                     .rounded(px(radius::SMALL))
                     .border_1()
                     .border_color(theme::swatch(palette::BORDER))
                     .bg(gpui::rgb(pal.background))
                     .child(
                         div()
-                            .text_size(px(SCHEME_TAG_TEXT))
+                            .flex()
+                            .items_center()
+                            .gap(metrics.scale(spacing::HALF))
                             .font_family(terminal::monospace_family())
+                            .text_size(px(SCHEME_TAG_TEXT))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui::rgb(pal.foreground))
-                            .child(">_"),
+                            .child(div().text_color(gpui::rgb(pal.ansi[2])).child("~"))
+                            .child(div().text_color(gpui::rgb(pal.foreground)).child("$")),
                     )
                     .child(dot_row)
             };
 
-            let mut tile = div()
+            let footer = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .w_full()
+                .min_w_0()
+                .pt(metrics.scale(spacing::HALF))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::HALF))
+                        .when(active, |row| {
+                            row.child(icons::icon(
+                                Icon::Check,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::ACCENT_ON_TINT),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(theme::swatch(if active {
+                                    palette::ACCENT_ON_TINT
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                }))
+                                .child(SharedString::from(label)),
+                        ),
+                )
+                .when(!compact_base, |row| {
+                    row.child(components::settings_pill_badge(
+                        polarity,
+                        if active { Tone::Accent } else { Tone::Neutral },
+                        metrics,
+                    ))
+                });
+
+            div()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector({
                     let selector = selector.clone();
@@ -2252,9 +2455,9 @@ impl ShelluneView {
                 .when(!compact_base, |tile| {
                     tile.w(metrics.scale(SCHEME_TILE_WIDTH))
                 })
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.scale(spacing::HALF))
                 .p(metrics.scale(spacing::TIGHT))
-                .rounded(px(radius::SMALL))
+                .rounded(px(radius::MEDIUM))
                 .border_1()
                 .border_color(theme::swatch(if active {
                     palette::ACCENT
@@ -2267,56 +2470,15 @@ impl ShelluneView {
                     palette::SURFACE
                 }))
                 .cursor_pointer()
-                .when(!active, |tile| tile.hover(move |style| style.bg(hover)))
+                .when(!active, |tile| {
+                    tile.hover(move |style| style.bg(hover).border_color(hover_border))
+                })
+                .when(active, |tile| tile.elevation(Elevation::Raised))
                 .on_click(cx.listener(move |view, _event, _window, cx| {
                     view.set_terminal_scheme(candidate, cx);
                 }))
                 .child(swatch)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .w_full()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(theme::swatch(if active {
-                                    palette::ACCENT_ON_TINT
-                                } else {
-                                    palette::TEXT_PRIMARY
-                                }))
-                                .child(SharedString::from(label)),
-                        )
-                        .when(!compact_base, |row| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(SCHEME_TAG_TEXT))
-                                    .text_color(theme::swatch(if active {
-                                        palette::ACCENT_ON_TINT
-                                    } else {
-                                        palette::TEXT_MUTED
-                                    }))
-                                    .child(SharedString::from(polarity)),
-                            )
-                        }),
-                );
-
-            if active {
-                tile = tile.shadow_xs();
-            }
-            tile
+                .child(footer)
         };
 
         let mut base_row = div()
@@ -2350,14 +2512,14 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.scale(spacing::BASE))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.scale(spacing::TIGHT))
                     .child(
                         div()
                             .text_size(metrics.caption_size())
@@ -2373,7 +2535,7 @@ impl ShelluneView {
                     .flex_col()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.scale(spacing::TIGHT))
                     .child(
                         div()
                             .text_size(metrics.caption_size())
@@ -2385,14 +2547,635 @@ impl ShelluneView {
             )
     }
 
-    /// Custom terminal monospace / Nerd Font and CJK fallback configuration with missing-font
-    /// warning and bordered clickable preset chips (R7).
+    /// Opens the searchable installed-font combobox for `target` and focuses its search field (R12).
+    pub(super) fn open_terminal_font_picker(
+        &mut self,
+        target: TerminalFontPickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_font_picker.open_target == Some(target) {
+            self.close_terminal_font_picker(Some(window), cx);
+            return;
+        }
+        self.terminal_font_picker.open_target = Some(target);
+        self.terminal_font_picker.highlighted_index = 0;
+        self.terminal_font_picker.last_query.clear();
+        let placeholder = copy::ux_for(self.workspace.locale()).settings_font_search_placeholder;
+        self.terminal_font_picker
+            .search_field
+            .update(cx, |field, cx| {
+                field.set_placeholder(placeholder, cx);
+                field.set_text("", cx);
+            });
+        self.terminal_font_picker.scroll.scroll_to_top_of_item(0);
+        window.focus(
+            self.terminal_font_picker
+                .search_field
+                .read(cx)
+                .focus_handle(),
+        );
+        cx.notify();
+    }
+
+    /// Closes the terminal font picker dropdown and optionally restores focus to its trigger (R12).
+    pub(super) fn close_terminal_font_picker(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.terminal_font_picker.open_target.take();
+        self.terminal_font_picker.highlighted_index = 0;
+        if let (Some(target), Some(window)) = (previous, window) {
+            window.focus(self.terminal_font_picker.trigger_focus(target));
+        }
+        cx.notify();
+    }
+
+    /// Commits a selected font option for `target`, closes the picker, and restores trigger focus.
+    fn commit_terminal_font_option(
+        &mut self,
+        target: TerminalFontPickerTarget,
+        option: FontPickerOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = match option {
+            FontPickerOption::SystemDefault => None,
+            FontPickerOption::Installed(name) | FontPickerOption::Custom(name) => Some(name),
+        };
+        match target {
+            TerminalFontPickerTarget::Primary => self.set_terminal_font_family(next, cx),
+            TerminalFontPickerTarget::Cjk => self.set_terminal_cjk_font_family(next, cx),
+        }
+        self.close_terminal_font_picker(Some(window), cx);
+    }
+
+    /// Handles `Up` / `Down` / `Enter` / `Esc` while the searchable terminal font picker is open (R12).
+    pub(super) fn terminal_font_picker_handle_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.terminal_font_picker.open_target else {
+            return false;
+        };
+        let stroke = &event.keystroke;
+        let modifiers = &stroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return false;
+        }
+        let query = self
+            .terminal_font_picker
+            .search_field
+            .read(cx)
+            .text()
+            .to_owned();
+        let catalog =
+            terminal::filter_font_candidates(&self.installed_fonts, &query, target.kind());
+        let total = catalog.total_selectable();
+        match stroke.key.as_str() {
+            "escape" => {
+                self.close_terminal_font_picker(Some(window), cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                true
+            }
+            "up" => {
+                if total > 0 {
+                    let current = self.terminal_font_picker.highlighted_index.min(total - 1);
+                    self.terminal_font_picker.highlighted_index = current.saturating_sub(1);
+                    self.terminal_font_picker
+                        .scroll
+                        .scroll_to_item(self.terminal_font_picker.highlighted_index);
+                    cx.notify();
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                true
+            }
+            "down" => {
+                if total > 0 {
+                    let current = self.terminal_font_picker.highlighted_index.min(total - 1);
+                    self.terminal_font_picker.highlighted_index = (current + 1).min(total - 1);
+                    self.terminal_font_picker
+                        .scroll
+                        .scroll_to_item(self.terminal_font_picker.highlighted_index);
+                    cx.notify();
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                true
+            }
+            "enter" => {
+                if total > 0 {
+                    let idx = self.terminal_font_picker.highlighted_index.min(total - 1);
+                    if let Some(option) = catalog.option_at(idx) {
+                        self.commit_terminal_font_option(target, option, window, cx);
+                    }
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// One combobox trigger button for Primary monospace or CJK fallback (R12).
+    fn settings_font_picker_trigger(
+        &self,
+        target: TerminalFontPickerTarget,
+        configured: Option<&str>,
+        missing: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let open = self.terminal_font_picker.open_target == Some(target);
+        let focus = self.terminal_font_picker.trigger_focus(target).clone();
+        let (trigger_id, display_label, use_custom_face, dot_tone) = match (target, configured) {
+            (TerminalFontPickerTarget::Primary, Some(name)) => (
+                "settings.terminal.font.trigger",
+                name.to_owned(),
+                !missing,
+                if missing {
+                    Some(Tone::Warning)
+                } else {
+                    Some(Tone::Positive)
+                },
+            ),
+            (TerminalFontPickerTarget::Primary, None) => (
+                "settings.terminal.font.trigger",
+                copy::fill(
+                    ux.settings_font_system_default_named,
+                    &[("font", terminal::monospace_family())],
+                ),
+                false,
+                None,
+            ),
+            (TerminalFontPickerTarget::Cjk, Some(name)) => (
+                "settings.terminal.cjk_font.trigger",
+                name.to_owned(),
+                !missing,
+                if missing {
+                    Some(Tone::Warning)
+                } else {
+                    Some(Tone::Positive)
+                },
+            ),
+            (TerminalFontPickerTarget::Cjk, None) => (
+                "settings.terminal.cjk_font.trigger",
+                ux.settings_font_cjk_auto.to_owned(),
+                false,
+                None,
+            ),
+        };
+        let state = if open {
+            components::ControlState::Focused
+        } else {
+            components::ControlState::Resting
+        };
+        let hover_border = theme::swatch(palette::BORDER_STRONG);
+        let hover_bg = theme::swatch(palette::SURFACE_HOVER);
+        let leading = match dot_tone {
+            Some(tone) => components::status_dot(tone, metrics).into_any_element(),
+            None => icons::icon(
+                match target {
+                    TerminalFontPickerTarget::Primary => Icon::Terminal,
+                    TerminalFontPickerTarget::Cjk => Icon::Globe,
+                },
+                metrics.small_icon_size(),
+                theme::swatch(palette::TEXT_MUTED),
+            )
+            .into_any_element(),
+        };
+
+        components::field_frame(state, metrics)
+            .id(trigger_id)
+            .debug_selector(move || trigger_id.to_owned())
+            .w_full()
+            .min_w_0()
+            .h(metrics.control_height())
+            .justify_between()
+            .gap(metrics.scale(spacing::TIGHT))
+            .cursor_pointer()
+            .track_focus(&focus)
+            .focus(super::files_focus_ring)
+            .when(!open, |el| {
+                el.hover(move |s| s.border_color(hover_border).bg(hover_bg))
+            })
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.open_terminal_font_picker(target, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let stroke = &event.keystroke;
+                let modifiers = &stroke.modifiers;
+                let bare = !modifiers.control && !modifiers.alt && !modifiers.platform;
+                match stroke.key.as_str() {
+                    "enter" | "space" | "down" if bare && !modifiers.shift => {
+                        this.open_terminal_font_picker(target, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "up" if bare && !modifiers.shift => {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "tab" if bare => {
+                        let stops = this.terminal_typography_tab_stops();
+                        let trigger = this.terminal_font_picker.trigger_focus(target);
+                        if let Some(index) = stops.iter().position(|stop| stop.is_control(trigger))
+                        {
+                            TabStop::step(&stops, index, modifiers.shift, window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(leading)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.label_size())
+                            .when(use_custom_face, |el| {
+                                el.font_family(SharedString::from(display_label.clone()))
+                            })
+                            .text_color(theme::swatch(if configured.is_some() {
+                                palette::TEXT_PRIMARY
+                            } else {
+                                palette::TEXT_SECONDARY
+                            }))
+                            .child(SharedString::from(display_label)),
+                    ),
+            )
+            .child(icons::icon(
+                if open {
+                    Icon::ChevronUp
+                } else {
+                    Icon::ChevronDown
+                },
+                metrics.small_icon_size(),
+                theme::swatch(palette::TEXT_MUTED),
+            ))
+    }
+
+    /// Searchable, independently scrollable installed-font dropdown panel (R12).
+    fn settings_font_picker_panel(
+        &self,
+        target: TerminalFontPickerTarget,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let query = self
+            .terminal_font_picker
+            .search_field
+            .read(cx)
+            .text()
+            .to_owned();
+        let catalog =
+            terminal::filter_font_candidates(&self.installed_fonts, &query, target.kind());
+        let total = catalog.total_selectable();
+        let highlighted = if total > 0 {
+            self.terminal_font_picker.highlighted_index.min(total - 1)
+        } else {
+            0
+        };
+        let active_value = match target {
+            TerminalFontPickerTarget::Primary => self.terminal_font_family.as_deref(),
+            TerminalFontPickerTarget::Cjk => self.terminal_cjk_font_family.as_deref(),
+        };
+        let target_label = match target {
+            TerminalFontPickerTarget::Primary => ux.settings_terminal_font_primary_label,
+            TerminalFontPickerTarget::Cjk => ux.settings_terminal_cjk_font_label,
+        };
+        let sample_text = match target {
+            TerminalFontPickerTarget::Primary => FONT_SAMPLE_PRIMARY,
+            TerminalFontPickerTarget::Cjk => FONT_SAMPLE_CJK,
+        };
+        let count_badge = copy::fill(
+            ux.settings_font_count,
+            &[("count", &self.installed_fonts.len().to_string())],
+        );
+        let hover_bg = theme::swatch(palette::SURFACE_HOVER);
+
+        let mut list = div()
+            .id("settings.terminal.font.picker.list")
+            .debug_selector(|| "settings.terminal.font.picker.list".to_owned())
+            .track_scroll(&self.terminal_font_picker.scroll)
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .max_h(metrics.scale(FONT_PICKER_LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .gap(px(components::HAIRLINE_WIDTH));
+
+        let mut option_idx = 0usize;
+
+        let build_row = |idx: usize,
+                         label: String,
+                         sample: Option<(String, Option<String>)>,
+                         badge: Option<(&'static str, Tone)>,
+                         selected: bool,
+                         is_highlighted: bool,
+                         option: FontPickerOption,
+                         cx: &mut Context<Self>| {
+            let selector = format!("settings.terminal.font.option.{idx}");
+            div()
+                .id(("settings.terminal.font.option", idx))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HALF + spacing::HAIRLINE))
+                .rounded(px(radius::SMALL))
+                .bg(if is_highlighted {
+                    theme::swatch(palette::ACCENT_TINT)
+                } else {
+                    theme::clear()
+                })
+                .cursor_pointer()
+                .when(!is_highlighted, |row| row.hover(move |s| s.bg(hover_bg)))
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.commit_terminal_font_option(target, option.clone(), window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(components::accent_mark(is_highlighted, metrics))
+                        .child(if selected {
+                            icons::icon(
+                                Icon::Check,
+                                metrics.small_icon_size(),
+                                theme::swatch(if is_highlighted {
+                                    palette::ACCENT_ON_TINT
+                                } else {
+                                    palette::ACCENT
+                                }),
+                            )
+                            .into_any_element()
+                        } else {
+                            div()
+                                .flex_none()
+                                .w(metrics.small_icon_size())
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.label_size())
+                                .font_weight(if selected || is_highlighted {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(theme::swatch(if is_highlighted {
+                                    palette::ACCENT_ON_TINT
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                }))
+                                .child(SharedString::from(label)),
+                        ),
+                )
+                .when_some(sample, |row, (text, family)| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .when_some(family, |el, fam| el.font_family(SharedString::from(fam)))
+                            .text_color(theme::swatch(if is_highlighted {
+                                palette::ACCENT_ON_TINT
+                            } else {
+                                palette::TEXT_MUTED
+                            }))
+                            .child(SharedString::from(text)),
+                    )
+                })
+                .when_some(badge, |row, (text, tone)| {
+                    row.child(components::settings_pill_badge(text, tone, metrics))
+                })
+        };
+
+        let section_header = |title: &'static str, count: usize| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .px(metrics.scale(spacing::TIGHT))
+                .pt(metrics.scale(spacing::TIGHT))
+                .pb(metrics.scale(spacing::HAIRLINE))
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(title),
+                )
+                .child(components::badge(count, Tone::Neutral, metrics))
+        };
+
+        if catalog.include_system_default {
+            let idx = option_idx;
+            option_idx += 1;
+            let default_detail = match target {
+                TerminalFontPickerTarget::Primary => terminal::monospace_family().to_owned(),
+                TerminalFontPickerTarget::Cjk => ux.settings_font_cjk_auto.to_owned(),
+            };
+            list = list.child(build_row(
+                idx,
+                ux.settings_font_system_default.to_owned(),
+                Some((default_detail, None)),
+                None,
+                active_value.is_none(),
+                idx == highlighted,
+                FontPickerOption::SystemDefault,
+                cx,
+            ));
+        }
+
+        if !catalog.recommended.is_empty() {
+            let group_title = match target {
+                TerminalFontPickerTarget::Primary => ux.settings_font_group_recommended,
+                TerminalFontPickerTarget::Cjk => ux.settings_font_group_cjk,
+            };
+            list = list.child(section_header(group_title, catalog.recommended.len()));
+            for name in &catalog.recommended {
+                let idx = option_idx;
+                option_idx += 1;
+                let selected = active_value.is_some_and(|v| v.eq_ignore_ascii_case(name));
+                list = list.child(build_row(
+                    idx,
+                    name.clone(),
+                    Some((sample_text.to_owned(), Some(name.clone()))),
+                    None,
+                    selected,
+                    idx == highlighted,
+                    FontPickerOption::Installed(name.clone()),
+                    cx,
+                ));
+            }
+        }
+
+        if !catalog.other.is_empty() {
+            list = list.child(section_header(
+                ux.settings_font_group_other,
+                catalog.other.len(),
+            ));
+            for name in &catalog.other {
+                let idx = option_idx;
+                option_idx += 1;
+                let selected = active_value.is_some_and(|v| v.eq_ignore_ascii_case(name));
+                list = list.child(build_row(
+                    idx,
+                    name.clone(),
+                    Some((sample_text.to_owned(), Some(name.clone()))),
+                    None,
+                    selected,
+                    idx == highlighted,
+                    FontPickerOption::Installed(name.clone()),
+                    cx,
+                ));
+            }
+        }
+
+        if let Some(custom) = catalog.custom_entry {
+            let idx = option_idx;
+            let label = copy::fill(ux.settings_font_use_custom, &[("font", custom.as_str())]);
+            let selected = active_value.is_some_and(|v| v.eq_ignore_ascii_case(&custom));
+            list = list.child(build_row(
+                idx,
+                label,
+                None,
+                Some((ux.settings_font_custom_badge, Tone::Warning)),
+                selected,
+                idx == highlighted,
+                FontPickerOption::Custom(custom),
+                cx,
+            ));
+        } else if self.installed_fonts.is_empty() && query.trim().is_empty() {
+            list = list.child(
+                div()
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::SNUG))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(ux.settings_font_empty_hint),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .p(metrics.scale(spacing::SNUG))
+            .gap(metrics.scale(spacing::TIGHT))
+            .rounded(px(radius::LARGE))
+            .bg(theme::swatch(palette::RAISED))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER_STRONG))
+            .elevation(Elevation::Overlay)
+            .debug_selector(|| "settings.terminal.font.picker".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .child(target_label),
+                            )
+                            .when(!self.installed_fonts.is_empty(), |row| {
+                                row.child(components::settings_pill_badge(
+                                    count_badge,
+                                    Tone::Neutral,
+                                    metrics,
+                                ))
+                            }),
+                    )
+                    .child(
+                        components::icon_only_button(Icon::Close, metrics)
+                            .id("settings.terminal.font.picker.close")
+                            .debug_selector(|| "settings.terminal.font.picker.close".to_owned())
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.close_terminal_font_picker(Some(window), cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "settings.terminal.font.picker.search".to_owned())
+                    .child(self.terminal_font_picker.search_field.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .child(list)
+                    .child(crate::app::scrollbar::bar(
+                        "settings.terminal.font.picker.scrollbar",
+                        self.terminal_font_picker.scroll.clone(),
+                    )),
+            )
+            .child(
+                div()
+                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .border_t_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(ux.settings_font_picker_keys),
+            )
+    }
+
+    /// Searchable system-installed font combobox pickers for Primary monospace and CJK
+    /// fallback, with installed-state badges on quick presets, manual custom fallback,
+    /// one-click reset, and missing-font warnings (R12).
     fn settings_terminal_font_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
         let hover = theme::swatch(palette::SURFACE_HOVER);
+        let hover_border = theme::swatch(palette::BORDER_STRONG);
         let resolved = self.settings_preview_resolved_font();
         let current_primary = self.terminal_font_family.as_deref().unwrap_or("");
+        let has_catalog = !self.installed_fonts.is_empty();
 
         let mut presets = div()
             .flex()
@@ -2402,6 +3185,8 @@ impl ShelluneView {
             .debug_selector(|| "settings.terminal.font.presets".to_owned());
         for (idx, preset) in terminal::TERMINAL_FONT_PRESETS.iter().enumerate() {
             let active = current_primary.eq_ignore_ascii_case(preset);
+            let installed =
+                !has_catalog || terminal::font_family_available(preset, &self.installed_fonts);
             let name = (*preset).to_owned();
             presets = presets.child(
                 div()
@@ -2411,9 +3196,10 @@ impl ShelluneView {
                     .debug_selector(move || format!("settings.terminal.font.preset.{idx}"))
                     .flex()
                     .items_center()
+                    .gap(metrics.scale(spacing::NARROW))
                     .px(metrics.scale(spacing::SNUG))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
+                    .py(metrics.scale(spacing::HALF))
+                    .rounded(px(radius::MEDIUM))
                     .border_1()
                     .border_color(theme::swatch(if active {
                         palette::ACCENT
@@ -2433,15 +3219,31 @@ impl ShelluneView {
                     })
                     .text_color(theme::swatch(if active {
                         palette::ACCENT_ON_TINT
-                    } else {
+                    } else if installed {
                         palette::TEXT_PRIMARY
+                    } else {
+                        palette::TEXT_MUTED
                     }))
                     .cursor_pointer()
-                    .when(!active, |chip| chip.hover(move |style| style.bg(hover)))
+                    .when(!active, |chip| {
+                        chip.hover(move |style| style.bg(hover).border_color(hover_border))
+                    })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.terminal_font_picker.close();
                         this.set_terminal_font_family(Some(name.clone()), cx);
                     }))
-                    .child(*preset),
+                    .when(has_catalog && installed, |chip| {
+                        chip.tooltip(components::tooltip(ux.settings_font_installed_badge))
+                            .child(components::status_dot(Tone::Positive, metrics))
+                    })
+                    .child(*preset)
+                    .when(has_catalog && !installed, |chip| {
+                        chip.child(components::settings_pill_badge(
+                            ux.settings_font_not_installed_badge,
+                            Tone::Neutral,
+                            metrics,
+                        ))
+                    }),
             );
         }
 
@@ -2450,7 +3252,7 @@ impl ShelluneView {
             .flex_col()
             .flex_1()
             .min_w(metrics.scale(FONT_COLUMN_MIN_WIDTH))
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::HALF))
             .child(
                 div()
                     .flex()
@@ -2475,6 +3277,7 @@ impl ShelluneView {
                             .debug_selector(|| "settings.terminal.font.reset".to_owned())
                             .on_click(cx.listener(
                                 |this, _event, _window, cx| {
+                                    this.terminal_font_picker.close();
                                     this.set_terminal_font_family(None, cx);
                                 },
                             )),
@@ -2486,7 +3289,12 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .debug_selector(|| "settings.terminal.font".to_owned())
-                    .child(self.terminal_font_field.clone()),
+                    .child(self.settings_font_picker_trigger(
+                        TerminalFontPickerTarget::Primary,
+                        self.terminal_font_family.as_deref(),
+                        resolved.primary_missing,
+                        cx,
+                    )),
             );
 
         if resolved.primary_missing
@@ -2509,7 +3317,7 @@ impl ShelluneView {
             .flex_col()
             .flex_1()
             .min_w(metrics.scale(FONT_COLUMN_MIN_WIDTH))
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::HALF))
             .child(
                 div()
                     .flex()
@@ -2534,6 +3342,7 @@ impl ShelluneView {
                             .debug_selector(|| "settings.terminal.cjk_font.reset".to_owned())
                             .on_click(cx.listener(
                                 |this, _event, _window, cx| {
+                                    this.terminal_font_picker.close();
                                     this.set_terminal_cjk_font_family(None, cx);
                                 },
                             )),
@@ -2545,7 +3354,12 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .debug_selector(|| "settings.terminal.cjk_font".to_owned())
-                    .child(self.terminal_cjk_font_field.clone()),
+                    .child(self.settings_font_picker_trigger(
+                        TerminalFontPickerTarget::Cjk,
+                        self.terminal_cjk_font_family.as_deref(),
+                        resolved.cjk_missing,
+                        cx,
+                    )),
             );
 
         if resolved.cjk_missing
@@ -2576,13 +3390,16 @@ impl ShelluneView {
                     .child(primary_col)
                     .child(cjk_col),
             )
+            .when_some(self.terminal_font_picker.open_target, |col, target| {
+                col.child(self.settings_font_picker_panel(target, cx))
+            })
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.scale(spacing::HALF))
                     .child(
                         div()
                             .text_size(metrics.caption_size())
@@ -2591,26 +3408,35 @@ impl ShelluneView {
                     )
                     .child(presets),
             )
-            .child(self.settings_terminal_ligatures_control(cx))
     }
 
-    /// Terminal line-height ratio bordered stepper (`1.00..=1.80`, step `0.05`, default `1.25`) (R7).
+    /// Unified equal-height rounded stepper frame shared by Font Size and Line Height (R13).
+    fn settings_stepper_frame(&self) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .h(self.metrics().control_height())
+            .rounded(px(radius::MEDIUM))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::SURFACE))
+            .overflow_hidden()
+    }
+
+    /// Terminal line-height ratio unified stepper (`1.00..=1.80`, step `0.05`, default `1.25`).
     fn settings_line_height_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ratio = self.terminal_line_height;
         let changed = (ratio - shellune_terminal::LINE_HEIGHT_RATIO).abs() >= 0.005;
         let hover = theme::swatch(palette::SURFACE_HOVER);
-        div()
-            .flex()
-            .items_center()
-            .flex_none()
-            .rounded(px(radius::SMALL))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::SURFACE))
-            .overflow_hidden()
+        self.settings_stepper_frame()
             .child(
                 components::icon_button("-", metrics)
+                    .w(metrics.scale(STEPPER_BUTTON_WIDTH))
+                    .h_full()
+                    .rounded(px(0.0))
+                    .border_0()
                     .id("settings.line_height.less")
                     .debug_selector(|| "settings.line_height.less".to_owned())
                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -2624,8 +3450,8 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .min_w(metrics.scale(FONT_VALUE_WIDTH + 12.0))
-                    .min_h(metrics.hit_target())
+                    .min_w(metrics.scale(STEPPER_VALUE_WIDTH))
+                    .h_full()
                     .px(metrics.scale(spacing::TIGHT))
                     .border_l_1()
                     .border_r_1()
@@ -2648,6 +3474,10 @@ impl ShelluneView {
             )
             .child(
                 components::icon_button("+", metrics)
+                    .w(metrics.scale(STEPPER_BUTTON_WIDTH))
+                    .h_full()
+                    .rounded(px(0.0))
+                    .border_0()
                     .id("settings.line_height.more")
                     .when_some(
                         self.settings_target_focus("settings.line_height.more"),
@@ -2660,7 +3490,37 @@ impl ShelluneView {
             )
     }
 
-    /// Terminal cursor shape and blink toggle with aligned sub-rows (R7).
+    /// Reusable aligned sub-row for compound Settings controls (Cursor, Clipboard, Notices) (R13).
+    pub(super) fn settings_sub_row(
+        &self,
+        label: &'static str,
+        with_divider: bool,
+        control: impl IntoElement,
+    ) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(metrics.scale(spacing::SNUG))
+            .w_full()
+            .min_w_0()
+            .when(with_divider, |row| {
+                row.pt(metrics.scale(spacing::TIGHT))
+                    .border_t_1()
+                    .border_color(theme::swatch(palette::BORDER))
+            })
+            .child(
+                div()
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(label),
+            )
+            .child(control)
+    }
+
+    /// Terminal cursor shape and blink toggle with clean hairline-separated sub-rows.
     fn settings_cursor_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -2702,52 +3562,29 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.scale(spacing::SNUG))
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(ux.settings_terminal_cursor_shape_label),
-                    )
-                    .child(shape_picker),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.scale(spacing::SNUG))
-                    .w_full()
-                    .min_w_0()
-                    .pt(metrics.scale(spacing::HAIRLINE))
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(ux.settings_cursor_blink),
-                    )
-                    .child(self.switch_control(
-                        "settings.cursor.blink",
-                        self.terminal_cursor_blink,
-                        cx,
-                        |view, on, cx| view.set_terminal_cursor_blink(on, cx),
-                    )),
-            )
+            .child(self.settings_sub_row(
+                ux.settings_terminal_cursor_shape_label,
+                false,
+                shape_picker,
+            ))
+            .child(self.settings_sub_row(
+                ux.settings_cursor_blink,
+                true,
+                self.switch_control(
+                    "settings.cursor.blink",
+                    self.terminal_cursor_blink,
+                    cx,
+                    |view, on, cx| view.set_terminal_cursor_blink(on, cx),
+                ),
+            ))
     }
 
-    /// Terminal scrollback line limit field + bordered preset chips (`1_000..=100_000`) (R7).
+    /// Terminal scrollback line limit field + clean preset pills (`1_000..=100_000`).
     fn settings_scrollback_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
         let hover = theme::swatch(palette::SURFACE_HOVER);
+        let hover_border = theme::swatch(palette::BORDER_STRONG);
         let presets: [(u32, &'static str); 5] = [
             (2_000, "2,000"),
             (10_000, "10,000"),
@@ -2759,7 +3596,7 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.scale(spacing::HALF));
         for (index, &(lines, label)) in presets.iter().enumerate() {
             let active = lines == self.terminal_scrollback;
             let selector = format!("settings.scrollback.preset.{index}");
@@ -2770,8 +3607,8 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
+                    .py(metrics.scale(spacing::HALF))
+                    .rounded(px(radius::MEDIUM))
                     .border_1()
                     .border_color(theme::swatch(if active {
                         palette::ACCENT
@@ -2795,7 +3632,9 @@ impl ShelluneView {
                         palette::TEXT_PRIMARY
                     }))
                     .cursor_pointer()
-                    .when(!active, |chip| chip.hover(move |style| style.bg(hover)))
+                    .when(!active, |chip| {
+                        chip.hover(move |style| style.bg(hover).border_color(hover_border))
+                    })
                     .on_click(cx.listener(move |view, _event, _window, cx| {
                         view.set_terminal_scrollback(lines, cx);
                     }))
@@ -2818,7 +3657,7 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::TIGHT))
                     .child(
                         div()
-                            .w(metrics.scale(NUMBER_FIELD_WIDTH + 32.0))
+                            .w(metrics.scale(SCROLLBACK_FIELD_WIDTH))
                             .debug_selector(|| "settings.scrollback.input".to_owned())
                             .child(self.terminal_scrollback_field.clone()),
                     )
@@ -2832,8 +3671,7 @@ impl ShelluneView {
             .child(preset_row)
     }
 
-    /// Opt-in Copy-on-Select toggle (default false) and right-click behaviour selector with
-    /// aligned sub-rows (R7).
+    /// Opt-in Copy-on-Select toggle and right-click selector with clean hairline sub-rows.
     fn settings_clipboard_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -2862,48 +3700,20 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.scale(spacing::SNUG))
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(ux.settings_copy_on_select),
-                    )
-                    .child(self.switch_control(
-                        "settings.clipboard.copy_on_select",
-                        self.terminal_copy_on_select,
-                        cx,
-                        |view, on, cx| view.set_terminal_copy_on_select(on, cx),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.scale(spacing::SNUG))
-                    .w_full()
-                    .min_w_0()
-                    .pt(metrics.scale(spacing::HAIRLINE))
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(ux.settings_right_click_label),
-                    )
-                    .child(right_click_picker),
-            )
+            .child(self.settings_sub_row(
+                ux.settings_copy_on_select,
+                false,
+                self.switch_control(
+                    "settings.clipboard.copy_on_select",
+                    self.terminal_copy_on_select,
+                    cx,
+                    |view, on, cx| view.set_terminal_copy_on_select(on, cx),
+                ),
+            ))
+            .child(self.settings_sub_row(ux.settings_right_click_label, true, right_click_picker))
     }
 
-    /// The terminal font size: bordered stepper with click-to-reset center value.
+    /// The terminal font size: unified equal-height stepper with click-to-reset center value.
     fn settings_font_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let font = self.workspace.local_font_size();
@@ -2916,17 +3726,13 @@ impl ShelluneView {
                 &format!("{:.0}", shellune_terminal::DEFAULT_FONT_SIZE),
             )],
         );
-        div()
-            .flex()
-            .items_center()
-            .flex_none()
-            .rounded(px(radius::SMALL))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::SURFACE))
-            .overflow_hidden()
+        self.settings_stepper_frame()
             .child(
                 components::icon_button("A-", metrics)
+                    .w(metrics.scale(STEPPER_BUTTON_WIDTH))
+                    .h_full()
+                    .rounded(px(0.0))
+                    .border_0()
                     .id("settings.font.less")
                     .debug_selector(|| "settings.font.less".to_owned())
                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -2940,8 +3746,8 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .min_w(metrics.scale(FONT_VALUE_WIDTH + 12.0))
-                    .min_h(metrics.hit_target())
+                    .min_w(metrics.scale(STEPPER_VALUE_WIDTH))
+                    .h_full()
                     .px(metrics.scale(spacing::TIGHT))
                     .border_l_1()
                     .border_r_1()
@@ -2965,6 +3771,10 @@ impl ShelluneView {
             )
             .child(
                 components::icon_button("A+", metrics)
+                    .w(metrics.scale(STEPPER_BUTTON_WIDTH))
+                    .h_full()
+                    .rounded(px(0.0))
+                    .border_0()
                     .id("settings.font.more")
                     .when_some(
                         self.settings_target_focus("settings.font.more"),
@@ -3062,14 +3872,6 @@ impl ShelluneView {
                 )
             })
             .collect();
-        let labelled = |label: &'static str, control: Stateful<Div>| {
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.scale(spacing::SNUG))
-                .child(div().text_size(metrics.caption_size()).child(label))
-                .child(control)
-        };
         let threshold_control = if settings.long_command {
             self.segments(
                 "settings.notify.threshold",
@@ -3101,9 +3903,12 @@ impl ShelluneView {
         div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
-            .child(labelled(
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(self.settings_sub_row(
                 ux.settings_notify_program,
+                false,
                 self.switch_control(
                     "settings.notify.program",
                     settings.program,
@@ -3111,8 +3916,9 @@ impl ShelluneView {
                     |view, on, cx| view.set_desktop_notify(NotifyKind::Program, on, cx),
                 ),
             ))
-            .child(labelled(
+            .child(self.settings_sub_row(
                 ux.settings_notify_long,
+                true,
                 self.switch_control(
                     "settings.notify.long",
                     settings.long_command,
@@ -3120,16 +3926,19 @@ impl ShelluneView {
                     |view, on, cx| view.set_desktop_notify(NotifyKind::LongCommand, on, cx),
                 ),
             ))
-            .child(threshold_control)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .w_full()
+                    .min_w_0()
+                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .child(threshold_control),
+            )
     }
 
-    /// The connection page: the keepalive and timeout numbers every host is dialled with
-    /// unless it says something of its own (R20).
-    ///
-    /// The numbers are edited where they are read: a change here is what the next attempt
-    /// is dialled with, and a field keeps the reason it refused a value instead of being
-    /// corrected silently. Zero in the interval is OpenSSH's way of switching the probe
-    /// off, so it is a value rather than an error.
+    /// The connection page: split cleanly into Security & reconnect and Keepalive & timeouts
+    /// cards using unified Settings group headers and bilingual copy (R13, R20).
     fn settings_connection_page(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -3201,7 +4010,6 @@ impl ShelluneView {
             profile_detail,
             profile_control,
         );
-        let zh = self.workspace.locale() == Locale::Chinese;
         let auto_cfg = self.auto_reconnect_config();
         let auto_toggle = self.switch_control(
             "settings.policy.auto_reconnect",
@@ -3215,16 +4023,8 @@ impl ShelluneView {
         );
         let auto_reconnect_row = self.settings_row(
             "auto_reconnect",
-            if zh {
-                "断线自动重连"
-            } else {
-                "Automatic reconnect"
-            },
-            if zh {
-                "已建立的 SSH 会话因网络瞬断中断时按指数退避自动重连；主机密钥变更、认证失败、Vault 锁定或主动断开时永不自动重试。"
-            } else {
-                "Reconnects dropped SSH sessions with exponential backoff; never loops on host key change, auth rejection, locked vault, or manual disconnect."
-            },
+            ux.settings_auto_reconnect,
+            ux.settings_auto_reconnect_hint,
             auto_toggle,
         );
         let attempts_options = [3_u8, 5, 10, 20];
@@ -3245,16 +4045,8 @@ impl ShelluneView {
         );
         let auto_attempts_row = self.settings_row(
             "auto_reconnect_attempts",
-            if zh {
-                "自动重连最大次数"
-            } else {
-                "Max reconnect attempts"
-            },
-            if zh {
-                "连续失败达到上限后停止自动重试并保留手动重连入口。"
-            } else {
-                "Stops retrying after this many consecutive failed attempts."
-            },
+            ux.settings_auto_reconnect_attempts,
+            ux.settings_auto_reconnect_attempts_hint,
             attempts_control,
         );
         let delay_options = [1_u16, 2, 5, 10];
@@ -3278,51 +4070,56 @@ impl ShelluneView {
         );
         let auto_delay_row = self.settings_row(
             "auto_reconnect_delay",
-            if zh {
-                "初始退避间隔"
-            } else {
-                "Initial backoff delay"
-            },
-            if zh {
-                "每次重试间隔翻倍，直至达到最大退避上限。"
-            } else {
-                "Doubles on each consecutive retry up to the maximum backoff cap."
-            },
+            ux.settings_auto_reconnect_delay,
+            ux.settings_auto_reconnect_delay_hint,
             delay_control,
         );
-        let mut rows = vec![
+
+        let security_rows = vec![
             ssh_profile_row,
             auto_reconnect_row,
             auto_attempts_row,
             auto_delay_row,
+        ];
+
+        let mut keepalive_rows = vec![
             keepalive_row,
             interval_row,
             misses_row,
             timeout_row,
             div()
+                .flex()
+                .flex_col()
                 .w_full()
                 .min_w_0()
                 .px(metrics.scale(spacing::BASE))
-                .py(metrics.scale(spacing::TIGHT))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .debug_selector(|| "settings.policy.window".to_owned())
-                .child(SharedString::from(window)),
-            div()
-                .w_full()
-                .min_w_0()
-                .px(metrics.scale(spacing::BASE))
-                .py(metrics.scale(spacing::TIGHT))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(|| "settings.policy.note".to_owned())
-                .child(ux.connection_defaults_note),
+                .py(metrics.scale(spacing::SNUG))
+                .gap(metrics.scale(spacing::HALF))
+                .bg(theme::swatch(palette::CHROME))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(|| "settings.policy.window".to_owned())
+                        .child(SharedString::from(window)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "settings.policy.note".to_owned())
+                        .child(ux.connection_defaults_note),
+                ),
         ];
         if self
             .connection_choice
             .is_some_and(|choice| choice != shellune_core::ConnectionDefaults::default())
         {
-            rows.push(
+            keepalive_rows.push(
                 div()
                     .flex()
                     .w_full()
@@ -3347,7 +4144,26 @@ impl ShelluneView {
                     ),
             );
         }
-        self.settings_card("policy", rows)
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::LOOSE))
+            .debug_selector(|| "settings.card.policy".to_owned())
+            .child(self.settings_group_card(
+                "policy.security",
+                Some(ux.settings_connection_group_security),
+                None,
+                security_rows,
+            ))
+            .child(self.settings_group_card(
+                "policy.keepalive",
+                Some(ux.settings_connection_group_keepalive),
+                None,
+                keepalive_rows,
+            ))
     }
 
     /// One number of the connection page: its field, and the reason a value was refused.
@@ -3404,9 +4220,17 @@ impl ShelluneView {
             div()
                 .min_w(reserved)
                 .flex_none()
+                .px(metrics.scale(spacing::SNUG))
+                .py(metrics.scale(spacing::HALF))
+                .rounded_full()
+                .bg(theme::swatch(palette::SURFACE_SELECTED))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
                 .whitespace_nowrap()
-                .text_size(metrics.label_size())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .font_family(terminal::monospace_family())
+                .text_size(metrics.caption_size())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
                 .debug_selector(|| "status.version".to_owned())
                 .id("settings.version.focus")
                 .when_some(
@@ -3427,10 +4251,10 @@ impl ShelluneView {
     pub(super) fn settings_card(&self, id: &'static str, rows: Vec<Div>) -> Div {
         let count = rows.len();
         let metrics = self.metrics();
-        let mut card = components::card(metrics)
-            .w_full()
+        let mut card = components::settings_surface_card(metrics)
             .p(px(0.0))
             .gap(px(0.0))
+            .overflow_hidden()
             .debug_selector(move || format!("settings.card.{id}"));
         for (index, row) in rows.into_iter().enumerate() {
             card = card.child(row.when(index + 1 < count, |row| {
@@ -4020,7 +4844,7 @@ impl ShelluneView {
         self.settings_nav.nav_focus = false;
     }
 
-    /// Opens one category, keeping the item it was last on (R16).
+    /// Opens one category, clearing any open font picker and resetting scroll to top (R13).
     pub(super) fn settings_select_category(&mut self, category: Category, cx: &mut Context<Self>) {
         if category != self.settings_nav.category
             && !self.request_ai_provider_editor_leave(
@@ -4031,9 +4855,14 @@ impl ShelluneView {
             return;
         }
         self.security_reset_reveal();
+        self.terminal_font_picker.close();
+        let changed = category != self.settings_nav.category;
         self.settings_nav.nav_focus = false;
         self.settings_nav.category = category;
-        // Pressed again after scrolling away, the same category still scrolls back to it.
+        self.settings_nav.highlighted_item = None;
+        if changed {
+            self.settings_item_offsets.borrow_mut().clear();
+        }
         self.settings_reveal(category);
         cx.notify();
     }
@@ -4056,7 +4885,7 @@ impl ShelluneView {
         self.settings_select_item_now(category, index, cx);
     }
 
-    /// Opens one item of one category.
+    /// Opens one item of one category and scrolls/highlights it accurately.
     fn settings_select_item_now(
         &mut self,
         category: Category,
@@ -4064,13 +4893,20 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.security_reset_reveal();
+        self.terminal_font_picker.close();
+        let changed = category != self.settings_nav.category;
         self.settings_nav.category = category;
         self.settings_nav.set_item(category, index);
-        if self.settings_nav.current() == Item::McpServer {
+        let target_item = self.settings_nav.current();
+        self.settings_nav.highlighted_item = Some(target_item);
+        if changed {
+            self.settings_item_offsets.borrow_mut().clear();
+        }
+        if target_item == Item::McpServer {
             self.mcp_hydrate_token();
         }
         self.settings_nav.nav_focus = false;
-        self.settings_reveal_item(category, self.settings_nav.current());
+        self.settings_reveal_item(category, target_item);
         self.keys_selected = 0;
         self.keys_control = 0;
         cx.notify();
@@ -4095,12 +4931,15 @@ impl ShelluneView {
             return;
         }
         self.security_reset_reveal();
+        self.terminal_font_picker.close();
         let all = Category::ALL;
         let at = all
             .iter()
             .position(|candidate| *candidate == self.settings_nav.category)
             .unwrap_or_default();
         self.settings_nav.category = all[crate::app::palette::step(at, delta, all.len())];
+        self.settings_nav.highlighted_item = None;
+        self.settings_item_offsets.borrow_mut().clear();
         self.settings_reveal(self.settings_nav.category);
         cx.notify();
     }
@@ -4119,23 +4958,19 @@ impl ShelluneView {
         let at = self.settings_nav.item_of(category);
         self.settings_nav
             .set_item(category, crate::app::palette::step(at, delta, count));
-        self.settings_reveal_item(category, self.settings_nav.current());
+        let target = self.settings_nav.current();
+        self.settings_nav.highlighted_item = Some(target);
+        self.settings_reveal_item(category, target);
         cx.notify();
     }
 
-    /// Whether any text input inside the Settings page currently owns keyboard focus (R8).
-    ///
-    /// Guards [`Self::settings_page_key`] so Up/Down/Left/Right never jump categories or
-    /// steal focus while editing an input in Settings. The shortcut page's own search box
-    /// (`keys_search`) is only exempted when `allow_keys_search` is true so `Down` from the
-    /// shortcut filter still enters the filtered shortcut rows without changing categories.
+    /// Whether any text input or combobox inside the Settings page currently owns keyboard focus (R8, R12).
     fn settings_input_focused(&self, allow_keys_search: bool, window: &Window, cx: &App) -> bool {
         let focused = |field: &gpui::Entity<crate::app::text_field::TextField>| {
             field.read(cx).focus_handle().is_focused(window)
         };
         (!allow_keys_search && focused(&self.keys_search))
-            || focused(&self.terminal_font_field)
-            || focused(&self.terminal_cjk_font_field)
+            || self.terminal_font_picker.any_focused(window, cx)
             || focused(&self.terminal_scrollback_field)
             || focused(&self.connection_fields.interval)
             || focused(&self.connection_fields.misses)
@@ -4245,6 +5080,11 @@ impl ShelluneView {
             return;
         }
         if event.keystroke.key == "escape" {
+            if self.terminal_font_picker.is_open() {
+                self.close_terminal_font_picker(Some(window), cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.settings_nav.current() == Item::KeysAndPassword
                 && self.security_close_detail(cx)
             {
@@ -4408,5 +5248,174 @@ impl ShelluneView {
         self.keys_search
             .update(cx, |field, cx| field.set_text(query, cx));
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn r13_single_level_sidebar_and_narrow_bar_omit_expanded_sub_items(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(720.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::English);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Wide sidebar shows all 10 single-level categories and zero 2-level sub-items.
+        assert!(cx.debug_bounds("settings.nav").is_some());
+        assert!(cx.debug_bounds("settings.category.appearance").is_some());
+        assert!(cx.debug_bounds("settings.category.terminal").is_some());
+        assert!(cx.debug_bounds("settings.category.about").is_some());
+        assert!(
+            cx.debug_bounds("settings.item.theme").is_none(),
+            "wide sidebar must not render expanded 2-level sub-item trees"
+        );
+
+        // Right pane renders only the active category (Appearance); other categories are absent.
+        assert!(cx.debug_bounds("settings.section.appearance").is_some());
+        assert!(cx.debug_bounds("settings.section.terminal").is_none());
+        assert!(cx.debug_bounds("settings.section.connection").is_none());
+        assert!(cx.debug_bounds("settings.section.about").is_none());
+
+        click(cx, "settings.category.terminal");
+        assert_eq!(
+            cx.update(|_, app| view.read(app).settings_category_in_view_id()),
+            "terminal"
+        );
+        assert!(cx.debug_bounds("settings.section.terminal").is_some());
+        assert!(cx.debug_bounds("settings.section.connection").is_none());
+        assert!(cx.debug_bounds("settings.section.about").is_none());
+        assert!(cx.debug_bounds("settings.terminal.preview").is_some());
+        // Decoupled sibling Font Ligatures row exists independently on the Terminal page.
+        assert!(cx.debug_bounds("settings.page.font-ligatures").is_some());
+        assert!(cx.debug_bounds("settings.terminal.ligatures").is_some());
+    }
+
+    #[gpui::test]
+    async fn r13_narrow_settings_collapses_to_single_row_category_bar(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(720.), px(480.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::English);
+                v.workspace.set_zoom(Zoom::Comfortable);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("settings.nav").is_none());
+        assert!(cx.debug_bounds("settings.picker.category").is_some());
+        assert!(cx.debug_bounds("settings.search.open").is_some());
+        assert!(
+            cx.debug_bounds("settings.picker.item").is_none(),
+            "narrow Settings must not double-stack an item picker row"
+        );
+    }
+
+    #[gpui::test]
+    async fn r12_terminal_font_picker_searches_selects_resets_and_escapes_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(780.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::English);
+                v.set_installed_fonts_for_test(vec![
+                    "Arial".to_owned(),
+                    "JetBrains Mono".to_owned(),
+                    "Fira Code".to_owned(),
+                    "PingFang SC".to_owned(),
+                    "Noto Sans CJK SC".to_owned(),
+                ]);
+                v.select(Destination::Settings, window, cx);
+                let font_idx = Category::Terminal
+                    .items()
+                    .iter()
+                    .position(|item| *item == Item::FontFamily)
+                    .unwrap();
+                v.settings_select_item(Category::Terminal, font_idx, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Open Primary monospace combobox and filter for "fira".
+        click(cx, "settings.terminal.font.trigger");
+        assert!(cx.debug_bounds("settings.terminal.font.picker").is_some());
+        cx.simulate_input("fira");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert_eq!(v.terminal_font_family.as_deref(), Some("Fira Code"));
+            assert!(!v.terminal_font_picker.is_open());
+            assert_eq!(
+                v.settings_preview_font_for_test().family.as_ref(),
+                "Fira Code"
+            );
+        });
+
+        // Open CJK fallback combobox, filter "noto sc", select via keyboard Enter.
+        click(cx, "settings.terminal.cjk_font.trigger");
+        assert!(cx.debug_bounds("settings.terminal.font.picker").is_some());
+        cx.simulate_input("noto sc");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert_eq!(
+                v.terminal_cjk_font_family.as_deref(),
+                Some("Noto Sans CJK SC")
+            );
+            assert!(!v.terminal_font_picker.is_open());
+        });
+
+        // Custom uninstalled font fallback works and surfaces the missing-font warning banner.
+        click(cx, "settings.terminal.font.trigger");
+        cx.simulate_input("Berkeley Mono");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings.terminal.font.missing").is_some());
+
+        // One-click reset returns Primary font to System default.
+        click(cx, "settings.terminal.font.reset");
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert_eq!(v.terminal_font_family, None);
+        });
+
+        // Layered Escape closes an open font picker without jumping to Settings nav mode.
+        click(cx, "settings.terminal.font.trigger");
+        assert!(cx.debug_bounds("settings.terminal.font.picker").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert!(!v.terminal_font_picker.is_open());
+            assert!(!v.settings_nav_focused_for_test());
+        });
     }
 }

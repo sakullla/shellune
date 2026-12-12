@@ -1442,10 +1442,7 @@ pub struct ShelluneView {
     /// Measured content-space Y offsets of each settings item inside `settings.scroll`.
     settings_item_offsets:
         std::rc::Rc<std::cell::RefCell<HashMap<self::settings::Item, gpui::Pixels>>>,
-    /// Last `(viewport_width, zoom, locale)` measured by `settings.scroll`, used to
-    /// re-measure all category heights cleanly when layout metrics change.
-    settings_layout_signature: std::cell::Cell<Option<(gpui::Pixels, theme::Zoom, Locale)>>,
-    /// Enables off-screen category virtualization inside unit tests that verify it explicitly.
+    /// Retained for legacy test compatibility.
     #[cfg(test)]
     settings_virtualize_in_test: bool,
     /// The tab whose menu is open, and where the pointer opened it.
@@ -1592,10 +1589,8 @@ pub struct ShelluneView {
     terminal_ligatures: bool,
     /// The keyboard stop of the ligature switch on the typography card (R9).
     terminal_ligatures_focus: gpui::FocusHandle,
-    /// Settings text field for custom monospace terminal font family (R7).
-    terminal_font_field: Entity<TextField>,
-    /// Settings text field for optional CJK fallback font family (R7).
-    terminal_cjk_font_field: Entity<TextField>,
+    /// Searchable installed-font combobox state for Primary monospace and CJK fallback (R12).
+    terminal_font_picker: settings::TerminalFontPickerState,
     /// Settings text field for scrollback buffer line limit (R7).
     terminal_scrollback_field: Entity<TextField>,
     /// Cached installed font family names from `window.text_system().all_font_names()`.
@@ -2328,8 +2323,13 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub fn terminal_font_focus_for_test(&self, cx: &gpui::App) -> FocusHandle {
-        self.terminal_font_field.read(cx).focus_handle().clone()
+    pub fn terminal_font_focus_for_test(&self, _cx: &gpui::App) -> FocusHandle {
+        self.terminal_font_picker.primary_trigger_focus.clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_installed_fonts_for_test(&mut self, fonts: Vec<String>) {
+        self.installed_fonts = terminal::normalize_installed_fonts(&fonts);
     }
 
     #[cfg(test)]
@@ -3591,16 +3591,7 @@ impl ShelluneView {
             field
         });
         let ux_init = copy::ux_for(workspace.locale());
-        let terminal_font_field = cx.new(|cx| {
-            let mut field = TextField::new(ux_init.settings_terminal_font_placeholder, cx);
-            field.set_clearable(true, cx);
-            field
-        });
-        let terminal_cjk_font_field = cx.new(|cx| {
-            let mut field = TextField::new(ux_init.settings_terminal_cjk_font_placeholder, cx);
-            field.set_clearable(true, cx);
-            field
-        });
+        let terminal_font_picker = settings::TerminalFontPickerState::new(ux_init, cx);
         let terminal_scrollback_field = cx.new(|cx| {
             TextField::with_text(
                 "",
@@ -4086,7 +4077,6 @@ impl ShelluneView {
             settings_pending_reveal: std::cell::Cell::new(false),
             settings_pending_reveal_item: std::cell::Cell::new(None),
             settings_item_offsets: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
-            settings_layout_signature: std::cell::Cell::new(None),
             #[cfg(test)]
             settings_virtualize_in_test: false,
             tab_menu: None,
@@ -4161,8 +4151,7 @@ impl ShelluneView {
             terminal_right_click: terminal::TerminalRightClick::ContextMenu,
             terminal_ligatures: false,
             terminal_ligatures_focus: cx.focus_handle().tab_stop(true),
-            terminal_font_field,
-            terminal_cjk_font_field,
+            terminal_font_picker,
             terminal_scrollback_field,
             installed_fonts: Vec::new(),
             terminal_fields_syncing: false,
@@ -6807,12 +6796,8 @@ impl ShelluneView {
             ),
             (&self.keys_search, strings.keys_search_placeholder),
             (
-                &self.terminal_font_field,
-                copy::ux_for(self.workspace.locale()).settings_terminal_font_placeholder,
-            ),
-            (
-                &self.terminal_cjk_font_field,
-                copy::ux_for(self.workspace.locale()).settings_terminal_cjk_font_placeholder,
+                &self.terminal_font_picker.search_field,
+                copy::ux_for(self.workspace.locale()).settings_font_search_placeholder,
             ),
             (&self.remote_fields.password, strings.auth_password),
             (&self.remote_fields.key_path, strings.auth_key),
@@ -19578,50 +19563,15 @@ impl ShelluneView {
         }
     }
 
-    /// Wires live observers for the Terminal settings text inputs (font, CJK fallback, scrollback).
+    /// Wires live observers for the Terminal settings controls (font picker search & scrollback).
     fn bind_terminal_fields(&mut self, cx: &mut Context<Self>) {
-        // The two font fields and the ligature switch are one Tab ring (R9).
-        let view = cx.entity().downgrade();
-        TextField::wire_dynamic_tab_stops(
-            &[
-                self.terminal_font_field.clone(),
-                self.terminal_cjk_font_field.clone(),
-            ],
-            move |app| {
-                view.upgrade()
-                    .map(|view| view.read(app).terminal_typography_tab_stops())
-                    .unwrap_or_default()
-            },
-            cx,
-        );
-
-        let font_field = self.terminal_font_field.clone();
-        cx.observe(&font_field, |view, field, cx| {
-            if view.terminal_fields_syncing {
-                return;
-            }
-            let next = field.read(cx).text().trim().to_owned();
-            let next = (!next.is_empty()).then_some(next);
-            if view.terminal_font_family != next {
-                view.terminal_font_family = next;
-                view.repaint_terminals(cx);
-                view.persist_preferences();
-                cx.notify();
-            }
-        })
-        .detach();
-
-        let cjk_field = self.terminal_cjk_font_field.clone();
-        cx.observe(&cjk_field, |view, field, cx| {
-            if view.terminal_fields_syncing {
-                return;
-            }
-            let next = field.read(cx).text().trim().to_owned();
-            let next = (!next.is_empty()).then_some(next);
-            if view.terminal_cjk_font_family != next {
-                view.terminal_cjk_font_family = next;
-                view.repaint_terminals(cx);
-                view.persist_preferences();
+        let picker_search = self.terminal_font_picker.search_field.clone();
+        cx.observe(&picker_search, |view, field, cx| {
+            let query = field.read(cx).text();
+            if query != view.terminal_font_picker.last_query {
+                view.terminal_font_picker.last_query = query.to_owned();
+                view.terminal_font_picker.highlighted_index = 0;
+                view.terminal_font_picker.scroll.scroll_to_top_of_item(0);
                 cx.notify();
             }
         })
@@ -19655,18 +19605,6 @@ impl ShelluneView {
     /// Synchronizes the Settings terminal text fields from current state without triggering loops.
     fn sync_terminal_fields(&mut self, cx: &mut Context<Self>) {
         self.terminal_fields_syncing = true;
-        let font = self.terminal_font_family.clone().unwrap_or_default();
-        self.terminal_font_field.update(cx, |field, cx| {
-            if field.text() != font {
-                field.set_text(font, cx);
-            }
-        });
-        let cjk = self.terminal_cjk_font_family.clone().unwrap_or_default();
-        self.terminal_cjk_font_field.update(cx, |field, cx| {
-            if field.text() != cjk {
-                field.set_text(cjk, cx);
-            }
-        });
         let scrollback = self.terminal_scrollback.to_string();
         self.terminal_scrollback_field.update(cx, |field, cx| {
             field.set_invalid(false, cx);
@@ -31694,7 +31632,8 @@ impl Render for ShelluneView {
         theme::set_appearance(appearance);
         theme::set_terminal_scheme(self.terminal_scheme, appearance);
         if self.installed_fonts.is_empty() {
-            self.installed_fonts = window.text_system().all_font_names();
+            self.installed_fonts =
+                terminal::normalize_installed_fonts(&window.text_system().all_font_names());
         }
         theme::set_motion(self.effective_motion());
         // The terminal's frame and the tooltips are drawn outside this pass; they read

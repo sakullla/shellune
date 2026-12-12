@@ -36,9 +36,15 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
             let aliases = match (item, locale) {
                 (Item::TextSize | Item::FontSize, Locale::Chinese) => "字号 字体 字体大小",
                 (Item::TextSize | Item::FontSize, Locale::English) => "font size text size",
-                (Item::FontFamily, Locale::Chinese) => "字体 nerd font cjk 回退 等宽 连字",
+                (Item::FontFamily, Locale::Chinese) => {
+                    "字体 等宽 编程字体 本机字体 系统字体 nerd font cjk 回退"
+                }
                 (Item::FontFamily, Locale::English) => {
-                    "font family nerd font cjk fallback monospace ligatures"
+                    "font family monospace nerd font cjk fallback installed system font"
+                }
+                (Item::FontLigatures, Locale::Chinese) => "连字 字体连字 排版 字体",
+                (Item::FontLigatures, Locale::English) => {
+                    "ligatures font ligatures typography -> != =>"
                 }
                 (Item::LineHeight, Locale::Chinese) => "行高 行距",
                 (Item::LineHeight, Locale::English) => "line height row spacing",
@@ -54,8 +60,16 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 (Item::Scheme, Locale::English) => {
                     "theme palette catppuccin tokyo night dracula nord solarized gruvbox"
                 }
-                (Item::McpServer, Locale::Chinese) => "mcp 本地服务 令牌 端口 stdio",
-                (Item::McpServer, Locale::English) => "mcp server stdio http token port",
+                (Item::Policy, Locale::Chinese) => "保活 超时 自动重连 ssh 安全策略",
+                (Item::Policy, Locale::English) => {
+                    "keepalive timeout reconnect ssh security profile"
+                }
+                (Item::AiProviders, Locale::Chinese) => "ai 模型 提供方 api key 规则 提示词",
+                (Item::AiProviders, Locale::English) => "ai model provider api key rules prompt",
+                (Item::McpServer, Locale::Chinese) => "mcp 本地服务 令牌 端口 stdio 审计",
+                (Item::McpServer, Locale::English) => "mcp server stdio http token port audit",
+                (Item::Sync, Locale::Chinese) => "同步 webdav 云同步",
+                (Item::Sync, Locale::English) => "sync webdav cloud",
                 _ => "",
             };
             [
@@ -82,10 +96,16 @@ impl ShelluneView {
     pub(super) fn settings_search_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = title(self.workspace.locale());
         let metrics = self.metrics();
-        // It looks like the field it opens - an icon and a hint - so the head of the
-        // navigation reads as a search box rather than as a button. The shortcut is in
-        // its tooltip: a keycap here cut the hint short in the narrow column.
+        let shortcut = keymap::keystroke_label(
+            if self.keymap.platform() == crate::app::Platform::MacOs {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+            self.keymap.platform(),
+        );
         components::field_frame(components::ControlState::Resting, metrics)
+            .w_full()
             .cursor_text()
             .hover(|style| style.border_color(theme::swatch(palette::BORDER_STRONG)))
             .child(crate::app::icons::icon(
@@ -102,19 +122,13 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PLACEHOLDER))
                     .child(components::line_text(label)),
             )
+            .child(components::kbd(
+                SharedString::from(shortcut.clone()),
+                metrics,
+            ))
             .id("settings.search.open")
             .debug_selector(|| "settings.search.open".to_owned())
-            .tooltip(components::tooltip(format!(
-                "{label} ({})",
-                keymap::keystroke_label(
-                    if self.keymap.platform() == crate::app::Platform::MacOs {
-                        "cmd-f"
-                    } else {
-                        "ctrl-f"
-                    },
-                    self.keymap.platform()
-                )
-            )))
+            .tooltip(components::tooltip(format!("{label} ({shortcut})")))
             // A pointer press should remember the previously focused control.
             .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
                 window.prevent_default()
@@ -122,7 +136,32 @@ impl ShelluneView {
             .on_click(cx.listener(|view, _, window, cx| view.open_settings_search(window, cx)))
     }
 
+    pub(super) fn settings_search_button_compact(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = title(self.workspace.locale());
+        let metrics = self.metrics();
+        let shortcut = keymap::keystroke_label(
+            if self.keymap.platform() == crate::app::Platform::MacOs {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+            self.keymap.platform(),
+        );
+        components::icon_only_button(Icon::Search, metrics)
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::SURFACE))
+            .id("settings.search.open")
+            .debug_selector(|| "settings.search.open".to_owned())
+            .tooltip(components::tooltip(format!("{label} ({shortcut})")))
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default()
+            })
+            .on_click(cx.listener(|view, _, window, cx| view.open_settings_search(window, cx)))
+    }
+
     fn open_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_font_picker.close();
         if let Some(search) = &self.settings_nav.search {
             window.focus(search.field.read(cx).focus_handle());
             return;
@@ -209,6 +248,7 @@ impl ShelluneView {
     ) {
         self.settings_nav.search = None;
         self.settings_nav.control_focus = None;
+        self.terminal_font_picker.close();
         let category = item.category();
         let index = category
             .items()
@@ -216,6 +256,7 @@ impl ShelluneView {
             .position(|candidate| *candidate == item)
             .unwrap();
         self.settings_select_item(category, index, cx);
+        self.settings_nav.highlighted_item = Some(item);
         // Text fields already own a focus handle. Buttons, steppers and segmented
         // choices attach this handle to their actual control when the page redraws.
         let control = |view: &mut Self, id| {
@@ -234,7 +275,8 @@ impl ShelluneView {
             Item::Motion => control(self, "settings.motion"),
             Item::OsIcons => control(self, "settings.os_icons"),
             Item::Scheme => control(self, "settings.scheme"),
-            Item::FontFamily => self.terminal_font_field.read(cx).focus_handle().clone(),
+            Item::FontFamily => self.terminal_font_picker.primary_trigger_focus.clone(),
+            Item::FontLigatures => self.terminal_ligatures_focus.clone(),
             Item::FontSize => control(self, "settings.font.more"),
             Item::LineHeight => control(self, "settings.line_height.more"),
             Item::Cursor => control(self, "settings.cursor.shape"),
@@ -290,6 +332,11 @@ impl ShelluneView {
         if modifiers.secondary() && modifiers.number_of_modifiers() == 1 && stroke.key == "f" {
             self.open_settings_search(window, cx);
             cx.stop_propagation();
+            return;
+        }
+        if self.settings_nav.search.is_none()
+            && self.terminal_font_picker_handle_key(event, window, cx)
+        {
             return;
         }
         let Some(search) = &mut self.settings_nav.search else {
@@ -363,22 +410,92 @@ impl ShelluneView {
         }
         for (index, item) in results.into_iter().enumerate() {
             let selected = index == marked;
-            list = list.child(
-                components::menu_item(item.label(locale), selected, metrics)
-                    .id(("settings.search.result", index))
-                    .debug_selector(move || format!("settings.search.result.{}", item.id()))
-                    .child(components::menu_shortcut(
-                        item.category().label(locale),
-                        metrics,
-                    ))
-                    .when(selected, |row| {
-                        row.border_l_2()
-                            .border_color(theme::swatch(palette::FOCUS_RING))
-                    })
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.choose_settings_result(item, window, cx)
-                    })),
-            );
+            let hint = item.hint(locale);
+            let hover_fill = theme::swatch(palette::SURFACE_HOVER);
+            let row = div()
+                .id(("settings.search.result", index))
+                .debug_selector(move || format!("settings.search.result.{}", item.id()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::SNUG))
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::SNUG))
+                .py(metrics.scale(spacing::TIGHT))
+                .rounded(px(radius::MEDIUM))
+                .border_1()
+                .border_color(if selected {
+                    theme::swatch(palette::ACCENT)
+                } else {
+                    theme::clear()
+                })
+                .bg(if selected {
+                    theme::swatch(palette::ACCENT_TINT)
+                } else {
+                    theme::clear()
+                })
+                .cursor_pointer()
+                .when(!selected, |row| row.hover(move |s| s.bg(hover_fill)))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.choose_settings_result(item, window, cx)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::SNUG))
+                        .child(crate::app::icons::icon(
+                            item.category().icon(),
+                            metrics.icon_size(),
+                            theme::swatch(if selected {
+                                palette::ACCENT_ON_TINT
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(metrics.label_size())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::swatch(if selected {
+                                            palette::ACCENT_ON_TINT
+                                        } else {
+                                            palette::TEXT_PRIMARY
+                                        }))
+                                        .child(item.label(locale)),
+                                )
+                                .when(!hint.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(metrics.caption_size())
+                                            .text_color(theme::swatch(if selected {
+                                                palette::ACCENT_ON_TINT
+                                            } else {
+                                                palette::TEXT_MUTED
+                                            }))
+                                            .child(hint),
+                                    )
+                                }),
+                        ),
+                )
+                .child(components::tag(item.category().label(locale), metrics));
+            list = list.child(row);
         }
         Some(
             div()
@@ -395,36 +512,50 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(palette::CANVAS))
-                .p(metrics.scale(spacing::LOOSE))
-                .gap(metrics.scale(spacing::BASE))
+                .px(metrics.scale(spacing::LOOSE))
+                .py(metrics.scale(spacing::LOOSE))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .flex_col()
+                        .flex_1()
+                        .w_full()
+                        .max_w(metrics.scale(SECTIONS_MAX_WIDTH))
+                        .mx_auto()
+                        .min_w_0()
+                        .min_h_0()
+                        .gap(metrics.scale(spacing::BASE))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .debug_selector(|| "settings.search.input".to_owned())
-                                .child(search.field.clone()),
+                                .flex()
+                                .items_center()
+                                .gap(metrics.scale(spacing::TIGHT))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .debug_selector(|| "settings.search.input".to_owned())
+                                        .child(search.field.clone()),
+                                )
+                                .child(
+                                    components::compact_button(
+                                        self.strings().host_cancel,
+                                        components::Variant::Secondary,
+                                        metrics,
+                                    )
+                                    .id("settings.search.cancel")
+                                    .track_focus(&search.cancel_focus)
+                                    .focus(super::super::files_focus_ring)
+                                    .debug_selector(|| "settings.search.cancel".to_owned())
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            view.dismiss_settings_search(window, cx)
+                                        },
+                                    )),
+                                ),
                         )
-                        .child(
-                            components::compact_button(
-                                self.strings().host_cancel,
-                                components::Variant::Secondary,
-                                metrics,
-                            )
-                            .id("settings.search.cancel")
-                            .track_focus(&search.cancel_focus)
-                            .focus(super::super::files_focus_ring)
-                            .debug_selector(|| "settings.search.cancel".to_owned())
-                            .on_click(cx.listener(
-                                |view, _, window, cx| view.dismiss_settings_search(window, cx),
-                            )),
-                        ),
-                )
-                .child(list),
+                        .child(list),
+                ),
         )
     }
 
