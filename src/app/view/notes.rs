@@ -36,11 +36,11 @@ use crate::app::nav::Destination;
 use crate::app::notes::{
     EditorSnapshot, LeaveEditor, NoteEditor, NoteEditorMode, NoteSaveError, NoteTemplateFill,
     NoteTemplateManagerState, NotesEntry, NotesFilter, NotesSort, PendingMismatchRun,
-    RunbookStepRecord, RunbookStepStatus, clamp_captured_command_block,
+    PendingRunbookStep, RunbookStepRecord, RunbookStepStatus, clamp_captured_command_block,
     clamp_captured_terminal_selection, clamp_note_body, default_note_export_name,
     format_tags_input, is_builtin_template_var, now_unix, parse_tags_input, unique_export_filename,
 };
-use crate::app::terminal::{SnippetOffer, monospace_family};
+use crate::app::terminal::{SnippetOffer, TerminalPane, monospace_family};
 use crate::app::text_area::{MarkdownFormat, TextArea};
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, radius, spacing};
@@ -129,8 +129,21 @@ const NOTES_NAV_RAIL_WIDTH: f32 = 216.0;
 /// Minimum viewport width to show all 3 panes (nav rail + list + document canvas) inline, before zoom.
 const NOTES_THREE_PANE_MIN_WIDTH: f32 = 960.0;
 
+/// Minimum viewport width to keep the left nav rail inline while the in-place note editor is open,
+/// before zoom; below this the rail auto-collapses behind its toggle so Edit | Split | Preview
+/// has comfortable room at standard 1200x800 desktop widths (100% and 115% zoom).
+const NOTES_THREE_PANE_EDITOR_MIN_WIDTH: f32 = 1260.0;
+
+/// Minimum right-canvas width for side-by-side Edit | Preview split mode in the full-screen Notes
+/// workspace, before zoom (~270px per column while keeping 720x480 narrow windows single-pane).
+const NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH: f32 = 540.0;
+
 /// Minimum viewport width to show list + document canvas side by side in full-screen Notes, before zoom.
 const NOTES_TWO_PANE_MIN_WIDTH: f32 = 680.0;
+
+/// Minimum viewport width to keep the middle list pane beside an open note editor in full-screen
+/// Notes, before zoom; narrow 720x480 windows give the editor the full width instead.
+const NOTES_TWO_PANE_EDITOR_MIN_WIDTH: f32 = 800.0;
 
 /// Comfortable max width of the note document column in full-screen reading mode, before zoom.
 const NOTES_DOC_MAX_WIDTH: f32 = 860.0;
@@ -606,7 +619,7 @@ impl ShelluneView {
     /// Opens a blank new-note editor: on the side panel's Notes tab beside a
     /// terminal, in the notes dialog elsewhere (R2, ADR-1).
     pub fn open_new_note_tool(&mut self, cx: &mut Context<Self>) {
-        if !self.notes_enabled {
+        if !self.notes_enabled || !self.notes.can_write() {
             return;
         }
         if self.notes_ask_before(LeaveEditor::NewNote, cx) {
@@ -616,6 +629,9 @@ impl ShelluneView {
     }
 
     fn open_new_note_now(&mut self, cx: &mut Context<Self>) {
+        if !self.notes_enabled || !self.notes.can_write() {
+            return;
+        }
         self.ensure_notes_search_field(cx);
         let default_scope = self.default_scope_for_active_session();
         self.start_note_editor(None, default_scope, "", "", "", cx);
@@ -644,7 +660,7 @@ impl ShelluneView {
         execute: bool,
         always_confirm: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<SnippetOffer> {
         let ux = copy::ux();
         let pane = self
             .shows_terminal(self.workspace.destination())
@@ -657,7 +673,7 @@ impl ShelluneView {
                 Some(ux.snippet_no_terminal_body.to_owned()),
                 cx,
             );
-            return;
+            return None;
         };
         if !pane.read(cx).is_live() {
             self.toast(
@@ -666,7 +682,7 @@ impl ShelluneView {
                 Some(ux.snippet_terminal_ended_body.to_owned()),
                 cx,
             );
-            return;
+            return None;
         }
         let offer = pane.update(cx, |pane, cx| {
             pane.stage_command_confirmed(body, execute, always_confirm, cx)
@@ -723,6 +739,7 @@ impl ShelluneView {
                 cx.notify();
             }
         }
+        Some(offer)
     }
 
     /// Opens the Note Editor pre-filled with an AI reply (suggested title, `"ai"` tag,
@@ -1436,6 +1453,7 @@ impl ShelluneView {
         }
         if self.notes_side_panel_drawn() && self.notes_panel.focus_reading {
             self.notes_panel.focus_reading = false;
+            self.notes_panel.list_focus_pending = true;
             cx.notify();
             return true;
         }
@@ -1467,7 +1485,9 @@ impl ShelluneView {
             self.open_picker = None;
         }
         match to {
-            LeaveEditor::ToList => {}
+            LeaveEditor::ToList => {
+                self.notes_panel.list_focus_pending = true;
+            }
             LeaveEditor::CloseTool => {
                 if self.tool == Some(Tool::Notes) {
                     self.tool = None;
@@ -1629,6 +1649,7 @@ impl ShelluneView {
                 }
                 self.notes_panel.editor = None;
                 self.notes_panel.selected = Some(saved_id);
+                self.notes_panel.list_focus_pending = true;
                 self.toast(
                     Tone::Positive,
                     copy::notes_for(locale).toast_saved,
@@ -2233,6 +2254,10 @@ impl ShelluneView {
         if let Some(session_id) = self.find_matching_open_session(scope) {
             if self.workspace.destination() == Destination::Notes {
                 self.session_side_panel = Some(super::SessionSidePanel::Notes);
+                if self.notes_panel.editor.is_none() {
+                    self.notes_panel.side_detail = self.notes_panel.selected;
+                    self.notes_panel.list_focus_pending = true;
+                }
             }
             self.activate_in(session_id, window, cx);
             cx.notify();
@@ -2255,6 +2280,11 @@ impl ShelluneView {
         if let Some(run) = self.notes_panel.runbook_runs.get_mut(&key) {
             run.reset();
         }
+        if let Some(sid) = self.active {
+            self.notes_panel
+                .pending_runbook_confirm
+                .retain(|&session, pending| !(session == sid && pending.note_id == note_id));
+        }
         self.notes_panel.pending_mismatch_run = None;
         cx.notify();
     }
@@ -2275,9 +2305,16 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Stages a resolved command into the active terminal and, when associated with a
-    /// Runbook step, records `Submitted` and observes the next completed OSC 133/633
-    /// command block for exit code and redacted output snapshot (R6).
+    /// Stages a resolved command into the active terminal and tracks Runbook step
+    /// status accurately across `Empty`, `Waiting` (`PendingPaste` confirmation), and
+    /// `Written` outcomes (R6).
+    ///
+    /// * `Empty` / no live terminal: leaves step status untouched and starts no poller.
+    /// * `Waiting`: records a [`PendingRunbookStep`] without marking `Submitted` yet;
+    ///   [`Self::notes_on_runbook_paste_confirmed`] promotes to `Submitted` and begins
+    ///   polling only when the user confirms the terminal dialog, while
+    ///   [`Self::notes_on_runbook_paste_cancelled`] drops it cleanly without polling.
+    /// * `Written`: immediately marks `Submitted` and begins completion observation.
     fn stage_runbook_command_and_track(
         &mut self,
         note_id: Option<NoteId>,
@@ -2295,106 +2332,187 @@ impl ShelluneView {
         let prev_completed = pane_before
             .as_ref()
             .map(|p| p.read(cx).terminal_progress().completed_blocks);
-        let was_live = pane_before.as_ref().is_some_and(|p| p.read(cx).is_live());
 
-        self.stage_terminal_command(resolved, execute, always_confirm, cx);
+        let offer = self.stage_terminal_command(resolved, execute, always_confirm, cx);
 
-        if execute
-            && was_live
-            && let (Some(nid), Some(step_idx), Some(pane), Some(prev_count)) =
-                (note_id, step_index, pane_before, prev_completed)
-        {
-            let key = (nid, active_session);
-            let generation = {
-                let run = self.notes_panel.runbook_runs.entry(key).or_default();
-                run.active_step = Some(step_idx);
-                run.steps.insert(
-                    step_idx,
-                    RunbookStepRecord {
-                        status: RunbookStepStatus::Submitted,
-                        exit_code: None,
-                        output_excerpt: None,
-                    },
-                );
-                run.generation
-            };
-            let pane_weak = pane.downgrade();
-            cx.spawn(async move |this, cx| {
-                // Poll up to ~30 seconds for a newly completed OSC 133/633 command block.
-                for _ in 0..150u32 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(200))
-                        .await;
-                    let completed = match pane_weak.upgrade() {
-                        Some(pane) => {
-                            let Ok(block) = cx.update(|app| {
-                                pane.read(app).latest_completed_block_since(prev_count)
-                            }) else {
-                                return;
-                            };
-                            block
-                        }
-                        None => return,
-                    };
-                    let Some(block) = completed else {
-                        // Bail early if the run was reset or the session closed.
-                        let still_valid = this
-                            .update(cx, |view, _cx| {
-                                view.notes_panel
-                                    .runbook_runs
-                                    .get(&key)
-                                    .is_some_and(|run| run.generation == generation)
-                            })
-                            .unwrap_or(false);
-                        if !still_valid {
-                            return;
-                        }
-                        continue;
-                    };
-                    let (status, exit_code) = match block.status {
-                        BlockStatus::Exited(0) => (RunbookStepStatus::Succeeded, Some(0)),
-                        BlockStatus::Exited(code) => (RunbookStepStatus::Failed, Some(code)),
-                        BlockStatus::Unknown => (RunbookStepStatus::Succeeded, None),
-                        BlockStatus::Running => continue,
-                    };
-                    let excerpt = {
-                        let trimmed = block.output.trim();
-                        if trimmed.is_empty() {
-                            None
-                        } else {
-                            let redacted = shellune_mcp::redact_sensitive_text(trimmed, &[]).text;
-                            let bounded: String =
-                                if redacted.chars().count() > RUNBOOK_OUTPUT_MAX_CHARS {
-                                    let mut s: String =
-                                        redacted.chars().take(RUNBOOK_OUTPUT_MAX_CHARS).collect();
-                                    s.push('…');
-                                    s
-                                } else {
-                                    redacted
-                                };
-                            Some(bounded)
-                        }
-                    };
-                    let _ = this.update(cx, |view, cx| {
-                        if let Some(run) = view.notes_panel.runbook_runs.get_mut(&key)
-                            && run.generation == generation
-                        {
-                            run.steps.insert(
-                                step_idx,
-                                RunbookStepRecord {
-                                    status,
-                                    exit_code,
-                                    output_excerpt: excerpt,
-                                },
-                            );
-                            cx.notify();
-                        }
-                    });
-                    return;
-                }
-            })
-            .detach();
+        if !execute {
+            return;
         }
+        let (Some(nid), Some(step_idx)) = (note_id, step_index) else {
+            return;
+        };
+        match offer {
+            Some(SnippetOffer::Written) => {
+                if let (Some(pane), Some(prev_count)) = (pane_before, prev_completed) {
+                    self.begin_runbook_step_watch(
+                        nid,
+                        step_idx,
+                        active_session,
+                        pane,
+                        prev_count,
+                        cx,
+                    );
+                }
+            }
+            Some(SnippetOffer::Waiting) => {
+                if let Some(sid) = active_session {
+                    let generation = self
+                        .notes_panel
+                        .runbook_runs
+                        .get(&(nid, Some(sid)))
+                        .map_or(0, |r| r.generation);
+                    self.notes_panel.pending_runbook_confirm.insert(
+                        sid,
+                        PendingRunbookStep {
+                            note_id: nid,
+                            step_index: step_idx,
+                            generation,
+                        },
+                    );
+                }
+            }
+            Some(SnippetOffer::Empty) | None => {}
+        }
+    }
+
+    /// Called when the user confirms a `PendingPaste` terminal dialog for `session_id`:
+    /// promotes any staged Runbook step to `Submitted` and starts completion observation
+    /// from the pane's current `completed_blocks` baseline (R6).
+    pub(super) fn notes_on_runbook_paste_confirmed(
+        &mut self,
+        session_id: SessionId,
+        pane: &gpui::Entity<TerminalPane>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.notes_panel.pending_runbook_confirm.remove(&session_id) else {
+            return;
+        };
+        let current_gen = self
+            .notes_panel
+            .runbook_runs
+            .get(&(pending.note_id, Some(session_id)))
+            .map_or(0, |r| r.generation);
+        if current_gen != pending.generation {
+            return;
+        }
+        let baseline = pane.read(cx).terminal_progress().completed_blocks;
+        self.begin_runbook_step_watch(
+            pending.note_id,
+            pending.step_index,
+            Some(session_id),
+            pane.clone(),
+            baseline,
+            cx,
+        );
+    }
+
+    /// Called when the user cancels a `PendingPaste` terminal dialog (or confirms an empty
+    /// edited command): drops any pending Runbook confirmation without marking the step
+    /// `Submitted` or polling unrelated terminal commands (R6).
+    pub(super) fn notes_on_runbook_paste_cancelled(&mut self, session_id: SessionId) {
+        self.notes_panel.pending_runbook_confirm.remove(&session_id);
+    }
+
+    fn begin_runbook_step_watch(
+        &mut self,
+        nid: NoteId,
+        step_idx: usize,
+        session_id: Option<SessionId>,
+        pane: gpui::Entity<TerminalPane>,
+        prev_count: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (nid, session_id);
+        let generation = {
+            let run = self.notes_panel.runbook_runs.entry(key).or_default();
+            run.active_step = Some(step_idx);
+            run.steps.insert(
+                step_idx,
+                RunbookStepRecord {
+                    status: RunbookStepStatus::Submitted,
+                    exit_code: None,
+                    output_excerpt: None,
+                },
+            );
+            run.generation
+        };
+        let pane_weak = pane.downgrade();
+        cx.spawn(async move |this, cx| {
+            // Poll up to ~30 seconds after the command is actually written for a newly
+            // completed OSC 133/633 command block.
+            for _ in 0..150u32 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let completed = match pane_weak.upgrade() {
+                    Some(pane) => {
+                        let Ok(block) = cx
+                            .update(|app| pane.read(app).latest_completed_block_since(prev_count))
+                        else {
+                            return;
+                        };
+                        block
+                    }
+                    None => return,
+                };
+                let Some(block) = completed else {
+                    // Bail early if the run was reset or the session closed/restarted.
+                    let still_valid = this
+                        .update(cx, |view, _cx| {
+                            view.notes_panel
+                                .runbook_runs
+                                .get(&key)
+                                .is_some_and(|run| run.generation == generation)
+                        })
+                        .unwrap_or(false);
+                    if !still_valid {
+                        return;
+                    }
+                    continue;
+                };
+                let (status, exit_code) = match block.status {
+                    BlockStatus::Exited(0) => (RunbookStepStatus::Succeeded, Some(0)),
+                    BlockStatus::Exited(code) => (RunbookStepStatus::Failed, Some(code)),
+                    BlockStatus::Unknown => (RunbookStepStatus::Succeeded, None),
+                    BlockStatus::Running => continue,
+                };
+                let excerpt = {
+                    let trimmed = block.output.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        let redacted = shellune_mcp::redact_sensitive_text(trimmed, &[]).text;
+                        let bounded: String = if redacted.chars().count() > RUNBOOK_OUTPUT_MAX_CHARS
+                        {
+                            let mut s: String =
+                                redacted.chars().take(RUNBOOK_OUTPUT_MAX_CHARS).collect();
+                            s.push('…');
+                            s
+                        } else {
+                            redacted
+                        };
+                        Some(bounded)
+                    }
+                };
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(run) = view.notes_panel.runbook_runs.get_mut(&key)
+                        && run.generation == generation
+                    {
+                        run.steps.insert(
+                            step_idx,
+                            RunbookStepRecord {
+                                status,
+                                exit_code,
+                                output_excerpt: excerpt,
+                            },
+                        );
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+        })
+        .detach();
     }
 
     /// Handles a code-block Insert or Run click inside a Runbook note or AI reply (R6).
@@ -2681,6 +2799,8 @@ impl ShelluneView {
         if let Some(editor) = self.notes_panel.editor.as_ref() {
             let body = editor.body.clone();
             body.update(cx, |area, cx| area.clear_find(cx));
+        } else {
+            self.notes_panel.list_focus_pending = true;
         }
         cx.notify();
     }
@@ -2692,6 +2812,23 @@ impl ShelluneView {
             return;
         }
         if let Some(editor) = self.notes_panel.editor.as_ref() {
+            if editor.mode == NoteEditorMode::Preview {
+                let draft_title = editor.title.read(cx).text().to_owned();
+                let draft_body = editor.body.read(cx).text().to_owned();
+                let blocks = note_blocks_for_display(&draft_title, &draft_body);
+                let total = count_markdown_find_matches(&blocks, &query);
+                if total == 0 {
+                    self.notes_panel.find_active_index = 0;
+                } else if forward {
+                    self.notes_panel.find_active_index =
+                        (self.notes_panel.find_active_index + 1) % total;
+                } else {
+                    self.notes_panel.find_active_index =
+                        (self.notes_panel.find_active_index + total - 1) % total;
+                }
+                cx.notify();
+                return;
+            }
             let body = editor.body.clone();
             let next = body.update(cx, |area, cx| area.find_next(&query, forward, cx));
             if let Some((idx, _)) = next {
@@ -3953,12 +4090,37 @@ impl ShelluneView {
         })
     }
 
-    /// Whether the standalone notes modal is wide enough for side-by-side editor Split
+    /// Whether the current Notes surface is wide enough for side-by-side editor Split
     /// mode (editor + live Markdown preview). Narrow 720×480 windows return `false` so
-    /// the editor auto-falls back to single-pane Edit / Preview switching (R6).
+    /// the editor auto-falls back to single-pane Edit / Preview switching (R5, R6).
     fn notes_editor_split_available(&self, window: &Window) -> bool {
         let metrics = self.metrics();
         let viewport = window.viewport_size();
+        if self.workspace.destination() == Destination::Notes && self.tool.is_none() {
+            let editing = self.notes_panel.editor.is_some();
+            let wide_three_pane = if editing {
+                viewport.width >= metrics.scale(NOTES_THREE_PANE_EDITOR_MIN_WIDTH)
+            } else {
+                viewport.width >= metrics.scale(NOTES_THREE_PANE_MIN_WIDTH)
+            };
+            let two_pane = if editing {
+                viewport.width >= metrics.scale(NOTES_TWO_PANE_EDITOR_MIN_WIDTH)
+            } else {
+                viewport.width >= metrics.scale(NOTES_TWO_PANE_MIN_WIDTH)
+            };
+            if !two_pane {
+                return false;
+            }
+            let show_rail = wide_three_pane || self.notes_panel.nav_rail_open;
+            let canvas_width = viewport.width
+                - if show_rail {
+                    metrics.scale(NOTES_NAV_RAIL_WIDTH)
+                } else {
+                    px(0.0)
+                }
+                - metrics.scale(NOTES_LIST_WIDTH);
+            return canvas_width >= metrics.scale(NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH);
+        }
         let margin = metrics.scale(spacing::LOOSE).min(px(spacing::BASE));
         let dialog = metrics
             .scale(NOTES_MODAL_WIDTH)
@@ -3992,11 +4154,19 @@ impl ShelluneView {
         let strings = copy::notes_for(locale);
         let shared = copy::shared_for(locale);
         let viewport = window.viewport_size();
-        let wide_three_pane = viewport.width >= metrics.scale(NOTES_THREE_PANE_MIN_WIDTH);
-        let two_pane = viewport.width >= metrics.scale(NOTES_TWO_PANE_MIN_WIDTH);
+        let editing = self.notes_panel.editor.as_ref();
+        let wide_three_pane = if editing.is_some() {
+            viewport.width >= metrics.scale(NOTES_THREE_PANE_EDITOR_MIN_WIDTH)
+        } else {
+            viewport.width >= metrics.scale(NOTES_THREE_PANE_MIN_WIDTH)
+        };
+        let two_pane = if editing.is_some() {
+            viewport.width >= metrics.scale(NOTES_TWO_PANE_EDITOR_MIN_WIDTH)
+        } else {
+            viewport.width >= metrics.scale(NOTES_TWO_PANE_MIN_WIDTH)
+        };
         let show_rail = wide_three_pane || self.notes_panel.nav_rail_open;
         let can_dock = self.can_dock_to_side_panel();
-        let editing = self.notes_panel.editor.as_ref();
         let heading = match editing {
             Some(editor) if editor.id.is_none() => strings.new_note,
             Some(_) => strings.edit_note,
@@ -4135,18 +4305,7 @@ impl ShelluneView {
         }
 
         let visible = self.filtered_notes();
-        let canvas_width = viewport.width
-            - if show_rail {
-                metrics.scale(NOTES_NAV_RAIL_WIDTH)
-            } else {
-                px(0.0)
-            }
-            - if two_pane {
-                metrics.scale(NOTES_LIST_WIDTH)
-            } else {
-                px(0.0)
-            };
-        let editor_split_available = canvas_width >= metrics.scale(NOTE_EDITOR_SPLIT_MIN_WIDTH);
+        let editor_split_available = self.notes_editor_split_available(window);
 
         let workspace_body: Stateful<Div> = if two_pane {
             let right_canvas = if let Some(editor) = editing {
@@ -4410,7 +4569,7 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
             .child(nav_row(
-                "notes.nav.all",
+                "notes.filter.all",
                 Icon::Layers,
                 strings.scope_all.to_owned(),
                 total_count,
@@ -4419,7 +4578,7 @@ impl ShelluneView {
                 NotesFilter::All,
             ))
             .child(nav_row(
-                "notes.nav.global",
+                "notes.filter.global",
                 Icon::Globe,
                 strings.scope_global.to_owned(),
                 global_count,
@@ -4429,7 +4588,7 @@ impl ShelluneView {
             ));
         if dangling_count > 0 || *filter == NotesFilter::Dangling {
             primary = primary.child(nav_row(
-                "notes.nav.dangling",
+                "notes.filter.dangling",
                 Icon::AlertTriangle,
                 strings.scope_dangling.to_owned(),
                 dangling_count,
@@ -4761,8 +4920,13 @@ impl ShelluneView {
     }
 
     /// Middle searchable list pane of the full-screen 3-pane Notes workspace (R5).
+    ///
+    /// When `visible` is empty, renders a passive hint here while the single interactive
+    /// [`Self::notes_empty_state`] lives in the right document canvas (avoiding duplicate
+    /// element IDs and hitbox collisions).
     fn notes_workspace_list_pane(&self, visible: &[&Note], cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
         div()
             .flex()
             .flex_col()
@@ -4778,7 +4942,23 @@ impl ShelluneView {
             .debug_selector(|| "notes.workspace.list_pane".to_owned())
             .child(self.notes_workspace_list_toolbar(visible, cx))
             .child(if visible.is_empty() {
-                self.notes_empty_state(cx)
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::SNUG))
+                    .debug_selector(|| "notes.list.empty_hint".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(if self.notes.notes().is_empty() {
+                        strings.empty
+                    } else {
+                        strings.empty_search
+                    })
             } else {
                 div()
                     .flex()
@@ -5271,6 +5451,7 @@ impl ShelluneView {
                             this.notes_panel.side_detail = Some(id);
                             this.notes_panel.on_note_switched();
                         }
+                        this.notes_panel.list_focus_pending = true;
                         cx.notify();
                     })),
             );
@@ -5338,6 +5519,7 @@ impl ShelluneView {
         self.notes_panel.selected = Some(id);
         self.notes_panel.side_detail = Some(id);
         self.notes_panel.on_note_switched();
+        self.notes_panel.list_focus_pending = true;
         cx.notify();
     }
 
@@ -5348,6 +5530,7 @@ impl ShelluneView {
         self.notes_panel.pending_delete = None;
         self.notes_panel.pending_mismatch_run = None;
         self.notes_panel.find_open = false;
+        self.notes_panel.list_focus_pending = true;
         if matches!(
             self.open_picker_kind(),
             Some(PickerKind::NotesDetailMore(_) | PickerKind::NotesRebind(_))
@@ -5372,7 +5555,7 @@ impl ShelluneView {
     /// Up and Down move the selection through the visible notes; Enter opens the
     /// selected note in the side panel; Cmd/Ctrl+F opens in-note find while reading a note
     /// or focuses the library search box in the list.
-    fn notes_list_key(
+    pub(super) fn notes_list_key(
         &mut self,
         event: &KeyDownEvent,
         in_side_panel: bool,
@@ -6309,7 +6492,8 @@ impl ShelluneView {
                 }
                 if opens_page {
                     this.notes_open_side_detail(id, cx);
-                } else if let Some(focus) = this.notes_panel.focus.clone() {
+                }
+                if let Some(focus) = this.notes_panel.focus.clone() {
                     window.focus(&focus);
                 }
                 cx.notify();
@@ -6474,17 +6658,19 @@ impl ShelluneView {
         let (tasks_done, tasks_total) = count_markdown_tasks(note.body());
         let blocks_for_detail = note_blocks_for_display(note.title(), note.body());
         let code_blocks = note.code_blocks();
-        let outline_headings: Vec<(u8, String)> = blocks_for_detail
-            .iter()
-            .filter_map(|block| match block {
-                MdBlock::Heading { level, inlines } => {
-                    let text: String = inlines.iter().map(MdInline::plain_text).collect();
-                    let trimmed = text.trim();
-                    (!trimmed.is_empty()).then_some((*level, trimmed.to_owned()))
+        let mut outline_headings: Vec<(usize, u8, String)> = Vec::new();
+        let mut heading_ordinal = 0usize;
+        for block in &blocks_for_detail {
+            if let MdBlock::Heading { level, inlines } = block {
+                let ord = heading_ordinal;
+                heading_ordinal += 1;
+                let text: String = inlines.iter().map(MdInline::plain_text).collect();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    outline_headings.push((ord, *level, trimmed.to_owned()));
                 }
-                _ => None,
-            })
-            .collect();
+            }
+        }
         let has_outline = outline_headings.len() >= 2;
         let scope_mismatch = self.note_scope_mismatch(note);
 
@@ -6610,6 +6796,7 @@ impl ShelluneView {
                             .tooltip(components::tooltip(strings.exit_focus_reading))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.notes_panel.focus_reading = false;
+                                this.notes_panel.list_focus_pending = true;
                                 cx.notify();
                             })),
                     )
@@ -7127,10 +7314,12 @@ impl ShelluneView {
                 );
             let min_level = outline_headings
                 .iter()
-                .map(|(lvl, _)| *lvl)
+                .map(|(_, lvl, _)| *lvl)
                 .min()
                 .unwrap_or(1);
-            for (hidx, (level, heading_text)) in outline_headings.iter().enumerate() {
+            for (hidx, &(heading_ord, level, ref heading_text)) in
+                outline_headings.iter().enumerate()
+            {
                 let indent = f32::from(level.saturating_sub(min_level)) * OUTLINE_INDENT_STEP;
                 toc = toc.child(
                     div()
@@ -7138,8 +7327,8 @@ impl ShelluneView {
                         .debug_selector(move || format!("notes.detail.outline.{hidx}"))
                         .w_full()
                         .min_w_0()
-                        .pl(metrics.scale(indent))
                         .px(metrics.scale(spacing::HAIRLINE))
+                        .pl(metrics.scale(spacing::HAIRLINE + indent))
                         .py(metrics.scale(spacing::HAIRLINE))
                         .rounded(px(radius::SMALL))
                         .cursor_pointer()
@@ -7153,7 +7342,7 @@ impl ShelluneView {
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.notes_panel
                                 .heading_anchors
-                                .scroll_to_heading(hidx, &this.notes_panel.detail_scroll);
+                                .scroll_to_heading(heading_ord, &this.notes_panel.detail_scroll);
                             cx.notify();
                         }))
                         .child(SharedString::from(heading_text.clone())),
@@ -7546,6 +7735,7 @@ impl ShelluneView {
                     .tooltip(components::tooltip(strings.focus_reading))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.notes_panel.focus_reading = true;
+                        this.notes_panel.list_focus_pending = true;
                         cx.notify();
                     })),
             )
@@ -8726,6 +8916,11 @@ impl ShelluneView {
         let editor_find_bar = self.notes_panel.find_open.then(|| {
             let total = if self.notes_panel.find_query.is_empty() {
                 0
+            } else if effective_mode == NoteEditorMode::Preview {
+                let draft_title = editor.title.read(cx).text().to_owned();
+                let draft_body = editor.body.read(cx).text().to_owned();
+                let blocks = note_blocks_for_display(&draft_title, &draft_body);
+                count_markdown_find_matches(&blocks, &self.notes_panel.find_query)
             } else {
                 editor
                     .body
@@ -9077,8 +9272,10 @@ impl ShelluneView {
             if !self.notes_side_panel_drawn() {
                 return Err("the Runbook side panel is not on screen".to_owned());
             }
-        } else if self.capture_overlay() != Some("notes") {
-            return Err("the Runbook dialog is not open".to_owned());
+        } else if self.workspace.destination() != Destination::Notes
+            && self.capture_overlay() != Some("notes")
+        {
+            return Err("the Runbook workspace is not open".to_owned());
         }
         match state {
             State::LongEdit | State::SideLongEdit => match self.notes_panel.editor.as_ref() {

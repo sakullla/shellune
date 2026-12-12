@@ -729,6 +729,18 @@ impl RunbookRunState {
     }
 }
 
+/// Runbook step awaiting `PendingPaste` terminal confirmation before being marked
+/// [`RunbookStepStatus::Submitted`] and watched for completion (R6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRunbookStep {
+    /// Note whose step is awaiting confirmation.
+    pub note_id: NoteId,
+    /// Zero-based code block index inside the note.
+    pub step_index: usize,
+    /// Runbook run generation at the time the step was staged (prevents stale updates after reset).
+    pub generation: u64,
+}
+
 /// Command staged from a host/group-bound note while the active terminal belongs to
 /// a different host or group, waiting for explicit confirmation or host switch (R6).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1025,6 +1037,9 @@ pub struct NotesPanelState {
     pub pending_mismatch_run: Option<PendingMismatchRun>,
     /// Holds the keyboard for the list's Up and Down when no field inside has it.
     pub focus: Option<FocusHandle>,
+    /// Moves keyboard focus onto `focus` on the next frame (after opening Notes, opening
+    /// side-panel detail, or closing the in-note find bar / editor) (R5, R10).
+    pub list_focus_pending: bool,
     /// Left navigation rail scroll handle.
     pub nav_scroll: ScrollHandle,
     /// List scroll handle.
@@ -1057,6 +1072,8 @@ pub struct NotesPanelState {
     pub session_vars: HashMap<SessionId, HashMap<String, String>>,
     /// Per-(note, session) Runbook step execution tracking (R6).
     pub runbook_runs: HashMap<(NoteId, Option<SessionId>), RunbookRunState>,
+    /// Runbook step currently awaiting terminal `PendingPaste` confirmation per session (R6).
+    pub pending_runbook_confirm: HashMap<SessionId, PendingRunbookStep>,
     /// The reader title's text as last drawn, for a test to read its wrapped lines.
     #[cfg(test)]
     pub detail_title_layout: std::cell::RefCell<Option<gpui::TextLayout>>,
@@ -1083,6 +1100,7 @@ impl Default for NotesPanelState {
             pending_delete: None,
             pending_mismatch_run: None,
             focus: None,
+            list_focus_pending: false,
             nav_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
@@ -1098,6 +1116,7 @@ impl Default for NotesPanelState {
             bulk_selected: HashSet::new(),
             session_vars: HashMap::new(),
             runbook_runs: HashMap::new(),
+            pending_runbook_confirm: HashMap::new(),
             #[cfg(test)]
             detail_title_layout: std::cell::RefCell::new(None),
         }
@@ -1219,6 +1238,7 @@ impl NotesPanelState {
     /// session is closed or reset (R6).
     pub fn clear_session_state(&mut self, session_id: SessionId) {
         self.session_vars.remove(&session_id);
+        self.pending_runbook_confirm.remove(&session_id);
         self.runbook_runs
             .retain(|(_, sid), _| *sid != Some(session_id));
     }
@@ -1246,6 +1266,7 @@ impl NotesPanelState {
         self.find_query.clear();
         self.find_active_index = 0;
         self.find_focus_pending = false;
+        self.list_focus_pending = false;
         self.templates_open = false;
         self.nav_rail_open = false;
         self.bulk_select_mode = false;
@@ -1323,6 +1344,23 @@ mod tests {
                 },
             );
 
+        panel.pending_runbook_confirm.insert(
+            s1,
+            super::PendingRunbookStep {
+                note_id,
+                step_index: 0,
+                generation: 0,
+            },
+        );
+        panel.pending_runbook_confirm.insert(
+            s2,
+            super::PendingRunbookStep {
+                note_id,
+                step_index: 1,
+                generation: 0,
+            },
+        );
+
         panel.clear_session_state(s1);
         assert_eq!(panel.remembered_session_var(Some(s1), "service"), None);
         assert_eq!(
@@ -1331,6 +1369,8 @@ mod tests {
         );
         assert!(!panel.runbook_runs.contains_key(&(note_id, Some(s1))));
         assert!(panel.runbook_runs.contains_key(&(note_id, Some(s2))));
+        assert!(!panel.pending_runbook_confirm.contains_key(&s1));
+        assert!(panel.pending_runbook_confirm.contains_key(&s2));
     }
 
     #[test]

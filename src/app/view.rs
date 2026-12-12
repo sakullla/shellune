@@ -6578,14 +6578,26 @@ impl ShelluneView {
             .take()
             .filter(|editor| editor.session == id)
             .map(|editor| editor.area.read(cx).text().to_owned());
-        pane.update(cx, |pane, cx| match edited {
+        let wrote = match edited {
             Some(text) => {
-                pane.confirm_edited_paste(&text, cx);
+                let non_empty = !text.is_empty();
+                pane.update(cx, |pane, cx| {
+                    pane.confirm_edited_paste(&text, cx);
+                });
+                non_empty
             }
             None => {
-                pane.confirm_paste(cx);
+                pane.update(cx, |pane, cx| {
+                    pane.confirm_paste(cx);
+                });
+                true
             }
-        });
+        };
+        if wrote {
+            self.notes_on_runbook_paste_confirmed(id, &pane, cx);
+        } else {
+            self.notes_on_runbook_paste_cancelled(id);
+        }
         self.settle_after_paste_answer(id, cx);
         true
     }
@@ -6651,6 +6663,7 @@ impl ShelluneView {
         };
         pane.update(cx, |pane, cx| pane.cancel_paste(cx));
         self.paste_editor = None;
+        self.notes_on_runbook_paste_cancelled(id);
         self.settle_after_paste_answer(id, cx);
         true
     }
@@ -8432,6 +8445,9 @@ impl ShelluneView {
             self.auto_reconnects.remove(&id);
             self.manual_disconnects.insert(id);
         }
+        if matches!(why, ResourceEnd::Closed | ResourceEnd::Restarted) {
+            self.notes_panel.clear_session_state(id);
+        }
         // Forwards first: a listener that outlived its connection would keep a port
         // bound and a rule "running" with nothing behind it (R17).
         self.stop_session_forwards(id);
@@ -8586,7 +8602,6 @@ impl ShelluneView {
     /// and the other sessions keep answering.
     pub fn close_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.end_session_resources(id, ResourceEnd::Closed, cx);
-        self.notes_panel.clear_session_state(id);
         // A host that was only saved as an unsaved quick connection goes with the
         // session it belonged to; the record of a session that is still open does not.
         self.unsaved.retain(|(session, _)| *session != id);
@@ -10976,6 +10991,9 @@ impl ShelluneView {
             Destination::Notes => {
                 self.ensure_notes_search_field(cx);
                 self.ensure_selected_note();
+                if self.notes_panel.editor.is_none() {
+                    self.notes_panel.list_focus_pending = true;
+                }
             }
             _ => {}
         }
@@ -10985,6 +11003,14 @@ impl ShelluneView {
             window.focus(&handle);
             // The work surface is on screen again, so its tab's background marks are seen.
             self.clear_viewed_attention(cx);
+            cx.notify();
+            return;
+        }
+        if destination == Destination::Notes
+            && self.notes_panel.editor.is_none()
+            && let Some(focus) = self.notes_panel.focus.clone()
+        {
+            window.focus(&focus);
             cx.notify();
             return;
         }
@@ -11039,6 +11065,9 @@ impl ShelluneView {
             Destination::Notes => {
                 self.ensure_notes_search_field(cx);
                 self.ensure_selected_note();
+                if self.notes_panel.editor.is_none() {
+                    self.notes_panel.list_focus_pending = true;
+                }
             }
             _ => {}
         }
@@ -21750,6 +21779,11 @@ impl ShelluneView {
             return div()
                 .id("notes.frame")
                 .track_focus(self.destination_focus(Destination::Notes))
+                .when(self.notes_panel.editor.is_none(), |frame| {
+                    frame.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        this.notes_list_key(event, false, window, cx);
+                    }))
+                })
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -22589,7 +22623,13 @@ impl ShelluneView {
         self.session_side_panel = Some(tab);
         match tab {
             SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
-            SessionSidePanel::Notes => self.ensure_notes_search_field(cx),
+            SessionSidePanel::Notes => {
+                self.ensure_notes_search_field(cx);
+                if self.notes_panel.editor.is_none() {
+                    self.notes_panel.side_detail = self.notes_panel.selected;
+                    self.notes_panel.list_focus_pending = true;
+                }
+            }
         }
         self.select(Destination::LocalShells, window, cx);
     }
@@ -31792,6 +31832,20 @@ impl Render for ShelluneView {
             if !handle.is_focused(window) {
                 window.focus(&handle);
             }
+        }
+        if std::mem::take(&mut self.notes_panel.list_focus_pending)
+            && self.palette.is_none()
+            && self.notes_panel.editor.is_none()
+            && !self.notes_panel.find_open
+            && (self.tool == Some(shell::Tool::Notes)
+                || (self.tool.is_none()
+                    && self.workspace.destination() == Destination::Notes
+                    && self.notes_enabled)
+                || self.notes_side_panel_drawn())
+            && let Some(focus) = self.notes_panel.focus.as_ref()
+            && !focus.is_focused(window)
+        {
+            window.focus(focus);
         }
         // Auto-focus the Note title field when starting a note editor (R1, R2).
         if std::mem::take(&mut self.focus_note_title_pending)
