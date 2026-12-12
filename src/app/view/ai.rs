@@ -4366,18 +4366,21 @@ impl ShelluneView {
                 .when_some(overlay_sidebar, |row, drawer| {
                     row.child(
                         div()
+                            .id("ai.sidebar.drawer.scrim")
+                            .debug_selector(|| "ai.sidebar.drawer.scrim".to_owned())
                             .absolute()
                             .inset_0()
+                            .occlude()
                             .flex()
                             .bg(theme::scrim())
                             .child(drawer)
-                            .child(div().flex_1().h_full().on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
+                            .child(div().flex_1().h_full().on_any_mouse_down(cx.listener(
+                                |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
                                     this.ai_panel.sidebar_drawer_open = false;
                                     cx.notify();
-                                }),
-                            )),
+                                },
+                            ))),
                     )
                 })
         } else {
