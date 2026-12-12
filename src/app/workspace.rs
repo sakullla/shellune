@@ -993,6 +993,40 @@ impl Workspace {
         self.layout.clear_armed();
     }
 
+    /// Clears any pending split or adopt placement so the next launch opens normally.
+    pub fn disarm(&mut self) {
+        self.layout.disarm();
+    }
+
+    /// Live-merges `source_tab` into the active tab beside its active pane without
+    /// disconnecting any session, pruning stale unread notices for the consumed tab.
+    pub fn merge_tab_into_active_split(&mut self, source_tab: TabId, axis: SplitAxis) -> bool {
+        if !self.layout.merge_tab_into_active_split(source_tab, axis) {
+            return false;
+        }
+        self.prune_unread();
+        true
+    }
+
+    /// Detaches one pane from a multi-pane tab into a new independent tab without
+    /// disconnecting its session, preserving its live session title on the new tab.
+    pub fn detach_pane_to_tab(&mut self, pane: PaneId) -> Option<TabId> {
+        let session_title = self
+            .layout
+            .leaves()
+            .into_iter()
+            .find(|leaf| leaf.id() == pane)
+            .and_then(|leaf| leaf.session())
+            .and_then(|id| self.session(id))
+            .map(|session| session.title().to_owned());
+        let new_tab = self.layout.detach_pane_to_tab(pane)?;
+        if let Some(title) = session_title {
+            self.layout.set_tab_auto_title(new_tab, &title);
+        }
+        self.prune_unread();
+        Some(new_tab)
+    }
+
     /// The layout as a snapshot. No password, socket or process is included.
     ///
     /// Captures this window's layout and optional saved bounds for a v2 snapshot (R5).
@@ -1841,5 +1875,66 @@ mod tests {
         assert_eq!(settings.long_command_secs, 10);
         assert!(!settings.is_long(std::time::Duration::from_millis(9_999)));
         assert!(settings.is_long(std::time::Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn workspace_merge_detach_and_disarm_preserve_sessions_and_snapshot() {
+        use super::{AttentionKind, HostConfig, SplitAxis, Workspace};
+        let mut ws = Workspace::new();
+        let host_a = HostConfig::new(
+            "prod-app".to_owned(),
+            "10.0.0.10".to_owned(),
+            22,
+            "ops".to_owned(),
+        )
+        .expect("host a");
+        let host_b = HostConfig::new(
+            "prod-db".to_owned(),
+            "10.0.0.11".to_owned(),
+            22,
+            "ops".to_owned(),
+        )
+        .expect("host b");
+
+        let sess_a = ws.register_remote_session(&host_a).id();
+        let tab_a = ws.tab_of_session(sess_a).expect("tab a");
+        let sess_b = ws.register_remote_session(&host_b).id();
+        let tab_b = ws.tab_of_session(sess_b).expect("tab b");
+        let pane_b = ws.layout().active_pane().expect("pane b");
+        assert!(ws.note_attention(sess_b, AttentionKind::Bell));
+        assert!(!ws.unread(tab_b).is_empty());
+
+        // Focus tab_a and merge tab_b into it on the right.
+        assert!(ws.layout_mut().focus_session(sess_a));
+        assert!(ws.merge_tab_into_active_split(tab_b, SplitAxis::LeftRight));
+        assert_eq!(ws.layout().tabs().len(), 1);
+        assert_eq!(ws.tab_of_session(sess_a), Some(tab_a));
+        assert_eq!(ws.tab_of_session(sess_b), Some(tab_a));
+        assert!(ws.unread(tab_b).is_empty(), "consumed tab unread is pruned");
+
+        // Detach pane_b back to its own tab and verify its automatic title & snapshot.
+        let detached = ws
+            .detach_pane_to_tab(pane_b)
+            .expect("detaching pane_b creates a tab");
+        assert_eq!(ws.layout().tabs().len(), 2);
+        assert_eq!(ws.tab_of_session(sess_b), Some(detached));
+        assert_eq!(
+            ws.layout().tab(detached).expect("detached").title(),
+            "prod-db"
+        );
+
+        // Arming and disarming prevents an accidental split on the next session.
+        assert!(ws.arm_split(SplitAxis::TopBottom));
+        ws.disarm();
+        let host_c = HostConfig::new(
+            "staging".to_owned(),
+            "10.0.0.12".to_owned(),
+            22,
+            "ops".to_owned(),
+        )
+        .expect("host c");
+        let _sess_c = ws.register_remote_session(&host_c).id();
+        assert_eq!(ws.layout().tabs().len(), 3);
+        assert!(ws.capture_snapshot().is_ok());
     }
 }

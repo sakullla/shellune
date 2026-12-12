@@ -791,6 +791,41 @@ impl ShelluneView {
         }
     }
 
+    /// Live-merges another tab's entire pane tree into the active tab beside the
+    /// active pane without disconnecting any session (R9).
+    pub(super) fn merge_tab_into_active_split(
+        &mut self,
+        source_tab: TabId,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.workspace.merge_tab_into_active_split(source_tab, axis) {
+            return false;
+        }
+        self.settle_broadcasts(cx);
+        self.present_active_pane(window, cx);
+        self.checkpoint_layout();
+        cx.notify();
+        true
+    }
+
+    /// Detaches one pane from a multi-pane tab into a new independent tab without
+    /// disconnecting its session (R9).
+    pub(super) fn detach_pane_to_tab(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        let new_tab = self.workspace.detach_pane_to_tab(pane)?;
+        self.settle_broadcasts(cx);
+        self.present_active_pane(window, cx);
+        self.checkpoint_layout();
+        cx.notify();
+        Some(new_tab)
+    }
+
     fn present_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.workspace.layout().active_session();
         self.active = session;
@@ -2249,6 +2284,10 @@ impl ShelluneView {
             .layout()
             .active_tab()
             .is_some_and(|tab| tab.zoomed() == Some(pane));
+        let broadcast_badge = leaf
+            .session()
+            .and_then(|session| self.broadcast_badge(session, active, cx));
+        let show_detach_in_head = broadcast_badge.is_none();
         // A pane narrower than its head - a side-by-side split at 200% text - lets the
         // name and the "Active" chip give way with an ellipsis, so zoom and close stay
         // whole inside the pane instead of being cut at its edge.
@@ -2331,10 +2370,7 @@ impl ShelluneView {
             })
             // A pane in its tab's broadcast group says so on its head, in words and an
             // icon; the pane the keys are in says how many panes its input reaches (R1).
-            .children(
-                leaf.session()
-                    .and_then(|session| self.broadcast_badge(session, active, cx)),
-            )
+            .children(broadcast_badge)
             .child(div().flex_1())
             .when(active, |row| {
                 let zoom_base = if zoomed {
@@ -2367,20 +2403,35 @@ impl ShelluneView {
                     Some(shortcut) => format!("{} ({shortcut})", strings.pane_close),
                     None => strings.pane_close.to_owned(),
                 };
-                row.child(zoom_btn).child(self.pane_icon(
-                    pane,
-                    "close",
-                    Icon::Close,
-                    close_tip,
-                    cx,
-                    move |this, _window, cx| this.close_one_pane(pane, cx),
-                ))
+                let detach_tip = crate::app::copy::ux().pane_detach_to_tab;
+                row.child(zoom_btn)
+                    .when(show_detach_in_head, |row| {
+                        row.child(self.pane_icon(
+                            pane,
+                            "detach",
+                            Icon::Maximize,
+                            detach_tip,
+                            cx,
+                            move |this, window, cx| {
+                                this.detach_pane_to_tab(pane, window, cx);
+                            },
+                        ))
+                    })
+                    .child(self.pane_icon(
+                        pane,
+                        "close",
+                        Icon::Close,
+                        close_tip,
+                        cx,
+                        move |this, _window, cx| this.close_one_pane(pane, cx),
+                    ))
             })
             .when(!active, |row| {
                 let zoom_tip = match self.keymap.label("pane.zoom") {
                     Some(shortcut) => format!("{} ({shortcut})", strings.pane_zoom),
                     None => strings.pane_zoom.to_owned(),
                 };
+                let detach_tip = crate::app::copy::ux().pane_detach_to_tab;
                 row.child(
                     crate::app::components::icon_only_button(Icon::Zoom, metrics)
                         .flex_none()
@@ -2400,6 +2451,25 @@ impl ShelluneView {
                             this.zoom_pane(pane, window, cx);
                         })),
                 )
+                .when(show_detach_in_head, |row| {
+                    row.child(
+                        crate::app::components::icon_only_button(Icon::Maximize, metrics)
+                            .flex_none()
+                            .w(metrics.hit_target())
+                            .h(metrics.hit_target())
+                            .id(SharedString::from(format!("pane.detach.{pane}")))
+                            .debug_selector(move || format!("pane.detach.{pane}"))
+                            .tooltip(crate::app::components::tooltip(detach_tip))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
+                            )
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.detach_pane_to_tab(pane, window, cx);
+                            })),
+                    )
+                })
                 .child(
                     crate::app::components::icon_only_button(Icon::Close, metrics)
                         .flex_none()
@@ -2616,7 +2686,16 @@ impl ShelluneView {
         let tab = self.workspace.layout().tabs().get(index);
         let tab_id = tab.map(|tab| tab.id());
         let title = tab
-            .map(|tab| tab.display_title().to_owned())
+            .map(|tab| {
+                let base = tab.display_title().to_owned();
+                if tab.custom_title().is_none() && tab.has_distinct_targets() {
+                    let extra = tab.pane_count().saturating_sub(1);
+                    if extra > 0 {
+                        return format!("{base} +{extra}");
+                    }
+                }
+                base
+            })
             .unwrap_or_else(|| strings.pane_pending.to_owned());
         let accent = tab.and_then(|tab| tab.accent());
         let selected = self.tab_is_current(index);

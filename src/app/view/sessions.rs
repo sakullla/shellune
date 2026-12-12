@@ -45,7 +45,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.tab_menu = None;
         self.remember_focus(window, cx);
         self.session_menu = Some((id, position));
@@ -384,7 +384,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.tab_menu = None;
         self.session_menu = None;
         self.accent_hover = None;
@@ -450,6 +450,17 @@ impl ShelluneView {
             .collect();
         let has_terminal = self.pane_for(id).is_some() || self.desktop_for(id).is_some();
         let show_split_row = has_terminal && self.workspace.layout().active_pane().is_some();
+        let detach_pane = tab
+            .and_then(|tab_id| self.workspace.layout().tab(tab_id))
+            .filter(|tab| tab.pane_count() >= 2)
+            .and_then(|_| {
+                self.workspace
+                    .layout()
+                    .leaves()
+                    .into_iter()
+                    .find(|leaf| leaf.session() == Some(id))
+                    .map(|leaf| leaf.id())
+            });
         for control in &hidden {
             menu = menu.child(self.session_more_bar_entry(id, *control, cx));
             // The bar's files switch carries the focus/dock segment too: left off a
@@ -488,41 +499,88 @@ impl ShelluneView {
                     ))
                     .child(label)
             };
-            menu = menu.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .child(
-                        split_button(
-                            "session.more.split_right",
-                            Icon::SplitRight,
-                            strings.pane_split_right,
+            menu = menu
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HALF))
+                        .child(
+                            split_button(
+                                "session.more.split_right",
+                                Icon::SplitRight,
+                                strings.pane_split_right,
+                            )
+                            .on_click(cx.listener(
+                                |this, _event, window, cx| {
+                                    this.close_session_more(window, cx);
+                                    this.split_active(SplitAxis::LeftRight, window, cx);
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            |this, _event, window, cx| {
-                                this.close_session_more(window, cx);
-                                this.split_active(SplitAxis::LeftRight, window, cx);
-                            },
-                        )),
+                        .child(
+                            split_button(
+                                "session.more.split_down",
+                                Icon::SplitDown,
+                                strings.pane_split_down,
+                            )
+                            .on_click(cx.listener(
+                                |this, _event, window, cx| {
+                                    this.close_session_more(window, cx);
+                                    this.split_active(SplitAxis::TopBottom, window, cx);
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    menu_entry(
+                        ux.pane_split_right_with,
+                        "session.more.split_right_with",
+                        Some(Icon::SplitRight),
+                        true,
+                        false,
+                        metrics,
                     )
-                    .child(
-                        split_button(
-                            "session.more.split_down",
-                            Icon::SplitDown,
-                            strings.pane_split_down,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, window, cx| {
-                                this.close_session_more(window, cx);
-                                this.split_active(SplitAxis::TopBottom, window, cx);
-                            },
-                        )),
-                    ),
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.close_session_more(window, cx);
+                        let _ = this.workspace.layout_mut().focus_session(id);
+                        this.open_launcher_for(super::LauncherTarget::SplitRight, window, cx);
+                    })),
+                )
+                .child(
+                    menu_entry(
+                        ux.pane_split_down_with,
+                        "session.more.split_down_with",
+                        Some(Icon::SplitDown),
+                        true,
+                        false,
+                        metrics,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.close_session_more(window, cx);
+                        let _ = this.workspace.layout_mut().focus_session(id);
+                        this.open_launcher_for(super::LauncherTarget::SplitDown, window, cx);
+                    })),
+                );
+        }
+        if let Some(pane_id) = detach_pane {
+            menu = menu.child(
+                menu_entry(
+                    ux.pane_detach_to_tab,
+                    "session.more.detach_pane",
+                    Some(Icon::Maximize),
+                    true,
+                    false,
+                    metrics,
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.close_session_more(window, cx);
+                    this.detach_pane_to_tab(pane_id, window, cx);
+                })),
             );
         }
-        if !hidden.is_empty() || show_split_row {
+        if !hidden.is_empty() || show_split_row || detach_pane.is_some() {
             menu = menu.child(menu_divider(metrics));
         }
         // The terminal's own tools - its size, the presentation, copy and the font size

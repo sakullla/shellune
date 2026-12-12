@@ -885,6 +885,12 @@ pub struct ShelluneView {
     /// the header's (R1). The two list the same shells; the home one hangs from its own
     /// button and lists the serial connections where the header lists the servers.
     shell_menu_home: bool,
+    /// Where the next item picked in the header's launcher opens (R9).
+    launcher_target: LauncherTarget,
+    /// Pending split axis carried into the quick-connect form when opened from the launcher (R9).
+    quick_split_axis: Option<SplitAxis>,
+    /// Pending split axis carried into the custom-shell dialog when opened from the launcher (R9).
+    custom_shell_split_axis: Option<SplitAxis>,
     /// Where the home page's "Local terminal" entry was last drawn.
     home_local_anchor: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     home_filter_focus: FocusHandle,
@@ -3823,6 +3829,9 @@ impl ShelluneView {
             toast_cards_hovered: std::collections::HashSet::new(),
             shell_menu_anchor: std::rc::Rc::default(),
             shell_menu_home: false,
+            launcher_target: LauncherTarget::NewTab,
+            quick_split_axis: None,
+            custom_shell_split_axis: None,
             home_local_anchor: std::rc::Rc::default(),
             home_filter_focus: cx.focus_handle(),
             home_filter_row: home::FilterRow::Protocol,
@@ -5530,14 +5539,69 @@ impl ShelluneView {
     /// protocol decides here, once, instead of each row carrying its own idea of what
     /// a press on it does.
     pub(super) fn connect_saved_connection(&mut self, id: HostId, cx: &mut Context<Self>) {
+        self.connect_saved_connection_in(id, None, cx);
+    }
+
+    /// Connects a saved record either in a new tab (`split == None`) or directly in a
+    /// split pane alongside the active terminal pane (`split == Some(axis)`) (R9).
+    pub(super) fn connect_saved_connection_in(
+        &mut self,
+        id: HostId,
+        split: Option<SplitAxis>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(protocol) = self.book.connection(id).map(|record| record.protocol()) else {
+            self.workspace.disarm();
             return;
         };
+        let split = split.filter(|_| self.workspace.layout().active_pane().is_some());
+        if split.is_some() {
+            if self.workspace.destination() != Destination::LocalShells {
+                self.workspace.select(Destination::LocalShells);
+                self.workspace
+                    .set_context(shellune_core::PanelSection::None);
+            }
+            self.session_terminal = true;
+        }
         match protocol {
-            ProtocolKind::Ssh => self.connect_saved_host(id, cx),
-            ProtocolKind::Rdp | ProtocolKind::Vnc => self.open_desktop_connection(id, cx),
-            ProtocolKind::Serial => self.open_serial_connection(id, cx),
-            ProtocolKind::Telnet => self.open_telnet_connection(id, cx),
+            ProtocolKind::Ssh => {
+                if let Some(axis) = split {
+                    let Some(host) = self.book.host(id).cloned() else {
+                        self.workspace.disarm();
+                        return;
+                    };
+                    self.pending_open_files = None;
+                    self.active_forward_dial = None;
+                    self.park_focused_form();
+                    self.workspace.arm_split(axis);
+                    self.open_remote_after_park(&host, cx);
+                } else {
+                    self.connect_saved_host(id, cx);
+                }
+            }
+            ProtocolKind::Rdp | ProtocolKind::Vnc => {
+                if split.is_some() {
+                    self.open_desktop_connection_in(id, None, split, cx);
+                } else {
+                    self.open_desktop_connection(id, cx);
+                }
+            }
+            ProtocolKind::Serial => self.open_serial_connection_in(id, split, cx),
+            ProtocolKind::Telnet => {
+                if let Some(axis) = split {
+                    self.workspace.disarm();
+                    if let Some(pane) = self
+                        .workspace
+                        .layout_mut()
+                        .split_pending(axis, shellune_core::PaneTarget::telnet(id))
+                    {
+                        self.open_telnet_leaf(pane, id, cx);
+                        self.checkpoint_layout();
+                    }
+                } else {
+                    self.open_telnet_connection(id, cx);
+                }
+            }
         }
     }
 
@@ -5548,7 +5612,7 @@ impl ShelluneView {
     /// its failure are reported. A record that cannot describe a desktop is refused
     /// with the reason instead of opening a tab that would fail on its first frame.
     pub(super) fn open_desktop_connection(&mut self, id: HostId, cx: &mut Context<Self>) {
-        self.open_desktop_connection_with_ephemeral(id, None, cx);
+        self.open_desktop_connection_in(id, None, None, cx);
     }
 
     pub(super) fn open_desktop_connection_with_ephemeral(
@@ -5557,17 +5621,30 @@ impl ShelluneView {
         ephemeral: Option<shellune_core::SecretString>,
         cx: &mut Context<Self>,
     ) {
+        self.open_desktop_connection_in(id, ephemeral, None, cx);
+    }
+
+    fn open_desktop_connection_in(
+        &mut self,
+        id: HostId,
+        ephemeral: Option<shellune_core::SecretString>,
+        split: Option<SplitAxis>,
+        cx: &mut Context<Self>,
+    ) {
         self.security_reset_reveal();
         self.desktop_secrets.clear();
         if let Some(waiting) = self.security_verifying_desktop_session() {
+            self.workspace.disarm();
             self.show_terminal_start(waiting, cx);
             return;
         }
         let Some(record) = self.book.connection(id) else {
+            self.workspace.disarm();
             cx.notify();
             return;
         };
         let Some(target) = crate::app::desktop::DesktopTarget::of_record(&record) else {
+            self.workspace.disarm();
             let reason = self.strings().session_reconnect_missing_host.to_owned();
             self.toast(Tone::Warning, reason, None, cx);
             return;
@@ -5582,9 +5659,13 @@ impl ShelluneView {
                 shellune_core::PaneTarget::rdp(id),
             ),
         };
-        // A connection from the list is its own tab, exactly as a new shell is: a
-        // split the user armed and did not use must not swallow it.
-        self.workspace.clear_armed();
+        if let Some(axis) = split {
+            self.workspace.arm_split(axis);
+        } else {
+            // A connection from the list is its own tab, exactly as a new shell is: a
+            // split the user armed and did not use must not swallow it.
+            self.workspace.disarm();
+        }
         let session = self
             .workspace
             .register_session_not_started(kind, record.name(), pane_target);
@@ -5620,12 +5701,26 @@ impl ShelluneView {
     /// that will not open still gets its tab and its reason, which is what the
     /// session record reports.
     pub(super) fn open_serial_connection(&mut self, id: HostId, cx: &mut Context<Self>) {
+        self.open_serial_connection_in(id, None, cx);
+    }
+
+    fn open_serial_connection_in(
+        &mut self,
+        id: HostId,
+        split: Option<SplitAxis>,
+        cx: &mut Context<Self>,
+    ) {
         self.security_reset_reveal();
         let Some(record) = self.book.connection(id) else {
+            self.workspace.disarm();
             cx.notify();
             return;
         };
-        self.workspace.clear_armed();
+        if let Some(axis) = split {
+            self.workspace.arm_split(axis);
+        } else {
+            self.workspace.disarm();
+        }
         let session = self.workspace.register_session_not_started(
             SessionKind::Serial { host: id },
             record.name(),
@@ -6255,7 +6350,7 @@ impl ShelluneView {
             return;
         }
         self.focus_mode = true;
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.session_more = None;
         self.tab_menu = None;
         self.sync_panes_focus_mode(cx);
@@ -10971,7 +11066,7 @@ impl ShelluneView {
             Destination::Sessions => Destination::LocalShells,
             other => other,
         };
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         if destination == Destination::LocalShells || self.connection_inline() {
             self.showing_connection_form = false;
         }
@@ -11053,7 +11148,7 @@ impl ShelluneView {
         if destination != Destination::Settings {
             self.forget_home_pull();
         }
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         if self.connection_inline() {
             self.showing_connection_form = false;
         }
@@ -11088,10 +11183,10 @@ impl ShelluneView {
     /// Opens the default shell in a new tab, from the header, the tab strip or the
     /// shortcut.
     fn new_local_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         // A new shell is its own tab. A split that was armed and not used must not
         // swallow it.
-        self.workspace.clear_armed();
+        self.workspace.disarm();
         self.start_from_picker(window, cx);
     }
 
@@ -11211,6 +11306,16 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connect_quick_target_in(target, None, window, cx);
+    }
+
+    fn connect_quick_target_in(
+        &mut self,
+        target: &crate::app::hosts::QuickTarget,
+        split: Option<SplitAxis>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.security_reset_reveal();
         let port = target
             .port
@@ -11230,11 +11335,25 @@ impl ShelluneView {
         self.quick_method = MethodChoice::Auto;
         self.quick_error = None;
         self.shell_menu_open = false;
+        self.launcher_target = LauncherTarget::NewTab;
+        let split = split.filter(|_| self.workspace.layout().active_pane().is_some());
         if self.prepare_quick_connection(cx) {
+            self.quick_split_axis = None;
+            if let Some(axis) = split {
+                self.workspace.arm_split(axis);
+            } else {
+                self.workspace.disarm();
+            }
             self.connect_remote(cx);
             return;
         }
         // The reason is on the form; the form is where the address is corrected.
+        self.quick_split_axis = split;
+        if let Some(axis) = split {
+            self.workspace.arm_split(axis);
+        } else {
+            self.workspace.disarm();
+        }
         self.quick_open = true;
         if !matches!(
             self.workspace.destination(),
@@ -11307,6 +11426,11 @@ impl ShelluneView {
     /// Opens or closes the home page's "Local terminal" menu.
     pub(super) fn toggle_home_local_menu(&mut self, cx: &mut Context<Self>) {
         let open = !(self.shell_menu_open && self.shell_menu_home);
+        if self.shell_menu_open && !self.shell_menu_home {
+            self.launcher_target = LauncherTarget::NewTab;
+            self.launcher_field = None;
+            self.workspace.disarm();
+        }
         self.shell_menu_open = open;
         self.shell_menu_home = open;
         cx.notify();
@@ -11314,7 +11438,7 @@ impl ShelluneView {
 
     /// Opens the form of a new serial connection, from the "Local terminal" menu.
     fn create_serial_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.select(Destination::Hosts, window, cx);
         self.open_create_host(cx);
         self.switch_form_protocol(ProtocolKind::Serial, cx);
@@ -13912,6 +14036,15 @@ impl ShelluneView {
 
     /// Opens the quick-connection form on the workspace the user is already in.
     fn open_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_quick_connect_with_split(None, window, cx);
+    }
+
+    fn open_quick_connect_with_split(
+        &mut self,
+        split: Option<SplitAxis>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.security_reset_reveal();
         if !self.quick_open {
             self.remember_focus(window, cx);
@@ -13919,6 +14052,15 @@ impl ShelluneView {
         self.quick_open = true;
         self.quick_error = None;
         self.shell_menu_open = false;
+        self.launcher_field = None;
+        self.launcher_target = LauncherTarget::NewTab;
+        let split = split.filter(|_| self.workspace.layout().active_pane().is_some());
+        self.quick_split_axis = split;
+        if let Some(axis) = split {
+            self.workspace.arm_split(axis);
+        } else {
+            self.workspace.disarm();
+        }
         if !matches!(
             self.workspace.destination(),
             Destination::LocalShells | Destination::Sessions
@@ -13933,6 +14075,15 @@ impl ShelluneView {
     /// Builds an unsaved host from the quick-connection form and starts it.
     fn start_quick_connect(&mut self, cx: &mut Context<Self>) {
         if self.prepare_quick_connection(cx) {
+            let split = self
+                .quick_split_axis
+                .take()
+                .filter(|_| self.workspace.layout().active_pane().is_some());
+            if let Some(axis) = split {
+                self.workspace.arm_split(axis);
+            } else {
+                self.workspace.disarm();
+            }
             self.quick_open = false;
             self.connect_remote(cx);
         }
@@ -16536,9 +16687,11 @@ impl ShelluneView {
             self.remote = None;
             self.chain = None;
             self.showing_connection_form = false;
-            self.workspace.clear_armed();
+            self.workspace.disarm();
             cx.notify();
         }
+        self.quick_split_axis = None;
+        self.workspace.disarm();
         self.reconnect = None;
         self.pending_ephemeral = None;
         self.pending_open_files = None;
@@ -16593,8 +16746,19 @@ impl ShelluneView {
     /// which is the only honest answer to a program that does not exist.
     fn start_custom_shell(&mut self, program: String, cx: &mut Context<Self>) {
         let program = program.trim();
+        let split = self
+            .custom_shell_split_axis
+            .take()
+            .filter(|_| self.workspace.layout().active_pane().is_some());
         if !program.is_empty() {
+            if let Some(axis) = split {
+                self.workspace.arm_split(axis);
+            } else {
+                self.workspace.disarm();
+            }
             self.start_shell(LocalShell::new(program, program), cx);
+        } else {
+            self.workspace.disarm();
         }
     }
 
@@ -17344,6 +17508,8 @@ impl ShelluneView {
                     |view, cx| {
                         view.quick_open = false;
                         view.quick_error = None;
+                        view.quick_split_axis = None;
+                        view.workspace.disarm();
                         view.restore_focus_pending = true;
                         cx.notify();
                     },
@@ -20561,6 +20727,8 @@ impl ShelluneView {
         if self.quick_open {
             self.quick_open = false;
             self.quick_error = None;
+            self.quick_split_axis = None;
+            self.workspace.disarm();
             self.restore_focus_pending = true;
             cx.notify();
             return true;
@@ -20917,6 +21085,56 @@ impl ShelluneView {
                     .max(metrics.scale(components::MENU_MIN_WIDTH)),
             )
             .overflow_y_scroll();
+        // When an active terminal tab exists, let the user decide whether the next item
+        // opens in a new tab or splits right / down beside the active pane (R9).
+        if launcher && self.workspace.layout().active_pane().is_some() {
+            let target = self.launcher_target;
+            let target_btn = |selector: &'static str,
+                              label: &'static str,
+                              selected: bool,
+                              choice: LauncherTarget| {
+                components::segment(label, selected, metrics)
+                    .flex_1()
+                    .min_w_0()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .id(selector)
+                    .debug_selector(move || selector.to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_launcher_target(choice, cx);
+                    }))
+            };
+            menu = menu.child(
+                div()
+                    .flex_none()
+                    .px(metrics.scale(spacing::HAIRLINE))
+                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .pb(metrics.scale(spacing::HALF))
+                    .debug_selector(|| "launcher.target".to_owned())
+                    .child(
+                        components::segmented(metrics)
+                            .w_full()
+                            .child(target_btn(
+                                "launcher.target.tab",
+                                ux.launcher_target_tab,
+                                target == LauncherTarget::NewTab,
+                                LauncherTarget::NewTab,
+                            ))
+                            .child(target_btn(
+                                "launcher.target.split_right",
+                                ux.launcher_target_split_right,
+                                target == LauncherTarget::SplitRight,
+                                LauncherTarget::SplitRight,
+                            ))
+                            .child(target_btn(
+                                "launcher.target.split_down",
+                                ux.launcher_target_split_down,
+                                target == LauncherTarget::SplitDown,
+                                LauncherTarget::SplitDown,
+                            )),
+                    ),
+            );
+        }
         // The launcher's search stands over everything it narrows; an address typed in
         // full is the first thing offered under it.
         if launcher && let Some(field) = self.launcher_field.clone() {
@@ -20990,7 +21208,12 @@ impl ShelluneView {
                 .id(("shell.choice", index))
                 .debug_selector(move || format!("shell.choice.{index}"))
                 .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.launch_choice(index, window, cx);
+                    if launcher {
+                        this.launch_item(LaunchItem::Shell(index), window, cx);
+                    } else {
+                        this.workspace.disarm();
+                        this.launch_choice(index, window, cx);
+                    }
                 })),
             );
         }
@@ -21050,8 +21273,20 @@ impl ShelluneView {
                 .id("shell.custom")
                 .debug_selector(|| "shell.custom".to_owned())
                 .tooltip(components::tooltip(strings.shell_custom_hint))
-                .on_click(cx.listener(|this, _event, window, cx| {
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    let split = launcher
+                        .then(|| this.launcher_target.split_axis())
+                        .flatten()
+                        .filter(|_| this.workspace.layout().active_pane().is_some());
                     this.shell_menu_open = false;
+                    this.launcher_field = None;
+                    this.launcher_target = LauncherTarget::NewTab;
+                    this.custom_shell_split_axis = split;
+                    if let Some(axis) = split {
+                        this.workspace.arm_split(axis);
+                    } else {
+                        this.workspace.disarm();
+                    }
                     this.open_custom_shell(window, cx);
                 })),
             )
@@ -21112,7 +21347,7 @@ impl ShelluneView {
                     .id("menu.new_window")
                     .debug_selector(|| "menu.new_window".to_owned())
                     .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.shell_menu_open = false;
+                        this.dismiss_open_launcher();
                         this.open_new_window(cx);
                     })),
                 )
@@ -21127,7 +21362,8 @@ impl ShelluneView {
                     .id("menu.quick")
                     .debug_selector(|| "menu.quick".to_owned())
                     .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_quick_connect(window, cx);
+                        let split = this.launcher_target.split_axis();
+                        this.open_quick_connect_with_split(split, window, cx);
                     })),
                 )
                 .child(
@@ -21141,7 +21377,7 @@ impl ShelluneView {
                     .id("menu.new_host")
                     .debug_selector(|| "menu.new_host".to_owned())
                     .on_click(cx.listener(|this, _event, window, cx| {
-                        this.shell_menu_open = false;
+                        this.dismiss_open_launcher();
                         this.select(Destination::Hosts, window, cx);
                         this.open_create_host(cx);
                     })),
@@ -21157,7 +21393,7 @@ impl ShelluneView {
                     .id("menu.import")
                     .debug_selector(|| "menu.import".to_owned())
                     .on_click(cx.listener(|this, _event, window, cx| {
-                        this.shell_menu_open = false;
+                        this.dismiss_open_launcher();
                         this.select(Destination::Hosts, window, cx);
                         this.open_import(cx);
                     })),
@@ -21309,12 +21545,35 @@ impl ShelluneView {
     /// Closes the shell menu, and with it the path field inside it.
     /// Opens the new-tab launcher under the header's "+" with the keyboard in its search.
     pub(super) fn open_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_launcher_for(LauncherTarget::NewTab, window, cx);
+    }
+
+    /// Opens the header launcher pre-armed to `target` (new tab, split right, or split down) (R9).
+    pub(super) fn open_launcher_for(
+        &mut self,
+        target: LauncherTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.tab_menu = None;
         self.session_more = None;
         self.session_menu = None;
         self.host_menu = None;
         self.shell_menu_home = false;
         self.shell_menu_open = true;
+        self.launcher_target = if self.workspace.layout().active_pane().is_some() {
+            target
+        } else {
+            LauncherTarget::NewTab
+        };
+        match self.launcher_target.split_axis() {
+            Some(axis) => {
+                self.workspace.arm_split(axis);
+            }
+            None => {
+                self.workspace.disarm();
+            }
+        }
         self.launcher_query.clear();
         let field = cx.new(|cx| {
             let mut field = TextField::new(copy::ux().launcher_placeholder, cx);
@@ -21343,6 +21602,34 @@ impl ShelluneView {
         window.focus(field.read(cx).focus_handle());
         self.launcher_field = Some(field);
         cx.notify();
+    }
+
+    fn set_launcher_target(&mut self, target: LauncherTarget, cx: &mut Context<Self>) {
+        let target = if self.workspace.layout().active_pane().is_some() {
+            target
+        } else {
+            LauncherTarget::NewTab
+        };
+        self.launcher_target = target;
+        match target.split_axis() {
+            Some(axis) => {
+                self.workspace.arm_split(axis);
+            }
+            None => {
+                self.workspace.disarm();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Dismisses an open shell/launcher menu without launching, disarming any pending split.
+    pub(super) fn dismiss_open_launcher(&mut self) {
+        if self.shell_menu_open {
+            self.shell_menu_open = false;
+            self.launcher_field = None;
+            self.launcher_target = LauncherTarget::NewTab;
+            self.workspace.disarm();
+        }
     }
 
     /// What the launcher offers for its search, best first.
@@ -21411,20 +21698,31 @@ impl ShelluneView {
     /// Opens one thing the launcher offered, and closes the launcher.
     fn launch_item(&mut self, item: LaunchItem, window: &mut Window, cx: &mut Context<Self>) {
         self.security_reset_reveal();
+        let split = self
+            .launcher_target
+            .split_axis()
+            .filter(|_| self.workspace.layout().active_pane().is_some());
+        self.launcher_target = LauncherTarget::NewTab;
         self.shell_menu_open = false;
         self.launcher_field = None;
         match item {
-            LaunchItem::Shell(index) => self.launch_choice(index, window, cx),
-            LaunchItem::Host(id) => self.connect_saved_connection(id, cx),
-            LaunchItem::Address(target) => self.connect_quick_target(&target, window, cx),
+            LaunchItem::Shell(index) => {
+                if let Some(axis) = split {
+                    self.workspace.arm_split(axis);
+                } else {
+                    self.workspace.disarm();
+                }
+                self.launch_choice(index, window, cx);
+            }
+            LaunchItem::Host(id) => self.connect_saved_connection_in(id, split, cx),
+            LaunchItem::Address(target) => self.connect_quick_target_in(&target, split, window, cx),
         }
         cx.notify();
     }
 
     fn close_shell_menu(&mut self, cx: &mut Context<Self>) {
         if self.shell_menu_open {
-            self.shell_menu_open = false;
-            self.launcher_field = None;
+            self.dismiss_open_launcher();
             self.restore_focus_pending = true;
             cx.notify();
         }
@@ -21444,6 +21742,8 @@ impl ShelluneView {
     pub(super) fn close_custom_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.custom_shell_open {
             self.custom_shell_open = false;
+            self.custom_shell_split_axis = None;
+            self.workspace.disarm();
             self.restore_focus(window, cx);
             cx.notify();
         }
@@ -21544,7 +21844,7 @@ impl ShelluneView {
     /// Only the terminals destination does, and only while a terminal or a waiting
     /// pane exists. A connection form is a dialog over the page, so it never hides
     /// the terminal behind it.
-    fn shows_terminal(&self, destination: Destination) -> bool {
+    pub(super) fn shows_terminal(&self, destination: Destination) -> bool {
         if destination != Destination::LocalShells {
             return false;
         }
@@ -30065,8 +30365,26 @@ impl ShelluneView {
             (title, TitleSource::Program) => format!("{title} · {}", self.tab_auto_title(id)),
             (title, TitleSource::Custom | TitleSource::Automatic) => title,
         };
+        let multi_panes = self
+            .workspace
+            .tab_of_session(id)
+            .and_then(|tab_id| self.workspace.layout().tab(tab_id))
+            .filter(|tab| tab.has_distinct_targets())
+            .map(|tab| {
+                let names: Vec<String> = tab
+                    .session_ids()
+                    .into_iter()
+                    .filter_map(|sid| self.workspace.session(sid).map(|s| s.title().to_owned()))
+                    .collect();
+                if names.len() >= 2 {
+                    format!(" ({})", names.join(", "))
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
         format!(
-            "{named} · {kind_label} · {} · {state_label}{jump}{marked}",
+            "{named}{multi_panes} · {kind_label} · {} · {state_label}{jump}{marked}",
             self.target_of(session),
             marked = tab_attention_summary(unread, strings)
         )
@@ -30124,17 +30442,32 @@ impl ShelluneView {
     /// tabs with one label are still told apart by the target, the kind and the
     /// state, which the tooltip and the tab list both write out (R2).
     pub(super) fn tab_label(&self, id: SessionId) -> (String, TitleSource) {
-        let custom = self
+        let tab = self
             .workspace
             .tab_of_session(id)
-            .and_then(|tab| self.workspace.tab_custom_title(tab));
-        if let Some(custom) = custom {
+            .and_then(|tab_id| self.workspace.layout().tab(tab_id));
+        if let Some(custom) = tab.and_then(|t| t.custom_title()) {
             return (custom.to_owned(), TitleSource::Custom);
         }
+        let extra = tab
+            .filter(|t| t.has_distinct_targets())
+            .map(|t| t.pane_count().saturating_sub(1))
+            .unwrap_or(0);
         if let Some(program) = self.workspace.program_title(id) {
-            return (program.to_owned(), TitleSource::Program);
+            let label = if extra > 0 {
+                format!("{program} +{extra}")
+            } else {
+                program.to_owned()
+            };
+            return (label, TitleSource::Program);
         }
-        (self.tab_auto_title(id), TitleSource::Automatic)
+        let auto = self.tab_auto_title(id);
+        let label = if extra > 0 {
+            format!("{auto} +{extra}")
+        } else {
+            auto
+        };
+        (label, TitleSource::Automatic)
     }
 
     /// The label of one tab that never comes from the program running in it: the
@@ -30142,7 +30475,21 @@ impl ShelluneView {
     /// agent reads use this, because a program can title its window anything.
     pub(super) fn tab_trusted_title(&self, id: SessionId) -> String {
         match self.tab_label(id) {
-            (_, TitleSource::Program) => self.tab_auto_title(id),
+            (_, TitleSource::Program) => {
+                let extra = self
+                    .workspace
+                    .tab_of_session(id)
+                    .and_then(|tab_id| self.workspace.layout().tab(tab_id))
+                    .filter(|t| t.has_distinct_targets())
+                    .map(|t| t.pane_count().saturating_sub(1))
+                    .unwrap_or(0);
+                let auto = self.tab_auto_title(id);
+                if extra > 0 {
+                    format!("{auto} +{extra}")
+                } else {
+                    auto
+                }
+            }
             (label, _) => label,
         }
     }
@@ -32953,6 +33300,29 @@ const SHELL_PICKER_WIDTH: f32 = 320.0;
 
 /// The width of the header's launcher, which names hosts with their addresses.
 const LAUNCHER_WIDTH: f32 = 440.0;
+
+/// Where the next item picked from the header launcher opens (R9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LauncherTarget {
+    /// Open as an independent tab.
+    #[default]
+    NewTab,
+    /// Open in a right split pane beside the active pane.
+    SplitRight,
+    /// Open in a bottom split pane below the active pane.
+    SplitDown,
+}
+
+impl LauncherTarget {
+    /// The split axis armed by this target, or `None` for a new tab.
+    pub(super) fn split_axis(self) -> Option<SplitAxis> {
+        match self {
+            Self::NewTab => None,
+            Self::SplitRight => Some(SplitAxis::LeftRight),
+            Self::SplitDown => Some(SplitAxis::TopBottom),
+        }
+    }
+}
 
 /// One thing the new-tab launcher can open.
 #[derive(Clone, Debug)]

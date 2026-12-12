@@ -198,7 +198,7 @@ impl ShelluneView {
             self.close_palette(window, cx);
             return;
         }
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.tab_menu = None;
         self.host_menu = None;
         self.home_menu = None;
@@ -1958,7 +1958,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.remember_focus(window, cx);
         self.accent_hover = None;
         self.tab_menu = Some((TabMenuTarget::Session(id), event.position));
@@ -1973,7 +1973,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.remember_focus(window, cx);
         self.accent_hover = None;
         self.tab_menu = Some((TabMenuTarget::Tab(tab), event.position));
@@ -2042,7 +2042,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.tab_menu = None;
         self.remember_focus(window, cx);
         self.hosts_cursor = Some(id);
@@ -2101,6 +2101,33 @@ impl ShelluneView {
                     this.connect_saved_connection(id, cx);
                 })),
             );
+        if self.workspace.layout().active_pane().is_some() {
+            menu = menu
+                .child(
+                    item(
+                        ux.host_connect_split_right,
+                        "host.menu.split_right",
+                        Icon::SplitRight,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.close_host_menu(window, cx);
+                        this.connect_saved_connection_in(id, Some(SplitAxis::LeftRight), cx);
+                    })),
+                )
+                .child(
+                    item(
+                        ux.host_connect_split_down,
+                        "host.menu.split_down",
+                        Icon::SplitDown,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.close_host_menu(window, cx);
+                        this.connect_saved_connection_in(id, Some(SplitAxis::TopBottom), cx);
+                    })),
+                );
+        }
         if is_ssh {
             menu = menu
                 .child(
@@ -2454,6 +2481,11 @@ impl ShelluneView {
         let max_height =
             (viewport.height - metrics.header_height() - metrics.scale(spacing::LOOSE))
                 .max(metrics.scale(MENU_MIN_HEIGHT));
+        let can_merge_into_active = tab.is_some_and(|tab_id| {
+            self.shows_terminal(self.workspace.destination())
+                && self.workspace.layout().active_pane().is_some()
+                && self.workspace.layout().active_tab_id() != Some(tab_id)
+        });
         let menu = components::menu_card("tab.menu", metrics)
             .id("tab.menu")
             .min_w(metrics.scale(TAB_MENU_MIN_WIDTH))
@@ -2464,6 +2496,53 @@ impl ShelluneView {
             })
             .when_some(pending_connect, |menu, connect| {
                 menu.child(connect).child(divider())
+            })
+            .when(can_merge_into_active, |menu| {
+                if let Some(tab_id) = tab {
+                    menu.child(
+                        item(
+                            ux.tab_menu_merge_split_right,
+                            "tab.menu.merge_split_right",
+                            Icon::SplitRight,
+                            None,
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.close_tab_menu(window, cx);
+                                this.merge_tab_into_active_split(
+                                    tab_id,
+                                    SplitAxis::LeftRight,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        item(
+                            ux.tab_menu_merge_split_down,
+                            "tab.menu.merge_split_down",
+                            Icon::SplitDown,
+                            None,
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.close_tab_menu(window, cx);
+                                this.merge_tab_into_active_split(
+                                    tab_id,
+                                    SplitAxis::TopBottom,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(divider())
+                } else {
+                    menu
+                }
             })
             .child(
                 item(
@@ -3211,7 +3290,7 @@ impl ShelluneView {
             self.close_tab_list(window, cx);
             return;
         }
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.tab_menu = None;
         self.host_menu = None;
         self.home_menu = None;

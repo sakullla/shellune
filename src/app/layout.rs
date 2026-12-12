@@ -226,6 +226,26 @@ impl Tab {
     pub fn session_ids(&self) -> Vec<SessionId> {
         sessions_of(&self.root)
     }
+
+    /// Number of leaf panes in this tab.
+    #[must_use]
+    pub fn pane_count(&self) -> usize {
+        count_leaves(&self.root)
+    }
+
+    /// Whether this tab holds at least two panes with distinct connection targets.
+    #[must_use]
+    pub fn has_distinct_targets(&self) -> bool {
+        let mut leaves = Vec::new();
+        collect_leaves(&self.root, &mut leaves);
+        let Some(first) = leaves.first() else {
+            return false;
+        };
+        leaves
+            .iter()
+            .skip(1)
+            .any(|leaf| leaf.target != first.target)
+    }
 }
 
 /// The leaf an adopt overwrote, so a failed start can put that leaf back.
@@ -479,6 +499,125 @@ impl SessionLayout {
     /// Forgets a placement that was not used.
     pub fn clear_armed(&mut self) {
         self.armed = None;
+    }
+
+    /// Clears any pending split or adopt placement so the next launch opens normally.
+    pub fn disarm(&mut self) {
+        self.clear_armed();
+    }
+
+    /// The armed split target and axis, when the next launch will split a pane.
+    #[cfg(test)]
+    #[must_use]
+    pub fn armed_split(&self) -> Option<(PaneId, SplitAxis)> {
+        match self.armed {
+            Some(Armed::Split { pane, axis }) => Some((pane, axis)),
+            _ => None,
+        }
+    }
+
+    /// Updates a tab's fallback automatic title when given a non-blank label.
+    pub(crate) fn set_tab_auto_title(&mut self, id: TabId, title: &str) {
+        let trimmed = title.trim();
+        if !trimmed.is_empty()
+            && let Some(tab) = self.tab_mut(id)
+        {
+            tab.title = trimmed.to_owned();
+        }
+    }
+
+    /// Live-merges another tab's entire pane tree into the active tab beside the
+    /// active pane without disconnecting any session (R9).
+    ///
+    /// Returns `false` if there is no active tab/pane, if `source_tab` is the active
+    /// tab itself, or if `source_tab` does not exist.
+    pub fn merge_tab_into_active_split(&mut self, source_tab: TabId, axis: SplitAxis) -> bool {
+        let Some(target_tab_id) = self.active else {
+            return false;
+        };
+        if source_tab == target_tab_id {
+            return false;
+        }
+        let Some(target_pane) = self.active_pane() else {
+            return false;
+        };
+        let Some(source_index) = self.tabs.iter().position(|tab| tab.id == source_tab) else {
+            return false;
+        };
+        let mut source = self.tabs.remove(source_index);
+        let mut seed = self.next_split;
+        reassign_split_ids(&mut source.root, &mut seed);
+        self.next_split = seed;
+        let source_focus = source
+            .active
+            .filter(|id| contains(&source.root, *id))
+            .or_else(|| first_pane(&source.root));
+        let split_id = self.fresh_split();
+        let Some(target_tab) = self.tab_mut(target_tab_id) else {
+            self.tabs.insert(source_index, source);
+            return false;
+        };
+        let (root, inserted) = insert_node_at(
+            std::mem::replace(&mut target_tab.root, hole()),
+            target_pane,
+            axis,
+            split_id,
+            source.root,
+        );
+        target_tab.root = root;
+        if !inserted {
+            return false;
+        }
+        target_tab.zoomed = None;
+        target_tab.active = source_focus.or(Some(target_pane));
+        self.active = Some(target_tab_id);
+        true
+    }
+
+    /// Detaches one pane from a multi-pane tab into a new independent tab without
+    /// disconnecting its session (R9).
+    ///
+    /// Returns `None` if `pane` does not exist or is already the only pane in its tab.
+    pub fn detach_pane_to_tab(&mut self, pane: PaneId) -> Option<TabId> {
+        let source_index = self.tabs.iter().position(|tab| contains(&tab.root, pane))?;
+        if matches!(self.tabs[source_index].root, Node::Leaf(_)) {
+            return None;
+        }
+        let detached = clone_leaf(&self.tabs[source_index].root, pane)?;
+        let fallback_title = fallback_title_for_leaf(&detached, &self.tabs[source_index].title);
+        let remaining = remove_pane(
+            std::mem::replace(&mut self.tabs[source_index].root, hole()),
+            pane,
+        )?;
+        let source_tab = &mut self.tabs[source_index];
+        source_tab.root = remaining;
+        if source_tab.active == Some(pane)
+            || source_tab
+                .active
+                .is_some_and(|id| !contains(&source_tab.root, id))
+        {
+            source_tab.active = first_pane(&source_tab.root);
+        }
+        if matches!(source_tab.root, Node::Leaf(_))
+            || source_tab
+                .zoomed
+                .is_some_and(|id| !contains(&source_tab.root, id))
+        {
+            source_tab.zoomed = None;
+        }
+        let new_tab_id = TabId::new();
+        let new_tab = Tab {
+            id: new_tab_id,
+            title: fallback_title,
+            custom_title: None,
+            accent: None,
+            root: Node::Leaf(detached),
+            active: Some(pane),
+            zoomed: None,
+        };
+        self.tabs.insert(source_index + 1, new_tab);
+        self.active = Some(new_tab_id);
+        Some(new_tab_id)
     }
 
     /// Puts a session into the tree.
@@ -1102,6 +1241,30 @@ fn collect_leaves<'a>(node: &'a Node, out: &mut Vec<&'a Leaf>) {
     }
 }
 
+fn count_leaves(node: &Node) -> usize {
+    match node {
+        Node::Leaf(_) => 1,
+        Node::Split { first, second, .. } => count_leaves(first) + count_leaves(second),
+    }
+}
+
+fn fallback_title_for_leaf(leaf: &Leaf, parent_title: &str) -> String {
+    if let PaneTarget::Local { shell, profile } = &leaf.target {
+        if let Some(profile) = profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return profile.to_owned();
+        }
+        if let Some(shell) = shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return shell.to_owned();
+        }
+    }
+    let trimmed = parent_title.trim();
+    if trimmed.is_empty() {
+        "Session".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[cfg(test)]
 fn collect_ratios(node: &Node, out: &mut Vec<(SplitAxis, u16)>) {
     if let Node::Split {
@@ -1333,6 +1496,16 @@ fn remove_pane(node: Node, pane: PaneId) -> Option<Node> {
 }
 
 fn insert_at(node: Node, pane: PaneId, axis: SplitAxis, split: u64, leaf: Leaf) -> (Node, bool) {
+    insert_node_at(node, pane, axis, split, Node::Leaf(leaf))
+}
+
+fn insert_node_at(
+    node: Node,
+    pane: PaneId,
+    axis: SplitAxis,
+    split: u64,
+    sibling: Node,
+) -> (Node, bool) {
     match node {
         Node::Leaf(existing) if existing.id == pane => (
             Node::Split {
@@ -1340,7 +1513,7 @@ fn insert_at(node: Node, pane: PaneId, axis: SplitAxis, split: u64, leaf: Leaf) 
                 axis,
                 ratio: 5000,
                 first: Box::new(Node::Leaf(existing)),
-                second: Box::new(Node::Leaf(leaf)),
+                second: Box::new(sibling),
             },
             true,
         ),
@@ -1353,7 +1526,7 @@ fn insert_at(node: Node, pane: PaneId, axis: SplitAxis, split: u64, leaf: Leaf) 
             second,
         } => {
             if contains(&first, pane) {
-                let (first, inserted) = insert_at(*first, pane, axis, split, leaf);
+                let (first, inserted) = insert_node_at(*first, pane, axis, split, sibling);
                 (
                     Node::Split {
                         id,
@@ -1365,7 +1538,7 @@ fn insert_at(node: Node, pane: PaneId, axis: SplitAxis, split: u64, leaf: Leaf) 
                     inserted,
                 )
             } else if contains(&second, pane) {
-                let (second, inserted) = insert_at(*second, pane, axis, split, leaf);
+                let (second, inserted) = insert_node_at(*second, pane, axis, split, sibling);
                 (
                     Node::Split {
                         id,
@@ -1873,5 +2046,174 @@ mod tests {
         let mut round = Vec::new();
         ids(saved_panes, &mut round);
         assert_eq!(round, live_ids, "a save keeps the pane ids");
+    }
+
+    #[test]
+    fn merge_tab_into_active_split_combines_heterogeneous_tabs_and_preserves_snapshot() {
+        let mut layout = SessionLayout::new();
+        let host_a = HostId::new();
+        let host_b = HostId::new();
+        let sess_a = SessionId::new();
+        let sess_b = SessionId::new();
+        let sess_local = SessionId::new();
+
+        layout.attach(sess_a, PaneTarget::remote(host_a), "prod-app");
+        let tab_a = layout.active_tab_id().expect("tab a");
+        let pane_a = layout.active_pane().expect("pane a");
+
+        // Second tab is itself a split of host_b + local shell.
+        layout.attach(sess_b, PaneTarget::remote(host_b), "prod-db");
+        let tab_b = layout.active_tab_id().expect("tab b");
+        assert!(layout.arm_split(SplitAxis::TopBottom));
+        layout.attach(sess_local, PaneTarget::local(Some("zsh".to_owned())), "zsh");
+        let pane_local = layout.active_pane().expect("pane local");
+        assert_eq!(layout.tabs().len(), 2);
+
+        // Return focus to tab_a and merge tab_b into tab_a on the right.
+        assert!(layout.focus_pane(pane_a));
+        assert_eq!(layout.active_tab_id(), Some(tab_a));
+        assert!(layout.merge_tab_into_active_split(tab_b, SplitAxis::LeftRight));
+
+        assert_eq!(layout.tabs().len(), 1, "merged source tab is consumed");
+        assert_eq!(
+            layout.active_tab_id(),
+            Some(tab_a),
+            "active tab stays tab_a"
+        );
+        assert_eq!(
+            layout.active_pane(),
+            Some(pane_local),
+            "focus lands on the source tab's active pane"
+        );
+        let merged = layout.active_tab().expect("merged tab");
+        assert_eq!(merged.pane_count(), 3);
+        assert!(merged.has_distinct_targets());
+        assert_eq!(merged.session_ids(), vec![sess_a, sess_b, sess_local]);
+        assert_eq!(merged.zoomed(), None);
+
+        // Snapshot roundtrip preserves all 3 heterogeneous targets and pane IDs.
+        let panel = PanelConfig::new(false, shellune_core::PanelSection::None);
+        let saved = layout
+            .capture(|_| "prod-app".to_owned(), panel)
+            .expect("snapshot builds cleanly");
+        assert_eq!(saved.tabs().len(), 1);
+        let mut restored = SessionLayout::new();
+        restored.install_restored(saved.restore(|id| id == host_a || id == host_b));
+        assert_eq!(restored.leaves().len(), 3);
+        assert!(restored.tabs()[0].has_distinct_targets());
+        assert_eq!(
+            restored
+                .leaves()
+                .iter()
+                .map(|leaf| leaf.id())
+                .collect::<Vec<_>>(),
+            layout
+                .leaves()
+                .iter()
+                .map(|leaf| leaf.id())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn merge_tab_into_active_split_rejects_self_and_missing_tab() {
+        let mut layout = SessionLayout::new();
+        let (sess_a, pane_a) = session_leaf(&mut layout, "A");
+        let tab_a = layout.tab_id_of_session(sess_a).expect("tab a");
+        assert!(!layout.merge_tab_into_active_split(tab_a, SplitAxis::LeftRight));
+        assert!(!layout.merge_tab_into_active_split(TabId::new(), SplitAxis::TopBottom));
+        assert_eq!(layout.tabs().len(), 1);
+        assert_eq!(layout.active_pane(), Some(pane_a));
+    }
+
+    #[test]
+    fn detach_pane_to_tab_extracts_live_pane_and_preserves_remaining_focus() {
+        let mut layout = SessionLayout::new();
+        let host_a = HostId::new();
+        let host_b = HostId::new();
+        let host_c = HostId::new();
+        let sess_a = SessionId::new();
+        let sess_b = SessionId::new();
+        let sess_c = SessionId::new();
+
+        layout.attach(sess_a, PaneTarget::remote(host_a), "alpha");
+        let tab_a = layout.active_tab_id().expect("tab a");
+        let pane_a = layout.active_pane().expect("pane a");
+
+        // Cannot detach the sole pane of a tab.
+        assert_eq!(layout.detach_pane_to_tab(pane_a), None);
+        assert_eq!(layout.tabs().len(), 1);
+
+        assert!(layout.arm_split(SplitAxis::LeftRight));
+        layout.attach(sess_b, PaneTarget::remote(host_b), "beta");
+        let pane_b = layout.active_pane().expect("pane b");
+        assert!(layout.arm_split(SplitAxis::TopBottom));
+        layout.attach(sess_c, PaneTarget::remote(host_c), "gamma");
+        let pane_c = layout.active_pane().expect("pane c");
+
+        // Keep pane_b active in tab_a, then detach non-active pane_c.
+        assert!(layout.focus_pane(pane_b));
+        let detached_tab = layout
+            .detach_pane_to_tab(pane_c)
+            .expect("detaching from multi-pane tab succeeds");
+        assert_eq!(layout.tabs().len(), 2);
+        assert_eq!(layout.active_tab_id(), Some(detached_tab));
+        assert_eq!(layout.active_pane(), Some(pane_c));
+        assert_eq!(layout.active_session(), Some(sess_c));
+
+        // Original tab kept its remaining panes and preserved its active pane_b.
+        let original = layout.tab(tab_a).expect("original tab");
+        assert_eq!(original.pane_count(), 2);
+        assert_eq!(original.session_ids(), vec![sess_a, sess_b]);
+        assert!(layout.select_index(0));
+        assert_eq!(layout.active_pane(), Some(pane_b));
+
+        // Detaching the active pane_b falls back original tab's active pane to pane_a.
+        let second_detached = layout
+            .detach_pane_to_tab(pane_b)
+            .expect("detaching active pane succeeds");
+        assert_eq!(layout.tabs().len(), 3);
+        assert_eq!(layout.active_tab_id(), Some(second_detached));
+        assert_eq!(layout.active_session(), Some(sess_b));
+        assert!(layout.select_index(0));
+        assert_eq!(layout.active_pane(), Some(pane_a));
+        assert_eq!(layout.active_session(), Some(sess_a));
+    }
+
+    #[test]
+    fn disarm_clears_pending_split_so_next_attach_opens_new_tab() {
+        let mut layout = SessionLayout::new();
+        let (_sess_a, pane_a) = session_leaf(&mut layout, "A");
+        assert!(layout.arm_split(SplitAxis::LeftRight));
+        assert_eq!(layout.armed_split(), Some((pane_a, SplitAxis::LeftRight)));
+
+        layout.disarm();
+        assert_eq!(layout.armed_split(), None);
+
+        let (sess_b, _) = session_leaf(&mut layout, "B");
+        assert_eq!(layout.tabs().len(), 2, "disarmed attach opens a new tab");
+        assert_eq!(layout.active_session(), Some(sess_b));
+    }
+
+    #[test]
+    fn has_distinct_targets_distinguishes_multi_host_from_same_host_splits() {
+        let mut layout = SessionLayout::new();
+        let host_a = HostId::new();
+        let host_b = HostId::new();
+
+        layout.attach(SessionId::new(), PaneTarget::remote(host_a), "lan109");
+        assert!(!layout.active_tab().expect("tab").has_distinct_targets());
+
+        // Same-host split: not distinct targets.
+        assert!(layout.arm_split(SplitAxis::LeftRight));
+        layout.attach(SessionId::new(), PaneTarget::remote(host_a), "lan109");
+        assert_eq!(layout.active_tab().expect("tab").pane_count(), 2);
+        assert!(!layout.active_tab().expect("tab").has_distinct_targets());
+
+        // Adding a different host makes it heterogeneous.
+        assert!(layout.arm_split(SplitAxis::TopBottom));
+        layout.attach(SessionId::new(), PaneTarget::remote(host_b), "prod-db");
+        assert_eq!(layout.active_tab().expect("tab").pane_count(), 3);
+        assert!(layout.active_tab().expect("tab").has_distinct_targets());
     }
 }

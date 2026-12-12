@@ -2868,6 +2868,26 @@ pub struct UxStrings {
     pub launcher_placeholder: &'static str,
     /// Launcher row that connects to a typed address without saving it
     pub launcher_connect: &'static str,
+    /// Launcher target option: open in a new tab
+    pub launcher_target_tab: &'static str,
+    /// Launcher target option: split right beside the active pane
+    pub launcher_target_split_right: &'static str,
+    /// Launcher target option: split down below the active pane
+    pub launcher_target_split_down: &'static str,
+    /// Session menu: open launcher pre-armed to split right with another host or shell
+    pub pane_split_right_with: &'static str,
+    /// Session menu: open launcher pre-armed to split down with another host or shell
+    pub pane_split_down_with: &'static str,
+    /// Session menu and pane header: detach a split pane into an independent tab
+    pub pane_detach_to_tab: &'static str,
+    /// Tab menu: merge another tab into the active tab as a right split
+    pub tab_menu_merge_split_right: &'static str,
+    /// Tab menu: merge another tab into the active tab as a bottom split
+    pub tab_menu_merge_split_down: &'static str,
+    /// Host context menu: connect host directly into a right split pane
+    pub host_connect_split_right: &'static str,
+    /// Host context menu: connect host directly into a bottom split pane
+    pub host_connect_split_down: &'static str,
     /// Search hosts and commands
     pub search: &'static str,
     /// This computer
@@ -4110,6 +4130,16 @@ impl UxStrings {
             self.new_tab_menu,
             self.launcher_placeholder,
             self.launcher_connect,
+            self.launcher_target_tab,
+            self.launcher_target_split_right,
+            self.launcher_target_split_down,
+            self.pane_split_right_with,
+            self.pane_split_down_with,
+            self.pane_detach_to_tab,
+            self.tab_menu_merge_split_right,
+            self.tab_menu_merge_split_down,
+            self.host_connect_split_right,
+            self.host_connect_split_down,
             self.search,
             self.home_local_section,
             self.home_local_hint,
@@ -4784,6 +4814,16 @@ pub static ENGLISH_UX: UxStrings = UxStrings {
     new_tab_menu: "New tab: a shell or a host",
     launcher_placeholder: "Search shells and hosts, or type user@host:port",
     launcher_connect: "Connect to {target}",
+    launcher_target_tab: "New tab",
+    launcher_target_split_right: "Split right",
+    launcher_target_split_down: "Split down",
+    pane_split_right_with: "Split right with\u{2026}",
+    pane_split_down_with: "Split down with\u{2026}",
+    pane_detach_to_tab: "Detach pane to tab",
+    tab_menu_merge_split_right: "Merge into active tab (Split right)",
+    tab_menu_merge_split_down: "Merge into active tab (Split down)",
+    host_connect_split_right: "Connect in split right",
+    host_connect_split_down: "Connect in split down",
     search: "Search hosts and commands",
     home_local_section: "This computer",
     home_local_hint: "Opens in a new tab",
@@ -5459,6 +5499,16 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     new_tab_menu: "新建标签：Shell 或主机",
     launcher_placeholder: "搜索 Shell 和主机，或输入 user@host:port",
     launcher_connect: "连接 {target}",
+    launcher_target_tab: "新标签",
+    launcher_target_split_right: "右侧分屏",
+    launcher_target_split_down: "下方分屏",
+    pane_split_right_with: "向右分屏连接\u{2026}",
+    pane_split_down_with: "向下分屏连接\u{2026}",
+    pane_detach_to_tab: "拆出为独立标签",
+    tab_menu_merge_split_right: "并入当前标签（右侧分屏）",
+    tab_menu_merge_split_down: "并入当前标签（下方分屏）",
+    host_connect_split_right: "右侧分屏连接",
+    host_connect_split_down: "下方分屏连接",
     search: "搜索主机与命令",
     home_local_section: "本机",
     home_local_hint: "在新标签中打开",
