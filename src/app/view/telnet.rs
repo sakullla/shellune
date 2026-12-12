@@ -7,7 +7,7 @@ use gpui::prelude::*;
 use gpui::{Context, Div, SharedString, Window, div};
 use shellune_core::{
     ConnectionRecord, EventTag, HostId, PaneId, PaneTarget, Session, SessionFailure, SessionId,
-    SessionKind, TelnetConfig,
+    SessionKind, SplitAxis, TelnetConfig,
 };
 use shellune_terminal::GridSize;
 
@@ -48,6 +48,7 @@ impl PendingTelnet {
 pub(crate) struct TelnetQuestion {
     host: HostId,
     pane: Option<PaneId>,
+    split: Option<SplitAxis>,
 }
 
 impl ShelluneView {
@@ -69,12 +70,24 @@ impl ShelluneView {
     /// The first connection to a host asks once whether to connect without
     /// encryption; the answer is kept on the record.
     pub(super) fn open_telnet_connection(&mut self, id: HostId, cx: &mut Context<Self>) {
-        self.open_telnet(id, None, false, cx);
+        self.open_telnet(id, None, None, false, cx);
+    }
+
+    /// Opens a saved Telnet record either in a new tab (`split == None`) or in a split
+    /// pane beside the active pane (`split == Some(axis)`), deferring any split until
+    /// first-time plaintext confirmation succeeds (R6, R9).
+    pub(super) fn open_telnet_connection_in(
+        &mut self,
+        id: HostId,
+        split: Option<SplitAxis>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_telnet(id, None, split, false, cx);
     }
 
     /// Starts a waiting Telnet pane of a restored or split layout (R6).
     pub(super) fn open_telnet_leaf(&mut self, pane: PaneId, host: HostId, cx: &mut Context<Self>) {
-        self.open_telnet(host, Some(pane), false, cx);
+        self.open_telnet(host, Some(pane), None, false, cx);
     }
 
     /// Opens one Telnet connection; `answered` is set when the clear-text question
@@ -83,26 +96,43 @@ impl ShelluneView {
         &mut self,
         id: HostId,
         pane: Option<PaneId>,
+        split: Option<SplitAxis>,
         answered: bool,
         cx: &mut Context<Self>,
     ) {
         self.security_reset_reveal();
         let Some(ConnectionRecord::Telnet(config)) = self.book.connection(id) else {
+            self.workspace.disarm();
             cx.notify();
             return;
         };
         if !config.plaintext_confirmed() && !answered {
-            let question = TelnetQuestion { host: id, pane };
+            self.workspace.disarm();
+            let question = TelnetQuestion {
+                host: id,
+                pane,
+                split,
+            };
             if !self.telnet_confirm.contains(&question) {
                 self.telnet_confirm.push(question);
             }
             cx.notify();
             return;
         }
-        match pane {
-            Some(pane) => self.workspace.arm_adopt(pane),
+        match (pane, split) {
+            (Some(pane), _) => self.workspace.arm_adopt(pane),
+            (None, Some(axis)) if self.workspace.layout().active_pane().is_some() => {
+                if self.workspace.destination() != crate::app::nav::Destination::LocalShells {
+                    self.workspace
+                        .select(crate::app::nav::Destination::LocalShells);
+                    self.workspace
+                        .set_context(shellune_core::PanelSection::None);
+                }
+                self.session_terminal = true;
+                self.workspace.arm_split(axis);
+            }
             // A connection from the list is its own tab, exactly as a new shell is.
-            None => self.workspace.clear_armed(),
+            _ => self.workspace.disarm(),
         }
         let session = self.workspace.register_session_not_started(
             SessionKind::Telnet { host: id },
@@ -110,6 +140,7 @@ impl ShelluneView {
             PaneTarget::telnet(id),
         );
         self.start_telnet_session(session.id(), cx);
+        self.checkpoint_layout();
     }
 
     /// The questions about the host the clear-text question on screen asks about,
@@ -152,7 +183,7 @@ impl ShelluneView {
         // write does not keep an answer that was never saved, and the question is
         // asked again next time.
         for question in questions {
-            self.open_telnet(question.host, question.pane, !kept, cx);
+            self.open_telnet(question.host, question.pane, question.split, !kept, cx);
         }
         cx.notify();
     }
@@ -161,6 +192,7 @@ impl ShelluneView {
     /// host, and the next host's question, if any, comes up.
     pub(super) fn cancel_telnet_plaintext(&mut self, cx: &mut Context<Self>) {
         self.take_telnet_questions();
+        self.workspace.disarm();
         cx.notify();
     }
 

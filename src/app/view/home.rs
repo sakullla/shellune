@@ -619,7 +619,7 @@ impl ShelluneView {
             (&self.home_menu, &menu),
             (Some(HomeMenu::Filter), HomeMenu::Filter) | (Some(HomeMenu::More), HomeMenu::More)
         );
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.host_menu = None;
         self.home_menu = if same { None } else { Some(menu) };
         cx.notify();
@@ -4295,7 +4295,7 @@ fn group_tree_row_element(
         .on_click(move |event: &gpui::ClickEvent, _window, cx| {
             cx.stop_propagation();
             let _ = more_weak.update(cx, |this, cx| {
-                this.shell_menu_open = false;
+                this.dismiss_open_launcher();
                 this.host_menu = None;
                 this.home_menu = Some(HomeMenu::Group(more_path.clone(), event.position()));
                 cx.notify();
@@ -4394,7 +4394,7 @@ fn group_tree_row_element(
             move |event: &gpui::MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
                 let _ = menu_weak.update(cx, |this, cx| {
-                    this.shell_menu_open = false;
+                    this.dismiss_open_launcher();
                     this.host_menu = None;
                     this.home_menu = Some(HomeMenu::Group(menu_path.clone(), event.position));
                     cx.notify();

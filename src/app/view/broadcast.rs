@@ -387,7 +387,7 @@ impl ShelluneView {
 
     /// Opens the member picker of `tab`'s group, with the keyboard on its first row.
     fn open_broadcast_picker(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.tab_menu = None;
         self.session_menu = None;
         self.session_more = None;

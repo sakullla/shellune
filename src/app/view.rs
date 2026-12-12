@@ -2833,7 +2833,7 @@ impl ShelluneView {
             .map(TabMenuTarget::Session)
             .or_else(|| layout.active_tab().map(|tab| TabMenuTarget::Tab(tab.id())))
             .ok_or_else(|| "the tab on screen has no session to open a menu for".to_owned())?;
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         self.tab_menu = Some((target, position));
         cx.notify();
         Ok(())
@@ -5555,7 +5555,7 @@ impl ShelluneView {
             return;
         };
         let split = split.filter(|_| self.workspace.layout().active_pane().is_some());
-        if split.is_some() {
+        if split.is_some() && protocol != ProtocolKind::Telnet {
             if self.workspace.destination() != Destination::LocalShells {
                 self.workspace.select(Destination::LocalShells);
                 self.workspace
@@ -5588,16 +5588,8 @@ impl ShelluneView {
             }
             ProtocolKind::Serial => self.open_serial_connection_in(id, split, cx),
             ProtocolKind::Telnet => {
-                if let Some(axis) = split {
-                    self.workspace.disarm();
-                    if let Some(pane) = self
-                        .workspace
-                        .layout_mut()
-                        .split_pending(axis, shellune_core::PaneTarget::telnet(id))
-                    {
-                        self.open_telnet_leaf(pane, id, cx);
-                        self.checkpoint_layout();
-                    }
+                if split.is_some() {
+                    self.open_telnet_connection_in(id, split, cx);
                 } else {
                     self.open_telnet_connection(id, cx);
                 }
@@ -17506,12 +17498,7 @@ impl ShelluneView {
                     Variant::Ghost,
                     cx,
                     |view, cx| {
-                        view.quick_open = false;
-                        view.quick_error = None;
-                        view.quick_split_axis = None;
-                        view.workspace.disarm();
-                        view.restore_focus_pending = true;
-                        cx.notify();
+                        view.cancel_quick_connect(cx);
                     },
                 ))
                 .child(
@@ -20725,12 +20712,7 @@ impl ShelluneView {
             return true;
         }
         if self.quick_open {
-            self.quick_open = false;
-            self.quick_error = None;
-            self.quick_split_axis = None;
-            self.workspace.disarm();
-            self.restore_focus_pending = true;
-            cx.notify();
+            self.cancel_quick_connect(cx);
             return true;
         }
         if self.showing_connection_form
@@ -21314,7 +21296,7 @@ impl ShelluneView {
                     .id(("home.local.serial", index))
                     .debug_selector(move || format!("home.local.serial.{index}"))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.shell_menu_open = false;
+                        this.dismiss_open_launcher();
                         this.open_serial_connection(id, cx);
                     })),
                 );
@@ -21736,6 +21718,29 @@ impl ShelluneView {
         let handle = self.shell_path.read(cx).focus_handle().clone();
         window.focus(&handle);
         cx.notify();
+    }
+
+    /// Closes the quick-connect dialog without starting a connection, disarming any
+    /// pending split target (R9).
+    pub(super) fn cancel_quick_connect(&mut self, cx: &mut Context<Self>) {
+        self.quick_open = false;
+        self.quick_error = None;
+        self.quick_split_axis = None;
+        self.workspace.disarm();
+        self.restore_focus_pending = true;
+        cx.notify();
+    }
+
+    /// Closes the custom shell dialog without starting anything, disarming any pending
+    /// split target (R9).
+    pub(super) fn cancel_custom_shell(&mut self, cx: &mut Context<Self>) {
+        if self.custom_shell_open {
+            self.custom_shell_open = false;
+            self.custom_shell_split_axis = None;
+            self.workspace.disarm();
+            self.restore_focus_pending = true;
+            cx.notify();
+        }
     }
 
     /// Closes the custom shell dialog without starting anything.

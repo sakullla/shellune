@@ -2338,10 +2338,7 @@ impl ShelluneView {
                 "quick.close",
                 cx,
                 |this, cx| {
-                    this.quick_open = false;
-                    this.quick_error = None;
-                    this.restore_focus_pending = true;
-                    cx.notify();
+                    this.cancel_quick_connect(cx);
                 },
             );
             let body = div()
@@ -2639,9 +2636,7 @@ impl ShelluneView {
             "shell.custom.close",
             cx,
             |this, cx| {
-                this.custom_shell_open = false;
-                this.restore_focus_pending = true;
-                cx.notify();
+                this.cancel_custom_shell(cx);
             },
         );
         let body = div()
@@ -2685,9 +2680,7 @@ impl ShelluneView {
                 Variant::Ghost,
                 cx,
                 |this, cx| {
-                    this.custom_shell_open = false;
-                    this.restore_focus_pending = true;
-                    cx.notify();
+                    this.cancel_custom_shell(cx);
                 },
             ))
             .child(
@@ -2901,7 +2894,7 @@ impl ShelluneView {
         }
         self.remember_tool_focus_pending = true;
         self.tool = Some(tool);
-        self.shell_menu_open = false;
+        self.dismiss_open_launcher();
         cx.notify();
     }
 
