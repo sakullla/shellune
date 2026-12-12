@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Div, Entity, FontWeight, SharedString, Stateful, Window, div};
+use gpui::{App, Context, Div, Entity, FontWeight, SharedString, Stateful, Window, div, px};
 use shellune_core::{AiProviderConfig, AiProviderId, HostId, SecretString};
 use shellune_storage::{
     ApplyMode, ApplyOutcome, ApplyPlan, Change, ExportOptions, ExportOutcome, HostReference,
@@ -1765,11 +1765,12 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::HALF))
             .child(
                 div()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .text_size(metrics.caption_size())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .child(label),
             )
             .child(
@@ -1844,15 +1845,17 @@ impl ShelluneView {
             cx,
             |this, cx| this.close_backup(cx),
         );
+        let metrics = self.metrics();
         let refusal = self.export_refusal(dialog, cx);
-        let mut body = self
-            .backup_body("backup.export.body", cx)
+        let options_card = components::settings_surface_card(metrics)
+            .p(metrics.scale(spacing::SNUG))
+            .gap(metrics.scale(spacing::TIGHT))
             .child(
                 checkbox(
                     "backup.export.vault",
                     strings.export_include_vault,
                     dialog.include_vault,
-                    self.metrics(),
+                    metrics,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| this.toggle_backup_vault(cx))),
             )
@@ -1861,10 +1864,13 @@ impl ShelluneView {
                     "backup.export.secrets",
                     strings.export_include_secrets,
                     dialog.include_secrets,
-                    self.metrics(),
+                    metrics,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| this.toggle_backup_secrets(cx))),
             );
+        let mut body = self
+            .backup_body("backup.export.body", cx)
+            .child(options_card);
         if dialog.include_vault {
             body = body
                 .child(self.backup_caption(strings.export_vault_hint, "backup.export.vault.hint"));
@@ -2256,7 +2262,13 @@ impl ShelluneView {
     }
 
     /// One line of the preview: what kind of record, and what happens to it.
-    fn backup_count_row(&self, id: &'static str, label: &'static str, value: String) -> Div {
+    fn backup_count_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: String,
+        divider: bool,
+    ) -> Div {
         let metrics = self.metrics();
         div()
             .flex()
@@ -2266,9 +2278,12 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HAIRLINE))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::TIGHT))
+            .when(divider, |row| {
+                row.border_b_1()
+                    .border_color(theme::swatch(palette::BORDER))
+            })
             .debug_selector(move || format!("backup.count.{id}"))
             .child(
                 div()
@@ -2279,6 +2294,7 @@ impl ShelluneView {
             .child(
                 div()
                     .text_size(metrics.label_size())
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(SharedString::from(value)),
             )
@@ -2363,61 +2379,76 @@ impl ShelluneView {
             .vault
             .as_ref()
             .map(|_| strings.preview_vault_replace.to_owned());
+        let has_vault = vault_line.is_some();
+        let metrics = self.metrics();
         let mut body = body
             .child(self.backup_caption(source, "backup.import.source"))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
+                components::settings_surface_card(metrics)
+                    .p(px(0.0))
+                    .gap(px(0.0))
+                    .overflow_hidden()
                     .debug_selector(|| "backup.import.counts".to_owned())
                     .child(self.backup_count_row(
                         "hosts",
                         strings.preview_hosts,
                         self.change_text(plan.hosts()),
+                        true,
                     ))
                     .child(self.backup_count_row(
                         "groups",
                         strings.preview_groups,
                         self.change_text(plan.groups()),
+                        true,
                     ))
                     .child(self.backup_count_row(
                         "forwards",
                         strings.preview_forwards,
                         self.change_text(plan.forwards()),
+                        true,
                     ))
                     .child(self.backup_count_row(
                         "snippets",
                         strings.preview_snippets,
                         self.change_text(plan.snippets()),
+                        true,
                     ))
                     .child(self.backup_count_row(
                         "notes",
                         strings.preview_notes,
                         self.change_text(plan.notes()),
+                        true,
                     ))
                     .child(self.backup_count_row(
                         "ai-providers",
                         strings.preview_ai_providers,
                         self.change_text(plan.ai_providers()),
+                        true,
                     ))
                     .child(self.backup_count_row(
                         "known-hosts",
                         strings.preview_known_hosts,
                         self.change_text(plan.known_hosts()),
+                        true,
                     ))
                     .child(self.backup_count_row(
                         "preferences",
                         strings.preview_preferences,
                         preferences,
+                        true,
                     ))
-                    .child(self.backup_count_row("secrets", strings.preview_secrets, secrets))
-                    .when(vault_line.is_some(), |column| {
+                    .child(self.backup_count_row(
+                        "secrets",
+                        strings.preview_secrets,
+                        secrets,
+                        has_vault,
+                    ))
+                    .when(has_vault, |column| {
                         column.child(self.backup_count_row(
                             "vault",
                             strings.preview_vault,
                             vault_line.clone().unwrap_or_default(),
+                            false,
                         ))
                     }),
             );

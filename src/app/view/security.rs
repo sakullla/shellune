@@ -1590,16 +1590,8 @@ impl ShelluneView {
         if self.security.lock.locked {
             // A locked vault shows only banners and the unlock card — never active
             // creation controls or misleading "no keys / no passwords" empty lists (R2).
-            let locked = div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
+            let locked = components::settings_surface_card(metrics)
                 .gap(metrics.scale(spacing::TIGHT))
-                .p(metrics.scale(spacing::BASE))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
                 .debug_selector(|| "security.locked".to_owned())
                 .child(
                     div()
@@ -1616,25 +1608,31 @@ impl ShelluneView {
                         .child(strings.lock_blocked),
                 )
                 .child(
-                    components::compact_button(
-                        if self.security.lock.verifying {
-                            strings.lock_state_verifying
-                        } else {
-                            strings.lock_unlock
-                        },
-                        Variant::Primary,
-                        metrics,
-                    )
-                    .id("security.locked.unlock")
-                    .when_some(
-                        self.settings_target_focus("security.locked.unlock")
-                            .filter(|_| !in_home),
-                        |button, focus| button.track_focus(&focus).focus(super::files_focus_ring),
-                    )
-                    .debug_selector(|| "security.locked.unlock".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.security_begin(Vec::new(), cx);
-                    })),
+                    div().flex().pt(metrics.scale(spacing::HAIRLINE)).child(
+                        components::compact_button(
+                            if self.security.lock.verifying {
+                                strings.lock_state_verifying
+                            } else {
+                                strings.lock_unlock
+                            },
+                            Variant::Primary,
+                            metrics,
+                        )
+                        .id("security.locked.unlock")
+                        .when_some(
+                            self.settings_target_focus("security.locked.unlock")
+                                .filter(|_| !in_home),
+                            |button, focus| {
+                                button.track_focus(&focus).focus(super::files_focus_ring)
+                            },
+                        )
+                        .debug_selector(|| "security.locked.unlock".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.security_begin(Vec::new(), cx);
+                            },
+                        )),
+                    ),
                 );
             return page.child(locked);
         }
@@ -1780,9 +1778,7 @@ impl ShelluneView {
                 .and_then(|record| self.security_detail(record, cx))
             {
                 Some(card) => card,
-                None => components::card(metrics)
-                    .w_full()
-                    .p(metrics.scale(spacing::BASE))
+                None => components::settings_surface_card(metrics)
                     .debug_selector(|| "security.detail.placeholder".to_owned())
                     .child(
                         div()
@@ -1947,16 +1943,8 @@ impl ShelluneView {
             )
         });
         let busy = self.security.busy();
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
+        components::settings_surface_card(metrics)
             .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "security.rotation.result".to_owned())
             .child(
                 div()
@@ -2174,7 +2162,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .p(metrics.scale(spacing::BASE))
-                    .rounded(px(radius::MEDIUM))
+                    .rounded(px(radius::LARGE))
                     .border_1()
                     .border_color(theme::swatch(palette::BORDER))
                     .bg(Tone::Warning.chip_background())
@@ -2225,9 +2213,10 @@ impl ShelluneView {
             .debug_selector(|| "security.trust.list".to_owned())
             .child(
                 div()
-                    .text_size(metrics.body_size())
+                    .px(metrics.scale(spacing::HAIRLINE))
+                    .text_size(metrics.caption_size())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .debug_selector(|| "security.trust.title".to_owned())
                     .child(strings.trust_title),
             );
@@ -2235,21 +2224,26 @@ impl ShelluneView {
         if rows.is_empty() {
             let narrowed = !self.security.trust_search.read(cx).text().trim().is_empty();
             return column.child(
-                div()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(|| "security.trust.empty".to_owned())
-                    .child(if narrowed {
-                        strings.trust_no_match
-                    } else {
-                        strings.trust_empty
-                    }),
+                components::settings_surface_card(metrics).child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "security.trust.empty".to_owned())
+                        .child(if narrowed {
+                            strings.trust_no_match
+                        } else {
+                            strings.trust_empty
+                        }),
+                ),
             );
         }
         let busy = self.security.busy() || self.security.dialog.is_some();
         let query = self.security.trust_search.read(cx).text().trim().to_owned();
         let count = rows.len();
-        let mut card = components::card(metrics).w_full().p(px(0.0)).gap(px(0.0));
+        let mut card = components::settings_surface_card(metrics)
+            .p(px(0.0))
+            .gap(px(0.0))
+            .overflow_hidden();
         for (index, row) in rows.into_iter().enumerate() {
             let TrustRow {
                 host,
@@ -2362,6 +2356,7 @@ impl ShelluneView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(metrics.scale(spacing::TIGHT))
                                     .min_w_0()
@@ -2516,12 +2511,12 @@ impl ShelluneView {
         let strings = self.security_strings();
         let lock = &self.security.lock;
         let biometric = lock.settings.biometric_unlock == Some(true);
-        let status = if lock.verifying {
-            strings.lock_state_verifying
+        let (status, status_tone) = if lock.verifying {
+            (strings.lock_state_verifying, Tone::Info)
         } else if lock.locked {
-            strings.lock_state_locked
+            (strings.lock_state_locked, Tone::Warning)
         } else {
-            strings.lock_state_open
+            (strings.lock_state_open, Tone::Positive)
         };
         // Query capability once per frame instead of twice (once inside `engaged()`
         // and once for the subtitle line below).
@@ -2545,6 +2540,7 @@ impl ShelluneView {
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "security.lock.status".to_owned())
+            .child(components::status_dot(status_tone, metrics))
             .when_some(action, |row, (selector, label, variant)| {
                 row.child(
                     div()
@@ -2699,12 +2695,21 @@ impl ShelluneView {
             }
         }
         if let Some(_problem) = &lock.problem {
-            rows.push(self.settings_row(
-                "lock-problem",
-                strings.lock_settings_problem,
-                "",
-                div().debug_selector(|| "security.lock.problem".to_owned()),
-            ));
+            rows.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::BASE))
+                    .py(metrics.scale(spacing::SNUG))
+                    .debug_selector(|| "settings.row.lock-problem".to_owned())
+                    .child(
+                        components::banner(Tone::Danger, metrics)
+                            .whitespace_normal()
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .debug_selector(|| "security.lock.problem".to_owned())
+                            .child(strings.lock_settings_problem),
+                    ),
+            );
         }
         self.settings_card("lock", rows)
     }
@@ -2730,9 +2735,10 @@ impl ShelluneView {
             .debug_selector(move || selector.to_owned())
             .child(
                 div()
-                    .text_size(metrics.body_size())
+                    .px(metrics.scale(spacing::HAIRLINE))
+                    .text_size(metrics.caption_size())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .debug_selector(move || format!("{selector}.title"))
                     .child(title),
             );
@@ -2745,17 +2751,22 @@ impl ShelluneView {
             };
             let narrowed = !query.is_empty();
             return column.child(
-                div()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(move || format!("{selector}.empty"))
-                    .child(if narrowed { strings.no_match } else { empty }),
+                components::settings_surface_card(metrics).child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(move || format!("{selector}.empty"))
+                        .child(if narrowed { strings.no_match } else { empty }),
+                ),
             );
         }
         let selected = self.security.detail;
         let cursor = self.security.cursor;
         let count = rows.len();
-        let mut card = components::card(metrics).w_full().p(px(0.0)).gap(px(0.0));
+        let mut card = components::settings_surface_card(metrics)
+            .p(px(0.0))
+            .gap(px(0.0))
+            .overflow_hidden();
         for (index, row) in rows.into_iter().enumerate() {
             let SecurityRow {
                 record,
@@ -3155,10 +3166,10 @@ impl ShelluneView {
         let strings = self.security_strings();
         let content = self.security.content.as_ref()?;
         let busy = self.security.busy() || self.security.dialog.is_some();
-        let mut card = components::card(metrics)
-            .w_full()
+        let mut card = components::settings_surface_card(metrics)
             .p(px(0.0))
             .gap(px(0.0))
+            .overflow_hidden()
             .debug_selector(|| "security.detail".to_owned());
 
         let close_button = components::icon_only_button(Icon::Close, metrics)

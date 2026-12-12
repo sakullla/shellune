@@ -10,7 +10,7 @@ use futures_channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, SharedString,
-    Stateful, Window, div, relative,
+    Stateful, Window, div, px, relative,
 };
 use shellune_core::{HostId, NoteId, SecretString, SessionId, SessionKind, SessionState};
 use shellune_mcp::{
@@ -5568,14 +5568,11 @@ impl ShelluneView {
         let running = self.mcp_running();
         let has_error = self.mcp.read_problem.is_some() || self.mcp.status_error().is_some();
 
-        let mut card = components::card(metrics)
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
-            .pb(metrics.scale(spacing::SNUG))
-            .debug_selector(|| "settings.card.mcp-server".to_owned());
+        let mut card = self
+            .settings_surface_card("mcp-server")
+            .p(px(0.0))
+            .gap(px(0.0))
+            .overflow_hidden();
 
         card = card.child(self.mcp_status_section(running, has_error, cx));
 
@@ -5598,6 +5595,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::BASE))
+                    .pb(metrics.scale(spacing::SNUG))
                     .child(Self::mcp_notice(tone, text, selector, metrics)),
             );
         }
@@ -5726,9 +5724,9 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::HALF))
             .px(metrics.scale(spacing::BASE))
-            .pt(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::SNUG))
             .debug_selector(|| "settings.mcp.header".to_owned())
             .child(state_line)
             .child(endpoint_line)
@@ -6061,22 +6059,16 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.scale(spacing::SNUG))
             .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "settings.mcp.client".to_owned())
-            .child(components::section_label(
+            .child(self.settings_section_header(
                 strings.client_config_label,
-                metrics,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(strings.client_config_hint)),
-            );
+                Some(strings.client_config_hint),
+            ));
 
         // Prominent warning when running on ephemeral port 0 (R7).
         if running && self.mcp.settings().port == 0 {
@@ -6145,7 +6137,10 @@ impl ShelluneView {
                             .debug_selector(|| "settings.mcp.preset.path".to_owned())
                             .child(SharedString::from(path_hint)),
                     )
-                    .child(components::chip(format_chip, Tone::Neutral, metrics).flex_none()),
+                    .child(
+                        components::settings_pill_badge(format_chip, Tone::Neutral, metrics)
+                            .flex_none(),
+                    ),
             )
             .child(
                 div()
@@ -6192,11 +6187,11 @@ impl ShelluneView {
                         .min_w_0()
                         .max_h(metrics.scale(MCP_PREVIEW_MAX_HEIGHT))
                         .overflow_y_scroll()
-                        .rounded(metrics.scale(radius::SMALL))
+                        .rounded(px(radius::MEDIUM))
                         .bg(theme::swatch(palette::SURFACE))
                         .border_1()
                         .border_color(theme::swatch(palette::BORDER))
-                        .p(metrics.scale(spacing::TIGHT))
+                        .p(metrics.scale(spacing::SNUG))
                         .text_size(metrics.caption_size())
                         .whitespace_normal()
                         .font_family(crate::app::terminal::monospace_family())
@@ -6237,11 +6232,11 @@ impl ShelluneView {
                 .max_h(metrics.scale(MCP_CLIENTS_MAX_HEIGHT))
                 .overflow_y_scroll()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .rounded(metrics.scale(radius::SMALL))
+                .rounded(px(radius::MEDIUM))
                 .bg(theme::swatch(palette::SURFACE))
                 .border_1()
                 .border_color(theme::swatch(palette::BORDER))
-                .p(metrics.scale(spacing::TIGHT));
+                .p(metrics.scale(spacing::SNUG));
             for (idx, session) in sessions.into_iter().enumerate() {
                 let label = session.display_label();
                 let proto = session.protocol_version.clone();
@@ -6323,17 +6318,31 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::TIGHT))
             .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "settings.mcp.clients".to_owned())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .child(components::section_label(strings.clients_label, metrics))
+                    .child(
+                        div()
+                            .px(metrics.scale(spacing::HAIRLINE))
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(strings.clients_label),
+                    )
                     .when(count > 0, |row| {
-                        row.child(components::chip(count.to_string(), Tone::Positive, metrics))
+                        row.child(components::settings_pill_badge(
+                            count.to_string(),
+                            Tone::Positive,
+                            metrics,
+                        ))
                     }),
             )
             .child(
@@ -6404,13 +6413,16 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(px(0.0))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "settings.mcp.advanced.section".to_owned())
             .child(
                 div()
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::BASE))
+                    .py(metrics.scale(spacing::SNUG))
                     .child(heading),
             );
         if !shown {
@@ -6484,12 +6496,19 @@ impl ShelluneView {
                         .child(SharedString::from(strings.port_invalid)),
                 )
             });
-        section = section.child(self.settings_row(
-            "mcp-port",
-            strings.port_label,
-            strings.port_hint,
-            port_control,
-        ));
+        section = section.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .child(self.settings_row(
+                    "mcp-port",
+                    strings.port_label,
+                    strings.port_hint,
+                    port_control,
+                )),
+        );
 
         // Configurable approval wait timeout (15..=600s, default 120s, R8/R9).
         let timeout_valid = self.mcp_timeout_field_value(cx).is_some();
@@ -6558,12 +6577,19 @@ impl ShelluneView {
                         .child(SharedString::from(strings.timeout_invalid)),
                 )
             });
-        section = section.child(self.settings_row(
-            "mcp-timeout",
-            strings.timeout_label,
-            strings.timeout_hint,
-            timeout_control,
-        ));
+        section = section.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .child(self.settings_row(
+                    "mcp-timeout",
+                    strings.timeout_label,
+                    strings.timeout_hint,
+                    timeout_control,
+                )),
+        );
 
         // Bearer Token (masked by default) + Show/Hide + Copy + Rotate (confirmed inline).
         let token_owned = self.mcp.token();
@@ -6650,18 +6676,26 @@ impl ShelluneView {
                     .child(SharedString::from(token_text)),
             )
             .child(token_buttons);
-        section = section.child(self.settings_row(
-            "mcp-token",
-            strings.token_label,
-            strings.token_hint,
-            token_control,
-        ));
+        section = section.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .child(self.settings_row(
+                    "mcp-token",
+                    strings.token_label,
+                    strings.token_hint,
+                    token_control,
+                )),
+        );
         if let Some(warning) = self.mcp.token_warning() {
             section = section.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::BASE))
+                    .pb(metrics.scale(spacing::SNUG))
                     .child(Self::mcp_notice(
                         Tone::Warning,
                         warning,
@@ -6676,6 +6710,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::BASE))
+                    .pb(metrics.scale(spacing::SNUG))
                     .child(
                         components::banner(Tone::Warning, metrics)
                             .debug_selector(|| "settings.mcp.token.rotate.prompt".to_owned())
@@ -6736,7 +6771,7 @@ impl ShelluneView {
     fn mcp_tools_section(&self, _cx: &mut Context<Self>) -> Div {
         let strings = copy::mcp_for(self.workspace.locale());
         let metrics = self.metrics();
-        let tool_row = |name: &'static str, gated: bool| {
+        let tool_row = |name: &'static str, gated: bool, first: bool| {
             let desc = mcp_tool_description(strings, name);
             div()
                 .flex()
@@ -6744,13 +6779,18 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HAIRLINE))
+                .py(metrics.scale(spacing::HALF))
+                .when(!first, |row| {
+                    row.border_t_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                })
                 .debug_selector(move || format!("settings.mcp.tool.{name}"))
                 .child(
                     div()
                         .flex_none()
                         .font_family(crate::app::terminal::monospace_family())
                         .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
                         .child(SharedString::from(name)),
                 )
@@ -6765,17 +6805,22 @@ impl ShelluneView {
                 )
                 .when(gated, |row| {
                     row.child(
-                        components::chip(strings.tool_needs_approval, Tone::Warning, metrics)
-                            .flex_none()
-                            .debug_selector(move || format!("settings.mcp.tool.{name}.approval")),
+                        components::settings_pill_badge(
+                            strings.tool_needs_approval,
+                            Tone::Warning,
+                            metrics,
+                        )
+                        .flex_none()
+                        .debug_selector(move || format!("settings.mcp.tool.{name}.approval")),
                     )
                 })
         };
-        let group_label = |label: &'static str, selector: &'static str| {
+        let group_label = |label: &'static str, selector: &'static str, top_gap: bool| {
             div()
-                .pt(metrics.scale(spacing::TIGHT))
+                .when(top_gap, |d| d.pt(metrics.scale(spacing::TIGHT)))
+                .pb(metrics.scale(spacing::HAIRLINE))
                 .text_size(metrics.caption_size())
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .debug_selector(move || selector.to_owned())
                 .child(SharedString::from(label))
@@ -6790,22 +6835,34 @@ impl ShelluneView {
             .min_w_0()
             .max_h(metrics.scale(MCP_TOOLS_MAX_HEIGHT))
             .overflow_y_scroll()
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::SURFACE))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
             .child(group_label(
                 strings.tools_direct_label,
                 "settings.mcp.tools.direct",
+                false,
             ));
+        let mut first_direct = true;
         for &name in EXPOSED_TOOL_NAMES {
             if !APPROVAL_GATED_TOOL_NAMES.contains(&name) {
-                list = list.child(tool_row(name, false));
+                list = list.child(tool_row(name, false, first_direct));
+                first_direct = false;
             }
         }
         list = list.child(group_label(
             strings.tools_gated_label,
             "settings.mcp.tools.gated",
+            true,
         ));
+        let mut first_gated = true;
         for &name in EXPOSED_TOOL_NAMES {
             if APPROVAL_GATED_TOOL_NAMES.contains(&name) {
-                list = list.child(tool_row(name, true));
+                list = list.child(tool_row(name, true, first_gated));
+                first_gated = false;
             }
         }
         div()
@@ -6813,18 +6870,13 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::TIGHT))
             .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "settings.mcp.tools".to_owned())
-            .child(components::section_label(strings.tools_label, metrics))
-            .child(
-                div()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(strings.tools_hint)),
-            )
+            .child(self.settings_section_header(strings.tools_label, Some(strings.tools_hint)))
             .child(list)
     }
 
@@ -6912,9 +6964,20 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .child(components::section_label(strings.audit_label, metrics))
+                    .child(
+                        div()
+                            .px(metrics.scale(spacing::HAIRLINE))
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(strings.audit_label),
+                    )
                     .when(total_count > 0, |row| {
-                        row.child(components::chip(count_badge, Tone::Neutral, metrics))
+                        row.child(components::settings_pill_badge(
+                            count_badge,
+                            Tone::Neutral,
+                            metrics,
+                        ))
                     }),
             )
             .child(header_actions);
@@ -7036,11 +7099,11 @@ impl ShelluneView {
                 .max_h(metrics.scale(MCP_AUDIT_MAX_HEIGHT))
                 .overflow_y_scroll()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .rounded(metrics.scale(radius::SMALL))
+                .rounded(px(radius::MEDIUM))
                 .bg(theme::swatch(palette::SURFACE))
                 .border_1()
                 .border_color(theme::swatch(palette::BORDER))
-                .p(metrics.scale(spacing::TIGHT));
+                .p(metrics.scale(spacing::SNUG));
 
             for (idx, event) in filtered_events.iter().rev().enumerate() {
                 let (outcome_label, outcome_tone) = mcp_audit_outcome_style(strings, event.outcome);
@@ -7146,8 +7209,11 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::TIGHT))
             .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "settings.mcp.audit".to_owned())
             .child(header)
             .child(
@@ -7540,5 +7606,194 @@ mod unit_tests {
         };
         assert!(!approval_operation_is_editable(&connect));
         assert_eq!(build_edited_payload(&connect, "10.0.0.2"), None);
+    }
+
+    #[gpui::test]
+    async fn r13_t11_all_settings_subpages_render_unified_cards_within_narrow_bounds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::copy::Locale;
+        use crate::app::nav::Destination;
+        use crate::app::theme::{ThemeChoice, Zoom};
+        use crate::app::view::settings::Category;
+
+        let assert_fits_width = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let viewport = cx.update(|window, _| window.viewport_size());
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} was never rendered"));
+            assert!(
+                bounds.origin.x >= px(-0.5)
+                    && bounds.origin.x + bounds.size.width <= viewport.width + px(0.5),
+                "{selector} overflows narrow viewport {viewport:?}: {bounds:?}"
+            );
+            bounds
+        };
+
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(gpui::size(px(720.0), px(480.0)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::Chinese);
+                v.set_theme(ThemeChoice::Light, cx);
+                v.workspace.set_zoom(Zoom::Comfortable);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Security: Keys/Passwords, Host Trust, Lock Policy.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.settings_select_category(Category::Security, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_fits_width(cx, "security.page");
+        assert_fits_width(cx, "security.trust.page");
+        let lock_card = assert_fits_width(cx, "settings.card.lock");
+        let lock_status = assert_fits_width(cx, "security.lock.status");
+        assert!(
+            lock_status.origin.x >= lock_card.origin.x - px(0.5)
+                && lock_status.origin.x + lock_status.size.width
+                    <= lock_card.origin.x + lock_card.size.width + px(0.5),
+            "lock status leaves lock card: {lock_status:?} in {lock_card:?}"
+        );
+
+        // Connection: Global Triggers card & inline trigger editor form.
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.settings_select_category(Category::Connection, cx);
+                v.settings_reveal_item(
+                    Category::Connection,
+                    crate::app::view::settings::Item::Triggers,
+                );
+                v.open_trigger_editor(
+                    crate::app::view::automation::Scope::Global,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert_fits_width(cx, "settings.triggers");
+        assert_fits_width(cx, "settings.triggers.list");
+        assert_fits_width(cx, "settings.triggers.form");
+
+        // Sync: WebDAV configuration card & unified status footer.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.settings_select_category(Category::Sync, cx);
+            });
+        });
+        cx.run_until_parked();
+        let sync_card = assert_fits_width(cx, "settings.card.sync");
+        for selector in [
+            "settings.sync.url",
+            "settings.sync.actions",
+            "settings.sync.status",
+        ] {
+            let b = assert_fits_width(cx, selector);
+            assert!(
+                b.origin.x >= sync_card.origin.x - px(0.5)
+                    && b.origin.x + b.size.width
+                        <= sync_card.origin.x + sync_card.size.width + px(0.5),
+                "{selector} leaves sync card: {b:?} in {sync_card:?}"
+            );
+        }
+
+        // About: Updates card with unified status/check header.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.settings_select_category(Category::About, cx);
+            });
+        });
+        cx.run_until_parked();
+        let update_card = assert_fits_width(cx, "settings.card.update");
+        for selector in [
+            "settings.row.update-auto",
+            "settings.update.auto",
+            "settings.update.check",
+            "settings.update.status",
+        ] {
+            let b = assert_fits_width(cx, selector);
+            assert!(
+                b.origin.x >= update_card.origin.x - px(0.5)
+                    && b.origin.x + b.size.width
+                        <= update_card.origin.x + update_card.size.width + px(0.5),
+                "{selector} leaves update card: {b:?} in {update_card:?}"
+            );
+        }
+
+        // Workspace (Dark + EN): AI Providers/Rules/Templates & Local MCP Server.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::English);
+                v.set_theme(ThemeChoice::Dark, cx);
+                v.settings_select_category(Category::Workspace, cx);
+            });
+        });
+        cx.run_until_parked();
+        let ai_card = assert_fits_width(cx, "settings.card.ai-providers");
+        for selector in ["settings.ai.add", "settings.ai.rules", "settings.ai.slash"] {
+            let b = assert_fits_width(cx, selector);
+            assert!(
+                b.origin.x >= ai_card.origin.x - px(0.5)
+                    && b.origin.x + b.size.width <= ai_card.origin.x + ai_card.size.width + px(0.5),
+                "{selector} leaves ai-providers card: {b:?} in {ai_card:?}"
+            );
+        }
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.open_new_ai_provider(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_fits_width(cx, "settings.ai.editor");
+
+        let mcp_card = assert_fits_width(cx, "settings.card.mcp-server");
+        for selector in [
+            "settings.mcp.header",
+            "settings.mcp.enabled",
+            "settings.mcp.status",
+            "settings.mcp.client",
+            "settings.mcp.preset.tabs",
+            "settings.mcp.preset.copy",
+            "settings.mcp.test_endpoint",
+            "settings.mcp.advanced",
+            "settings.mcp.tools.list",
+            "settings.mcp.audit.empty",
+        ] {
+            let b = assert_fits_width(cx, selector);
+            assert!(
+                b.origin.x >= mcp_card.origin.x - px(0.5)
+                    && b.origin.x + b.size.width
+                        <= mcp_card.origin.x + mcp_card.size.width + px(0.5),
+                "{selector} leaves mcp-server card: {b:?} in {mcp_card:?}"
+            );
+        }
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.mcp.advanced_open = true;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_fits_width(cx, "settings.mcp.port");
+        assert_fits_width(cx, "settings.mcp.timeout");
+        assert_fits_width(cx, "settings.mcp.token.rotate");
+
+        // Data: Backup export modal options card.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.settings_select_category(Category::Data, cx);
+                v.open_backup_export(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_fits_width(cx, "backup.export.vault");
+        assert_fits_width(cx, "backup.export.secrets");
+        assert_fits_width(cx, "backup.export.save");
     }
 }

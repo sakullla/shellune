@@ -665,8 +665,6 @@ impl ShelluneView {
         div()
             .w_full()
             .min_w_0()
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::TIGHT))
             .whitespace_normal()
             .text_size(metrics.caption_size())
             .text_color(match tone {
@@ -684,16 +682,13 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
             .debug_selector(move || selector.to_owned())
     }
 
-    /// The release's version, date and notes.
-    fn update_release_rows(&self, release: &Release, rows: &mut Vec<Div>) {
+    /// The release's version, date and notes, grouped inside a calm inset surface.
+    fn update_release_block(&self, release: &Release) -> Div {
         let strings = self.update_strings();
         let metrics = self.metrics();
         let mut head = div()
@@ -701,9 +696,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
+            .gap(metrics.scale(spacing::HAIRLINE))
             .debug_selector(|| "settings.update.release".to_owned())
             .child(
                 div()
@@ -735,7 +728,6 @@ impl ShelluneView {
                     ))),
             );
         }
-        rows.push(head);
         let notes = release
             .notes
             .as_deref()
@@ -747,8 +739,9 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::TIGHT))
+            .pt(metrics.scale(spacing::TIGHT))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "settings.update.notes".to_owned())
             .child(
                 div()
@@ -769,7 +762,19 @@ impl ShelluneView {
                         None => strings.no_notes.to_owned(),
                     })),
             );
-        rows.push(notes_block);
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .p(metrics.scale(spacing::SNUG))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::SURFACE))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .child(head)
+            .child(notes_block)
     }
 
     /// The bar of a download: determinate when the total size is known, indeterminate
@@ -782,7 +787,7 @@ impl ShelluneView {
         };
         div()
             .w_full()
-            .px(metrics.scale(spacing::BASE))
+            .min_w_0()
             .debug_selector(|| "settings.update.progress".to_owned())
             .child(components::progress_bar(
                 "settings.update.progress.bar",
@@ -792,9 +797,10 @@ impl ShelluneView {
     }
 
     /// The update page: the automatic switch, the check, and the card of where the
-    /// update is (R2, R3).
+    /// update is (R2, R3, R13).
     pub(super) fn update_settings_page(&self, cx: &mut Context<Self>) -> Div {
         let strings = self.update_strings();
+        let metrics = self.metrics();
         let mut rows = vec![self.settings_row(
             "update-auto",
             strings.auto,
@@ -815,7 +821,6 @@ impl ShelluneView {
         // Only a check a person asked for turns the button into "Checking…"; the one at
         // start is said by the status line alone.
         let checking = matches!(stage, UpdateStage::Checking { manual: true });
-        let mut check_row = self.update_actions("settings.update.check.row");
         let check_state = if checking {
             components::ControlState::Loading
         } else if can_check {
@@ -831,7 +836,7 @@ impl ShelluneView {
             },
             Variant::Secondary,
             check_state,
-            self.metrics(),
+            metrics,
         )
         .id("settings.update.check")
         .debug_selector(|| "settings.update.check".to_owned())
@@ -840,35 +845,73 @@ impl ShelluneView {
                 this.check_for_updates(true, cx);
             }))
         });
-        check_row = check_row.child(check_button);
-        rows.push(check_row);
+        let check_row = self
+            .update_actions("settings.update.check.row")
+            .flex_none()
+            .child(check_button);
+
         let version = self.version();
+        let mut status_block = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::SNUG));
+
+        let status_header = |lead: Div, check: Div| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::SNUG))
+                .child(div().flex_1().min_w_0().child(lead))
+                .child(check)
+        };
+
         match stage {
             UpdateStage::Idle => {
-                rows.push(self.update_line(strings.status_idle, None, "settings.update.status"));
+                status_block = status_block.child(status_header(
+                    self.update_line(strings.status_idle, None, "settings.update.status"),
+                    check_row,
+                ));
             }
             UpdateStage::Checking { .. } => {
-                rows.push(self.update_line(strings.checking, None, "settings.update.status"));
+                status_block = status_block.child(status_header(
+                    self.update_line(strings.checking, None, "settings.update.status"),
+                    check_row,
+                ));
             }
             UpdateStage::Latest {
                 latest,
                 checked_unix,
-            } => rows.push(self.update_line(
-                copy::fill(
-                    strings.status_latest,
-                    &[
-                        ("version", latest),
-                        ("date", &crate::app::hosts::format_unix(*checked_unix)),
-                    ],
-                ),
-                Some(Tone::Positive),
-                "settings.update.status",
-            )),
+            } => {
+                status_block = status_block.child(status_header(
+                    self.update_line(
+                        copy::fill(
+                            strings.status_latest,
+                            &[
+                                ("version", latest),
+                                ("date", &crate::app::hosts::format_unix(*checked_unix)),
+                            ],
+                        ),
+                        Some(Tone::Positive),
+                        "settings.update.status",
+                    ),
+                    check_row,
+                ));
+            }
             UpdateStage::Available(release) => {
-                self.update_release_rows(release, &mut rows);
+                status_block = status_block
+                    .child(check_row)
+                    .child(self.update_release_block(release));
                 let mut actions = self.update_actions("settings.update.actions");
                 if let Some(reason) = release.unavailable {
-                    rows.push(self.update_line(
+                    status_block = status_block.child(self.update_line(
                         unavailable_text(reason, strings),
                         Some(Tone::Warning),
                         "settings.update.reason",
@@ -884,40 +927,56 @@ impl ShelluneView {
                 }
                 actions =
                     actions.child(self.release_page_button(release.unavailable.is_some(), cx));
-                rows.push(actions);
+                status_block = status_block.child(actions);
             }
             UpdateStage::Downloading {
                 release,
                 downloaded,
                 total,
             } => {
-                self.update_release_rows(release, &mut rows);
-                rows.push(self.update_line(strings.downloading, None, "settings.update.status"));
-                rows.push(self.update_progress_bar(*downloaded, *total));
-                rows.push(self.update_line(
-                    progress_text(*downloaded, *total, strings),
-                    None,
-                    "settings.update.progress.text",
-                ));
+                status_block = status_block
+                    .child(status_header(
+                        self.update_line(strings.downloading, None, "settings.update.status"),
+                        check_row,
+                    ))
+                    .child(self.update_release_block(release))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .min_w_0()
+                            .gap(metrics.scale(spacing::HALF))
+                            .child(self.update_progress_bar(*downloaded, *total))
+                            .child(self.update_line(
+                                progress_text(*downloaded, *total, strings),
+                                None,
+                                "settings.update.progress.text",
+                            )),
+                    );
             }
             UpdateStage::Ready { release, .. } => {
-                self.update_release_rows(release, &mut rows);
-                rows.push(self.update_line(
-                    strings.ready,
-                    Some(Tone::Positive),
-                    "settings.update.status",
-                ));
+                status_block = status_block
+                    .child(status_header(
+                        self.update_line(
+                            strings.ready,
+                            Some(Tone::Positive),
+                            "settings.update.status",
+                        ),
+                        check_row,
+                    ))
+                    .child(self.update_release_block(release));
                 if matches!(
                     self.update.route,
                     Some(InstallRoute::WindowsInstaller { .. })
                 ) {
-                    rows.push(self.update_line(
+                    status_block = status_block.child(self.update_line(
                         strings.installer_note,
                         None,
                         "settings.update.installer",
                     ));
                 }
-                rows.push(
+                status_block = status_block.child(
                     self.update_actions("settings.update.actions")
                         .child(self.text_button(
                             SharedString::from("settings.update.install"),
@@ -929,28 +988,36 @@ impl ShelluneView {
                 );
             }
             UpdateStage::Installing { release } => {
-                self.update_release_rows(release, &mut rows);
-                rows.push(self.update_line(strings.installing, None, "settings.update.status"));
+                status_block = status_block
+                    .child(status_header(
+                        self.update_line(strings.installing, None, "settings.update.status"),
+                        check_row,
+                    ))
+                    .child(self.update_release_block(release));
             }
             UpdateStage::Restart { release, .. } => {
-                rows.push(self.update_line(
-                    copy::fill(
-                        strings.restart_ready,
-                        &[("version", &release.version.to_string())],
-                    ),
-                    Some(Tone::Positive),
-                    "settings.update.status",
-                ));
-                rows.push(
-                    self.update_actions("settings.update.actions")
-                        .child(self.text_button(
-                            SharedString::from("settings.update.restart"),
-                            strings.restart,
-                            Variant::Primary,
-                            cx,
-                            |this, cx| this.request_update_restart(cx),
-                        )),
-                );
+                status_block = status_block
+                    .child(status_header(
+                        self.update_line(
+                            copy::fill(
+                                strings.restart_ready,
+                                &[("version", &release.version.to_string())],
+                            ),
+                            Some(Tone::Positive),
+                            "settings.update.status",
+                        ),
+                        check_row,
+                    ))
+                    .child(
+                        self.update_actions("settings.update.actions")
+                            .child(self.text_button(
+                                SharedString::from("settings.update.restart"),
+                                strings.restart,
+                                Variant::Primary,
+                                cx,
+                                |this, cx| this.request_update_restart(cx),
+                            )),
+                    );
             }
             UpdateStage::Failed {
                 step,
@@ -958,28 +1025,37 @@ impl ShelluneView {
                 release,
                 ..
             } => {
-                if let Some(release) = release {
-                    self.update_release_rows(release, &mut rows);
-                }
                 let heading = match step {
                     UpdateStep::Check => strings.failed_check,
                     UpdateStep::Download => strings.failed_download,
                     UpdateStep::Install => strings.failed_install,
                 };
-                rows.push(
+                status_block = status_block.child(status_header(
                     self.update_line(heading, Some(Tone::Danger), "settings.update.status")
                         .font_weight(FontWeight::MEDIUM),
+                    check_row,
+                ));
+                if let Some(release) = release {
+                    status_block = status_block.child(self.update_release_block(release));
+                }
+                status_block = status_block.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .child(self.update_line(
+                            error_text(error, *step, strings),
+                            Some(Tone::Danger),
+                            "settings.update.error",
+                        ))
+                        .child(self.update_line(
+                            copy::fill(strings.unchanged, &[("version", version)]),
+                            None,
+                            "settings.update.unchanged",
+                        )),
                 );
-                rows.push(self.update_line(
-                    error_text(error, *step, strings),
-                    Some(Tone::Danger),
-                    "settings.update.error",
-                ));
-                rows.push(self.update_line(
-                    copy::fill(strings.unchanged, &[("version", version)]),
-                    None,
-                    "settings.update.unchanged",
-                ));
                 let mut actions =
                     self.update_actions("settings.update.actions")
                         .child(self.text_button(
@@ -992,9 +1068,10 @@ impl ShelluneView {
                 if release.is_some() {
                     actions = actions.child(self.release_page_button(false, cx));
                 }
-                rows.push(actions);
+                status_block = status_block.child(actions);
             }
         }
+        rows.push(status_block);
         self.settings_card("update", rows)
     }
 

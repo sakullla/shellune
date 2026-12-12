@@ -2219,7 +2219,7 @@ impl ShelluneView {
         )
     }
 
-    /// A line of text in the sync card.
+    /// A line of text in the sync status footer.
     fn sync_line(
         &self,
         text: impl Into<SharedString>,
@@ -2230,8 +2230,6 @@ impl ShelluneView {
         div()
             .w_full()
             .min_w_0()
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::TIGHT))
             .whitespace_normal()
             .text_size(metrics.caption_size())
             .text_color(match tone {
@@ -2324,7 +2322,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::BASE))
-                    .py(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::SNUG))
                     .child(
                         components::banner(Tone::Warning, metrics)
                             .whitespace_normal()
@@ -2421,8 +2419,16 @@ impl ShelluneView {
                 }
             }
         };
+        let mut footer = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::SNUG));
         if unsaved {
-            rows.push(self.sync_line(
+            footer = footer.child(self.sync_line(
                 copy::ux().sync_unsaved_changes,
                 Some(Tone::Warning),
                 "settings.sync.unsaved",
@@ -2501,8 +2507,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
             .debug_selector(|| "settings.sync.actions".to_owned())
             .child(self.text_button(
                 SharedString::from("settings.sync.save"),
@@ -2523,40 +2527,57 @@ impl ShelluneView {
                 |this, cx| this.reopen_sync_conflict(cx),
             ));
         }
-        rows.push(actions);
+        footer = footer.child(actions);
+
+        let mut status_stack = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HALF))
+            .pt(metrics.scale(spacing::HAIRLINE));
         match &self.sync.test {
             TestStatus::Idle | TestStatus::Running => {}
-            TestStatus::Passed => rows.push(self.sync_line(
-                strings.test_ok,
-                Some(Tone::Positive),
-                "settings.sync.test.result",
-            )),
-            TestStatus::Failed(reason) => rows.push(self.sync_line(
-                format!("{} {reason}", strings.test_failed),
-                Some(Tone::Danger),
-                "settings.sync.test.result",
-            )),
+            TestStatus::Passed => {
+                status_stack = status_stack.child(self.sync_line(
+                    strings.test_ok,
+                    Some(Tone::Positive),
+                    "settings.sync.test.result",
+                ));
+            }
+            TestStatus::Failed(reason) => {
+                status_stack = status_stack.child(self.sync_line(
+                    format!("{} {reason}", strings.test_failed),
+                    Some(Tone::Danger),
+                    "settings.sync.test.result",
+                ));
+            }
         }
         if let Some(problem) = &self.sync.form_problem {
-            rows.push(self.sync_line(problem.clone(), Some(Tone::Danger), "settings.sync.problem"));
+            status_stack = status_stack.child(self.sync_line(
+                problem.clone(),
+                Some(Tone::Danger),
+                "settings.sync.problem",
+            ));
         }
         let (status, tone) = self.sync_status_text();
-        rows.push(
+        status_stack = status_stack.child(
             self.sync_line(status, tone, "settings.sync.status")
                 .font_weight(FontWeight::MEDIUM),
         );
         let rollback = self.sync_rollback_pending();
         if rollback && self.sync.running.is_none() {
             // Retrying never mends a rolled-back cloud; the repair does.
-            rows.push(
+            status_stack = status_stack.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .px(metrics.scale(spacing::LOOSE))
-                    .py(metrics.scale(spacing::SNUG))
+                    .pt(metrics.scale(spacing::HAIRLINE))
                     .debug_selector(|| "settings.sync.repair.row".to_owned())
                     .child(
                         div()
@@ -2581,15 +2602,16 @@ impl ShelluneView {
         {
             // Paused at newer data (R7): nothing retries by itself, so the way to try
             // again is on the page, beside why.
-            rows.push(
+            status_stack = status_stack.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .px(metrics.scale(spacing::LOOSE))
-                    .py(metrics.scale(spacing::SNUG))
+                    .pt(metrics.scale(spacing::HAIRLINE))
                     .debug_selector(|| "settings.sync.paused".to_owned())
                     .child(
                         div()
@@ -2609,15 +2631,17 @@ impl ShelluneView {
                     )),
             );
         } else if self.sync.configured() && self.sync.has_failure() && self.sync.running.is_none() {
-            rows.push(self.sync_line(strings.retry_note, None, "settings.sync.retry"));
+            status_stack =
+                status_stack.child(self.sync_line(strings.retry_note, None, "settings.sync.retry"));
         }
         if self.sync.deferred_locked {
-            rows.push(self.sync_line(
+            status_stack = status_stack.child(self.sync_line(
                 strings.deferred_locked,
                 Some(Tone::Neutral),
                 "settings.sync.deferred",
             ));
         }
+        rows.push(footer.child(status_stack));
         self.settings_card("sync", rows)
     }
 

@@ -14,7 +14,9 @@
 //! field it is about.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, Entity, FocusHandle, KeyDownEvent, SharedString, Window, div, px};
+use gpui::{
+    Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, SharedString, Window, div, px,
+};
 use shellune_core::{
     ConnectionRecord, CredentialId, LoginStep, SessionId, SessionKind, Trigger, TriggerAction,
     TriggerColor, TriggerId,
@@ -1681,6 +1683,7 @@ impl ShelluneView {
         if triggers.is_empty() {
             list = list.child(
                 div()
+                    .py(metrics.scale(spacing::HALF))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .debug_selector(move || format!("{prefix}.empty"))
@@ -1711,7 +1714,13 @@ impl ShelluneView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.scale(spacing::SNUG))
+                    .py(metrics.scale(spacing::HALF))
+                    .when(index > 0, |row| {
+                        row.pt(metrics.scale(spacing::TIGHT))
+                            .border_t_1()
+                            .border_color(theme::swatch(palette::BORDER))
+                    })
                     .debug_selector(move || format!("{prefix}.trigger.{index}"))
                     .when(!on, |row| row.opacity(0.6))
                     .child(
@@ -1720,10 +1729,12 @@ impl ShelluneView {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
+                            .gap(metrics.scale(spacing::HAIRLINE))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(metrics.label_size())
+                                    .text_size(metrics.body_size())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                                     .child(SharedString::from(trigger.name().to_owned())),
                             )
@@ -1732,7 +1743,7 @@ impl ShelluneView {
                                     .truncate()
                                     .font_family(crate::app::terminal::monospace_family())
                                     .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
                                     .child(SharedString::from(format!(
                                         "/{}/ \u{2192} {what}",
                                         trigger.pattern()
@@ -1800,21 +1811,22 @@ impl ShelluneView {
             .as_ref()
             .is_some_and(|editor| editor.scope == scope);
         if !editing_here {
-            list = list.child(div().flex().child(self.list_button(
-                scope,
-                ListKind::Triggers,
-                ListAction::Add,
-                strings.triggers_add,
-                Variant::Secondary,
-                format!("{prefix}.add"),
-                pointed,
-                cx,
-            )));
+            list = list.child(div().flex().pt(metrics.scale(spacing::HAIRLINE)).child(
+                self.list_button(
+                    scope,
+                    ListKind::Triggers,
+                    ListAction::Add,
+                    strings.triggers_add,
+                    Variant::Secondary,
+                    format!("{prefix}.add"),
+                    pointed,
+                    cx,
+                ),
+            ));
         }
-        // The settings page puts the item's own title and hint above the card.
+        // The settings page puts the item's own title and hint above the flat hairline card (R13).
         let mut group = if scope == Scope::Global {
-            components::card(metrics)
-                .w_full()
+            components::settings_surface_card(metrics)
                 .debug_selector(move || prefix.to_owned())
                 .child(list)
         } else {
@@ -1960,9 +1972,10 @@ impl ShelluneView {
         let mut form = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::TIGHT))
+            .gap(metrics.scale(spacing::SNUG))
+            .p(metrics.scale(spacing::BASE))
             .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::SURFACE))
             .border_1()
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(move || format!("{prefix}.form"))
