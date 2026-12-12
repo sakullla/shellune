@@ -47,7 +47,7 @@ use crate::app::layout::Direction;
 use crate::app::nav::{Destination, Platform};
 use crate::app::product;
 use crate::app::remote::{MethodChoice, RemotePanel, RemoteStatus};
-use crate::app::serial::{PortScan, SerialLink};
+use crate::app::serial::{DeviceChoice, PortScan, SerialLink};
 use crate::app::terminal::{
     ImageLayer, PaneOrigin, PaneState, SearchNote, SnippetOffer, SourceEvent, TerminalAttention,
     TerminalPane, TerminalShortcuts, close_state,
@@ -69372,4 +69372,2145 @@ fn r11_ai_approval_card_pinned_above_composer_outside_scrollable_transcript(
         dock_after.size.height + px(40.0) < dock.size.height,
         "bottom dock shrinks back once approval card is dismissed: {dock_after:?} vs {dock:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Consolidated Protected-Domain Regression Scenarios (R12)
+// ---------------------------------------------------------------------------
+
+fn pane_gone(_app: &gpui::App, view: &ShelluneView, id: SessionId) -> bool {
+    view.pane_of(id).is_none()
+}
+
+/// Consolidated protected-domain scenario covering: cancelling_a_multiline_paste_writes_nothing_and_program_keys_still_arrive, closing_a_session_cancels_its_waiting_paste_and_confirms_nothing, the_paste_dialog_writes_only_into_the_session_it_names, a_held_command_is_never_reported_as_sent_and_answering_the_prompt_settles_it.
+#[gpui::test]
+async fn r12_paste_confirmation_cancel_session_close_and_target_isolation(cx: &mut TestAppContext) {
+    // --- cancelling_a_multiline_paste_writes_nothing_and_program_keys_still_arrive ---
+    {
+        let (pane, cx) = pane_with("", cx);
+        let paste = "echo one\necho two\n";
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.stage_paste(paste, cx));
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).sent().to_vec()),
+            Vec::<u8>::new(),
+            "a multi-line paste must not be written before it is confirmed"
+        );
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).pending_paste_target().map(str::to_owned)),
+            Some("Test shell".to_owned()),
+            "the confirmation names the session that would receive the paste"
+        );
+        // A pane alone draws no dialog; the window draws it for the pane that asks.
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).pending_paste_text().map(str::to_owned)),
+            Some(paste.to_owned())
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes("ctrl-l");
+        cx.simulate_keystrokes("ctrl-c");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).sent().to_vec()),
+            vec![0x1b, 0x0c, 0x03],
+            "Escape, Ctrl+L and Ctrl+C stay program input while a paste is waiting"
+        );
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).pending_paste_text().map(str::to_owned)),
+            Some(paste.to_owned()),
+            "those keys must not confirm or cancel the paste"
+        );
+
+        let before_cancel = cx.update(|_window, app| pane.read(app).sent().to_vec());
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.cancel_paste(cx));
+        });
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).sent().to_vec()),
+            before_cancel,
+            "cancelling a paste writes nothing"
+        );
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).pending_paste_text().map(str::to_owned)),
+            None
+        );
+    }
+    close_test_windows(cx);
+    // --- closing_a_session_cancels_its_waiting_paste_and_confirms_nothing ---
+    {
+        // A paste that is still waiting for its answer when the session closes must die
+        // with the session: the dialog leaves, the flag the window reads is cleared, and
+        // no late answer can write into the closed pane (R7).
+        let dir = TempDir::new("paste-close");
+        seed(
+            &dir.store(),
+            vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+        );
+        let (view, cx) = snippet_view(cx, &dir);
+        let session = live_remote(cx, &view);
+        let pane = cx
+            .update(|_window, app| view.read(app).pane_of(session).cloned())
+            .expect("the session has a terminal");
+        let before = cx.update(|_w, app| pane.read(app).sent().to_vec());
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.stage_paste("echo one\necho two\n", cx));
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_w, app| view.read(app).paste_prompt_open_for_test(app)),
+            "the multi-line paste is waiting for its answer"
+        );
+
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.close_session(session, cx));
+        });
+        cx.run_until_parked();
+
+        assert!(
+            !cx.update(|_w, app| view.read(app).paste_prompt_open_for_test(app)),
+            "the close ends the question instead of leaving a dialog that writes nowhere"
+        );
+        assert!(
+            cx.update(|_w, app| pane.read(app).pending_paste_text().is_none()),
+            "the pane itself no longer holds the paste"
+        );
+        assert!(
+            !cx.update(|_w, app| { pane.update(app, |pane, cx| pane.confirm_paste(cx)) }),
+            "confirming after the close finds nothing to write"
+        );
+        assert_eq!(
+            cx.update(|_w, app| pane.read(app).sent().to_vec()),
+            before,
+            "no answer reaches the closed session"
+        );
+    }
+    close_test_windows(cx);
+    // --- the_paste_dialog_writes_only_into_the_session_it_names ---
+    {
+        let dir = TempDir::new("paste-target");
+        seed(
+            &dir.store(),
+            vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+        );
+        let (view, cx) = snippet_view(cx, &dir);
+        let first = live_remote(cx, &view);
+        let second = live_remote_second(cx, &view, first);
+        let first_pane = cx
+            .update(|_window, app| view.read(app).pane_of(first).cloned())
+            .expect("the first session has a terminal");
+        let paste = "echo first\necho only\n";
+        let first_before = snippet_sent(cx, &view, first);
+        let second_before = snippet_sent(cx, &view, second);
+        cx.update(|_window, app| {
+            first_pane.update(app, |pane, cx| pane.stage_paste(paste, cx));
+        });
+        cx.run_until_parked();
+
+        // The session on screen is the second one; the dialog still belongs to the pane
+        // that asked, so an answer cannot be written into the tab that happens to be up.
+        assert!(
+            cx.debug_bounds("terminal.paste.target").is_some(),
+            "the waiting pane's dialog is found even when another tab is on screen"
+        );
+        click(cx, "terminal.paste.confirm");
+        assert_eq!(
+            snippet_sent(cx, &view, first),
+            [first_before.clone(), encode_paste(paste, TermMode::empty())].concat(),
+            "confirming writes into the session the dialog named"
+        );
+        assert_eq!(
+            snippet_sent(cx, &view, second),
+            second_before,
+            "the session on screen receives nothing"
+        );
+    }
+    close_test_windows(cx);
+    // --- a_held_command_is_never_reported_as_sent_and_answering_the_prompt_settles_it ---
+    {
+        let dir = TempDir::new("snippet-held");
+        seed(
+            &dir.store(),
+            vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+        );
+        let mut book = shellune_core::SnippetBook::new();
+        let block = "cargo fmt\ncargo test";
+        let held = book.create("checks", block).expect("a valid command");
+        let plain = book
+            .create("build", "cargo build")
+            .expect("a valid command");
+        shellune_storage::SnippetStore::at(dir.path())
+            .save(&book)
+            .expect("the library saves");
+        let (view, cx) = snippet_view(cx, &dir);
+        let session = live_remote(cx, &view);
+
+        let claims =
+            |cx: &mut VisualTestContext| cx.update(|_window, app| view.read(app).toast_entries());
+        let claims_success = |entries: &[(Tone, String)]| {
+            entries.iter().any(|(tone, title)| {
+                *tone == Tone::Positive
+                    && (title == copy::ENGLISH_UX.snippet_sent
+                        || title == copy::ENGLISH_UX.snippet_inserted)
+            })
+        };
+        let waits = |entries: &[(Tone, String)]| {
+            entries.iter().any(|(tone, title)| {
+                *tone == Tone::Neutral && title == copy::ENGLISH_UX.snippet_waiting
+            })
+        };
+
+        // Running a block asks in the pane first. The corner may point at that prompt, but it
+        // may not say the command was sent while nothing has been written.
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.use_snippet(held, true, cx));
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("terminal.paste").is_some()
+                && cx
+                    .update(|_window, app| {
+                        view.read(app)
+                            .pane_of(session)
+                            .and_then(|pane| pane.read(app).pending_paste_text().map(str::to_owned))
+                    })
+                    .is_some_and(|waiting| waiting == block),
+            "the pane holds the block and asks before anything is written"
+        );
+        let entries = claims(cx);
+        assert!(
+            waits(&entries),
+            "the corner says the command is waiting in the pane: {entries:?}"
+        );
+        assert!(
+            !claims_success(&entries),
+            "nothing claims a command reached the shell before it was confirmed: {entries:?}"
+        );
+        assert_eq!(
+            snippet_sent(cx, &view, session),
+            Vec::<u8>::new(),
+            "not one line of the block is written before the answer"
+        );
+
+        // Choosing not to paste writes nothing, and leaves no note behind that says a command
+        // is waiting for an answer that will never come.
+        click(cx, "terminal.paste.cancel");
+        cx.run_until_parked();
+        assert_eq!(
+            snippet_sent(cx, &view, session),
+            Vec::<u8>::new(),
+            "cancelling writes nothing, so no line of it runs"
+        );
+        let entries = claims(cx);
+        assert!(
+            !claims_success(&entries),
+            "a cancelled command is never reported as sent: {entries:?}"
+        );
+        assert!(
+            !waits(&entries),
+            "the note about the prompt leaves with the prompt: {entries:?}"
+        );
+
+        // Inserting the same block waits the same way, and confirming it types it once.
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.use_snippet(held, false, cx));
+        });
+        cx.run_until_parked();
+        let entries = claims(cx);
+        assert!(
+            waits(&entries) && !claims_success(&entries),
+            "a held insert is not reported as inserted either: {entries:?}"
+        );
+        click(cx, "terminal.paste.confirm");
+        cx.run_until_parked();
+        assert_eq!(
+            snippet_sent(cx, &view, session),
+            encode_paste(block, TermMode::empty()),
+            "confirming types the block and submits nothing of its own"
+        );
+        let entries = claims(cx);
+        assert!(
+            !waits(&entries),
+            "the prompt was answered, so the note about it is gone: {entries:?}"
+        );
+
+        // A single line is written straight away, and only then is it reported as inserted.
+        let before = snippet_sent(cx, &view, session);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.use_snippet(plain, false, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            snippet_sent(cx, &view, session),
+            [before, b"cargo build".to_vec()].concat(),
+            "a plain line is in the pane without a question"
+        );
+        let entries = claims(cx);
+        assert!(
+            entries.iter().any(|(tone, title)| *tone == Tone::Positive
+                && title == copy::ENGLISH_UX.snippet_inserted),
+            "a line that really was inserted says so: {entries:?}"
+        );
+
+        // The same holds for running one: it is written and submitted before it is reported.
+        let before = snippet_sent(cx, &view, session);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.use_snippet(plain, true, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            snippet_sent(cx, &view, session),
+            [before, b"cargo build\r".to_vec()].concat(),
+            "running a plain line submits it once"
+        );
+        let entries = claims(cx);
+        assert!(
+            entries
+                .iter()
+                .any(|(tone, title)| *tone == Tone::Positive
+                    && title == copy::ENGLISH_UX.snippet_sent),
+            "a line that really was sent says so: {entries:?}"
+        );
+    }
+}
+
+/// Consolidated protected-domain scenario covering: a_reconnect_that_asks_about_trusted_x11_first_still_dials_in_its_own_tab, the_session_bar_says_what_x11_forwarding_is_doing.
+#[gpui::test]
+async fn r12_trusted_x11_reconnect_prompt_and_session_bar_status_transitions(
+    cx: &mut TestAppContext,
+) {
+    // --- a_reconnect_that_asks_about_trusted_x11_first_still_dials_in_its_own_tab ---
+    {
+        let dir = TempDir::new("reconnect-x11");
+        let (view, cx, id) = lost_remote_tab(cx, &dir, X11Forwarding::Trusted);
+
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.reconnect_session(id, cx));
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_window, app| view
+                .read(app)
+                .remote_state()
+                .is_some_and(|panel| panel.status().x11_question().is_some())),
+            "the trusted display channel is asked about before anything is dialled"
+        );
+        assert!(
+            matches!(
+                session_state(cx, &view, id),
+                Some(SessionState::Disconnected(_))
+            ),
+            "nothing is connecting while the question is open"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).pending_attempt_count()),
+            0,
+            "and nothing was dialled"
+        );
+
+        click(cx, "remote.x11.answer.restricted");
+        assert_redialled_in_place(&view, cx, id, 1, "the answered X11 question");
+    }
+    close_test_windows(cx);
+    // --- the_session_bar_says_what_x11_forwarding_is_doing ---
+    {
+        let (view, cx, _dir) =
+            dialog_view(cx, vec![stored_host("web", "127.0.0.1", 1, "deploy", None)]);
+
+        // A session that forwards: the bar says it is ready, and only then does it say
+        // that a remote program can reach this display.
+        click(cx, "hosts.connect.0");
+        type_into(cx, "remote.password", "hunter2");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.script_remote_attempt(
+                    vec![
+                        shellune_ssh::RemoteEvent::X11(X11Status::Enabling),
+                        shellune_ssh::RemoteEvent::X11(X11Status::Ready {
+                            display: ":96".to_owned(),
+                        }),
+                        shellune_ssh::RemoteEvent::Connected,
+                    ],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("session.x11.ready").is_some(),
+            "the bar reports a display that is available"
+        );
+        assert!(
+            cx.debug_bounds("session.x11.enabling").is_none(),
+            "the newest status is the one on the bar"
+        );
+        assert!(
+            cx.debug_bounds("session.x11.notice").is_none(),
+            "a working bridge has nothing to explain"
+        );
+
+        // A second session whose bridge failed keeps its shell and says why the display
+        // is not available.
+        click(cx, "nav.hosts");
+        click(cx, "hosts.connect.0");
+        type_into(cx, "remote.password", "hunter2");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.script_remote_attempt(
+                    vec![
+                        shellune_ssh::RemoteEvent::X11(X11Status::Failed {
+                            reason: "no local X display is available: DISPLAY is not set"
+                                .to_owned(),
+                            next_step: "Start an X server for this computer.".to_owned(),
+                        }),
+                        shellune_ssh::RemoteEvent::Connected,
+                    ],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("session.x11.failed").is_some(),
+            "the bar reports a display that could not be used"
+        );
+        // The reason and the next step are on the screen, not only in a tooltip: this test
+        // never moved the pointer, which is what a keyboard-only reader depends on (R4).
+        assert!(
+            cx.debug_bounds("session.x11.notice").is_some(),
+            "a failed bridge says so in text under the bar"
+        );
+        assert!(
+            cx.debug_bounds("session.x11.reason").is_some(),
+            "the reason is readable without a pointer"
+        );
+        assert!(
+            cx.debug_bounds("session.x11.next").is_some(),
+            "the next step is readable without a pointer"
+        );
+        assert_eq!(
+            cx.update(|_window, app| {
+                view.read(app)
+                    .workspace()
+                    .sessions()
+                    .items()
+                    .iter()
+                    .filter(|session| matches!(session.state(), SessionState::Connected))
+                    .count()
+            }),
+            2,
+            "a failed display bridge leaves both shells connected"
+        );
+
+        // A session that forwards nothing says that as well: the bar does not leave the
+        // reader guessing whether a display channel was asked for.
+        click(cx, "nav.hosts");
+        click(cx, "hosts.connect.0");
+        type_into(cx, "remote.password", "hunter2");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.script_remote_attempt(
+                    vec![
+                        shellune_ssh::RemoteEvent::X11(X11Status::Off),
+                        shellune_ssh::RemoteEvent::Connected,
+                    ],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("session.x11.off").is_none(),
+            "forwarding nothing is the default and is not called out in the head"
+        );
+    }
+}
+
+/// Consolidated protected-domain scenario covering: the_telnet_question_is_answered_with_the_keyboard_one_host_at_a_time, a_sync_conflict_above_the_telnet_question_receives_the_keys, escape_closes_a_sync_conflict_above_the_telnet_question_first.
+#[gpui::test]
+async fn r12_telnet_warning_sync_conflict_precedence_and_keyboard_queue(cx: &mut TestAppContext) {
+    // --- the_telnet_question_is_answered_with_the_keyboard_one_host_at_a_time ---
+    {
+        use shellune_telnet::testserver::TestServer;
+
+        let mut server = TestServer::start_without_login().expect("the Telnet test server starts");
+        let dir = TempDir::new("telnet-question-keys");
+        let record = |name: &str| {
+            let mut record = shellune_core::TelnetConfig::new(name, server.host()).expect("telnet");
+            record.set_port(u32::from(server.port())).expect("port");
+            record
+        };
+        let first = record("first");
+        let second = record("second");
+        let (first_id, second_id) = (first.id(), second.id());
+        seed_connections(
+            &dir.store(),
+            vec![
+                shellune_core::ConnectionRecord::Telnet(first),
+                shellune_core::ConnectionRecord::Telnet(second),
+            ],
+        );
+        let (view, cx) = hosts_view(cx, dir.store());
+        let question = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).telnet_question_for_test())
+        };
+        let sessions = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).workspace().sessions().count())
+        };
+        let confirmed =
+            |id: HostId| match dir.store().load().expect("the file loads").connection(id) {
+                Some(shellune_core::ConnectionRecord::Telnet(config)) => {
+                    config.plaintext_confirmed()
+                }
+                other => panic!("the record is still a Telnet one, got {other:?}"),
+            };
+
+        for id in [first_id, second_id, first_id] {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            question(cx),
+            Some(first_id),
+            "the first host is asked first"
+        );
+
+        // Typing is spent on the question: nothing is typed anywhere, nothing starts.
+        press_key(cx, "x");
+        press_key(cx, "space");
+        assert_eq!(question(cx), Some(first_id));
+        assert_eq!(sessions(cx), 0, "nothing starts before the answer");
+
+        // Escape cancels this host - both of its connections - and the next host's
+        // question comes up.
+        press_key(cx, "escape");
+        assert_eq!(question(cx), Some(second_id), "the next host is asked");
+        assert!(!confirmed(first_id), "a cancel keeps nothing");
+        assert_eq!(sessions(cx), 0);
+        assert!(cx.debug_bounds("telnet.confirm").is_some());
+
+        // Enter connects anyway, and the answer is kept.
+        press_key(cx, "enter");
+        assert_eq!(question(cx), None, "every question was answered");
+        assert!(confirmed(second_id), "Enter's answer is kept on the record");
+        let session = telnet_session(cx, &view).expect("the second host is dialled");
+        let host = cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .session(session)
+                .map(|session| session.kind().clone())
+        });
+        assert!(
+            matches!(host, Some(SessionKind::Telnet { host }) if host == second_id),
+            "the connection that was answered is the one dialled"
+        );
+        assert_eq!(sessions(cx), 1, "the cancelled host dialled nothing");
+        server.stop();
+    }
+    close_test_windows(cx);
+    // --- a_sync_conflict_above_the_telnet_question_receives_the_keys ---
+    {
+        let dir = TempDir::new("telnet-question-under-sync");
+        let record = shellune_core::TelnetConfig::new("switch", "10.0.0.7").expect("telnet");
+        let id = record.id();
+        seed_connections(
+            &dir.store(),
+            vec![shellune_core::ConnectionRecord::Telnet(record)],
+        );
+        let (view, cx) = hosts_view(cx, dir.store());
+        let question = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).telnet_question_for_test())
+        };
+        let sync_open = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).sync_conflict_open_for_test())
+        };
+        let sessions = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).workspace().sessions().count())
+        };
+        let confirmed = || match dir.store().load().expect("the file loads").connection(id) {
+            Some(shellune_core::ConnectionRecord::Telnet(config)) => config.plaintext_confirmed(),
+            other => panic!("the record is still a Telnet one, got {other:?}"),
+        };
+
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(question(cx), Some(id), "the question waits");
+
+        // An automatic sync finds a conflict and asks about it over the question.
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.open_sync_conflict_for_test(cx));
+        });
+        cx.run_until_parked();
+        assert!(sync_open(cx), "the sync question is on screen");
+
+        press_key(cx, "enter");
+        assert_eq!(question(cx), Some(id), "Enter did not answer the question");
+        assert!(!confirmed(), "nothing was kept on the record");
+        assert_eq!(sessions(cx), 0, "nothing was dialled");
+
+        // Enter is not the sync question's either: it does not pick a side, so the
+        // question is still up for Escape, which closes the topmost dialog only.
+        assert!(sync_open(cx), "the sync question is still up");
+        press_key(cx, "escape");
+        assert!(!sync_open(cx), "Escape closed the sync question");
+        assert_eq!(
+            question(cx),
+            Some(id),
+            "the clear-text question is still there"
+        );
+        press_key(cx, "escape");
+        assert_eq!(question(cx), None, "Escape then cancelled the question");
+        assert!(!confirmed());
+        assert_eq!(sessions(cx), 0);
+    }
+    close_test_windows(cx);
+    // --- escape_closes_a_sync_conflict_above_the_telnet_question_first ---
+    {
+        let dir = TempDir::new("telnet-question-under-sync-escape");
+        let record = shellune_core::TelnetConfig::new("switch", "10.0.0.7").expect("telnet");
+        let id = record.id();
+        seed_connections(
+            &dir.store(),
+            vec![shellune_core::ConnectionRecord::Telnet(record)],
+        );
+        let (view, cx) = hosts_view(cx, dir.store());
+        let question = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).telnet_question_for_test())
+        };
+        let sync_open = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).sync_conflict_open_for_test())
+        };
+
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.open_sync_conflict_for_test(cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(question(cx), Some(id));
+        assert!(sync_open(cx));
+
+        press_key(cx, "escape");
+        assert!(
+            !sync_open(cx),
+            "the sync question, drawn on top, closed first"
+        );
+        assert_eq!(
+            question(cx),
+            Some(id),
+            "the clear-text question still waits"
+        );
+        press_key(cx, "escape");
+        assert_eq!(question(cx), None, "then the question is cancelled");
+    }
+}
+
+/// Consolidated protected-domain scenario covering: an_existing_target_is_asked_about_and_keeping_it_writes_nothing, a_delete_the_browser_refuses_keeps_its_question_and_says_why, a_connection_that_cannot_take_a_transfer_says_so, a_refused_resume_stays_failed_and_transfer_again_is_a_new_task.
+#[gpui::test]
+async fn r12_sftp_refused_resume_overwrite_keep_refused_delete_and_refused_transfer_guards(
+    cx: &mut TestAppContext,
+) {
+    // --- an_existing_target_is_asked_about_and_keeping_it_writes_nothing ---
+    {
+        let (view, cx) = remote_view(cx);
+        let id = live_remote(cx, &view);
+        let (_files, transfers) = open_transfers(cx, &view, id);
+
+        click(cx, "files.upload");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.files_question_set_text_for_test("C:/work/notes.txt");
+                view.submit_files_change_for_test(cx);
+            });
+        });
+        cx.run_until_parked();
+        let task = transfers.starts()[0].transfer;
+
+        // The worker found the target already there.
+        transfers.push(shellune_core::TransferEvent::target_exists(
+            task,
+            Some(2048),
+        ));
+        pump_files(cx, &view);
+        assert!(
+            cx.debug_bounds("transfers.overwrite.0").is_some(),
+            "the question names the target before anything is written"
+        );
+        assert!(
+            !cx.update(|_window, app| view.read(app).transfer_tasks()[0].state().is_success()),
+            "a target that exists is not a finished transfer"
+        );
+
+        // Keeping it sends the decision and ends as cancelled, never as complete.
+        click(cx, "transfers.overwrite.keep.0");
+        let decisions = transfers.decisions();
+        assert_eq!(
+            decisions,
+            vec![(task, shellune_core::OverwriteChoice::KeepExisting)]
+        );
+        transfers.push(shellune_core::TransferEvent {
+            transfer: task,
+            update: shellune_core::TransferUpdate::Cancelled {
+                residue: None,
+                resume: None,
+            },
+        });
+        pump_files(cx, &view);
+        let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+        assert!(!tasks[0].state().is_success());
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).transfer_active_count(id)),
+            0
+        );
+        assert!(
+            !cx.update(|_window, app| view.read(app).transfer_tasks()[0]
+                .state()
+                .is_awaiting_overwrite()),
+            "an answered question is not asked again"
+        );
+    }
+    close_test_windows(cx);
+    // --- a_delete_the_browser_refuses_keeps_its_question_and_says_why ---
+    {
+        let (view, cx) = remote_view(cx);
+        let id = live_remote(cx, &view);
+        let files = open_files(cx, &view, id);
+
+        click(cx, "files.delete.1");
+        assert!(
+            cx.debug_bounds("files.question").is_some(),
+            "the delete question is open"
+        );
+
+        // The entry is gone from the directory: refreshing is what makes the confirmation
+        // stale, exactly as another person deleting it would.
+        click(cx, "files.refresh");
+        files.reply(
+            2,
+            "/home/deploy",
+            &[("docs", shellune_core::FileKind::Directory)],
+        );
+        pump_files(cx, &view);
+        click(cx, "files.question.confirm");
+        assert!(
+            cx.debug_bounds("files.question.problem").is_some(),
+            "a confirmation that cannot be sent states the reason instead of doing nothing"
+        );
+        assert!(
+            cx.debug_bounds("files.question").is_some(),
+            "the question stays open with the reason beside it"
+        );
+    }
+    close_test_windows(cx);
+    // --- a_connection_that_cannot_take_a_transfer_says_so ---
+    {
+        let (view, cx) = remote_view(cx);
+        let id = live_remote(cx, &view);
+        let _files = open_files(cx, &view, id);
+        // A channel whose connection is already gone.
+        let closed = TransferAnswers::default();
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.attach_transfers_for_test(id, Box::new(closed.clone()), cx);
+            });
+        });
+        cx.run_until_parked();
+
+        click(cx, "files.upload");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.files_question_set_text_for_test("C:/work/a.txt");
+                view.submit_files_change_for_test(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("transfers.refused").is_some(),
+            "a command that never left the process is reported where the list is"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).transfer_active_count(id)),
+            0,
+            "no task is left claiming to run"
+        );
+    }
+    close_test_windows(cx);
+    // --- a_refused_resume_stays_failed_and_transfer_again_is_a_new_task ---
+    {
+        let (view, cx) = remote_view(cx);
+        let id = live_remote(cx, &view);
+        let (_files, transfers) = open_transfers(cx, &view, id);
+
+        click(cx, "files.upload");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.files_question_set_text_for_test("C:/work/report.txt");
+                view.submit_files_change_for_test(cx);
+            });
+        });
+        cx.run_until_parked();
+        let task = transfers.starts()[0].transfer;
+        transfers.push(shellune_core::TransferEvent::progress(task, 100, Some(400)));
+        transfers.push(shellune_core::TransferEvent {
+            transfer: task,
+            update: shellune_core::TransferUpdate::Failed {
+                failure: shellune_core::TransferFailure::ResumeRefused {
+                    reason: shellune_core::ResumeRefusal::SourceChanged,
+                },
+                residue: None,
+                resume: None,
+            },
+        });
+        pump_files(cx, &view);
+        let detail = cx
+            .update(|_window, app| view.read(app).transfer_detail_for_test(task))
+            .expect("the refusal is listed");
+        assert!(
+            detail.contains(ENGLISH.transfers_resume_source),
+            "the refusal says the source changed: {detail}"
+        );
+        assert!(
+            !detail.contains("100 B / 400 B"),
+            "a refused resume does not keep the old progress as if it still counted: {detail}"
+        );
+
+        click(cx, "files.close");
+        go(cx, crate::app::actions::GoToTransfers);
+        assert!(cx.debug_bounds("transfers.center.restart.0").is_some());
+        click(cx, "transfers.center.restart.0");
+        let starts = transfers.starts();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[1].resume.is_none());
+        assert_ne!(starts[1].transfer, task);
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).transfer_tasks().len()),
+            2,
+            "the refusal stays in the list"
+        );
+        assert!(cx.update(|_window, app| {
+            view.read(app)
+                .transfer_tasks()
+                .iter()
+                .any(|listed| listed.id() == task && !listed.state().is_success())
+        }),);
+    }
+}
+
+/// Consolidated protected-domain scenario covering: a_failed_forward_start_keeps_the_scope_and_shows_the_error, deleting_an_idle_rule_whose_rules_cannot_be_written_does_not_claim_it_runs, a_proxy_command_keeps_the_proxy_type_from_being_chosen, the_palette_cancels_a_running_login_script_and_dismisses_a_stopped_one.
+#[gpui::test]
+async fn r12_forwards_failed_start_scope_unwritable_idle_delete_proxy_exclusivity_and_script_cancel(
+    cx: &mut TestAppContext,
+) {
+    // --- a_failed_forward_start_keeps_the_scope_and_shows_the_error ---
+    {
+        let dir = TempDir::new("forward-start-failure-keeps-scope");
+        let host = stored_host("alive", "10.0.0.40", 22, "ops", None);
+        seed(&dir.store(), vec![host.clone()]);
+        let missing = HostId::new();
+        let orphan = ForwardRule::local(
+            missing,
+            Endpoint::loopback(46121).expect("listen"),
+            Endpoint::new("10.0.0.99", 5432).expect("target"),
+        );
+        let rule = ForwardRule::local(
+            host.id(),
+            Endpoint::loopback(46122).expect("listen"),
+            Endpoint::new("127.0.0.1", 6379).expect("target"),
+        );
+        let rule_id = rule.id();
+        let mut book = ForwardBook::new();
+        book.insert(orphan).expect("orphan");
+        book.insert(rule).expect("rule");
+        ForwardStore::at(dir.store().root())
+            .save(&book)
+            .expect("save forwards");
+
+        let (view, cx) = hosts_view(cx, dir.store());
+        focus_root(&view, cx);
+        cx.dispatch_action(GoToForwards);
+        cx.run_until_parked();
+
+        // Scope to the gone host's chip and start its tunnel: the list-level error
+        // appears, and the scope does not jump.
+        let orphan_scope = crate::app::forwarding::ForwardScope::Host(missing);
+        (0..2)
+            .map(|index| -> &'static str {
+                Box::leak(format!("forwards.host_filter.{index}").into_boxed_str())
+            })
+            .find(|selector| {
+                click(cx, selector);
+                cx.update(|_window, app| view.read(app).forward_scope_for_test()) == orphan_scope
+            })
+            .expect("the missing host still has its chip");
+        click(cx, "forwards.start.0");
+        assert!(
+            cx.debug_bounds("forwards.action_error").is_some(),
+            "the start failure is the list-level error that already exists"
+        );
+        assert!(
+            cx.update(|_window, app| view.read(app).forward_action_error_for_test().is_some()),
+            "the error says why nothing started"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+            orphan_scope,
+            "a failed start does not move the scope"
+        );
+        assert!(
+            cx.debug_bounds("forwards.row.0").is_some(),
+            "the tunnel the error belongs to is still on screen"
+        );
+        click(cx, "forwards.action_error.dismiss");
+
+        // Now the live host's tunnel: the dial it needs is refused, and the scope stays.
+        let host_scope = crate::app::forwarding::ForwardScope::Host(host.id());
+        (0..2)
+            .map(|index| -> &'static str {
+                Box::leak(format!("forwards.host_filter.{index}").into_boxed_str())
+            })
+            .find(|selector| {
+                click(cx, selector);
+                cx.update(|_window, app| view.read(app).forward_scope_for_test()) == host_scope
+            })
+            .expect("the live host has its chip");
+        click(cx, "forwards.start.0");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.script_remote_attempt(
+                    vec![shellune_ssh::RemoteEvent::Failed(
+                        shellune_ssh::ConnectError::AuthRejected,
+                    )],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.pump_remote_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_window, app| {
+                view.read(app)
+                    .workspace()
+                    .sessions()
+                    .items()
+                    .iter()
+                    .any(|session| matches!(session.state(), SessionState::Failed(_)))
+            }),
+            "the refused dial is a failed session"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+            host_scope,
+            "a refused connection does not move the scope either"
+        );
+        assert!(
+            cx.debug_bounds("forwards.row.0").is_some(),
+            "the tunnel that failed to start is still listed in its host's scope"
+        );
+        assert!(
+            !cx.update(|_window, app| view.read(app).forward_listening_for_test(rule_id)),
+            "nothing is listening after a refused connection"
+        );
+    }
+    close_test_windows(cx);
+    // --- deleting_an_idle_rule_whose_rules_cannot_be_written_does_not_claim_it_runs ---
+    {
+        let dir = TempDir::new("forward-delete-idle-write-fails");
+        let web = stored_host("web", "10.0.0.5", 22, "deploy", None);
+        seed(&dir.store(), vec![web.clone()]);
+        let rule = ForwardRule::local(
+            web.id(),
+            Endpoint::loopback(layout_port()).expect("listen"),
+            Endpoint::new("db.internal", 5432).expect("target"),
+        );
+        let id = rule.id();
+        let mut rules = ForwardBook::new();
+        rules.insert(rule).expect("rule");
+        let store = ForwardStore::at(dir.path());
+        store.save(&rules).expect("rules");
+
+        let (view, cx) = hosts_view(cx, dir.store());
+        right_click(cx, "hosts.row.0");
+        click(cx, "host.menu.forwards");
+        assert!(
+            !cx.update(|_window, app| view.read(app).forward_listening_for_test(id)),
+            "the rule is not running"
+        );
+
+        std::fs::remove_file(store.path()).expect("the rules file is removed");
+        std::fs::create_dir(store.path()).expect("a directory takes its place");
+        std::fs::write(store.path().join("keep"), b"x").expect("the directory is not empty");
+
+        click(cx, "forwards.delete.0");
+        click(cx, "forwards.confirm.yes");
+        let error = cx
+            .update(|_window, app| view.read(app).forward_action_error_for_test())
+            .expect("the delete says why");
+        let strings = copy::ux_for(cx.update(|_window, app| view.read(app).workspace().locale()));
+        let idle = strings.fwd_delete_unsaved_idle.replace("{reason}", "");
+        let running = strings.fwd_delete_unsaved.replace("{reason}", "");
+        assert!(
+            error.contains(idle.trim()),
+            "the delete says the rule was not deleted: {error}"
+        );
+        assert!(
+            !error.contains(running.trim()),
+            "an idle rule is not said to keep running: {error}"
+        );
+        assert!(
+            cx.update(|_window, app| view.read(app).forward_row_summary_for_test(0))
+                .is_some(),
+            "the rule stays listed"
+        );
+    }
+    close_test_windows(cx);
+    // --- a_proxy_command_keeps_the_proxy_type_from_being_chosen ---
+    {
+        let (view, cx, _dir) = dialog_view(cx, Vec::new());
+        cx.simulate_resize(size(px(1400.0), px(2400.0)));
+        cx.run_until_parked();
+        fill_new_host(cx);
+        click(cx, "hosts.advanced");
+        type_into(cx, "hosts.field.proxy", "nc %h %p");
+        assert!(
+            cx.debug_bounds("hosts.proxy.off_for_command").is_some(),
+            "the proxy says why it cannot be chosen"
+        );
+        click(cx, "hosts.proxy.kind.socks5");
+        click(cx, "hosts.proxy.kind.http_connect");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).proxy_kind_for_test(true)),
+            None,
+            "the proxy stays off while the command is set"
+        );
+        assert!(cx.debug_bounds("hosts.field.proxy_host").is_none());
+        click(cx, "hosts.save");
+        let host = cx
+            .update(|_window, app| view.read(app).book().hosts().first().cloned())
+            .expect("the host was saved");
+        assert_eq!(host.proxy_command(), Some("nc %h %p"));
+        assert!(host.proxy().is_none());
+    }
+    close_test_windows(cx);
+    // --- the_palette_cancels_a_running_login_script_and_dismisses_a_stopped_one ---
+    {
+        use crate::app::automation::ScriptStatus;
+
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+        cx.simulate_resize(design_window());
+        cx.run_until_parked();
+        let (link, device, _peer) = scripted_serial();
+        let id = mount_scripted_serial(&view, cx, "bench", "/dev/ttyFAKE0", false, link);
+        let pane = cx
+            .update(|_window, app| view.read(app).pane_of(id).cloned())
+            .expect("its terminal");
+        let strings = copy::automation_for(Locale::English);
+        let palette_titles = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(palette_keystroke());
+            cx.run_until_parked();
+            let titles = cx.update(|_window, app| view.read(app).palette_titles());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            titles
+        };
+        let run = |cx: &mut VisualTestContext, query: &str, expected: &str| {
+            cx.simulate_keystrokes(palette_keystroke());
+            cx.run_until_parked();
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).palette_selected_title())
+                    .as_deref(),
+                Some(expected)
+            );
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        };
+
+        // No script: nothing to offer.
+        let titles = palette_titles(cx);
+        assert!(!titles.iter().any(|t| t == strings.palette_script_cancel));
+        assert!(!titles.iter().any(|t| t == strings.palette_script_dismiss));
+
+        // A running script is cancelled, and nothing of it is sent afterwards.
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                pane.install_automation(vec![text_step("login:", "ops", 30)], &[], cx);
+                pane.start_login_script(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(matches!(
+            script_status(cx, &pane),
+            Some(ScriptStatus::Running { .. })
+        ));
+        let titles = palette_titles(cx);
+        assert!(!titles.iter().any(|t| t == strings.palette_script_dismiss));
+        run(cx, "cancel login", strings.palette_script_cancel);
+        assert_eq!(script_status(cx, &pane), Some(ScriptStatus::Cancelled));
+        assert!(!cx.update(|_window, app| pane.read(app).login_strip_shown_for_test()));
+        device.push_from_device(b"login: ");
+        pump_serial_until(&view, cx, id, |pane| {
+            pane.visible_text()
+                .iter()
+                .any(|line| line.contains("login:"))
+        });
+        assert!(
+            device.written().is_empty(),
+            "a cancelled script sends nothing"
+        );
+
+        // A script that timed out leaves its line; the palette dismisses it.
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                pane.install_automation(vec![text_step("never-appears", "x", 1)], &[], cx);
+                pane.start_login_script(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1_100));
+        cx.run_until_parked();
+        assert!(matches!(
+            script_status(cx, &pane),
+            Some(ScriptStatus::Failed { .. })
+        ));
+        let titles = palette_titles(cx);
+        assert!(!titles.iter().any(|t| t == strings.palette_script_cancel));
+        run(cx, "dismiss login", strings.palette_script_dismiss);
+        assert!(!cx.update(|_window, app| pane.read(app).login_strip_shown_for_test()));
+        let titles = palette_titles(cx);
+        assert!(!titles.iter().any(|t| t == strings.palette_script_dismiss));
+    }
+}
+
+/// Consolidated protected-domain scenario covering: a_similar_port_name_is_never_taken_for_the_saved_device, serial_queue_refusal_does_not_echo_unsent_text, a_closed_serial_tab_still_says_which_frames_never_left, a_close_the_driver_never_answers_is_reported_after_the_tab_is_gone.
+#[gpui::test]
+async fn r12_serial_queue_refusal_unsent_close_timeout_and_exact_port_matching(
+    cx: &mut TestAppContext,
+) {
+    // --- a_similar_port_name_is_never_taken_for_the_saved_device ---
+    {
+        let _ = cx;
+        let attached = PortScan::Ready(vec![shellune_serial::PortInfo::sample(
+            "COM30", "COM30", None,
+        )]);
+        assert_eq!(
+            DeviceChoice::of(&attached, "COM3"),
+            DeviceChoice::Missing,
+            "a COM30 that is plugged in does not stand in for a COM3 that is not"
+        );
+        assert_eq!(
+            DeviceChoice::of(&attached, "com30"),
+            DeviceChoice::Attached,
+            "the same port written in another case is still the same port"
+        );
+    }
+    close_test_windows(cx);
+    // --- serial_queue_refusal_does_not_echo_unsent_text ---
+    {
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        let port = shellune_serial::testing::fake(
+            "COM3",
+            shellune_serial::testing::FakeSpec::new().holding_writes(),
+        );
+        let session = shellune_serial::testing::session_over_with(
+            port,
+            shellune_serial::SerialConfig::default(),
+            shellune_serial::SessionLimits {
+                queued_bytes: 4,
+                ..Default::default()
+            },
+        );
+        let id = mount_scripted_serial(
+            &view,
+            cx,
+            "console",
+            "COM3",
+            true,
+            SerialLink::holding(session),
+        );
+        cx.update(|_window, app| {
+            let pane = view.read(app).pane_of(id).unwrap().clone();
+            pane.update(app, |pane, cx| {
+                pane.type_text("sent", cx);
+                pane.type_text("refused", cx);
+                let shown = pane.visible_text().join("\n");
+                assert!(shown.contains("sent"));
+                assert!(!shown.contains("refused"));
+                assert!(pane.state().accepts_input());
+            });
+        });
+    }
+    close_test_windows(cx);
+    // --- a_closed_serial_tab_still_says_which_frames_never_left ---
+    {
+        // A driver that takes the first frame and then holds it: the second frame is still in
+        // the queue when the tab closes, which is the case a person has to be told about.
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        let (link, device) = scripted_serial_port(
+            "COM3",
+            shellune_serial::testing::FakeSpec::new().holding_writes(),
+            std::time::Duration::from_secs(2),
+        );
+        let id = mount_scripted_serial(&view, cx, "console", "COM3", false, link);
+        cx.update(|_window, cx| {
+            view.update(cx, |view, cx| {
+                let pane = view.pane_of(id).expect("the pane is mounted").clone();
+                pane.update(cx, |pane, cx| {
+                    pane.type_text("first", cx);
+                    pane.type_text("second", cx);
+                });
+            });
+        });
+        // Let the writer take the first frame, so the second is really queued at the close.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        cx.update(|_window, cx| {
+            view.update(cx, |view, cx| view.close_session(id, cx));
+        });
+        cx.run_until_parked();
+
+        let (gone, titles, entries, queued) = cx.update(|_window, app| {
+            let view = view.read(app);
+            (
+                pane_gone(app, view, id),
+                view.toast_titles(),
+                view.toast_entries(),
+                view.workspace()
+                    .session(id)
+                    .map(|session| session.title().to_owned()),
+            )
+        });
+        assert!(gone, "the tab is closed");
+        assert!(
+            queued.is_some(),
+            "the session record survives the pane, so the tab it named is accounted for"
+        );
+        let note = titles
+            .iter()
+            .find(|title| title.contains("never sent"))
+            .unwrap_or_else(|| panic!("the corner says what was left behind: {titles:?}"));
+        let count: usize = note
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("the sentence starts with how many frames were left");
+        assert!(
+            count >= 1,
+            "the number of frames that never left is stated: {note}"
+        );
+        assert!(
+            note.contains("bytes)"),
+            "and so is how much of them there was: {note}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(tone, title)| *tone == Tone::Warning && title.contains("never sent")),
+            "a close that lost bytes is not reported as a success: {entries:?}"
+        );
+        assert!(
+            !titles.iter().any(|title| title.contains("still held")),
+            "a port that was really released is not called held: {titles:?}"
+        );
+        assert!(
+            device.written().is_empty(),
+            "the frame the driver was inside never reached the wire either: {:?}",
+            device.written()
+        );
+    }
+    close_test_windows(cx);
+    // --- a_close_the_driver_never_answers_is_reported_after_the_tab_is_gone ---
+    {
+        // A driver that ignores the cancellation request: the close waits, gives up and says
+        // the port is still held. The wait is shortened so the test does not sit for two
+        // seconds; the sequence is the application's.
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        let (link, device) = scripted_serial_port(
+            "COM4",
+            shellune_serial::testing::FakeSpec::new().ignoring_interrupt(),
+            std::time::Duration::from_millis(60),
+        );
+        let id = mount_scripted_serial(&view, cx, "console", "COM4", false, link);
+        cx.update(|_window, cx| {
+            view.update(cx, |view, cx| view.close_session(id, cx));
+        });
+        cx.run_until_parked();
+        let strings = Locale::English.strings();
+        let titles = cx.update(|_window, app| {
+            let view = view.read(app);
+            assert!(
+                pane_gone(app, view, id),
+                "the tab keeps closing even when the port does not"
+            );
+            view.toast_titles()
+        });
+        let note = titles
+            .iter()
+            .find(|title| title.contains(strings.serial_still_held))
+            .unwrap_or_else(|| panic!("the corner says the port is still held: {titles:?}"));
+        assert!(
+            note.contains("did not stop within"),
+            "the sentence says what the driver did instead of stopping: {note}"
+        );
+        assert!(
+            !device.is_released(),
+            "and the port really was still held, so the sentence is true"
+        );
+        // Let the blocked read finish so the thread does not outlive the test.
+        device.release_driver();
+    }
+}
+
+/// Consolidated protected-domain scenario covering: a_lost_session_fails_the_transfer, a_cancelled_dialog_cancels_the_remote_program, a_drop_on_a_serial_line_types_trz_for_the_device, an_ssh_terminal_offers_trzsz_on_its_menu.
+#[gpui::test]
+async fn r12_inband_transfer_lost_session_cancelled_dialog_serial_drop_and_ssh_menu(
+    cx: &mut TestAppContext,
+) {
+    // --- a_lost_session_fails_the_transfer ---
+    {
+        let (view, cx, _id, pane, _prompts, downloads) = inband_window(cx);
+        let mut wire = InbandWire::new(crate::app::inband::peer::Peer::sending(&inband_files()));
+        wire.run(cx, &pane, &crate::app::inband::peer::Peer::sz_start());
+        wire.limit = Some(wire.delivered + 50_000);
+        cx.simulate_keystrokes("enter");
+        wire.run(cx, &pane, &[]);
+        assert!(inband_status(cx, &pane).active);
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                let tag = pane.tag();
+                pane.adopt_events(tag, vec![SourceEvent::Lost("the line dropped".into())], cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(!inband_status(cx, &pane).active);
+        let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+        let big = tasks
+            .iter()
+            .find(|task| task.source() == "large.bin")
+            .expect("listed");
+        assert_eq!(
+            big.state().failure(),
+            Some(&shellune_core::TransferFailure::ConnectionLost)
+        );
+        let partial = std::fs::read_dir(&downloads)
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".shellune-part-")
+            });
+        assert!(!partial);
+    }
+    close_test_windows(cx);
+    // --- a_cancelled_dialog_cancels_the_remote_program ---
+    {
+        let (_view, cx, _id, pane, prompts, _downloads) = inband_window(cx);
+        let (peer, first) = crate::app::inband::peer::Peer::rz();
+        let mut wire = InbandWire::new(peer);
+        wire.run(cx, &pane, &first);
+        assert_eq!(
+            prompts.answer(None),
+            Some(crate::app::file_prompt::PathRequest::FILES)
+        );
+        cx.run_until_parked();
+        wire.run(cx, &pane, &[]);
+        assert!(wire.heard_cancel(), "rz heard the cancel");
+        assert!(!inband_status(cx, &pane).active);
+        assert!(screen(cx, &pane).contains("user@host:~$"));
+
+        let mut wire = InbandWire::new(crate::app::inband::peer::Peer::sending(&inband_files()));
+        wire.heard = cx.update(|_window, app| pane.read(app).sent().len());
+        wire.run(cx, &pane, &crate::app::inband::peer::Peer::sz_start());
+        click(cx, "terminal.inband.choose");
+        assert_eq!(
+            prompts.answer(None),
+            Some(crate::app::file_prompt::PathRequest::DIRECTORY)
+        );
+        cx.run_until_parked();
+        wire.run(cx, &pane, &[]);
+        assert!(wire.heard_cancel(), "sz heard the cancel");
+        assert!(!inband_status(cx, &pane).active);
+    }
+    close_test_windows(cx);
+    // --- a_drop_on_a_serial_line_types_trz_for_the_device ---
+    {
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        cx.simulate_resize(design_window());
+        cx.run_until_parked();
+        let (link, device, _peer) = scripted_serial();
+        let id = mount_scripted_serial(&view, cx, "bench", "/dev/ttyFAKE0", false, link);
+        let pane = cx
+            .update(|_window, app| view.read(app).pane_of(id).cloned())
+            .expect("a terminal");
+        let dropped = vec![PathBuf::from("firmware.bin")];
+        cx.update(|window, app| {
+            pane.update(app, |pane, cx| {
+                pane.drop_paths_for_test(&dropped, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        assert!(wait_for(|| device.written() == b"trz\r"));
+        assert!(inband_status(cx, &pane).awaiting_trz);
+    }
+    close_test_windows(cx);
+    // --- an_ssh_terminal_offers_trzsz_on_its_menu ---
+    {
+        let (view, cx) = remote_view(cx);
+        let prompts =
+            cx.update(|_window, app| crate::app::file_prompt::ScriptedPrompts::install(app));
+        let id = live_remote(cx, &view);
+        let pane = cx
+            .update(|_window, app| view.read(app).pane_of(id).cloned())
+            .expect("a terminal");
+        let file =
+            crate::app::view::scratch_run_root().join(format!("trz-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"over ssh").unwrap();
+        crate::app::view::remove_with_this_test(file.clone());
+        let viewport = bounds_of(cx, "terminal.viewport");
+        let inside = point(viewport.origin.x + px(40.0), viewport.origin.y + px(40.0));
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("terminal.menu.trzsz_upload").is_some());
+        click(cx, "terminal.menu.trzsz_upload");
+        assert_eq!(
+            prompts.answer(Some(vec![file])),
+            Some(crate::app::file_prompt::PathRequest::FILES)
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_window, app| pane.read(app).sent().ends_with(b"trz\r")),
+            "trz was typed"
+        );
+        assert!(inband_status(cx, &pane).awaiting_trz);
+    }
+}
+
+/// Consolidated protected-domain scenario covering: a_failed_sync_is_retried_after_a_minute_then_less_often, saving_another_sync_server_lifts_a_pause_and_syncs_with_it, t7_a3_splash_window_tabs_preserved_when_sibling_checkpoints.
+#[gpui::test]
+async fn r12_sync_backoff_server_switch_unpause_and_sibling_splash_tab_preservation(
+    cx: &mut TestAppContext,
+) {
+    // --- a_failed_sync_is_retried_after_a_minute_then_less_often ---
+    {
+        let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+        let dir = TempDir::new("sync-backoff");
+        seed(
+            &dir.store(),
+            vec![stored_host("alpha", "10.0.0.1", 22, "root", None)],
+        );
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        configure_sync(&dir, &secrets, &server, true);
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+        assert_eq!(cloud_host_names(&server), vec!["alpha"]);
+
+        server.set_offline(true);
+        let alpha = first_host_id(&view, cx);
+        toggle_favorite(&view, cx, alpha);
+        after_debounce(cx);
+        let (failed_once, _, failure) = sync_progress(&view, cx);
+        assert!(failure.is_some());
+        let advance = |cx: &mut VisualTestContext, seconds: u64| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(seconds));
+            cx.run_until_parked();
+        };
+
+        advance(cx, 61);
+        assert_eq!(
+            sync_progress(&view, cx).0,
+            failed_once + 1,
+            "the first retry comes after a minute"
+        );
+        advance(cx, 61);
+        assert_eq!(
+            sync_progress(&view, cx).0,
+            failed_once + 1,
+            "the next waits twice as long"
+        );
+        advance(cx, 60);
+        assert_eq!(sync_progress(&view, cx).0, failed_once + 2);
+
+        // The network is back; the next retry - well before the 15-minute check - sends it.
+        server.set_offline(false);
+        advance(cx, 241);
+        assert_eq!(sync_progress(&view, cx).0, failed_once + 3);
+        assert_eq!(sync_progress(&view, cx).2, None);
+        assert_eq!(sync_marker(&view, cx), None);
+        assert!(cloud_document(&server).shared().hosts().is_favorite(alpha));
+
+        // A success ends the retries (the 15-minute check is still minutes away).
+        let settled = sync_progress(&view, cx).0;
+        advance(cx, 5 * 60);
+        assert_eq!(
+            sync_progress(&view, cx).0,
+            settled,
+            "nothing is retried after a success"
+        );
+    }
+    close_test_windows(cx);
+    // --- saving_another_sync_server_lifts_a_pause_and_syncs_with_it ---
+    {
+        let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+        let dir = TempDir::new("sync-paused-server");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx, _readable) = paused_sync_window(cx, &server, &dir, &secrets);
+        let paused = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).sync_paused_for_test())
+        };
+
+        let other = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+        clear_field(cx, "settings.sync.url", server.url().chars().count());
+        type_into(cx, "settings.sync.url", &other.url());
+        let paused_requests = server.requests().len();
+        click(cx, "settings.sync.save");
+        assert!(
+            !other.requests().is_empty(),
+            "the new server was synced with at once"
+        );
+        assert_eq!(
+            server.requests().len(),
+            paused_requests,
+            "the old one is left alone"
+        );
+        assert!(!paused(cx), "the pause belonged to the old server");
+        assert_eq!(
+            cloud_host_names(&other),
+            vec!["alpha"],
+            "this computer's hosts reached the new server"
+        );
+        assert_ne!(sync_marker(&view, cx), Some("paused"));
+    }
+    close_test_windows(cx);
+    // --- t7_a3_splash_window_tabs_preserved_when_sibling_checkpoints ---
+    {
+        use shellune_core::{
+            PaneNode, PaneTarget, PanelConfig, SavedWindowBounds, TerminalMode, WindowWorkspace,
+            WorkspaceSnapshot, WorkspaceTab,
+        };
+
+        let dir = TempDir::new("t7-a3-splash-sibling-checkpoint");
+        let w0_bounds = SavedWindowBounds::new(60, 70, 900, 620, false).expect("w0");
+        let w1_bounds = SavedWindowBounds::new(980, 70, 900, 620, false).expect("w1");
+        let tab0 = WorkspaceTab::new(
+            "Splash Window 0 Tab",
+            PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
+        )
+        .expect("tab0");
+        let tab1 = WorkspaceTab::new(
+            "Restored Window 1 Tab",
+            PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
+        )
+        .expect("tab1");
+        let ws0 = WindowWorkspace::new(vec![tab0], PanelConfig::default())
+            .expect("ws0")
+            .with_bounds(Some(w0_bounds))
+            .expect("ws0 bounds");
+        let ws1 = WindowWorkspace::new(vec![tab1], PanelConfig::default())
+            .expect("ws1")
+            .with_bounds(Some(w1_bounds))
+            .expect("ws1 bounds");
+        let initial = WorkspaceSnapshot::from_windows(vec![ws0, ws1]).expect("v2 snapshot");
+        shellune_storage::WorkspaceStore::at(dir.path())
+            .save(&initial)
+            .expect("save initial 2-window snapshot");
+
+        // Open Window 0 in `Startup::Splash` (empty live tabs, `layout_persist == false`),
+        // and register it without advancing splash completion yet.
+        let handle0 = cx.add_window(|_window, cx| {
+            ShelluneView::launching_for_test(cx, Workspace::new(), HostStore::at(dir.path()))
+        });
+        let mut vcx0 = gpui::VisualTestContext::from_window(handle0.into(), cx);
+        vcx0.simulate_resize(design_window());
+        // Draw a single frame so `render()` registers Window 0 in `AppHub` while still on Splash.
+        vcx0.refresh().expect("refresh w0");
+        let view0 = handle0.root(&mut vcx0).expect("view0");
+        vcx0.update(|_window, app| {
+            assert!(
+                !view0.read(app).layout_persist_enabled(),
+                "Window 0 starts in Startup::Splash with layout_persist == false"
+            );
+        });
+
+        // Open restored Window 1 and immediately checkpoint while Window 0 is STILL on Splash!
+        let handle1 = cx.add_window(|_window, cx| {
+            ShelluneView::for_restored_window(
+                cx,
+                HostStore::at(dir.path()),
+                shellune_storage::TrustStore::at(dir.path()),
+                1,
+            )
+        });
+        let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+        vcx1.simulate_resize(design_window());
+        vcx1.refresh().expect("refresh w1");
+        let view1 = handle1.root(&mut vcx1).expect("view1");
+        vcx1.update(|_window, app| {
+            view1.update(app, |view, _cx| view.checkpoint_layout_for_test());
+        });
+
+        let after_sibling_checkpoint = shellune_storage::WorkspaceStore::at(dir.path())
+            .load()
+            .expect("snapshot readable after sibling checkpoint during splash");
+        assert_eq!(
+            after_sibling_checkpoint.windows().len(),
+            2,
+            "sibling checkpoint while Window 0 is on Splash must keep both windows"
+        );
+        assert_eq!(
+            after_sibling_checkpoint.windows()[0].tabs().len(),
+            1,
+            "Window 0's saved tab must NOT be erased by empty Startup::Splash registration"
+        );
+        assert_eq!(
+            after_sibling_checkpoint.windows()[1].tabs().len(),
+            1,
+            "Window 1's restored tab is preserved"
+        );
+
+        // Even quitting mid-Splash preserves Window 0's saved tab!
+        cx.update(crate::app::AppHub::begin_app_quit);
+        let after_quit = shellune_storage::WorkspaceStore::at(dir.path())
+            .load()
+            .expect("snapshot readable after quit during splash");
+        assert_eq!(after_quit.windows().len(), 2);
+        assert_eq!(after_quit.windows()[0].tabs().len(), 1);
+        assert_eq!(after_quit.windows()[1].tabs().len(), 1);
+    }
+}
+
+/// Consolidated protected-domain scenario covering: a_missing_provider_is_explained_instead_of_a_silent_send, retry_repeats_the_failed_turn_and_leaves_the_new_draft_alone, ai_provider_dirty_guard_covers_keyboard_steps, ai_provider_dirty_guard_covers_settings_search.
+#[gpui::test]
+fn r12_ai_missing_provider_retry_draft_preservation_and_provider_dirty_guards(
+    cx: &mut TestAppContext,
+) {
+    // --- a_missing_provider_is_explained_instead_of_a_silent_send ---
+    {
+        let dir = TempDir::new("ai-no-provider");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+        cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("ai.no_providers").is_some(),
+            "the panel says no provider is configured"
+        );
+        assert!(
+            cx.debug_bounds("ai.open_settings").is_some(),
+            "and offers the way to configure one"
+        );
+        assert!(
+            cx.debug_bounds("ai.send").is_some(),
+            "the composer stays reachable, with Send explaining why it is unavailable"
+        );
+        click(cx, "ai.send");
+        assert!(
+            cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"))
+                .is_empty(),
+            "nothing was sent or recorded"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).ai_retry_state_for_test()),
+            (None, false),
+            "no turn failed: there was none to send"
+        );
+    }
+    close_test_windows(cx);
+    // --- retry_repeats_the_failed_turn_and_leaves_the_new_draft_alone ---
+    {
+        let dir = TempDir::new("ai-retry-draft");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let server = shellune_ai::testing::MockAiServer::start();
+        seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.open_ai_panel(cx);
+                view.set_ai_prompt_for_test("first ask", cx);
+            });
+        });
+        cx.run_until_parked();
+
+        server.enqueue(shellune_ai::testing::MockResponse::Json {
+            status: 500,
+            headers: Vec::new(),
+            body: r#"{"error":{"message":"upstream exploded"}}"#.to_owned(),
+        });
+        click(cx, "ai.send");
+        wait_for_ai_stream(cx, &view);
+        let (error, retryable) = cx.update(|_window, app| view.read(app).ai_retry_state_for_test());
+        assert!(
+            error.is_some() && retryable,
+            "the failure is offered for retry"
+        );
+
+        // Words typed after the failure are not the words Retry sends, nor are they lost.
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_prompt_for_test("second draft", cx)
+            });
+        });
+        cx.run_until_parked();
+        server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+            "Local-model",
+            &["Try `df -h`."],
+        ));
+        click(cx, "ai.retry");
+        wait_for_ai_stream(cx, &view);
+
+        let recorded = server.recorded_requests();
+        assert_eq!(recorded.len(), 2, "one request for the turn and one retry");
+        assert!(
+            recorded[1].body.contains("first ask"),
+            "Retry sends the turn that failed: {}",
+            recorded[1].body
+        );
+        assert!(
+            !recorded[1].body.contains("second draft"),
+            "Retry does not send the new draft: {}",
+            recorded[1].body
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+            Some("second draft".to_owned()),
+            "the composer keeps what was typed"
+        );
+        let messages =
+            cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+        assert_eq!(
+            messages.last().map(|message| message.content.as_str()),
+            Some("Try `df -h`.")
+        );
+    }
+    close_test_windows(cx);
+    // --- ai_provider_dirty_guard_covers_keyboard_steps ---
+    {
+        let dir = TempDir::new("ai-provider-dirty-settings");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+        click(cx, "settings.category.workspace");
+        click(cx, "settings.ai.add");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    "Dirty",
+                    shellune_core::AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:11434/v1",
+                    "local",
+                    "",
+                    cx,
+                );
+            });
+        });
+
+        click(cx, "settings.category.appearance");
+        assert!(
+            cx.debug_bounds("settings.ai.editor.discard_guard")
+                .is_some()
+        );
+        click(cx, "settings.ai.editor.keep");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_page_id().0),
+            "workspace"
+        );
+        click(cx, "settings.category.appearance");
+        click(cx, "settings.ai.editor.discard");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_page_id().0),
+            "appearance"
+        );
+
+        for (selector, expected_category) in [
+            ("settings.category.terminal", "terminal"),
+            ("settings.category.about", "about"),
+        ] {
+            click(cx, "settings.category.workspace");
+            click(cx, "settings.ai.add");
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.set_ai_provider_form_for_test(
+                        "Dirty",
+                        shellune_core::AiProtocol::OpenAiCompatible,
+                        "http://127.0.0.1:11434/v1",
+                        "local",
+                        "",
+                        cx,
+                    );
+                });
+            });
+            click(cx, selector);
+            assert!(
+                cx.debug_bounds("settings.ai.editor.discard_guard")
+                    .is_some()
+            );
+            click(cx, "settings.ai.editor.discard");
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).settings_page_id().0),
+                expected_category
+            );
+        }
+
+        click(cx, "settings.category.workspace");
+        click(cx, "settings.ai.add");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    "Dirty",
+                    shellune_core::AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:11434/v1",
+                    "local",
+                    "",
+                    cx,
+                );
+            });
+        });
+        let settings_focus = cx.update(|_window, app| {
+            view.read(app)
+                .destination_focus(Destination::Settings)
+                .clone()
+        });
+        cx.update(|window, _app| window.focus(&settings_focus));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("settings.ai.editor.discard_guard")
+                .is_some()
+        );
+        click(cx, "settings.ai.editor.discard");
+    }
+    close_test_windows(cx);
+    // --- ai_provider_dirty_guard_covers_settings_search ---
+    {
+        let dir = TempDir::new("ai-provider-dirty-search");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+        click(cx, "settings.category.workspace");
+        click(cx, "settings.ai.add");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    "Dirty",
+                    shellune_core::AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:11434/v1",
+                    "local",
+                    "",
+                    cx,
+                );
+            });
+        });
+        click(cx, "settings.search.open");
+        cx.simulate_input("modules");
+        cx.run_until_parked();
+        click(cx, "settings.search.result.modules");
+        assert!(cx.debug_bounds("settings.search.results").is_none());
+        assert!(
+            cx.debug_bounds("settings.ai.editor.discard_guard")
+                .is_some()
+        );
+        click(cx, "settings.ai.editor.discard");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_page_id()),
+            ("workspace", "modules")
+        );
+    }
+}
+
+/// Consolidated protected-domain scenario covering: an_untouched_note_with_crlf_line_endings_closes_without_asking, opening_another_note_from_a_toast_asks_before_dropping_an_edited_draft, opening_a_note_from_a_toast_on_another_page_shows_the_draft_question, closing_the_notes_side_panel_with_an_edited_draft_asks_first, opening_notes_or_a_new_note_from_elsewhere_keeps_an_edited_draft.
+#[gpui::test]
+fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
+    cx: &mut TestAppContext,
+) {
+    // --- an_untouched_note_with_crlf_line_endings_closes_without_asking ---
+    {
+        let dir = TempDir::new("notes-crlf");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                let id = view
+                    .notes_create_for_test(
+                        "Windows",
+                        Vec::new(),
+                        shellune_core::NoteScope::Global,
+                        "one\r\ntwo\rthree",
+                        cx,
+                    )
+                    .expect("note created");
+                view.open_notes_tool(cx);
+                view.notes_select_for_test(id, cx);
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "notes.detail.edit");
+        press_key(cx, "escape");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+            None
+        );
+        assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    }
+    close_test_windows(cx);
+    // --- opening_another_note_from_a_toast_asks_before_dropping_an_edited_draft ---
+    {
+        let dir = TempDir::new("notes-reveal-dirty");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+        let (first, second) = cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                let first = view
+                    .notes_create_for_test(
+                        "One",
+                        Vec::new(),
+                        shellune_core::NoteScope::Global,
+                        "a",
+                        cx,
+                    )
+                    .expect("note created");
+                let second = view
+                    .notes_create_for_test(
+                        "Two",
+                        Vec::new(),
+                        shellune_core::NoteScope::Global,
+                        "b",
+                        cx,
+                    )
+                    .expect("note created");
+                view.open_notes_tool(cx);
+                view.notes_select_for_test(first, cx);
+                (first, second)
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "notes.detail.edit");
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.focus_notes_editor_body_for_test(window, cx)
+            });
+        });
+        cx.run_until_parked();
+        type_here(cx, " draft");
+
+        cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(second, cx)));
+        cx.run_until_parked();
+        assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+            Some(crate::app::notes::LeaveEditor::RevealNote(second))
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).shown_note_for_test()),
+            Some(first)
+        );
+
+        click(cx, "notes.discard.confirm");
+        assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).shown_note_for_test()),
+            Some(second)
+        );
+    }
+    close_test_windows(cx);
+    // --- opening_a_note_from_a_toast_on_another_page_shows_the_draft_question ---
+    {
+        let (view, cx) = remote_view(cx);
+        let id = live_remote(cx, &view);
+        let answers = FileAnswers::accepting();
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(answers), cx);
+            });
+        });
+        cx.run_until_parked();
+        let target = cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                let target = view
+                    .notes_create_for_test(
+                        "Target",
+                        Vec::new(),
+                        shellune_core::NoteScope::Global,
+                        "t",
+                        cx,
+                    )
+                    .expect("note created");
+                view.toggle_notes_side_panel(cx);
+                target
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "notes.new");
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.focus_notes_editor_body_for_test(window, cx)
+            });
+        });
+        cx.run_until_parked();
+        type_here(cx, "half a runbook");
+        // The page shortcut would hide the draft on screen, so it asks first.
+        go(cx, crate::app::actions::GoToHosts);
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+            Some(crate::app::notes::LeaveEditor::Destination(
+                Destination::Hosts
+            ))
+        );
+        click(cx, "notes.discard.keep");
+        // With the files in the side panel's place the draft is out of sight, and the
+        // page changes without a question.
+        click(cx, "session.files");
+        cx.run_until_parked();
+        go(cx, crate::app::actions::GoToHosts);
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).workspace().destination()),
+            Destination::Hosts
+        );
+
+        cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
+        cx.run_until_parked();
+        assert_eq!(destination_of(&view, cx), Destination::Notes);
+        assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
+        click(cx, "notes.discard.confirm");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).shown_note_for_test()),
+            Some(target)
+        );
+        assert!(cx.debug_bounds("notes.detail").is_some());
+    }
+    close_test_windows(cx);
+    // --- closing_the_notes_side_panel_with_an_edited_draft_asks_first ---
+    {
+        let (view, cx) = remote_view(cx);
+        live_remote(cx, &view);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.toggle_notes_side_panel(cx));
+        });
+        cx.run_until_parked();
+        click(cx, "notes.new");
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.focus_notes_editor_body_for_test(window, cx)
+            });
+        });
+        cx.run_until_parked();
+        type_here(cx, "half a runbook");
+
+        click(cx, "notes.side.close");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+            Some(crate::app::notes::LeaveEditor::CloseSidePanel)
+        );
+        assert!(cx.debug_bounds("notes.side_panel").is_some());
+        click(cx, "notes.discard.confirm");
+        assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+        assert!(
+            !cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()),
+            "the panel closed once the draft was discarded"
+        );
+    }
+    close_test_windows(cx);
+    // --- opening_notes_or_a_new_note_from_elsewhere_keeps_an_edited_draft ---
+    {
+        let dir = TempDir::new("notes-entry-dirty");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+        cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.focus_notes_editor_body_for_test(window, cx)
+            });
+        });
+        cx.run_until_parked();
+        type_here(cx, "unsaved");
+
+        // A palette entry that would start a fresh list or a blank note asks first.
+        for (new_note, expected) in [
+            (
+                false,
+                crate::app::notes::LeaveEditor::OpenList(crate::app::notes::NotesEntry::Tool),
+            ),
+            (true, crate::app::notes::LeaveEditor::NewNote),
+        ] {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    if new_note {
+                        view.open_new_note_tool(cx);
+                    } else {
+                        view.open_notes_tool(cx);
+                    }
+                })
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+                Some(expected)
+            );
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+                    .as_deref(),
+                Some("unsaved")
+            );
+            // Escape answers the question with Keep editing.
+            press_key(cx, "escape");
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+                None
+            );
+        }
+
+        // Another dialog taking the place of the notes and closing on Escape leaves the
+        // draft that was kept out of sight.
+        cx.update(|_window, app| view.update(app, |view, cx| view.open_snippets(false, cx)));
+        cx.run_until_parked();
+        press_key(cx, "escape");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).tool_for_test()),
+            None
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+                .as_deref(),
+            Some("unsaved")
+        );
+
+        // Discard on "New note" gives a blank editor.
+        cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+        cx.run_until_parked();
+        assert_eq!(
+            destination_of(&view, cx),
+            Destination::Notes,
+            "the hidden draft is brought back with its question"
+        );
+        click(cx, "notes.discard.confirm");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+                .as_deref(),
+            Some("")
+        );
+    }
 }
