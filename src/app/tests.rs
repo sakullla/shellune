@@ -68742,6 +68742,161 @@ fn r4_ai_fullscreen_single_controls_no_redundant_header_and_conditional_dock(
     );
 }
 
+/// R4: On narrow viewports (< 760px), opening the full-screen AI sidebar drawer renders an
+/// occluding scrim (`ai.sidebar.drawer.scrim`). Clicking coordinates in the scrim backdrop region
+/// over underlying `ai.fullscreen.sheet` controls (`ai.example.0` and `ai.composer`) dismisses the
+/// drawer cleanly without leaking the click or focus to the underlying controls.
+#[gpui::test]
+fn r4_narrow_ai_sidebar_drawer_scrim_occludes_underlying_controls(cx: &mut TestAppContext) {
+    let dir = TempDir::new("r4-narrow-ai-drawer-scrim");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    click(cx, "nav.ai");
+
+    assert!(cx.debug_bounds("ai.fullscreen").is_some());
+    assert!(cx.debug_bounds("ai.fullscreen.sheet").is_some());
+    assert!(
+        cx.debug_bounds("ai.sidebar").is_none(),
+        "narrow viewport starts with the AI sidebar collapsed behind the drawer toggle"
+    );
+    assert!(cx.debug_bounds("ai.sidebar.drawer.scrim").is_none());
+    let expand_toggle_closed = bounds_of(cx, "ai.fullscreen.sidebar.toggle");
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_prompt_text_for_test(app)
+            .unwrap_or_default()
+            .is_empty()),
+        "composer starts empty before opening the narrow drawer"
+    );
+
+    // Open the narrow AI sidebar drawer overlay (moves focus off the composer).
+    click(cx, "ai.fullscreen.sidebar.toggle");
+    assert!(
+        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "opening the narrow drawer leaves the underlying composer unfocused"
+    );
+    let scrim = bounds_of(cx, "ai.sidebar.drawer.scrim");
+    let drawer = bounds_of(cx, "ai.sidebar");
+    let collapse_toggle_open = bounds_of(cx, "ai.fullscreen.sidebar.toggle");
+    assert!(
+        collapse_toggle_open.left() > expand_toggle_closed.right() + px(100.0),
+        "opening the narrow drawer replaces the header expand toggle with the drawer collapse toggle: open={collapse_toggle_open:?} closed={expand_toggle_closed:?}"
+    );
+    let example = bounds_of(cx, "ai.example.0");
+    let sheet = bounds_of(cx, "ai.fullscreen.sheet");
+    assert_inside_box(example, sheet, "ai.example.0 inside ai.fullscreen.sheet");
+
+    // Pick a point on the underlying `ai.example.0` card that falls strictly in the scrim backdrop
+    // area (to the right of the drawer body, inside the scrim).
+    let example_left = drawer.right().max(example.left());
+    let example_right = scrim.right().min(example.right());
+    assert!(
+        example_right - example_left > px(12.0),
+        "ai.example.0 must overlap the scrim backdrop area outside the drawer: example={example:?} drawer={drawer:?} scrim={scrim:?}"
+    );
+    let example_target = point((example_left + example_right) * 0.5, example.center().y);
+    assert!(example.contains(&example_target));
+    assert!(scrim.contains(&example_target));
+    assert!(!drawer.contains(&example_target));
+
+    cx.simulate_click(example_target, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("ai.sidebar.drawer.scrim").is_none(),
+        "clicking the scrim backdrop dismisses ai.sidebar.drawer.scrim"
+    );
+    assert_eq!(
+        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
+        expand_toggle_closed,
+        "sidebar_drawer_open returns to false and restores the header expand toggle"
+    );
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_prompt_text_for_test(app)
+            .unwrap_or_default()
+            .is_empty()),
+        "occluded click over ai.example.0 must not populate the composer"
+    );
+    assert!(
+        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "occluded click over ai.example.0 must not focus the composer"
+    );
+
+    // Re-open the drawer and verify clicking over `ai.composer` in the scrim backdrop also closes
+    // the drawer without focusing the composer.
+    click(cx, "ai.fullscreen.sidebar.toggle");
+    assert_eq!(
+        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
+        collapse_toggle_open,
+        "re-opening the narrow drawer restores the drawer collapse toggle"
+    );
+    let scrim = bounds_of(cx, "ai.sidebar.drawer.scrim");
+    let drawer = bounds_of(cx, "ai.sidebar");
+    let composer = bounds_of(cx, "ai.composer");
+    let composer_left = drawer.right().max(composer.left());
+    let composer_right = scrim.right().min(composer.right());
+    assert!(
+        composer_right - composer_left > px(12.0),
+        "ai.composer must overlap the scrim backdrop area outside the drawer: composer={composer:?} drawer={drawer:?} scrim={scrim:?}"
+    );
+    let composer_target = point(
+        (composer_left + composer_right) * 0.5,
+        composer.top() + px(16.0),
+    );
+    assert!(composer.contains(&composer_target));
+    assert!(scrim.contains(&composer_target));
+    assert!(!drawer.contains(&composer_target));
+
+    cx.simulate_click(composer_target, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
+        expand_toggle_closed,
+        "clicking the scrim backdrop over ai.composer dismisses the drawer (sidebar_drawer_open == false)"
+    );
+    assert!(
+        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "occluded click over ai.composer must not leak focus to the composer"
+    );
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_prompt_text_for_test(app)
+            .unwrap_or_default()
+            .is_empty()),
+        "composer remains empty after occluded clicks"
+    );
+
+    // Sanity checks: now that the scrim is gone, clicking the exact same `composer_target` and
+    // `example_target` coordinates hits the underlying controls directly.
+    cx.simulate_click(composer_target, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "unoccluded click at composer_target focuses ai.composer"
+    );
+    cx.simulate_click(example_target, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view
+            .read(app)
+            .ai_prompt_text_for_test(app)
+            .unwrap_or_default()
+            .is_empty()),
+        "unoccluded click at example_target triggers ai.example.0 and fills the composer"
+    );
+    assert!(
+        cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "unoccluded click at example_target keeps the composer focused"
+    );
+}
+
 /// R5: Full-screen Runbook Notes eliminates the redundant 52px header banner, suppresses 0-count
 /// host groups in the Chrome navigation rail, renders a single centered empty canvas when empty
 /// (no duplicate list/detail empty state), enters the editor cleanly without empty-state
