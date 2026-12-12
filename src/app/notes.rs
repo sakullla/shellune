@@ -827,6 +827,31 @@ pub enum NotesFilter {
     Dangling,
 }
 
+/// Filters workspace host groups for the Runbook notes navigation rail (R5).
+///
+/// Suppresses 0-count empty host groups by default while retaining every group that has
+/// at least one note plus the currently active group filter (so an active filter remains
+/// visible and clearable).
+#[must_use]
+pub fn visible_nav_groups(
+    all_groups: Vec<GroupPath>,
+    group_counts: &HashMap<GroupPath, usize>,
+    active_filter: &NotesFilter,
+) -> Vec<(GroupPath, usize)> {
+    let active_group = match active_filter {
+        NotesFilter::Group(path) => Some(path),
+        _ => None,
+    };
+    all_groups
+        .into_iter()
+        .filter_map(|path| {
+            let count = group_counts.get(&path).copied().unwrap_or(0);
+            (count > 0 || active_group.is_some_and(|active| active == &path))
+                .then_some((path, count))
+        })
+        .collect()
+}
+
 /// What an editor held when it opened: a draft that still matches it has nothing to
 /// lose (ADR-5).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1536,5 +1561,36 @@ mod tests {
             "{not valid json"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visible_nav_groups_suppresses_empty_groups_except_active_filter() {
+        use shellune_core::GroupPath;
+        use std::collections::HashMap;
+
+        use super::{NotesFilter, visible_nav_groups};
+
+        let prod = GroupPath::parse("Prod").expect("prod");
+        let staging = GroupPath::parse("Staging").expect("staging");
+        let empty = GroupPath::parse("Empty").expect("empty");
+        let all = vec![prod.clone(), staging.clone(), empty.clone()];
+
+        // No groups have notes and filter is All -> completely empty (heading hidden).
+        let counts = HashMap::new();
+        assert!(visible_nav_groups(all.clone(), &counts, &NotesFilter::All).is_empty());
+
+        // Only groups with notes appear by default.
+        let mut counts = HashMap::new();
+        counts.insert(prod.clone(), 2);
+        assert_eq!(
+            visible_nav_groups(all.clone(), &counts, &NotesFilter::All),
+            vec![(prod.clone(), 2)]
+        );
+
+        // An active filter pointing to a 0-count group stays visible so the user can see/clear it.
+        assert_eq!(
+            visible_nav_groups(all, &counts, &NotesFilter::Group(empty.clone())),
+            vec![(prod, 2), (empty, 0)]
+        );
     }
 }
