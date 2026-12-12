@@ -4434,6 +4434,7 @@ impl ShelluneView {
                 self.open_picker = None;
             }
             self.mcp_cancel_note_approvals();
+            self.ai_cancel_note_approvals(cx);
         }
         if !self.ai_enabled {
             let _ = self.ai_panel.cancel_active();

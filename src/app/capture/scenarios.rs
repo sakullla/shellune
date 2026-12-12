@@ -2262,13 +2262,6 @@ fn terminal_ligatures_off_ready(view: &ShelluneView, cx: &App) -> Result<(), Str
     terminal_ligatures_ready(view, cx, false)
 }
 
-/// The typography card scrolled to its first row, in a ligature face with the switch
-/// on and the font item chosen, so the card's heading, the font fields and the
-/// switch are all in the shot (R9).
-///
-/// The terminal preview with its ligature sample heads the whole category, more than
-/// the window's height above the switch, so it is not in this shot; the terminal
-/// ligature shots are what show the joined glyphs.
 /// The typography card scrolled to the installed-font pickers, with the live terminal
 /// preview pinned above and the decoupled Font Ligatures row on screen in its on state
 /// (R9, R12).

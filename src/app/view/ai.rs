@@ -3780,6 +3780,121 @@ impl ShelluneView {
         );
     }
 
+    /// Cancels any pending or queued built-in AI Runbook note tool approvals/calls and
+    /// revokes in-memory per-session allow grants for note write tools when the Runbook
+    /// Notes module is disabled (R1, R3).
+    pub(super) fn ai_cancel_note_approvals(&mut self, cx: &mut Context<Self>) {
+        const DISABLED_MSG: &str = "Runbook notes module was disabled.";
+        let mut changed = false;
+
+        // 1. Revoke per-session allow grants for note write tools across all conversations.
+        for allowed in self.ai_panel.session_allowed_tools.values_mut() {
+            changed |= allowed.remove("create_note");
+            changed |= allowed.remove("update_note");
+            changed |= allowed.remove("append_note");
+        }
+        self.ai_panel
+            .session_allowed_tools
+            .retain(|_, set| !set.is_empty());
+
+        // 2. Cancel active note tool approvals and queued note tool calls in all streams.
+        let conv_ids: Vec<String> = self.ai_panel.streams.keys().cloned().collect();
+        let mut advance_convs: Vec<String> = Vec::new();
+        let token = self.mcp.token();
+        let summarize = |raw: &str| -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "{}" {
+                return None;
+            }
+            let scrubbed = redact_sensitive_text_with_secret(trimmed, token.as_ref());
+            Some(truncate_tool_summary(&scrubbed.text))
+        };
+
+        for conv_id in conv_ids {
+            let mut cancelled_current = false;
+            if let Some(stream) = self.ai_panel.streams.get_mut(&conv_id) {
+                if let Some(pending) = stream.current_approval.as_ref()
+                    && matches!(
+                        pending.operation,
+                        ApprovalOperation::CreateNote { .. }
+                            | ApprovalOperation::UpdateNote { .. }
+                            | ApprovalOperation::AppendNote { .. }
+                    )
+                    && let Some(pending) = stream.current_approval.take()
+                {
+                    let target = Some(ai_operation_target_label(&pending.operation));
+                    let input_summary = summarize(&pending.call.arguments);
+                    let dur = pending.started_at.elapsed().as_millis() as u64;
+                    stream.running_tool = None;
+                    stream.tool_records.push(AiStoredToolRecord {
+                        tool_name: pending.call.name.clone(),
+                        target,
+                        status: "cancelled".to_owned(),
+                        input_summary,
+                        result_summary: Some(DISABLED_MSG.to_owned()),
+                        redacted: false,
+                        duration_ms: Some(dur),
+                    });
+                    stream.wire_messages.push(ChatMessage::tool_result(
+                        pending.call.id,
+                        Some(pending.call.name),
+                        DISABLED_MSG.to_owned(),
+                        true,
+                    ));
+                    cancelled_current = true;
+                    changed = true;
+                }
+
+                if !stream.pending_calls.is_empty() {
+                    let mut remaining = VecDeque::with_capacity(stream.pending_calls.len());
+                    while let Some(call) = stream.pending_calls.pop_front() {
+                        if matches!(
+                            call.name.as_str(),
+                            "create_note"
+                                | "update_note"
+                                | "append_note"
+                                | "search_notes"
+                                | "get_note"
+                        ) {
+                            let input_summary = summarize(&call.arguments);
+                            stream.tool_records.push(AiStoredToolRecord {
+                                tool_name: call.name.clone(),
+                                target: None,
+                                status: "cancelled".to_owned(),
+                                input_summary,
+                                result_summary: Some(DISABLED_MSG.to_owned()),
+                                redacted: false,
+                                duration_ms: Some(0),
+                            });
+                            stream.wire_messages.push(ChatMessage::tool_result(
+                                call.id,
+                                Some(call.name),
+                                DISABLED_MSG.to_owned(),
+                                true,
+                            ));
+                            changed = true;
+                        } else {
+                            remaining.push_back(call);
+                        }
+                    }
+                    stream.pending_calls = remaining;
+                }
+            }
+            if cancelled_current {
+                advance_convs.push(conv_id);
+            }
+        }
+
+        if self.ai_enabled {
+            for conv_id in advance_convs {
+                self.ai_process_next_tool_call(&conv_id, cx);
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// Executes an already-approved (or non-high-risk session-allowed) [`ApprovalOperation`]
     /// through Shellune's shared `internal_tool_*` backend helpers (R3, R7, R11).
     fn ai_execute_approved_operation(
@@ -11842,6 +11957,28 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_context_len_for_test(&self) -> usize {
         self.ai_panel.context.chips().len()
+    }
+
+    /// Name of the tool currently paused for inline human approval in `conv_id`, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_pending_approval_tool_for_test(&self, conv_id: &str) -> Option<String> {
+        self.ai_panel
+            .streams
+            .get(conv_id)
+            .and_then(|stream| stream.current_approval.as_ref())
+            .map(|pending| pending.operation.tool_name().to_owned())
+    }
+
+    /// Sorted per-session non-high-risk tool allowlist for `conv_id`, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_session_allowed_tools_for_test(&self, conv_id: &str) -> Vec<String> {
+        self.ai_panel.session_allowed_tools_list(conv_id)
+    }
+
+    /// Grants a per-session tool allowance in `conv_id`, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_allow_tool_in_session_for_test(&mut self, conv_id: &str, tool_name: &str) {
+        self.ai_panel.allow_tool_in_session(conv_id, tool_name);
     }
 
     /// The panel's error and whether the last turn can be retried, for a test.

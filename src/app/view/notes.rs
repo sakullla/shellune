@@ -252,6 +252,7 @@ impl ShelluneView {
                 self.open_picker = None;
             }
             self.mcp_cancel_note_approvals();
+            self.ai_cancel_note_approvals(cx);
         }
         for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
             pane.update(cx, |pane, cx| pane.set_notes_enabled(enabled, cx));

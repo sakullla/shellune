@@ -18,7 +18,7 @@ test-support = ["dep:libc"]
 # no scenario fixture and no PrintWindow call.
 # The probe also builds the serial crate in-memory port double: a serial shot has no
 # device behind it, and a fixture port is the only way to show a port list without one.
-ui-capture = ["dep:serde_json", "shellune-serial/test-support"]
+ui-capture = ["shellune-serial/test-support"]
 
 [[bin]]
 name = "shellune-flood"
@@ -76,8 +76,8 @@ tokio = { workspace = true }
 # draws a framebuffer pixel by pixel. The version is the one GPUI itself uses, so
 # there is one image crate in the graph.
 image = "0.25.1"
-# Only the capture probe reports machine-readable results; the feature pulls it in.
-serde_json = { workspace = true, optional = true }
+# Built-in AI tool payload parsing/formatting and capture results use the workspace serde_json.
+serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # The custom title bar drives the window through the system: the caption starts the
@@ -108,8 +108,6 @@ libc = { version = "0.2.191", optional = true }
 gpui = { version = "=0.2.2", features = ["test-support"] }
 # The integration tests drive a real PTY, so they build the commands themselves.
 portable-pty = { workspace = true }
-# The host-storage integration tests read the written document as JSON.
-serde_json = { workspace = true }
 # The window's AI tests run against the crate's loopback mock SSE server.
 shellune-ai = { path = "crates/ai", features = ["test-support"] }
 # The window's MCP tests exercise the loopback HTTP server and stdio bridge.

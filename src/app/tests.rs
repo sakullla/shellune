@@ -91976,3 +91976,305 @@ async fn t9_r13_single_level_settings_cross_category_search_all_10_categories_an
         );
     }
 }
+
+/// R1 & R3: Disabling Runbook Notes via `set_notes_enabled(false)` OR sibling-window sync
+/// (`apply_preferences`) immediately cancels pending built-in AI note tool approvals
+/// (`create_note`/`update_note`/`append_note`), cancels queued note calls, revokes note tools
+/// from `session_allowed_tools` while preserving non-note grants, and returns clear disabled
+/// errors to the model with note tools stripped from the follow-up round.
+#[gpui::test]
+fn t9_r1_disabling_notes_cancels_ai_note_approvals_and_revokes_session_grants(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-r1-notes-disable-ai-approvals");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Existing SOP",
+                    vec!["ops".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "Original body",
+                    cx,
+                )
+                .expect("seed note");
+            view.open_ai_panel(cx);
+            view.ai_set_assistant_mode(true, cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+
+    let sse_tool_calls = |calls: &[(&str, &str, serde_json::Value)]| {
+        let mut frames = Vec::new();
+        for (idx, (id, name, args)) in calls.iter().enumerate() {
+            let payload = serde_json::json!({
+                "id": "chatcmpl-tool",
+                "object": "chat.completion.chunk",
+                "model": "Local-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args.to_string(),
+                            }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            });
+            frames.push(shellune_ai::testing::SseFrame::immediate(format!(
+                "data: {payload}\n\n"
+            )));
+        }
+        let finish = serde_json::json!({
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "model": "Local-model",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "tool_calls"
+            }]
+        });
+        frames.push(shellune_ai::testing::SseFrame::immediate(format!(
+            "data: {finish}\n\n"
+        )));
+        frames.push(shellune_ai::testing::SseFrame::immediate(
+            "data: [DONE]\n\n",
+        ));
+        shellune_ai::testing::MockResponse::SseStream {
+            header_delay: std::time::Duration::ZERO,
+            frames,
+            tail_delay: std::time::Duration::ZERO,
+        }
+    };
+
+    let wait_for_approval = |cx: &mut VisualTestContext,
+                             view: &Entity<ShelluneView>,
+                             expected_tool: &str| {
+        let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if cx.update(|_window, app| {
+                view.read(app)
+                    .ai_pending_approval_tool_for_test("global")
+                    .as_deref()
+                    == Some(expected_tool)
+            }) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!(
+            "expected pending AI approval for {expected_tool}, got {:?}",
+            cx.update(|_window, app| view.read(app).ai_pending_approval_tool_for_test("global"))
+        );
+    };
+
+    // Part A: direct `set_notes_enabled(false, cx)` cancels pending `create_note` approval,
+    // cancels queued `append_note` call, and revokes note tools from `session_allowed_tools`.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_allow_tool_in_session_for_test("global", "update_note");
+            view.ai_allow_tool_in_session_for_test("global", "append_note");
+            view.ai_allow_tool_in_session_for_test("global", "insert_terminal_text");
+            view.set_ai_prompt_for_test("Create and append a runbook note", cx);
+        });
+    });
+    server.enqueue(sse_tool_calls(&[
+        (
+            "call_create",
+            "create_note",
+            serde_json::json!({
+                "title": "Blocked Note",
+                "body": "Must not be created"
+            }),
+        ),
+        (
+            "call_append",
+            "append_note",
+            serde_json::json!({
+                "note_id": note_id.to_string(),
+                "addition": "Must not be appended"
+            }),
+        ),
+    ]));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Acknowledged notes disabled."],
+    ));
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_approval(cx, &view, "create_note");
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_notes_enabled(false, cx)));
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_pending_approval_tool_for_test("global")),
+        None,
+        "set_notes_enabled(false) must immediately clear pending AI note approval"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_session_allowed_tools_for_test("global")),
+        vec!["insert_terminal_text".to_owned()],
+        "set_notes_enabled(false) must revoke note tools from session_allowed_tools while preserving non-note grants"
+    );
+
+    wait_for_ai_stream(cx, &view);
+
+    let reqs = server.recorded_requests();
+    assert_eq!(reqs.len(), 2, "expected initial + follow-up LLM round");
+    let followup: serde_json::Value =
+        serde_json::from_str(&reqs[1].body).expect("follow-up JSON request");
+    let tool_results: Vec<&serde_json::Value> = followup["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter(|m| m["role"].as_str() == Some("tool"))
+        .collect();
+    assert_eq!(
+        tool_results.len(),
+        2,
+        "both active create_note approval and queued append_note must emit tool error results"
+    );
+    for result in &tool_results {
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Runbook notes module was disabled"),
+            "tool error must explain Notes was disabled: {result}"
+        );
+    }
+    let followup_tools: Vec<&str> = followup["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    for forbidden in [
+        "create_note",
+        "update_note",
+        "append_note",
+        "search_notes",
+        "get_note",
+    ] {
+        assert!(
+            !followup_tools.contains(&forbidden),
+            "follow-up round must not advertise note tool {forbidden} after Notes disabled"
+        );
+    }
+
+    let history = cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+    let last_assistant = history.last().expect("saved assistant reply");
+    assert_eq!(last_assistant.tool_records.len(), 2);
+    assert!(
+        last_assistant
+            .tool_records
+            .iter()
+            .all(|r| r.status == "cancelled"),
+        "cancelled note tool calls must be recorded as cancelled: {:?}",
+        last_assistant.tool_records
+    );
+
+    // Part B: sibling-window sync (`apply_preferences` with `notes_enabled = Some(false)`)
+    // cancels pending `update_note` approval and revokes note tools from `session_allowed_tools`.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_notes_enabled(true, cx);
+            view.ai_allow_tool_in_session_for_test("global", "create_note");
+            view.ai_allow_tool_in_session_for_test("global", "append_note");
+            view.ai_allow_tool_in_session_for_test("global", "insert_terminal_text");
+            view.set_ai_prompt_for_test("Update the existing SOP", cx);
+        });
+    });
+    server.enqueue(sse_tool_calls(&[(
+        "call_update",
+        "update_note",
+        serde_json::json!({
+            "note_id": note_id.to_string(),
+            "title": "Mutated SOP",
+            "body": "Must not apply"
+        }),
+    )]));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Sibling disable acknowledged."],
+    ));
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_approval(cx, &view, "update_note");
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut prefs = view.current_preferences_for_test();
+            prefs.notes_enabled = Some(false);
+            view.use_saved_preferences_for_test(&prefs, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        !cx.update(|_window, app| view.read(app).notes_enabled()),
+        "apply_preferences must disable notes"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_pending_approval_tool_for_test("global")),
+        None,
+        "apply_preferences disabling notes must clear pending AI update_note approval"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_session_allowed_tools_for_test("global")),
+        vec!["insert_terminal_text".to_owned()],
+        "apply_preferences disabling notes must revoke note tools from session_allowed_tools"
+    );
+
+    wait_for_ai_stream(cx, &view);
+
+    let reqs_after = server.recorded_requests();
+    assert_eq!(
+        reqs_after.len(),
+        4,
+        "expected second turn initial + follow-up"
+    );
+    let followup_b: serde_json::Value =
+        serde_json::from_str(&reqs_after[3].body).expect("follow-up B JSON");
+    assert!(
+        followup_b["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|m| {
+                m["role"].as_str() == Some("tool")
+                    && m["tool_call_id"].as_str() == Some("call_update")
+                    && m["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("Runbook notes module was disabled")
+            }),
+        "sibling-window disable must return disabled error for call_update"
+    );
+
+    // Neither turn mutated or added any Runbook notes.
+    cx.update(|_window, app| {
+        let book = view.read(app).notes_book_for_test();
+        assert_eq!(book.notes().len(), 1);
+        let note = book.get(note_id).expect("original note intact");
+        assert_eq!(note.title(), "Existing SOP");
+        assert_eq!(note.body(), "Original body");
+    });
+}
