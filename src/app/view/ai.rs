@@ -46,9 +46,8 @@ use crate::app::ai::{
     AiProviderSaveError, AiScopeFilter, AiStreamState, AiSurfaceMode, AiVaultKeyError,
     OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
     ai_error_looks_like_unsupported_tools, ai_tool_is_read_only, default_base_url_for_protocol,
-    estimate_tokens, filter_model_candidates, format_conversation_markdown,
+    estimate_tokens, filter_model_candidates, format_compact_tokens, format_conversation_markdown,
     is_protocol_default_base_url, new_draft_thread_id, parse_optional_output_limit,
-    parse_optional_temperature,
 };
 use crate::app::components::{self, ButtonSize, ControlState, Variant};
 use crate::app::copy;
@@ -86,6 +85,7 @@ const AI_FULLSCREEN_CONTENT_MAX_WIDTH: f32 = 760.0;
 const AI_MODEL_DROPDOWN_MAX_HEIGHT: f32 = 200.0;
 const AI_RULE_AREA_MAX_HEIGHT: f32 = 120.0;
 const AI_APPROVAL_PAYLOAD_MAX_HEIGHT: f32 = 140.0;
+const AI_APPROVAL_BODY_MAX_HEIGHT: f32 = 160.0;
 const AI_TOOL_SUMMARY_MAX_HEIGHT: f32 = 120.0;
 const AI_OPTION_FIELD_WIDTH: f32 = 156.0;
 const AI_FIND_BAR_MAX_WIDTH: f32 = 240.0;
@@ -2437,9 +2437,6 @@ impl ShelluneView {
                 .with_history(stream.wire_messages.clone())
                 .with_model_override(stream.model_name.clone())
                 .with_tools(tools);
-            if let Some(temp) = stream.provider.temperature() {
-                req = req.with_temperature(temp);
-            }
             if let Some(max_out) = stream.provider.max_output_limit() {
                 req = req.with_max_tokens(max_out);
             }
@@ -5461,6 +5458,17 @@ impl ShelluneView {
             );
         }
 
+        // Sticky human approval card pinned directly above the composer outside the
+        // scrollable transcript so streaming or long history can never push it away (R11).
+        if let Some(pending) = self
+            .ai_panel
+            .streams
+            .get(&conv_id)
+            .and_then(|stream| stream.current_approval.as_ref())
+        {
+            dock_items.push(self.ai_approval_card(&conv_id, pending, cx));
+        }
+
         dock_items.push(self.ai_composer(&conv_id, active_provider.is_some(), mode, window, cx));
 
         let input = if fullscreen {
@@ -5647,43 +5655,6 @@ impl ShelluneView {
             .unwrap_or_else(|| strings.new_chat.to_owned());
         let has_stored_thread = stored_active.is_some();
         let has_messages = stored_active.is_some_and(|conv| !conv.messages.is_empty());
-
-        // Token usage summary badge for the active conversation (real reported total, or clearly-labelled estimate, R2).
-        let usage_badge = stored_active.and_then(|conv| {
-            if conv.messages.is_empty() {
-                return None;
-            }
-            let mut reported_in = 0u64;
-            let mut reported_out = 0u64;
-            let mut reported_total = 0u64;
-            let mut has_reported = false;
-            for m in &conv.messages {
-                if let Some(u) = m.usage {
-                    has_reported = true;
-                    reported_in = reported_in.saturating_add(u.input_units);
-                    reported_out = reported_out.saturating_add(u.output_units);
-                    reported_total = reported_total.saturating_add(u.total_units);
-                }
-            }
-            if has_reported && reported_total > 0 {
-                Some(copy::fill(
-                    strings.usage_badge,
-                    &[
-                        ("total", &reported_total.to_string()),
-                        ("input", &reported_in.to_string()),
-                        ("output", &reported_out.to_string()),
-                    ],
-                ))
-            } else {
-                let est: u64 = conv
-                    .messages
-                    .iter()
-                    .map(|m| estimate_tokens(&m.content))
-                    .sum();
-                (est > 0)
-                    .then(|| copy::fill(strings.usage_estimated, &[("total", &est.to_string())]))
-            }
-        });
 
         let mut more = vec![
             (
@@ -5964,14 +5935,6 @@ impl ShelluneView {
                     .items_center()
                     .h(metrics.compact_control_height())
                     .gap(metrics.scale(spacing::HALF))
-                    .when_some(usage_badge, |row, badge| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .debug_selector(|| "ai.thread.usage".to_owned())
-                                .child(components::tag(badge, metrics)),
-                        )
-                    })
                     .children(inline_new)
                     .children(find_button)
                     .children(dock_button)
@@ -6040,14 +6003,6 @@ impl ShelluneView {
                     .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
                     .debug_selector(|| "ai.thread_bar".to_owned())
                     .children(inline_thread_picker)
-                    .when_some(usage_badge, |row, badge| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .debug_selector(|| "ai.thread.usage".to_owned())
-                                .child(components::tag(badge, metrics)),
-                        )
-                    })
                     .child(trailing)
             }
         }
@@ -6312,7 +6267,64 @@ impl ShelluneView {
                     )),
             );
         }
-        bar.child(div().flex_1()).child(action_button)
+        // Compact token usage summary beside Send/Stop with exact breakdown in tooltip.
+        let usage_indicator = self.ai_history.get(conversation).and_then(|conv| {
+            if conv.messages.is_empty() {
+                return None;
+            }
+            let mut reported_in = 0u64;
+            let mut reported_out = 0u64;
+            let mut reported_total = 0u64;
+            let mut has_reported = false;
+            for m in &conv.messages {
+                if let Some(u) = m.usage {
+                    has_reported = true;
+                    reported_in = reported_in.saturating_add(u.input_units);
+                    reported_out = reported_out.saturating_add(u.output_units);
+                    reported_total = reported_total.saturating_add(u.total_units);
+                }
+            }
+            if has_reported && reported_total > 0 {
+                let compact = format_compact_tokens(reported_total, false);
+                let detail = copy::fill(
+                    strings.usage_badge,
+                    &[
+                        ("total", &reported_total.to_string()),
+                        ("input", &reported_in.to_string()),
+                        ("output", &reported_out.to_string()),
+                    ],
+                );
+                Some((compact, detail))
+            } else {
+                let est: u64 = conv
+                    .messages
+                    .iter()
+                    .map(|m| estimate_tokens(&m.content))
+                    .sum();
+                (est > 0).then(|| {
+                    (
+                        format_compact_tokens(est, true),
+                        copy::fill(strings.usage_estimated, &[("total", &est.to_string())]),
+                    )
+                })
+            }
+        });
+
+        bar = bar.child(div().flex_1());
+        if let Some((compact, detail)) = usage_indicator {
+            bar = bar.child(
+                div()
+                    .id("ai.thread.usage")
+                    .debug_selector(|| "ai.thread.usage".to_owned())
+                    .flex_none()
+                    .px(metrics.scale(spacing::HAIRLINE))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .tooltip(components::tooltip(detail))
+                    .child(SharedString::from(compact)),
+            );
+        }
+        bar.child(action_button)
     }
 
     /// The question before the conversation is cleared.
@@ -6814,8 +6826,11 @@ impl ShelluneView {
         card
     }
 
-    /// Inline approval card rendered inside the transcript when Troubleshooting Assistant
-    /// pauses before executing a write/exec/SFTP/connect tool (R3, R8, R11).
+    /// Sticky approval card pinned directly above the composer when Troubleshooting
+    /// Assistant pauses before executing a write/exec/SFTP/connect tool (R3, R8, R11).
+    ///
+    /// Uses a 3-part layout: fixed header + bounded scrollable payload body + fixed
+    /// bottom action bar so Approve/Deny buttons can never be scrolled or pushed out of view.
     fn ai_approval_card(
         &self,
         conv_id: &str,
@@ -6843,52 +6858,59 @@ impl ShelluneView {
         let conv_allow = conv_id.to_owned();
         let conv_deny = conv_id.to_owned();
 
-        let mut card = div()
+        let header = div()
             .flex()
-            .flex_col()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HALF))
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::LARGE))
-            .border_1()
-            .border_color(border_col)
-            .bg(bg_col)
-            .debug_selector(|| "ai.approval.card".to_owned())
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::faded(border_col, 0.35))
+            .child(icons::icon(
+                if high_risk {
+                    Icon::AlertTriangle
+                } else {
+                    Icon::Terminal
+                },
+                metrics.small_icon_size(),
+                if high_risk {
+                    theme::swatch(palette::DANGER)
+                } else {
+                    theme::swatch(palette::WARNING)
+                },
+            ))
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .child(icons::icon(
-                        if high_risk {
-                            Icon::AlertTriangle
-                        } else {
-                            Icon::Terminal
-                        },
-                        metrics.small_icon_size(),
-                        if high_risk {
-                            theme::swatch(palette::DANGER)
-                        } else {
-                            theme::swatch(palette::WARNING)
-                        },
-                    ))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.approval_title),
-                    )
-                    .child(components::tag(pending.operation.tool_name(), metrics))
-                    .when(high_risk, |row| {
-                        row.child(
-                            components::chip(strings.approval_high_risk, Tone::Danger, metrics)
-                                .debug_selector(|| "ai.approval.high_risk".to_owned()),
-                        )
-                    }),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(strings.approval_title),
             )
+            .child(components::tag(pending.operation.tool_name(), metrics))
+            .when(high_risk, |row| {
+                row.child(
+                    components::chip(strings.approval_high_risk, Tone::Danger, metrics)
+                        .debug_selector(|| "ai.approval.high_risk".to_owned()),
+                )
+            });
+
+        let mut body = div()
+            .id("ai.approval.body")
+            .debug_selector(|| "ai.approval.body".to_owned())
+            .flex()
+            .flex_col()
+            .flex_shrink()
+            .w_full()
+            .min_w_0()
+            .max_h(metrics.scale(AI_APPROVAL_BODY_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .gap(metrics.scale(spacing::HALF))
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
             .child(
                 div()
                     .text_size(metrics.caption_size())
@@ -6898,7 +6920,7 @@ impl ShelluneView {
             );
 
         if pending.context.is_alternate_screen {
-            card = card.child(
+            body = body.child(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "ai.approval.tui_warning".to_owned())
                     .child(
@@ -6913,7 +6935,7 @@ impl ShelluneView {
         }
 
         if let Some(editor) = pending.payload_editor.as_ref() {
-            card = card
+            body = body
                 .child(
                     div()
                         .text_size(metrics.caption_size())
@@ -6930,7 +6952,7 @@ impl ShelluneView {
         } else {
             let preview = ai_operation_payload_preview(&pending.operation);
             if !preview.is_empty() {
-                card = card.child(
+                body = body.child(
                     div()
                         .w_full()
                         .min_w_0()
@@ -6946,7 +6968,7 @@ impl ShelluneView {
             }
         }
 
-        card = card.child(
+        body = body.child(
             div()
                 .w_full()
                 .min_w_0()
@@ -6956,9 +6978,16 @@ impl ShelluneView {
 
         let mut actions = div()
             .flex()
+            .flex_none()
             .flex_wrap()
             .items_center()
             .gap(metrics.scale(spacing::HALF))
+            .w_full()
+            .min_w_0()
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
+            .border_t_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
             .child(
                 components::compact_button(
                     strings.approval_approve,
@@ -6999,7 +7028,22 @@ impl ShelluneView {
                 })),
         );
 
-        card.child(actions)
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .rounded(px(radius::LARGE))
+            .border_1()
+            .border_color(border_col)
+            .bg(bg_col)
+            .elevation(Elevation::Raised)
+            .overflow_hidden()
+            .debug_selector(|| "ai.approval.card".to_owned())
+            .child(header)
+            .child(body)
+            .child(actions)
     }
 
     /// The reply still arriving, drawn as the assistant's message is drawn (with fixed
@@ -7118,10 +7162,7 @@ impl ShelluneView {
                 cx,
             ));
         }
-        // Inline human approval card when waiting on a write/exec/SFTP/connect tool (R3).
-        if let Some(pending) = stream.current_approval.as_ref() {
-            bubble = bubble.child(self.ai_approval_card(&stream.conversation_id, pending, cx));
-        }
+        // Approval UI is rendered sticky in `ai_panel_body` above the composer (R11).
         if !stream.partial.trim().is_empty() {
             let blocks = stream.parsed_partial();
             let options = MarkdownOptions::new("ai.stream", locale)
@@ -8985,7 +9026,6 @@ impl ShelluneView {
         });
         let custom_model_input = cx.new(|cx| TextField::new(strings.add_model_placeholder, cx));
         let model_filter = cx.new(|cx| TextField::new(strings.model_dropdown_search, cx));
-        let temperature = cx.new(|cx| TextField::new(strings.field_temperature_placeholder, cx));
         let max_output_limit =
             cx.new(|cx| TextField::new(strings.field_max_output_placeholder, cx));
         let api_key = cx.new(|cx| {
@@ -9022,7 +9062,6 @@ impl ShelluneView {
             custom_model_input,
             model_filter,
             model_dropdown_open: false,
-            temperature,
             max_output_limit,
             reasoning_effort: None,
             api_key,
@@ -9034,7 +9073,6 @@ impl ShelluneView {
                 base_url: OPENAI_DEFAULT_BASE_URL.to_owned(),
                 model: String::new(),
                 models: Vec::new(),
-                temperature: String::new(),
                 max_output_limit: String::new(),
                 reasoning_effort: None,
                 clear_api_key: false,
@@ -9043,7 +9081,6 @@ impl ShelluneView {
             name_problem: None,
             base_url_problem: None,
             model_problem: None,
-            temperature_problem: None,
             max_output_problem: None,
             problem: None,
             test_state: None,
@@ -9078,17 +9115,10 @@ impl ShelluneView {
         });
         let custom_model_input = cx.new(|cx| TextField::new(strings.add_model_placeholder, cx));
         let model_filter = cx.new(|cx| TextField::new(strings.model_dropdown_search, cx));
-        let temp_text = provider
-            .temperature()
-            .map(|t| format!("{t}"))
-            .unwrap_or_default();
         let max_out_text = provider
             .max_output_limit()
             .map(|n| n.to_string())
             .unwrap_or_default();
-        let temperature = cx.new(|cx| {
-            TextField::with_text(strings.field_temperature_placeholder, temp_text.clone(), cx)
-        });
         let max_output_limit = cx.new(|cx| {
             TextField::with_text(
                 strings.field_max_output_placeholder,
@@ -9131,7 +9161,6 @@ impl ShelluneView {
             custom_model_input,
             model_filter,
             model_dropdown_open: false,
-            temperature,
             max_output_limit,
             reasoning_effort: provider.reasoning_effort(),
             api_key,
@@ -9143,7 +9172,6 @@ impl ShelluneView {
                 base_url: provider.base_url().to_owned(),
                 model: provider.model().to_owned(),
                 models: existing_models,
-                temperature: temp_text,
                 max_output_limit: max_out_text,
                 reasoning_effort: provider.reasoning_effort(),
                 clear_api_key: false,
@@ -9152,7 +9180,6 @@ impl ShelluneView {
             name_problem: None,
             base_url_problem: None,
             model_problem: None,
-            temperature_problem: None,
             max_output_problem: None,
             problem: None,
             test_state: None,
@@ -9590,14 +9617,12 @@ impl ShelluneView {
             editor.name_problem = None;
             editor.base_url_problem = None;
             editor.model_problem = None;
-            editor.temperature_problem = None;
             editor.max_output_problem = None;
             editor.problem = None;
             for field in [
                 &editor.name,
                 &editor.base_url,
                 &editor.model,
-                &editor.temperature,
                 &editor.max_output_limit,
             ] {
                 field.update(cx, |field, cx| field.set_invalid(false, cx));
@@ -9612,7 +9637,6 @@ impl ShelluneView {
         let base_url = editor.base_url.read(cx).text().to_owned();
         let model = editor.model.read(cx).text().to_owned();
         let models = editor.models.clone();
-        let raw_temp = editor.temperature.read(cx).text().to_owned();
         let raw_max_out = editor.max_output_limit.read(cx).text().to_owned();
         let reasoning_effort = editor.reasoning_effort;
         let raw_key = editor.api_key.read(cx).text().trim().to_owned();
@@ -9624,19 +9648,6 @@ impl ShelluneView {
         };
         let locale = self.workspace.locale();
 
-        let parsed_temperature = match parse_optional_temperature(&raw_temp) {
-            Ok(val) => val,
-            Err(problem) => {
-                let msg = copy::ai_book_problem_text(&problem, locale);
-                if let Some(ed) = self.ai_provider_editor.as_mut() {
-                    ed.temperature_problem = Some(msg);
-                    let f = ed.temperature.clone();
-                    f.update(cx, |field, cx| field.set_invalid(true, cx));
-                }
-                cx.notify();
-                return;
-            }
-        };
         let parsed_max_output = match parse_optional_output_limit(&raw_max_out) {
             Ok(val) => val,
             Err(problem) => {
@@ -9697,12 +9708,9 @@ impl ShelluneView {
             self.report_ai_provider_form_error(copy::ai_book_problem_text(&problem, locale), cx);
             return;
         }
-        if let Err(problem) = next.set_provider_options(
-            saved_id,
-            parsed_temperature,
-            parsed_max_output,
-            reasoning_effort,
-        ) {
+        if let Err(problem) =
+            next.set_provider_options(saved_id, None, parsed_max_output, reasoning_effort)
+        {
             self.report_ai_provider_form_error(copy::ai_book_problem_text(&problem, locale), cx);
             return;
         }
@@ -11511,7 +11519,7 @@ impl ShelluneView {
             );
         }
 
-        // Generation options: temperature, max_output_limit, reasoning_effort (R2).
+        // Generation options: max_output_limit, reasoning_effort (R2, R10).
         let mut effort_row = div()
             .flex()
             .flex_wrap()
@@ -11602,42 +11610,14 @@ impl ShelluneView {
                     .child(extra_models_section),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(metrics.scale(AI_OPTION_FIELD_WIDTH))
-                            .child(
-                                components::field_row(strings.field_temperature, metrics)
-                                    .child(editor.temperature.clone()),
-                            )
-                            .children(ai_inline_problem(
-                                "settings.ai.editor.temperature.problem",
-                                editor.temperature_problem.as_deref(),
-                                metrics,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(metrics.scale(AI_OPTION_FIELD_WIDTH))
-                            .child(
-                                components::field_row(strings.field_max_output, metrics)
-                                    .child(editor.max_output_limit.clone()),
-                            )
-                            .children(ai_inline_problem(
-                                "settings.ai.editor.max_output.problem",
-                                editor.max_output_problem.as_deref(),
-                                metrics,
-                            )),
-                    ),
+                components::field_row(strings.field_max_output, metrics)
+                    .child(editor.max_output_limit.clone()),
             )
+            .children(ai_inline_problem(
+                "settings.ai.editor.max_output.problem",
+                editor.max_output_problem.as_deref(),
+                metrics,
+            ))
             .child(components::field_row(strings.field_reasoning_effort, metrics).child(effort_row))
             .child(components::field_row(strings.field_api_key, metrics).child(api_key_control));
 

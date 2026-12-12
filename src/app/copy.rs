@@ -9339,6 +9339,12 @@ notes_strings! {
     fmt_var: "Var", "变量";
     /// Formatting toolbar tooltip: Runbook variable placeholder
     fmt_var_hint: "Insert Runbook placeholder ({{var}})", "插入 Runbook 参数占位符 ({{var}})";
+    /// Formatting toolbar tooltip: grouped overflow formatting menu (R8)
+    fmt_more_hint: "More formatting & insert", "更多格式与插入";
+    /// Formatting overflow menu group heading: headings and inline text styles (R8)
+    fmt_group_text: "Headings & text", "标题与文本";
+    /// Formatting overflow menu group heading: lists, callouts, tables, links and variables (R8)
+    fmt_group_blocks: "Structure & blocks", "结构与块";
     /// Editor template menu group: built-in templates
     templates_builtin_group: "Built-in templates", "内置模板";
     /// Editor template menu group: custom templates
@@ -9997,10 +10003,6 @@ ai_strings! {
     models_dropdown_title: "Available models ({shown}/{total})", "可用模型（{shown}/{total}）";
     /// Model dropdown no matches
     models_dropdown_empty_match: "No models match \"{query}\"", "未找到匹配“{query}”的模型";
-    /// Temperature field label
-    field_temperature: "Temperature", "温度 (Temperature)";
-    /// Temperature field placeholder
-    field_temperature_placeholder: "Default (0.0 – 2.0)", "默认（0.0 – 2.0）";
     /// Max output limit field label
     field_max_output: "Max output limit", "最大输出上限";
     /// Max output limit placeholder

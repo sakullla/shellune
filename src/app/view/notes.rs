@@ -121,8 +121,14 @@ const MAX_TAG_SUGGESTIONS: usize = 6;
 /// Below this (including 720x480 narrow windows), the editor falls back to Edit / Preview.
 const NOTE_EDITOR_SPLIT_MIN_WIDTH: f32 = 700.0;
 
-/// Minimum width of the tag input inside the wrapping tag + hint row, before zoom.
-const TAG_INPUT_MIN_WIDTH: f32 = 140.0;
+/// Minimum width of the inline tag input inside the compact metadata band, before zoom.
+const TAG_INPUT_MIN_WIDTH: f32 = 96.0;
+
+/// Maximum width of the inline Scope selector pill inside the editor metadata band, before zoom.
+const EDITOR_SCOPE_MAX_WIDTH: f32 = 160.0;
+
+/// Square button size inside the single-row Markdown formatting ribbon, before zoom.
+const NOTE_TOOLBAR_BTN_SIZE: f32 = 24.0;
 
 /// Width of the left knowledge-base navigation rail in the full-screen 3-pane workspace, before zoom.
 const NOTES_NAV_RAIL_WIDTH: f32 = 212.0;
@@ -8337,8 +8343,8 @@ impl ShelluneView {
                 )
             });
 
-        // Chip-based tag editor with removable chips, Backspace-removes-last-chip,
-        // existing-tag autocomplete pills, and persistent format guidance (R6).
+        // Compact wrapping metadata band: Scope pill + removable tag chips + inline
+        // "+ Add tag…" input + subtle ⓘ shortcut hint, with autocomplete pills below (R6, R8).
         let tag_query = editor.tags.read(cx).text().trim().to_lowercase();
         let suggestions: Vec<String> = self
             .all_note_tags()
@@ -8354,28 +8360,20 @@ impl ShelluneView {
             })
             .take(MAX_TAG_SUGGESTIONS)
             .collect();
-        let mut tags_cell = div()
+        let mut meta_inline = div()
             .flex()
-            .flex_col()
-            .flex_1()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HALF))
+            .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key.as_str() == "backspace"
-                    && event.keystroke.modifiers.number_of_modifiers() == 0
-                    && let Some(editor) = this.notes_panel.editor.as_mut()
-                    && editor.tags.read(cx).focus_handle().is_focused(window)
-                    && editor.tags.read(cx).text().is_empty()
-                    && !editor.tag_chips.is_empty()
-                {
-                    editor.tag_chips.pop();
-                    editor.tags_problem = None;
-                    let tags_entity = editor.tags.clone();
-                    tags_entity.update(cx, |f, cx| f.set_invalid(false, cx));
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }));
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(metrics.scale(EDITOR_SCOPE_MAX_WIDTH))
+                    .min_w_0()
+                    .child(scope_control),
+            );
         if !editor.tag_chips.is_empty() {
             let mut chips_row = div()
                 .flex()
@@ -8425,35 +8423,58 @@ impl ShelluneView {
                         ),
                 );
             }
-            tags_cell = tags_cell.child(chips_row);
+            meta_inline = meta_inline.child(chips_row);
         }
-        tags_cell = tags_cell.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .w_full()
-                .min_w_0()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(metrics.scale(TAG_INPUT_MIN_WIDTH))
-                        .child(editor.tags.clone()),
-                )
-                .child(
-                    div()
-                        .id("notes.editor.tags_hint")
-                        .debug_selector(|| "notes.editor.tags_hint".to_owned())
-                        .flex_none()
-                        .max_w_full()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .truncate()
-                        .tooltip(components::tooltip(strings.tags_format_hint))
-                        .child(strings.tags_format_hint),
-                ),
-        );
+        meta_inline = meta_inline
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(metrics.scale(TAG_INPUT_MIN_WIDTH))
+                    .child(editor.tags.clone()),
+            )
+            .child(
+                div()
+                    .id("notes.editor.tags_hint")
+                    .debug_selector(|| "notes.editor.tags_hint".to_owned())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .tooltip(components::tooltip(strings.tags_format_hint))
+                    .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                    .child(icons::icon(
+                        Icon::Info,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_MUTED),
+                    )),
+            );
+
+        let mut meta_cell = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key.as_str() == "backspace"
+                    && event.keystroke.modifiers.number_of_modifiers() == 0
+                    && let Some(editor) = this.notes_panel.editor.as_mut()
+                    && editor.tags.read(cx).focus_handle().is_focused(window)
+                    && editor.tags.read(cx).text().is_empty()
+                    && !editor.tag_chips.is_empty()
+                {
+                    editor.tag_chips.pop();
+                    editor.tags_problem = None;
+                    let tags_entity = editor.tags.clone();
+                    tags_entity.update(cx, |f, cx| f.set_invalid(false, cx));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(meta_inline);
         if !suggestions.is_empty() {
             let mut suggest_row = div()
                 .flex()
@@ -8485,10 +8506,10 @@ impl ShelluneView {
                         })),
                 );
             }
-            tags_cell = tags_cell.child(suggest_row);
+            meta_cell = meta_cell.child(suggest_row);
         }
         if let Some(problem) = editor.tags_problem.as_ref() {
-            tags_cell = tags_cell.child(
+            meta_cell = meta_cell.child(
                 div()
                     .debug_selector(|| "notes.editor.tags_problem".to_owned())
                     .text_size(metrics.caption_size())
@@ -8498,8 +8519,8 @@ impl ShelluneView {
             );
         }
 
-        // Compact single-line editor header: explicit Back + New/Edit heading on left,
-        // and non-wrapping Edit | Preview [| Split] mode switch on right (R6).
+        // Compact single-line editor header: heading + ⓘ plaintext notice on left,
+        // and non-wrapping Edit | [Split |] Preview mode switch on right (R6, R8).
         let heading_label = if editor.id.is_none() {
             strings.new_note
         } else {
@@ -8530,21 +8551,6 @@ impl ShelluneView {
                         cx.notify();
                     }
                 })),
-            )
-            .child(
-                components::segment(
-                    strings.mode_preview,
-                    effective_mode == NoteEditorMode::Preview,
-                    metrics,
-                )
-                .id("notes.editor.mode.preview")
-                .debug_selector(|| "notes.editor.mode.preview".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(editor) = this.notes_panel.editor.as_mut() {
-                        editor.mode = NoteEditorMode::Preview;
-                        cx.notify();
-                    }
-                })),
             );
         if split_available {
             mode_segments = mode_segments.child(
@@ -8563,17 +8569,32 @@ impl ShelluneView {
                 })),
             );
         }
+        mode_segments = mode_segments.child(
+            components::segment(
+                strings.mode_preview,
+                effective_mode == NoteEditorMode::Preview,
+                metrics,
+            )
+            .id("notes.editor.mode.preview")
+            .debug_selector(|| "notes.editor.mode.preview".to_owned())
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                if let Some(editor) = this.notes_panel.editor.as_mut() {
+                    editor.mode = NoteEditorMode::Preview;
+                    cx.notify();
+                }
+            })),
+        );
         let plaintext_notice = div()
             .id("notes.plaintext_warning")
             .flex()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .justify_center()
+            .p(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::SMALL))
             .debug_selector(|| "notes.plaintext_warning".to_owned())
             .tooltip(components::tooltip(strings.plaintext_warning))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
             .child(
                 icons::icon(
                     Icon::Info,
@@ -8581,20 +8602,13 @@ impl ShelluneView {
                     theme::swatch(palette::TEXT_MUTED),
                 )
                 .flex_none(),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(strings.plaintext_warning),
             );
 
         let mut top_bar = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.scale(spacing::HALF))
             .w_full()
             .min_w_0()
             .debug_selector(|| "notes.editor.header".to_owned());
@@ -8611,15 +8625,15 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(heading_label),
             )
-            .child(plaintext_notice);
+            .child(plaintext_notice)
+            .child(div().flex_1().min_w_0())
+            .child(mode_segments);
         if frameless_workspace && show_dock {
             top_bar = top_bar.child(self.notes_fullscreen_dock_button(cx));
         }
 
-        // The fields above the body keep their height down to the smallest window at
-        // the largest text (720×480 at 115%), where the body takes what is left. Only a
-        // shorter editor makes them give way: then they scroll under a visible bar, and
-        // the row with the keyboard focus or the open scope picker is brought into view.
+        // The two compact metadata rows (Title, inline Scope + Tags band) keep their
+        // height down to the smallest window at large text, scrolling only if forced.
         let title_focus = editor.title.read(cx).focus_handle().clone();
         let tags_focus = editor.tags.read(cx).focus_handle().clone();
         let scope_open = self.picker_is_open(PickerKind::NotesEditorScope);
@@ -8629,10 +8643,8 @@ impl ShelluneView {
             move |_bounds, window, cx| {
                 let row = if title_focus.contains_focused(window, cx) {
                     Some(0)
-                } else if tags_focus.contains_focused(window, cx) {
+                } else if tags_focus.contains_focused(window, cx) || scope_open {
                     Some(1)
-                } else if scope_open {
-                    Some(2)
                 } else {
                     None
                 };
@@ -8650,82 +8662,56 @@ impl ShelluneView {
         )
         .absolute()
         .size_0();
-        let in_side_panel = height.is_none() && !frameless_workspace;
-        let fields = if in_side_panel {
-            // Document-flow vertical fields for the side panel in [Title, Tags, Scope]
-            // order (matching focus-reveal indices): full-width title and tags, compact scope row.
-            div()
-                .id("notes.editor.fields")
-                .debug_selector(|| "notes.editor.fields".to_owned())
-                .track_scroll(&editor.fields_scroll)
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_shrink()
-                .min_h_0()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::HALF))
-                .overflow_y_scroll()
-                .child(title_cell)
-                .child(tags_cell)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .w_full()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(strings.field_scope),
-                        )
-                        .child(div().flex_1().min_w_0().child(scope_control)),
-                )
-                .child(reveal_focus)
-                .child(crate::app::scrollbar::bar(
-                    "notes.editor.fields.scrollbar",
-                    editor.fields_scroll.clone(),
-                ))
-        } else {
-            div()
-                .id("notes.editor.fields")
-                .debug_selector(|| "notes.editor.fields".to_owned())
-                .track_scroll(&editor.fields_scroll)
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_shrink()
-                .min_h_0()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::HALF))
-                .overflow_y_scroll()
-                .child(components::field_row(strings.field_title, metrics).child(title_cell))
-                .child(components::field_row(strings.field_tags, metrics).child(tags_cell))
-                .child(
-                    components::field_row(strings.field_scope, metrics)
-                        .child(div().flex_1().min_w_0().child(scope_control)),
-                )
-                .child(reveal_focus)
-                .child(crate::app::scrollbar::bar(
-                    "notes.editor.fields.scrollbar",
-                    editor.fields_scroll.clone(),
-                ))
-        };
+        let fields = div()
+            .id("notes.editor.fields")
+            .debug_selector(|| "notes.editor.fields".to_owned())
+            .track_scroll(&editor.fields_scroll)
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_shrink()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HALF))
+            .overflow_y_scroll()
+            .child(title_cell)
+            .child(meta_cell)
+            .child(reveal_focus)
+            .child(crate::app::scrollbar::bar(
+                "notes.editor.fields.scrollbar",
+                editor.fields_scroll.clone(),
+            ));
 
-        // Dedicated Markdown formatting toolbar inside the editor card header (R6).
-        // Mode switching lives in `top_bar` above so these controls never collide.
-        let fmt_button = |id: &'static str,
-                          label: &'static str,
-                          hint: &'static str,
-                          fmt: MarkdownFormat,
-                          cx: &mut Context<Self>| {
-            components::compact_button(label, Variant::Ghost, metrics)
-                .px(metrics.scale(spacing::NARROW))
+        // Compact single-row symbol/icon Markdown formatting ribbon (R8).
+        // Mode switching lives in `top_bar` above so the ribbon stays ~30-32px tall.
+        let btn_size = metrics.scale(NOTE_TOOLBAR_BTN_SIZE);
+        let fmt_symbol_btn = |id: &'static str,
+                              symbol: &'static str,
+                              mono: bool,
+                              weight: FontWeight,
+                              hint: &'static str,
+                              fmt: MarkdownFormat,
+                              cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(btn_size)
+                .min_w(btn_size)
+                .px(metrics.scale(spacing::HAIRLINE))
+                .rounded(px(radius::SMALL))
+                .cursor_pointer()
+                .text_size(metrics.caption_size())
+                .font_weight(weight)
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .when(mono, |el| el.font_family(monospace_family()))
+                .hover(|style| {
+                    style
+                        .bg(theme::swatch(palette::SURFACE_HOVER))
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                })
                 .id(id)
                 .debug_selector(move || id.to_owned())
                 .tooltip(components::tooltip(hint))
@@ -8737,159 +8723,261 @@ impl ShelluneView {
                         cx.notify();
                     }
                 }))
+                .child(symbol)
         };
-        let mono_active = editor.monospace;
-        let mono_button = components::compact_button(
-            strings.fmt_mono,
-            if mono_active {
-                Variant::Secondary
-            } else {
-                Variant::Ghost
-            },
-            metrics,
-        )
-        .flex_none()
-        .px(metrics.scale(spacing::NARROW))
-        .id("notes.editor.fmt.mono")
-        .debug_selector(|| "notes.editor.fmt.mono".to_owned())
-        .when(mono_active, |btn| {
-            btn.border_color(theme::swatch(palette::ACCENT))
-                .text_color(theme::swatch(palette::ACCENT))
-        })
-        .tooltip(components::tooltip(strings.fmt_mono_hint))
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            if let Some(editor) = this.notes_panel.editor.as_mut() {
-                editor.monospace = !editor.monospace;
-                let next = editor.monospace;
-                let body = editor.body.clone();
-                body.update(cx, |area, cx| area.set_monospace(next, cx));
-                cx.notify();
-            }
-        }));
-
-        let fmt_buttons = |cx: &mut Context<Self>| {
+        let fmt_icon_btn = |id: &'static str,
+                            icon: Icon,
+                            hint: &'static str,
+                            fmt: MarkdownFormat,
+                            cx: &mut Context<Self>| {
             div()
                 .flex()
-                .flex_1()
-                .flex_wrap()
+                .flex_none()
                 .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .min_w_0()
-                .child(fmt_button(
-                    "notes.editor.fmt.h1",
-                    strings.fmt_h1,
-                    strings.fmt_h1_hint,
-                    MarkdownFormat::H1,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.h2",
-                    strings.fmt_h2,
-                    strings.fmt_h2_hint,
-                    MarkdownFormat::H2,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.h3",
-                    strings.fmt_h3,
-                    strings.fmt_h3_hint,
-                    MarkdownFormat::H3,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.bold",
-                    strings.fmt_bold,
-                    strings.fmt_bold_hint,
-                    MarkdownFormat::Bold,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.italic",
-                    strings.toolbar_italic,
-                    strings.toolbar_italic_hint,
-                    MarkdownFormat::Italic,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.strike",
-                    strings.fmt_strike,
-                    strings.fmt_strike_hint,
-                    MarkdownFormat::Strikethrough,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.code",
-                    strings.fmt_code,
-                    strings.fmt_code_hint,
-                    MarkdownFormat::InlineCode,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.code_block",
-                    strings.fmt_code_block,
-                    strings.fmt_code_block_hint,
-                    MarkdownFormat::CodeBlock,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.bullet",
-                    strings.fmt_bullet,
-                    strings.fmt_bullet_hint,
-                    MarkdownFormat::BulletList,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.numbered",
-                    strings.fmt_numbered,
-                    strings.fmt_numbered_hint,
-                    MarkdownFormat::NumberedList,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.checklist",
-                    strings.fmt_checklist,
-                    strings.fmt_checklist_hint,
-                    MarkdownFormat::Checklist,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.quote",
-                    strings.toolbar_quote,
-                    strings.toolbar_quote_hint,
-                    MarkdownFormat::Quote,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.callout",
-                    strings.fmt_callout,
-                    strings.fmt_callout_hint,
-                    MarkdownFormat::Callout,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.table",
-                    strings.fmt_table,
-                    strings.fmt_table_hint,
-                    MarkdownFormat::Table,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.link",
-                    strings.toolbar_link,
-                    strings.toolbar_link_hint,
-                    MarkdownFormat::Link,
-                    cx,
-                ))
-                .child(fmt_button(
-                    "notes.editor.fmt.var",
-                    strings.fmt_var,
-                    strings.fmt_var_hint,
-                    MarkdownFormat::TemplateVar,
-                    cx,
+                .justify_center()
+                .w(btn_size)
+                .h(btn_size)
+                .rounded(px(radius::SMALL))
+                .cursor_pointer()
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .hover(|style| {
+                    style
+                        .bg(theme::swatch(palette::SURFACE_HOVER))
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                })
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .tooltip(components::tooltip(hint))
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    if let Some(editor) = this.notes_panel.editor.as_ref() {
+                        let body = editor.body.clone();
+                        body.update(cx, |area, cx| area.apply_markdown_format(fmt, cx));
+                        window.focus(body.read(cx).focus_handle());
+                        cx.notify();
+                    }
+                }))
+                .child(icons::icon(
+                    icon,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::TEXT_SECONDARY),
                 ))
         };
 
-        // Always-available Templates picker menu (built-in + custom + save/manage, R5).
+        // Grouped secondary formatting & insert overflow popover (R8).
+        let more_fmt_entries: [(
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            MarkdownFormat,
+        ); 11] = [
+            (
+                "notes.editor.fmt.h1",
+                strings.fmt_h1,
+                "# ",
+                strings.fmt_h1_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::H1,
+            ),
+            (
+                "notes.editor.fmt.h3",
+                strings.fmt_h3,
+                "### ",
+                strings.fmt_h3_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::H3,
+            ),
+            (
+                "notes.editor.fmt.italic",
+                strings.toolbar_italic,
+                "*text*",
+                strings.toolbar_italic_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::Italic,
+            ),
+            (
+                "notes.editor.fmt.strike",
+                strings.fmt_strike,
+                "~~text~~",
+                strings.fmt_strike_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::Strikethrough,
+            ),
+            (
+                "notes.editor.fmt.bullet",
+                strings.fmt_bullet,
+                "- ",
+                strings.fmt_bullet_hint,
+                strings.fmt_group_blocks,
+                MarkdownFormat::BulletList,
+            ),
+            (
+                "notes.editor.fmt.numbered",
+                strings.fmt_numbered,
+                "1. ",
+                strings.fmt_numbered_hint,
+                strings.fmt_group_blocks,
+                MarkdownFormat::NumberedList,
+            ),
+            (
+                "notes.editor.fmt.quote",
+                strings.toolbar_quote,
+                "> ",
+                strings.toolbar_quote_hint,
+                strings.fmt_group_blocks,
+                MarkdownFormat::Quote,
+            ),
+            (
+                "notes.editor.fmt.callout",
+                strings.fmt_callout,
+                "[!NOTE]",
+                strings.fmt_callout_hint,
+                strings.fmt_group_blocks,
+                MarkdownFormat::Callout,
+            ),
+            (
+                "notes.editor.fmt.table",
+                strings.fmt_table,
+                "| | |",
+                strings.fmt_table_hint,
+                strings.fmt_group_blocks,
+                MarkdownFormat::Table,
+            ),
+            (
+                "notes.editor.fmt.link",
+                strings.toolbar_link,
+                "[](url)",
+                strings.toolbar_link_hint,
+                strings.fmt_group_blocks,
+                MarkdownFormat::Link,
+            ),
+            (
+                "notes.editor.fmt.var",
+                strings.fmt_var,
+                "{{var}}",
+                strings.fmt_var_hint,
+                strings.fmt_group_blocks,
+                MarkdownFormat::TemplateVar,
+            ),
+        ];
+        let more_fmt_items: Vec<PickerItem> = more_fmt_entries
+            .iter()
+            .map(|(sel, label, detail, hint, group, _)| {
+                PickerItem::new(*sel, *label)
+                    .detail(*detail)
+                    .group(*group)
+                    .tooltip(*hint)
+            })
+            .collect();
+        let more_fmt_actions: Vec<MarkdownFormat> = more_fmt_entries
+            .iter()
+            .map(|(_, _, _, _, _, fmt)| *fmt)
+            .collect();
+        let more_fmt_count = more_fmt_items.len();
+        let more_fmt_open = self.picker_is_open(PickerKind::NotesFormatMore);
+        let more_fmt_btn = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(btn_size)
+                    .h(btn_size)
+                    .rounded(px(radius::SMALL))
+                    .cursor_pointer()
+                    .when(more_fmt_open, |el| {
+                        el.bg(theme::swatch(palette::ACCENT_TINT))
+                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                    })
+                    .when(!more_fmt_open, |el| {
+                        el.text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .hover(|style| {
+                                style
+                                    .bg(theme::swatch(palette::SURFACE_HOVER))
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            })
+                    })
+                    .id("notes.editor.fmt.more")
+                    .debug_selector(|| "notes.editor.fmt.more".to_owned())
+                    .tooltip(components::tooltip(strings.fmt_more_hint))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_picker(PickerKind::NotesFormatMore, more_fmt_count, window, cx);
+                    }))
+                    .child(icons::icon(
+                        Icon::More,
+                        metrics.small_icon_size(),
+                        if more_fmt_open {
+                            theme::swatch(palette::ACCENT_ON_TINT)
+                        } else {
+                            theme::swatch(palette::TEXT_SECONDARY)
+                        },
+                    )),
+            )
+            .children(self.picker_popover(
+                PickerKind::NotesFormatMore,
+                more_fmt_items,
+                move |this, index, window, cx| {
+                    if let Some(&fmt) = more_fmt_actions.get(index)
+                        && let Some(editor) = this.notes_panel.editor.as_ref()
+                    {
+                        let body = editor.body.clone();
+                        body.update(cx, |area, cx| area.apply_markdown_format(fmt, cx));
+                        window.focus(body.read(cx).focus_handle());
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
+
+        let mono_active = editor.monospace;
+        let mono_button = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(btn_size)
+            .min_w(btn_size)
+            .px(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::SMALL))
+            .cursor_pointer()
+            .font_family(monospace_family())
+            .text_size(metrics.caption_size())
+            .font_weight(FontWeight::MEDIUM)
+            .id("notes.editor.fmt.mono")
+            .debug_selector(|| "notes.editor.fmt.mono".to_owned())
+            .when(mono_active, |btn| {
+                btn.bg(theme::swatch(palette::ACCENT_TINT))
+                    .border_1()
+                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.45))
+                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+            })
+            .when(!mono_active, |btn| {
+                btn.text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .hover(|style| {
+                        style
+                            .bg(theme::swatch(palette::SURFACE_HOVER))
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    })
+            })
+            .tooltip(components::tooltip(strings.fmt_mono_hint))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                if let Some(editor) = this.notes_panel.editor.as_mut() {
+                    editor.monospace = !editor.monospace;
+                    let next = editor.monospace;
+                    let body = editor.body.clone();
+                    body.update(cx, |area, cx| area.set_monospace(next, cx));
+                    cx.notify();
+                }
+            }))
+            .child("M");
+
+        // Always-available Templates picker menu (built-in + custom + save/manage, R5, R8).
         let mut tpl_items = Vec::new();
         let mut tpl_actions: Vec<EditorTemplateAction> = Vec::new();
         for (idx, builtin) in BUILTIN_NOTE_TEMPLATES.iter().enumerate() {
@@ -8932,19 +9020,50 @@ impl ShelluneView {
         );
         tpl_actions.push(EditorTemplateAction::Manage);
         let tpl_count = tpl_items.len();
+        let tpl_open = self.picker_is_open(PickerKind::NotesTemplates);
 
         let templates_menu_btn = div()
             .relative()
             .flex()
             .flex_none()
             .child(
-                components::compact_button(strings.starter_templates, Variant::Ghost, metrics)
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(btn_size)
+                    .h(btn_size)
+                    .rounded(px(radius::SMALL))
+                    .cursor_pointer()
+                    .when(tpl_open, |el| {
+                        el.bg(theme::swatch(palette::ACCENT_TINT))
+                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                    })
+                    .when(!tpl_open, |el| {
+                        el.text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .hover(|style| {
+                                style
+                                    .bg(theme::swatch(palette::SURFACE_HOVER))
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            })
+                    })
                     .id("notes.editor.templates.trigger")
                     .debug_selector(|| "notes.editor.templates.trigger".to_owned())
+                    .tooltip(components::tooltip(strings.starter_templates))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         cx.stop_propagation();
                         this.toggle_picker(PickerKind::NotesTemplates, tpl_count, window, cx);
-                    })),
+                    }))
+                    .child(icons::icon(
+                        Icon::File,
+                        metrics.small_icon_size(),
+                        if tpl_open {
+                            theme::swatch(palette::ACCENT_ON_TINT)
+                        } else {
+                            theme::swatch(palette::TEXT_SECONDARY)
+                        },
+                    )),
             )
             .children(self.picker_popover(
                 PickerKind::NotesTemplates,
@@ -8964,7 +9083,7 @@ impl ShelluneView {
                 cx,
             ));
 
-        // Insert saved Snippet into editor body (R6).
+        // Insert saved Snippet into editor body (compact icon button, R6, R8).
         let saved_snippets = self.snippets.snippets();
         let has_snippets = !saved_snippets.is_empty();
         let snippet_items: Vec<PickerItem> = saved_snippets
@@ -8989,39 +9108,56 @@ impl ShelluneView {
         let snippet_bodies: Vec<String> =
             saved_snippets.iter().map(|s| s.body().to_owned()).collect();
         let snippet_count = snippet_items.len();
+        let snippet_open = self.picker_is_open(PickerKind::NotesInsertSnippet);
         let insert_snippet_btn = div()
             .relative()
             .flex()
             .flex_none()
             .child(
-                components::compact_button_with_state(
-                    strings.insert_snippet,
-                    Variant::Ghost,
-                    if has_snippets {
-                        ControlState::Resting
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(btn_size)
+                    .h(btn_size)
+                    .rounded(px(radius::SMALL))
+                    .when(has_snippets && snippet_open, |el| {
+                        el.cursor_pointer().bg(theme::swatch(palette::ACCENT_TINT))
+                    })
+                    .when(has_snippets && !snippet_open, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                    })
+                    .id("notes.editor.insert_snippet")
+                    .debug_selector(|| "notes.editor.insert_snippet".to_owned())
+                    .tooltip(components::tooltip(if has_snippets {
+                        strings.insert_snippet_hint
                     } else {
-                        ControlState::Disabled
-                    },
-                    metrics,
-                )
-                .id("notes.editor.insert_snippet")
-                .debug_selector(|| "notes.editor.insert_snippet".to_owned())
-                .tooltip(components::tooltip(if has_snippets {
-                    strings.insert_snippet_hint
-                } else {
-                    strings.insert_snippet_empty
-                }))
-                .when(has_snippets, |btn| {
-                    btn.on_click(cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.toggle_picker(
-                            PickerKind::NotesInsertSnippet,
-                            snippet_count,
-                            window,
-                            cx,
-                        );
+                        strings.insert_snippet_empty
                     }))
-                }),
+                    .when(has_snippets, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_picker(
+                                PickerKind::NotesInsertSnippet,
+                                snippet_count,
+                                window,
+                                cx,
+                            );
+                        }))
+                    })
+                    .child(icons::icon(
+                        Icon::Terminal,
+                        metrics.small_icon_size(),
+                        if !has_snippets {
+                            theme::swatch(palette::DISABLED_TEXT)
+                        } else if snippet_open {
+                            theme::swatch(palette::ACCENT_ON_TINT)
+                        } else {
+                            theme::swatch(palette::TEXT_SECONDARY)
+                        },
+                    )),
             )
             .children(self.picker_popover(
                 PickerKind::NotesInsertSnippet,
@@ -9034,13 +9170,23 @@ impl ShelluneView {
                 cx,
             ));
 
-        let find_btn = components::icon_only_button(Icon::Search, metrics)
+        let find_active = self.notes_panel.find_open;
+        let find_btn = div()
+            .flex()
             .flex_none()
+            .items_center()
+            .justify_center()
+            .w(btn_size)
+            .h(btn_size)
+            .rounded(px(radius::SMALL))
+            .cursor_pointer()
             .id("notes.editor.find")
             .debug_selector(|| "notes.editor.find".to_owned())
-            .when(self.notes_panel.find_open, |btn| {
+            .when(find_active, |btn| {
                 btn.bg(theme::swatch(palette::ACCENT_TINT))
-                    .text_color(theme::swatch(palette::ACCENT))
+            })
+            .when(!find_active, |btn| {
+                btn.hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
             })
             .tooltip(components::tooltip(strings.find_in_note))
             .on_click(cx.listener(|this, _event, _window, cx| {
@@ -9049,68 +9195,97 @@ impl ShelluneView {
                 } else {
                     this.notes_open_find(cx);
                 }
-            }));
+            }))
+            .child(icons::icon(
+                Icon::Search,
+                metrics.small_icon_size(),
+                if find_active {
+                    theme::swatch(palette::ACCENT_ON_TINT)
+                } else {
+                    theme::swatch(palette::TEXT_SECONDARY)
+                },
+            ));
 
-        // Unified editor toolbar: top row has mode switch + templates + insert snippet + find + mono;
-        // formatting helpers sit cleanly on their own wrapping strip when not in Preview-only mode.
+        // Single-row compact symbol/icon ribbon (~30-32px tall, R8).
         let toolbar = if effective_mode == NoteEditorMode::Preview {
             div()
                 .flex()
                 .flex_none()
                 .items_center()
-                .justify_between()
-                .gap(metrics.scale(spacing::TIGHT))
+                .justify_end()
+                .gap(metrics.scale(spacing::HAIRLINE))
                 .w_full()
                 .min_w_0()
-                .px(metrics.scale(spacing::TIGHT))
+                .px(metrics.scale(spacing::HALF))
                 .py(metrics.scale(spacing::HAIRLINE))
                 .bg(theme::swatch(palette::SURFACE))
                 .border_b_1()
                 .border_color(theme::swatch(palette::BORDER))
                 .debug_selector(|| "notes.editor.toolbar".to_owned())
-                .child(mode_segments)
                 .child(find_btn)
         } else {
             div()
                 .flex()
-                .flex_col()
                 .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
                 .w_full()
                 .min_w_0()
+                .px(metrics.scale(spacing::HALF))
+                .py(metrics.scale(spacing::HAIRLINE))
                 .bg(theme::swatch(palette::SURFACE))
                 .border_b_1()
                 .border_color(theme::swatch(palette::BORDER))
                 .debug_selector(|| "notes.editor.toolbar".to_owned())
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .flex_none()
-                        .items_center()
-                        .gap(metrics.scale(spacing::HALF))
-                        .w_full()
-                        .min_w_0()
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HAIRLINE))
-                        .border_b_1()
-                        .border_color(theme::faded(theme::swatch(palette::BORDER), 0.6))
-                        .child(mode_segments)
-                        .child(div().flex_1())
-                        .child(templates_menu_btn)
-                        .child(insert_snippet_btn)
-                        .child(find_btn)
-                        .child(mono_button),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .w_full()
-                        .min_w_0()
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HAIRLINE))
-                        .child(fmt_buttons(cx)),
-                )
+                .child(fmt_symbol_btn(
+                    "notes.editor.fmt.h2",
+                    "H",
+                    false,
+                    FontWeight::SEMIBOLD,
+                    strings.fmt_h2_hint,
+                    MarkdownFormat::H2,
+                    cx,
+                ))
+                .child(fmt_symbol_btn(
+                    "notes.editor.fmt.bold",
+                    "B",
+                    false,
+                    FontWeight::BOLD,
+                    strings.fmt_bold_hint,
+                    MarkdownFormat::Bold,
+                    cx,
+                ))
+                .child(fmt_symbol_btn(
+                    "notes.editor.fmt.code",
+                    "`",
+                    true,
+                    FontWeight::SEMIBOLD,
+                    strings.fmt_code_hint,
+                    MarkdownFormat::InlineCode,
+                    cx,
+                ))
+                .child(fmt_symbol_btn(
+                    "notes.editor.fmt.code_block",
+                    "</>",
+                    true,
+                    FontWeight::MEDIUM,
+                    strings.fmt_code_block_hint,
+                    MarkdownFormat::CodeBlock,
+                    cx,
+                ))
+                .child(fmt_icon_btn(
+                    "notes.editor.fmt.checklist",
+                    Icon::Check,
+                    strings.fmt_checklist_hint,
+                    MarkdownFormat::Checklist,
+                    cx,
+                ))
+                .child(more_fmt_btn)
+                .child(div().flex_1().min_w(metrics.scale(spacing::HAIRLINE)))
+                .child(templates_menu_btn)
+                .child(insert_snippet_btn)
+                .child(find_btn)
+                .child(mono_button)
         };
 
         let render_preview = || {
@@ -9882,7 +10057,7 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn notes_editor_fields_for_test(&self) -> Option<NotesEditorFieldsForTest> {
         let scroll = &self.notes_panel.editor.as_ref()?.fields_scroll;
-        let rows = (0..3)
+        let rows = (0..2)
             .filter_map(|row| scroll.bounds_for_item(row))
             .collect();
         Some((scroll.bounds(), rows, scroll.offset()))

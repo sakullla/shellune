@@ -4531,6 +4531,8 @@ pub(crate) enum PickerKind {
     NotesTemplates,
     /// The note editor's insert-saved-snippet menu (R6).
     NotesInsertSnippet,
+    /// The note editor's grouped secondary Markdown formatting & insert menu (R8).
+    NotesFormatMore,
     /// The notes list bulk import/export actions menu (R5).
     NotesBulkActions,
     /// The picker the tests drive directly.

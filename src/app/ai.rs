@@ -21,7 +21,7 @@ use shellune_ai::{
 use shellune_core::{
     AiBookProblem, AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem,
     AiReasoningEffort, HostId, MdBlock, SecretString, SessionId, check_ai_output_limit,
-    check_ai_temperature, parse_markdown,
+    parse_markdown,
 };
 use shellune_mcp::{
     ApprovalContext, ApprovalOperation, ApprovalRiskAssessment, ApprovalRiskLevel,
@@ -730,7 +730,6 @@ pub struct AiProviderOriginal {
     pub base_url: String,
     pub model: String,
     pub models: Vec<String>,
-    pub temperature: String,
     pub max_output_limit: String,
     pub reasoning_effort: Option<AiReasoningEffort>,
     pub clear_api_key: bool,
@@ -761,8 +760,6 @@ pub struct AiProviderEditor {
     pub model_filter: Entity<TextField>,
     /// Whether the scrollable fetched-model dropdown is currently expanded (R2).
     pub model_dropdown_open: bool,
-    /// Optional temperature text field (`0.0..=2.0`, R2).
-    pub temperature: Entity<TextField>,
     /// Optional max output limit text field (`1..=1_000_000`, R2).
     pub max_output_limit: Entity<TextField>,
     /// Optional reasoning effort selection (R2).
@@ -781,8 +778,6 @@ pub struct AiProviderEditor {
     pub base_url_problem: Option<String>,
     /// Validation beside the model field.
     pub model_problem: Option<String>,
-    /// Validation beside the temperature field.
-    pub temperature_problem: Option<String>,
     /// Validation beside the max output limit field.
     pub max_output_problem: Option<String>,
     /// Inline persistence error, or a validation error with no single field.
@@ -801,7 +796,6 @@ impl AiProviderEditor {
             || self.base_url.read(cx).text() != self.original.base_url
             || self.model.read(cx).text() != self.original.model
             || self.models != self.original.models
-            || self.temperature.read(cx).text() != self.original.temperature
             || self.max_output_limit.read(cx).text() != self.original.max_output_limit
             || self.reasoning_effort != self.original.reasoning_effort
             || self.clear_api_key != self.original.clear_api_key
@@ -1576,17 +1570,17 @@ pub fn filter_model_candidates<'a>(models: &'a [String], query: &str) -> Vec<&'a
         .collect()
 }
 
-/// Parses an optional temperature string (`""` -> `None`, else validated `0.0..=2.0`) (R2).
-pub fn parse_optional_temperature(raw: &str) -> Result<Option<f32>, AiBookProblem> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+/// Formats a token count compactly (`850`, `5.9k`, `32.1k`, `1.2M`), prefixing `~` for estimates.
+#[must_use]
+pub fn format_compact_tokens(total: u64, estimated: bool) -> String {
+    let prefix = if estimated { "~" } else { "" };
+    if total >= 1_000_000 {
+        format!("{prefix}{:.1}M", total as f64 / 1_000_000.0)
+    } else if total >= 1_000 {
+        format!("{prefix}{:.1}k", total as f64 / 1_000.0)
+    } else {
+        format!("{prefix}{total}")
     }
-    let parsed = trimmed
-        .parse::<f32>()
-        .map_err(|_| AiBookProblem::InvalidTemperature)?;
-    check_ai_temperature(parsed)?;
-    Ok(Some(parsed))
 }
 
 /// Parses an optional max output limit string (`""` -> `None`, else validated `1..=MAX`) (R2).
@@ -1791,16 +1785,40 @@ mod tests {
 
     #[test]
     fn parse_optional_generation_options_validates_bounds() {
-        assert_eq!(parse_optional_temperature(""), Ok(None));
-        assert_eq!(parse_optional_temperature("0.7"), Ok(Some(0.7)));
-        assert!(parse_optional_temperature("-0.1").is_err());
-        assert!(parse_optional_temperature("2.5").is_err());
-        assert!(parse_optional_temperature("abc").is_err());
-
         assert_eq!(parse_optional_output_limit(""), Ok(None));
         assert_eq!(parse_optional_output_limit("8192"), Ok(Some(8192)));
         assert!(parse_optional_output_limit("0").is_err());
         assert!(parse_optional_output_limit("2000000").is_err());
+    }
+
+    #[test]
+    fn format_compact_tokens_abbreviates_cleanly() {
+        assert_eq!(format_compact_tokens(850, false), "850");
+        assert_eq!(format_compact_tokens(850, true), "~850");
+        assert_eq!(format_compact_tokens(5_900, false), "5.9k");
+        assert_eq!(format_compact_tokens(32_078, false), "32.1k");
+        assert_eq!(format_compact_tokens(1_250_000, true), "~1.2M");
+    }
+
+    #[test]
+    fn legacy_provider_json_with_temperature_deserializes_cleanly() {
+        let json = r#"{
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "Legacy OpenAI",
+            "protocol": "openai_compatible",
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4.1-mini",
+            "models": [],
+            "temperature": 0.7,
+            "max_output_limit": 4096,
+            "reasoning_effort": null,
+            "allow_insecure_http": false,
+            "has_api_key": false
+        }"#;
+        let config: AiProviderConfig =
+            serde_json::from_str(json).expect("legacy provider json with temperature loads");
+        assert_eq!(config.name(), "Legacy OpenAI");
+        assert_eq!(config.max_output_limit(), Some(4096));
     }
 
     #[test]

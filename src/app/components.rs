@@ -1200,15 +1200,17 @@ const NARROW_LAYOUT_WIDTH: f32 = 720.0;
 
 /// Inner width of a settings row in a narrow window at this zoom.
 ///
-/// The page keeps `scale(32)` on each side and the row keeps `scale(16)`. A control
-/// floor wider than what remains cannot sit inside the card. The width is a layout
-/// cap, not a window minimum: the product is validated at the default size, and
-/// nothing wider than this is reserved so a narrowed window still fits its rows.
+/// The window reserves the left activity rail (`ACTIVITY_RAIL_WIDTH`), the page keeps
+/// `scale(32)` on each side and the row keeps `scale(16)`. A control floor wider than
+/// what remains cannot sit inside the card. The width is a layout cap, not a window
+/// minimum: the product is validated at the default size, and nothing wider than this
+/// is reserved so a narrowed window still fits its rows.
 pub(crate) fn settings_row_content_cap(metrics: Metrics) -> Pixels {
     let window = px(NARROW_LAYOUT_WIDTH);
+    let rail = metrics.scale(ACTIVITY_RAIL_WIDTH);
     let page_pad = metrics.scale(spacing::LOOSE + 8.0) * 2.0;
     let row_pad = metrics.scale(spacing::BASE) * 2.0;
-    window - page_pad - row_pad
+    window - rail - page_pad - row_pad
 }
 
 /// Border-box floor for one [`segment`], capped so it still fits in the track.

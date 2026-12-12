@@ -6883,7 +6883,7 @@ impl ShelluneView {
         }
         if let Some(search_field) = self.ai_panel.sidebar_search.as_ref() {
             search_field.update(cx, |field, cx| {
-                field.set_placeholder(ai_strings.sidebar_search_placeholder, cx);
+                field.set_placeholder(ai_strings.sidebar_search_short, cx);
             });
         }
         if let Some(find_field) = self.ai_panel.in_chat_find.as_ref() {
@@ -6907,9 +6907,6 @@ impl ShelluneView {
             });
             editor.model_filter.update(cx, |field, cx| {
                 field.set_placeholder(ai_strings.model_dropdown_search, cx);
-            });
-            editor.temperature.update(cx, |field, cx| {
-                field.set_placeholder(ai_strings.field_temperature_placeholder, cx);
             });
             editor.max_output_limit.update(cx, |field, cx| {
                 field.set_placeholder(ai_strings.field_max_output_placeholder, cx);
