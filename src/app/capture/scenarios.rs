@@ -49,7 +49,7 @@ use crate::app::view::settings::Item;
 use crate::app::workspace::{AttentionKind, SectionState, Workspace};
 
 /// Where the tab menu scenario right-clicks: on the first terminal tab.
-const TAB_MENU_AT: (f32, f32) = (220.0, 40.0);
+const TAB_MENU_AT: (f32, f32) = (140.0, 40.0);
 
 /// Where the host menu scenario right-clicks: on the first saved host's row.
 const HOST_MENU_AT: (f32, f32) = (560.0, 330.0);
@@ -5358,7 +5358,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "AI · 全屏空对话",
         category: Category::Overlay,
         fixture: "two static provider records and no conversation history in the full-screen Chat workspace (Destination::Ai); no model or network client is started",
-        evidence: "shows the full-screen Chat workspace with collapsible thread sidebar, empty state, and integrated composer card with attach, searchable model drop-down and send control; no API keys are stored and no request was sent",
+        evidence: "shows the full-screen Chat workspace with Chrome thread sidebar beside the inset chat sheet, redesigned empty state, and centered composer card with attach, mode toggle, searchable model drop-down and send control; no API keys are stored and no request was sent",
         start: || page(Destination::Hosts),
         prepare: seed_ai_providers,
         install: show_ai_empty,
@@ -5424,7 +5424,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "Runbook · 全屏空笔记库",
         category: Category::Overlay,
         fixture: "an empty isolated notes.json in the full-screen 3-pane Runbook workspace (Destination::Notes)",
-        evidence: "shows the 3-pane workspace navigation rail, empty-library guidance and new-note action; no note was created",
+        evidence: "shows the Chrome navigation rail beside the inset sheet with a single centered empty-library canvas and new-note, template and Markdown import actions; no note was created",
         start: || page(Destination::Hosts),
         prepare: nothing,
         install: show_notes_empty,
