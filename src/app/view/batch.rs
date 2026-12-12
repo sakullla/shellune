@@ -727,66 +727,32 @@ impl ShelluneView {
         }
     }
 
-    /// The control the top bar draws for the task centre.
+    /// The active-run notice the top bar draws for the task centre (R1, R2, R11, R13).
     ///
-    /// Two things, and they say different things: an entry that opens the saved tasks,
-    /// and - only while this window is driving a run - the run's own state, which
-    /// returns to the same page with its selection and output still in place (R11,
-    /// R13). The state is the model's, so an indicator cannot show a run that ended.
+    /// The saved-tasks library entry itself (`topbar.batch`) now lives at the bottom of the
+    /// left global activity rail across non-terminal workspaces. This helper surfaces only an
+    /// active run driven by this window; in a compact workspace row the run's badge folds onto
+    /// the rail's `topbar.batch` button, while in a terminal view (where the rail is hidden)
+    /// the active run still keeps its compact icon in the top bar.
     pub(in crate::app) fn batch_topbar_control(
         &self,
         cx: &mut Context<Self>,
     ) -> Vec<Stateful<Div>> {
+        let Some((label, tone)) = self.batch_notice() else {
+            return Vec::new();
+        };
         let ux = copy::ux();
         let metrics = self.metrics();
-        let notice = self.batch_notice();
         let form = self.topbar_notice_form();
-        let home = self.home_is_shown();
+        let rail_shown = self.shows_activity_rail();
         let mut controls = Vec::new();
-        if home {
-            let selected = self.batch.view().is_open();
-            // A compact row has no room for the run's own indicator, so the entry carries
-            // it: a mark in the run's tone, the run's state in its tooltip, and a press that
-            // returns to the run - whose page switches to the saved tasks too (R2, R9, R13).
-            let folded = notice.clone().filter(|_| form == NoticeForm::Folded);
-            let tooltip = match &folded {
-                Some((label, _)) => format!("{label} · {}", ux.batch_run_background_hint),
-                None => format!("{} · {}", ux.batch_center_open, ux.batch_center_open_hint),
-            };
-            let entry = components::icon_only_button(Icon::Layers, metrics)
-                .relative()
-                .id("topbar.batch")
-                .debug_selector(|| "topbar.batch".to_owned())
-                .tooltip(components::tooltip(SharedString::from(tooltip)))
-                .when(selected, |button| {
-                    button.bg(theme::swatch(palette::SURFACE_SELECTED))
-                })
-                .when_some(folded.clone(), |button, (_, tone)| {
-                    button.child(super::shell::notice_badge(
-                        tone,
-                        "topbar.batch.active",
-                        metrics,
-                    ))
-                })
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    if folded.is_some() && this.batch.show_active_run() {
-                        cx.notify();
-                    } else {
-                        this.open_batch_library(cx);
-                    }
-                }));
-            controls.push(entry);
-        }
-        let Some((label, tone)) = notice else {
-            return controls;
-        };
         let back = cx.listener(|this, _event: &gpui::ClickEvent, _window, cx| {
             if this.batch.show_active_run() {
                 cx.notify();
             }
         });
         match form {
-            NoticeForm::Folded if home => {}
+            NoticeForm::Folded if rail_shown => {}
             NoticeForm::Folded | NoticeForm::Icon => controls.push(
                 super::shell::notice_icon(
                     "topbar.batch.active",

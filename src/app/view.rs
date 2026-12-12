@@ -21678,9 +21678,8 @@ impl ShelluneView {
     fn destination_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let destination = self.workspace.destination();
         if destination == Destination::Settings {
-            // The settings sit on the same inset sheet as the hosts and the sessions.
+            // The settings sit on the same inset sheet as the hosts, AI, Notes and sessions.
             let metrics = self.metrics();
-            let gutter = metrics.scale(SESSION_SHEET_GUTTER);
             return div()
                 .id("settings.frame")
                 .flex()
@@ -21689,29 +21688,14 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(palette::CHROME))
-                .px(gutter)
-                .pb(gutter)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .rounded(px(radius::XLARGE))
-                        .bg(theme::swatch(PAGE_FLOOR))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .elevation(theme::Elevation::Raised)
-                        .overflow_hidden()
-                        .relative()
-                        .child(self.settings_page(cx))
-                        .child(sheet_corners()),
-                );
+                .child(workspace_inset_sheet(
+                    self.settings_page(cx),
+                    true,
+                    None,
+                    metrics,
+                ));
         }
         if destination == Destination::Ai && self.ai_enabled {
-            let metrics = self.metrics();
-            let gutter = metrics.scale(SESSION_SHEET_GUTTER);
             return div()
                 .id("ai.frame")
                 .track_focus(self.destination_focus(Destination::Ai))
@@ -21721,29 +21705,9 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(palette::CHROME))
-                .px(gutter)
-                .pb(gutter)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .rounded(px(radius::XLARGE))
-                        .bg(theme::swatch(PAGE_FLOOR))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .elevation(theme::Elevation::Raised)
-                        .overflow_hidden()
-                        .relative()
-                        .child(self.ai_fullscreen_page(window, cx))
-                        .child(sheet_corners()),
-                );
+                .child(self.ai_fullscreen_page(window, cx));
         }
         if destination == Destination::Notes && self.notes_enabled {
-            let metrics = self.metrics();
-            let gutter = metrics.scale(SESSION_SHEET_GUTTER);
             return div()
                 .id("notes.frame")
                 .track_focus(self.destination_focus(Destination::Notes))
@@ -21761,25 +21725,7 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(palette::CHROME))
-                .px(gutter)
-                .pb(gutter)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .rounded(px(radius::XLARGE))
-                        .bg(theme::swatch(PAGE_FLOOR))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .elevation(theme::Elevation::Raised)
-                        .overflow_hidden()
-                        .relative()
-                        .child(self.notes_fullscreen_page(window, cx))
-                        .child(sheet_corners()),
-                );
+                .child(self.notes_fullscreen_page(window, cx));
         }
         if self.shows_terminal(destination) {
             // The sessions sit on the same inset sheet as the hosts page: the chrome
@@ -21815,6 +21761,7 @@ impl ShelluneView {
                 .flex()
                 .flex_col()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .id("content.scroll")
                 .debug_selector(|| "content".to_owned())
@@ -30324,7 +30271,7 @@ impl ShelluneView {
                                     .right(-(gap + px(components::HAIRLINE_WIDTH)) / 2.0)
                                     .w(px(components::HAIRLINE_WIDTH))
                                     .h(metrics.scale(shell::TAB_RULE_HEIGHT))
-                                    .bg(theme::swatch(palette::BORDER_STRONG)),
+                                    .bg(theme::swatch(palette::BORDER)),
                             )
                         }),
                 );
@@ -32458,6 +32405,24 @@ impl Render for ShelluneView {
         let floating_approval = modal_drawn
             .then(|| self.mcp_approval_banner(true, cx))
             .flatten();
+        let rail = self.shows_activity_rail().then(|| self.activity_rail(cx));
+        let workspace_row = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(rail.is_some(), |row| row.bg(theme::swatch(palette::CHROME)))
+            .children(rail)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(page),
+            );
         let root = root.child(
             div()
                 .flex()
@@ -32468,7 +32433,7 @@ impl Render for ShelluneView {
                 .children(header)
                 .children(notice)
                 .children(in_flow_approval)
-                .child(page),
+                .child(workspace_row),
         );
         // Draw one scrim for the current frame, including when one dialog replaces
         // another. Each modal keeps its own backdrop for hit testing.
@@ -32609,7 +32574,8 @@ fn browser_tab(
     };
     let tab = if selected {
         // The thumb of a segmented control: one clear step off the chrome in both
-        // palettes, so the current tab is found at a glance among many.
+        // palettes, so the current tab is found at a glance among many without a
+        // redundant default accent bar underneath it (R2).
         tab.bg(theme::swatch(palette::SEGMENT_THUMB))
             .border_color(match hue {
                 Some(hue) => theme::faded(hue, TAB_EDGE_CURRENT),
@@ -32623,20 +32589,21 @@ fn browser_tab(
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .hover(move |style| style.bg(hover).text_color(hover_text))
     };
-    if !selected && hue.is_none() {
+    // Only user-coloured tabs carry an accent indicator bar; default active tabs rely
+    // on their clean elevated pill surface (R2).
+    let (Some(hue), Some((_, accent_selector))) = (hue, accent) else {
         return tab;
-    }
-    // The line along the foot: the accent on the current tab, the tab's own colour on
-    // a coloured one. It is laid over the tab, so it moves none of the tab's contents.
-    let line = match hue {
-        Some(hue) if selected => hue,
-        Some(hue) => theme::faded(hue, TAB_LINE_RESTING),
-        None => theme::swatch(palette::ACCENT),
     };
-    let mut fill = div().size_full().rounded_full().bg(line);
-    if let Some((_, accent_selector)) = accent {
-        fill = fill.debug_selector(move || accent_selector.clone());
-    }
+    let line = if selected {
+        hue
+    } else {
+        theme::faded(hue, TAB_LINE_RESTING)
+    };
+    let fill = div()
+        .size_full()
+        .rounded_full()
+        .bg(line)
+        .debug_selector(move || accent_selector.clone());
     tab.child(
         div()
             .absolute()
@@ -32652,16 +32619,16 @@ fn browser_tab(
 }
 
 /// How much of its colour washes a coloured tab at rest.
-const TAB_TINT_RESTING: f32 = 0.07;
+const TAB_TINT_RESTING: f32 = 0.06;
 
 /// How much of its colour washes the current tab when it has one.
-const TAB_TINT_CURRENT: f32 = 0.12;
+const TAB_TINT_CURRENT: f32 = 0.10;
 
 /// How strongly the current coloured tab's edge takes its colour.
-const TAB_EDGE_CURRENT: f32 = 0.45;
+const TAB_EDGE_CURRENT: f32 = 0.38;
 
 /// How strongly a coloured tab that is not current draws its line.
-const TAB_LINE_RESTING: f32 = 0.7;
+const TAB_LINE_RESTING: f32 = 0.65;
 
 /// The clipped row between a tab's edge and its close button: the state dot, the
 /// identity marks, the icon and the title (R2, R4).
@@ -32916,6 +32883,49 @@ pub(super) fn sheet_corners() -> Div {
                 .border_1()
                 .border_color(theme::swatch(palette::BORDER))
                 .rounded(px(radius::XLARGE)),
+        )
+}
+
+/// Wraps a workspace's main content inside the unified Chrome-framed inset sheet (R3).
+///
+/// Hosts, AI Assistant, Runbook Notes, and Settings share this exact outer paper grammar:
+/// a raised `XLARGE`-rounded `PAGE_FLOOR` sheet with a hairline `BORDER` and `sheet_corners`
+/// overlay, inset from the right and bottom chrome by `SESSION_SHEET_GUTTER` (plus the left
+/// when no Chrome secondary sidebar sits immediately beside the sheet).
+pub(super) fn workspace_inset_sheet(
+    content: impl IntoElement,
+    left_gutter: bool,
+    selector: Option<&'static str>,
+    metrics: Metrics,
+) -> Div {
+    let gutter = metrics.scale(SESSION_SHEET_GUTTER);
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .when(left_gutter, |frame| frame.pl(gutter))
+        .pr(gutter)
+        .pb(gutter)
+        .child(
+            div()
+                .when_some(selector, |sheet, name| {
+                    sheet.debug_selector(move || name.to_owned())
+                })
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .rounded(px(radius::XLARGE))
+                .bg(theme::swatch(PAGE_FLOOR))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .elevation(theme::Elevation::Raised)
+                .overflow_hidden()
+                .relative()
+                .child(content)
+                .child(sheet_corners()),
         )
 }
 

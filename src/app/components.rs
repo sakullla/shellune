@@ -3765,6 +3765,84 @@ pub fn sidebar_icon_item(icon: Icon, selected: bool, metrics: Metrics) -> Div {
         .child(icons::icon(icon, metrics.icon_size(), ink))
 }
 
+/// The width of the left global activity rail in non-terminal workspaces, before zoom.
+pub const ACTIVITY_RAIL_WIDTH: f32 = 48.0;
+
+/// The edge of one icon target inside the left global activity rail, before zoom.
+pub const RAIL_ITEM_SIZE: f32 = 34.0;
+
+/// The width of the left-edge active indicator bar in the global activity rail.
+pub const RAIL_INDICATOR_WIDTH: f32 = 3.0;
+
+/// The height of the left-edge active indicator bar in the global activity rail, before zoom.
+pub const RAIL_INDICATOR_HEIGHT: f32 = 18.0;
+
+/// The width of the subtle rule separating primary workspaces from utility entries in the rail.
+pub const RAIL_DIVIDER_WIDTH: f32 = 20.0;
+
+/// One icon target inside the left global activity rail (R1).
+///
+/// Selected entries receive a soft accent tint and accent ink; resting entries sit quietly
+/// on the chrome surface and brighten under the pointer. The caller attaches id, selector,
+/// tooltip, badges, and click handler, then wraps it in [`activity_rail_slot`].
+pub fn activity_rail_button(icon: Icon, selected: bool, metrics: Metrics) -> Div {
+    let size = metrics.scale(RAIL_ITEM_SIZE);
+    let ink = theme::swatch(if selected {
+        palette::ACCENT_ON_TINT
+    } else {
+        palette::TEXT_SECONDARY
+    });
+    let hover_fill = theme::swatch(palette::SURFACE_HOVER);
+    let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
+    div()
+        .group(ICON_GROUP)
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size)
+        .rounded(px(radius::MEDIUM))
+        .cursor_pointer()
+        .text_color(ink)
+        .when(selected, |item| {
+            item.bg(theme::swatch(palette::ACCENT_TINT))
+        })
+        .when(!selected, |item| {
+            item.hover(move |style| style.bg(hover_fill).text_color(hover_ink))
+        })
+        .child(
+            icons::icon(icon, metrics.icon_size(), ink).when(!selected, |svg| {
+                svg.group_hover(ICON_GROUP, move |style| style.text_color(hover_ink))
+            }),
+        )
+}
+
+/// Full-width slot in the left activity rail that centres one [`activity_rail_button`] and
+/// paints the left-edge accent indicator bar when `active` is true (R1).
+pub fn activity_rail_slot(active: bool, button: impl IntoElement, metrics: Metrics) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .when(active, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w(px(RAIL_INDICATOR_WIDTH))
+                    .h(metrics.scale(RAIL_INDICATOR_HEIGHT))
+                    .rounded_tr(px(radius::SMALL))
+                    .rounded_br(px(radius::SMALL))
+                    .bg(theme::swatch(palette::ACCENT)),
+            )
+        })
+        .child(button)
+}
+
 /// The least height of a [`toolbar`]: a control and the bar's own padding.
 const TOOLBAR_MIN_HEIGHT: f32 = 44.0;
 

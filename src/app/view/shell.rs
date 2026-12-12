@@ -4,9 +4,11 @@
 //! quick connect, port forwarding and transfers. The settings page itself is
 //! ["settings"](super::settings), one category and one item at a time.
 //!
-//! The sidebar is gone. Everything a user switches between is a tab in the top bar:
-//! the hosts home first, then one tab per open terminal. Settings sit at the right
-//! end with search, next to the window buttons.
+//! Primary workspaces (Hosts, AI Assistant, Runbook Notes, Settings) live on a slender
+//! 48px left activity rail (`nav.rail`) that hides automatically in terminal sessions so
+//! terminals keep 100% of the window's width. The top bar is a pure terminal tab strip
+//! with window drag regions, ambient status indicators, command search, and platform
+//! window buttons.
 
 use std::rc::Rc;
 
@@ -135,15 +137,15 @@ pub(super) struct SessionBarParts {
 }
 
 /// The logical width the top row needs, less the window buttons it draws, for every
-/// part at its full size (R2, R9): the brand, the hosts tab with its word and a
-/// count, one session tab at [`theme::Metrics::tab_min_width`], the list of every tab,
-/// the new-tab control, a caption gap and the page tools. A narrower window draws the
-/// compact row ([`ShelluneView::header_compact`]).
-const HEADER_FULL_ROW: f32 = 460.0;
+/// part at its full size (R2, R9): the brand (or terminal workspace button), one session
+/// tab at [`theme::Metrics::tab_min_width`], the list of every tab, the new-tab control,
+/// a caption gap and the trailing tools. A narrower window draws the compact row
+/// ([`ShelluneView::header_compact`]).
+const HEADER_FULL_ROW: f32 = 380.0;
 
-/// Additional logical room each pinned full-screen workspace tab (AI, Notes) takes
-/// in the full top bar before collapsing into compact icon-only mode (R1, R10).
-const WORKSPACE_TAB_ROOM: f32 = 76.0;
+/// Subtle right hairline opacity separating the left global activity rail from the
+/// workspace secondary Chrome sidebar or inset sheet.
+const RAIL_BORDER_ALPHA: f32 = 0.55;
 
 /// The logical room one notice of the top row takes as an icon: a newer release, a
 /// failed or conflicting sync, a run this window drives (R2, R9).
@@ -305,64 +307,310 @@ impl ShelluneView {
             .child(self.top_bar(window, cx))
     }
 
-    /// The top row: brand, the hosts tab, the terminal tabs, a new-tab control, the
-    /// blank caption that drags the window, search, settings and (on Windows) the
-    /// window buttons.
+    /// Whether the left global activity rail is shown in the current frame (R1).
+    ///
+    /// Shown across all non-terminal workspaces (Hosts, AI Assistant, Runbook Notes,
+    /// Settings) and automatically hidden in terminal sessions, focus mode, and desktop
+    /// fullscreen so terminals keep 100% of the window width.
+    pub(super) fn shows_activity_rail(&self) -> bool {
+        let destination = self.workspace.destination();
+        !self.shows_terminal(destination) && self.desktop_fullscreen.is_none() && !self.focus_mode
+    }
+
+    /// The slender 48px left global activity rail rendered on `CHROME` in non-terminal
+    /// workspaces (R1, R3).
+    ///
+    /// Top group holds primary workspaces (`nav.hosts`, conditional `nav.ai`, conditional
+    /// `nav.notes`); bottom group holds global tools (`topbar.batch`, conditional
+    /// `topbar.vault`, and `nav.settings` carrying folded sync/update notices).
+    pub(super) fn activity_rail(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = self.strings();
+        let locale = self.workspace.locale();
+        let ux = copy::ux();
+        let destination = self.workspace.destination();
+
+        let hosts_selected = self.home_is_shown();
+        let hosts_count = self.book.hosts().len() + self.book.connections().len();
+        let hosts_name = if hosts_count > 0 {
+            format!("{} ({hosts_count})", strings.nav_hosts)
+        } else {
+            strings.nav_hosts.to_owned()
+        };
+        let hosts_tip = match crate::app::keymap::page_action(Destination::Hosts)
+            .and_then(|spec| self.keymap.label(spec.id))
+        {
+            Some(shortcut) => format!("{hosts_name} \u{b7} {shortcut}"),
+            None => hosts_name,
+        };
+        let hosts_slot = components::activity_rail_slot(
+            hosts_selected,
+            components::activity_rail_button(Icon::Server, hosts_selected, metrics)
+                .id("nav.hosts")
+                .debug_selector(|| "nav.hosts".to_owned())
+                .tooltip(components::tooltip(SharedString::from(hosts_tip)))
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.select(Destination::Hosts, window, cx);
+                })),
+            metrics,
+        );
+
+        let ai_slot = self.ai_enabled.then(|| {
+            let ai_strings = copy::ai_for(locale);
+            let selected = destination == Destination::Ai;
+            let tip = match crate::app::keymap::page_action(Destination::Ai)
+                .and_then(|spec| self.keymap.label(spec.id))
+            {
+                Some(shortcut) => format!("{} \u{b7} {shortcut}", ai_strings.panel_title),
+                None => ai_strings.panel_title.to_owned(),
+            };
+            components::activity_rail_slot(
+                selected,
+                components::activity_rail_button(Icon::Sparkle, selected, metrics)
+                    .id("nav.ai")
+                    .debug_selector(|| "nav.ai".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(tip)))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.select(Destination::Ai, window, cx);
+                    })),
+                metrics,
+            )
+        });
+
+        let notes_slot = self.notes_enabled.then(|| {
+            let notes_strings = copy::notes_for(locale);
+            let selected = destination == Destination::Notes;
+            let count = self.notes.notes().len();
+            let name = if count > 0 {
+                format!("{} ({count})", notes_strings.title)
+            } else {
+                notes_strings.title.to_owned()
+            };
+            let tip = match crate::app::keymap::page_action(Destination::Notes)
+                .and_then(|spec| self.keymap.label(spec.id))
+            {
+                Some(shortcut) => format!("{name} \u{b7} {shortcut}"),
+                None => name,
+            };
+            components::activity_rail_slot(
+                selected,
+                components::activity_rail_button(Icon::File, selected, metrics)
+                    .id("nav.notes")
+                    .debug_selector(|| "nav.notes".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(tip)))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.select(Destination::Notes, window, cx);
+                    })),
+                metrics,
+            )
+        });
+
+        // Bottom utility group: Batch task centre, conditional Vault lock, and Settings.
+        let batch_selected = self.batch.view().is_open();
+        let batch_folded = self
+            .batch_notice()
+            .filter(|_| self.topbar_notice_form() == NoticeForm::Folded);
+        let batch_tip = match &batch_folded {
+            Some((label, _)) => format!("{label} \u{b7} {}", ux.batch_run_background_hint),
+            None => format!(
+                "{} \u{b7} {}",
+                ux.batch_center_open, ux.batch_center_open_hint
+            ),
+        };
+        let batch_slot = components::activity_rail_slot(
+            false,
+            components::activity_rail_button(Icon::Layers, batch_selected, metrics)
+                .id("topbar.batch")
+                .debug_selector(|| "topbar.batch".to_owned())
+                .tooltip(components::tooltip(SharedString::from(batch_tip)))
+                .when_some(batch_folded.clone(), |btn, (_, tone)| {
+                    btn.child(notice_badge(tone, "topbar.batch.active", metrics))
+                })
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if batch_folded.is_some() && this.batch.show_active_run() {
+                        cx.notify();
+                    } else {
+                        this.open_batch_library(cx);
+                    }
+                })),
+            metrics,
+        );
+
+        let vault_slot = self.security_topbar_lock_shown().then(|| {
+            let (icon, tip, locked) = self.vault_control_parts();
+            components::activity_rail_slot(
+                false,
+                components::activity_rail_button(icon, locked, metrics)
+                    .id("topbar.vault")
+                    .debug_selector(|| "topbar.vault".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(tip)))
+                    .when(locked, |btn| {
+                        btn.child(notice_badge(Tone::Warning, "topbar.vault.locked", metrics))
+                    })
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_vault_lock_control(cx);
+                    })),
+                metrics,
+            )
+        });
+
+        let settings_selected = destination == Destination::Settings;
+        let (settings_tip, sync, leads_to_update) = self.settings_control_parts();
+        let leads_to_sync = sync.is_some();
+        let settings_slot = components::activity_rail_slot(
+            settings_selected,
+            components::activity_rail_button(Icon::Settings, settings_selected, metrics)
+                .id("nav.settings")
+                .debug_selector(|| "nav.settings".to_owned())
+                .tooltip(components::tooltip(SharedString::from(settings_tip)))
+                .when_some(sync, |btn, (_, tone)| {
+                    btn.child(notice_badge(tone, "topbar.sync", metrics))
+                })
+                .when(leads_to_update, |btn| {
+                    let tone = sync.map_or(Tone::Accent, |(_, tone)| tone);
+                    btn.child(notice_badge(tone, "topbar.update", metrics))
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.activate_settings_control(leads_to_sync, leads_to_update, window, cx);
+                })),
+            metrics,
+        );
+
+        let top_group = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w_full()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(hosts_slot)
+            .children(ai_slot)
+            .children(notes_slot);
+
+        let bottom_group = div()
+            .mt_auto()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w_full()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(
+                div()
+                    .flex_none()
+                    .w(metrics.scale(components::RAIL_DIVIDER_WIDTH))
+                    .h(px(components::HAIRLINE_WIDTH))
+                    .mb(metrics.scale(spacing::HAIRLINE))
+                    .bg(theme::swatch(palette::BORDER)),
+            )
+            .child(batch_slot)
+            .children(vault_slot)
+            .child(settings_slot);
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(metrics.scale(components::ACTIVITY_RAIL_WIDTH))
+            .min_h_0()
+            .py(metrics.scale(spacing::TIGHT))
+            .bg(theme::swatch(palette::CHROME))
+            .border_r_1()
+            .border_color(theme::faded(
+                theme::swatch(palette::BORDER),
+                RAIL_BORDER_ALPHA,
+            ))
+            .debug_selector(|| "nav.rail".to_owned())
+            .child(top_group)
+            .child(bottom_group)
+    }
+
+    /// The top row: brand (aligned to the left activity rail in workspace views), a single
+    /// workspace-return button in terminal views, the terminal tabs, an explicit empty-state
+    /// `+ New terminal` trigger (or `+` beside open tabs), the blank caption that drags the
+    /// window, active status notices, trailing tools and (on Windows) the window buttons.
     ///
     /// It draws no surface of its own: it is the first row of the session header, which
-    /// owns the band's background and its one bottom edge (R12).
+    /// owns the band's background and its one bottom edge (R2, R12).
     pub(super) fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
         let platform = Platform::current();
         let height = metrics.header_height();
         let compact = self.header_compact();
+        let shows_rail = self.shows_activity_rail();
 
-        let leading_room = if platform == Platform::MacOs {
-            super::titlebar::traffic_light_room(metrics)
+        let brand = if platform == Platform::MacOs {
+            self.drag_area("brand.drag")
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(height)
+                .pl(super::titlebar::traffic_light_room(metrics))
+        } else if shows_rail {
+            self.drag_area("brand.drag")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(height)
+                .w(metrics.scale(components::ACTIVITY_RAIL_WIDTH))
+                .when(!compact, |row| {
+                    row.child(brand_mark(metrics.scale(BRAND_MARK_SIZE), metrics))
+                })
         } else {
-            metrics.scale(spacing::SNUG)
+            self.drag_area("brand.drag")
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(height)
+                .pl(metrics.scale(spacing::SNUG))
+                // A compact row keeps the blank lead, which still drags the window, and
+                // gives the mark's room to the current tab (R2, R9).
+                .when(!compact, |row| {
+                    row.pr(metrics.scale(spacing::TIGHT))
+                        .child(brand_mark(metrics.scale(BRAND_MARK_SIZE), metrics))
+                })
         };
-        let brand = self
-            .drag_area("brand.drag")
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(height)
-            .pl(leading_room)
-            // A compact row keeps the blank lead, which still drags the window, and
-            // gives the mark's room to the current tab (R2, R9).
-            .when(platform != Platform::MacOs && !compact, |row| {
-                row.pr(metrics.scale(spacing::TIGHT))
-                    .child(brand_mark(metrics.scale(BRAND_MARK_SIZE), metrics))
-            });
 
-        // The tabs stand in the middle of the head (ADR-7). The hosts tab is pinned and
-        // never cut: the row's narrowest is at least its width. The session tabs scroll
-        // beside it once they do not fit, and only they give up room (R2).
-        // A short rule sets the pinned page apart from the sessions, as a browser sets
-        // its pinned tabs apart: the hosts tab is a place, the others are connections.
+        // In workspace views on Windows/Linux, align the first tab / "+ New terminal"
+        // trigger cleanly with the secondary sidebar's 8px left margin right of the rail.
+        let rail_lead_spacer = (shows_rail && platform != Platform::MacOs && !compact)
+            .then(|| div().flex_none().w(metrics.scale(spacing::TIGHT)));
+
+        // In terminal views the left activity rail auto-hides for 100% terminal width;
+        // a single concise workspace-return button restores Hosts and expands the rail (R2).
         let has_tabs = !self.workspace.layout().tabs().is_empty();
-        let home = div()
-            .flex()
-            .items_center()
-            .flex_none()
-            .gap(metrics.scale(spacing::HALF))
-            .h(height)
-            .child(self.home_tab(cx))
-            .when(self.ai_enabled, |row| row.child(self.ai_nav_tab(cx)))
-            .when(self.notes_enabled, |row| row.child(self.notes_nav_tab(cx)))
-            .when(has_tabs && !compact, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .mx(metrics.scale(spacing::HALF))
-                        .w(px(components::HAIRLINE_WIDTH))
-                        .h(metrics.scale(TAB_RULE_HEIGHT))
-                        .bg(theme::swatch(palette::BORDER_STRONG))
-                        .debug_selector(|| "nav.hosts.rule".to_owned()),
+        let workspace_return = (!shows_rail).then(|| {
+            let shortcut = crate::app::keymap::page_action(Destination::Hosts)
+                .and_then(|spec| self.keymap.label(spec.id));
+            let tooltip = match shortcut {
+                Some(shortcut) => format!("{} \u{b7} {shortcut}", ux.workspace_return),
+                None => ux.workspace_return.to_owned(),
+            };
+            div()
+                .flex()
+                .items_center()
+                .flex_none()
+                .gap(metrics.scale(spacing::HALF))
+                .h(height)
+                .child(
+                    self.bar_icon("nav.hosts", Icon::Grid, tooltip, false)
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.select(Destination::Hosts, window, cx);
+                        })),
                 )
-            });
+                .when(has_tabs && !compact, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .mx(metrics.scale(spacing::HALF))
+                            .w(px(components::HAIRLINE_WIDTH))
+                            .h(metrics.scale(TAB_RULE_HEIGHT))
+                            .bg(theme::swatch(palette::BORDER))
+                            .debug_selector(|| "nav.hosts.rule".to_owned()),
+                    )
+                })
+        });
+
         let tabs = div()
             .flex()
             .items_center()
@@ -370,9 +618,7 @@ impl ShelluneView {
             .min_w_0()
             .h(height)
             .overflow_hidden()
-            .when(!self.workspace.layout().tabs().is_empty(), |row| {
-                row.child(self.tab_strip(window, cx))
-            });
+            .when(has_tabs, |row| row.child(self.tab_strip(window, cx)));
 
         let trailing = div()
             .flex()
@@ -380,7 +626,7 @@ impl ShelluneView {
             .items_center()
             .gap(metrics.scale(spacing::HALF))
             .pr(metrics.scale(spacing::HAIRLINE))
-            .when(!compact && self.can_focus_mode(), |row| {
+            .when(!shows_rail && !compact && self.can_focus_mode(), |row| {
                 let tooltip = match self.keymap.label("view.focus") {
                     Some(shortcut) => format!("{} ({shortcut})", ux.focus_mode_enter),
                     None => ux.focus_mode_enter.to_owned(),
@@ -392,35 +638,17 @@ impl ShelluneView {
                         })),
                 )
             })
-            .when(self.security_topbar_lock_shown(), |row| {
-                let security = copy::security_for(self.workspace.locale());
-                let locked = self.vault_locked();
-                let verifying = self.security_verifying();
-                let tip = if verifying {
-                    security.lock_state_verifying.to_owned()
-                } else if locked {
-                    security.topbar_unlock_tip.to_owned()
-                } else {
-                    security.topbar_lock_tip.to_owned()
-                };
+            .when(!shows_rail && self.security_topbar_lock_shown(), |row| {
+                let (icon, tip, locked) = self.vault_control_parts();
                 row.child(
-                    self.bar_icon(
-                        "topbar.vault",
-                        if locked { Icon::Lock } else { Icon::Unlock },
-                        tip,
-                        locked,
-                    )
-                    .relative()
-                    .when(locked, |btn| {
-                        btn.child(notice_badge(Tone::Warning, "topbar.vault.locked", metrics))
-                    })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        if this.vault_locked() {
-                            this.security_begin(Vec::new(), cx);
-                        } else {
-                            this.security_lock_now(cx);
-                        }
-                    })),
+                    self.bar_icon("topbar.vault", icon, tip, locked)
+                        .relative()
+                        .when(locked, |btn| {
+                            btn.child(notice_badge(Tone::Warning, "topbar.vault.locked", metrics))
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.toggle_vault_lock_control(cx);
+                        })),
                 )
             })
             .child(
@@ -437,7 +665,7 @@ impl ShelluneView {
                     this.toggle_palette(window, cx);
                 })),
             )
-            .child(self.settings_button(cx));
+            .when(!shows_rail, |row| row.child(self.settings_button(cx)));
 
         let controls = self.window_controls(window, cx);
         div()
@@ -448,7 +676,8 @@ impl ShelluneView {
             .w_full()
             .debug_selector(|| "topbar".to_owned())
             .child(brand)
-            .child(home)
+            .children(rail_lead_spacer)
+            .children(workspace_return)
             .child(tabs)
             // Beside the strip rather than inside it: the strip clips what does not
             // fit, and the list of every tab has to stay reachable when it does (R2).
@@ -468,7 +697,7 @@ impl ShelluneView {
             )
             // Active SFTP/SCP transfer progress, overwrite prompt, paused or failure pill (R9).
             .children(self.transfer_topbar_pill(cx))
-            // The task library belongs to the home page; an active run has its own indicator.
+            // Active background batch run indicator (saved library entry lives in nav.rail).
             .children(self.batch_topbar_control(cx))
             // A failed sync or a conflict waiting for an answer is said here, on every
             // page, and a press opens the sync settings (R8, R10).
@@ -989,14 +1218,11 @@ impl ShelluneView {
         // parts above; without that room the row folds them into its controls instead
         // of letting the current tab give way (R2).
         let notices = (self.topbar_notice_count()
-            + usize::from(self.security_topbar_lock_shown())
+            + usize::from(!self.shows_activity_rail() && self.security_topbar_lock_shown())
             + usize::from(self.mcp_topbar_visible())) as f32;
-        let workspace_tabs =
-            (usize::from(self.ai_enabled) + usize::from(self.notes_enabled)) as f32;
         self.viewport_width
-            < metrics.scale(
-                HEADER_FULL_ROW + WORKSPACE_TAB_ROOM * workspace_tabs + NOTICE_ICON_ROOM * notices,
-            ) + super::titlebar::window_controls_width(Platform::current())
+            < metrics.scale(HEADER_FULL_ROW + NOTICE_ICON_ROOM * notices)
+                + super::titlebar::window_controls_width(Platform::current())
     }
 
     /// How many notices the top row has to show: active/pending transfers, a newer release,
@@ -1177,11 +1403,8 @@ impl ShelluneView {
         }
         let metrics = self.metrics();
         let notices = self.topbar_notice_count() as f32;
-        let workspace_tabs =
-            (usize::from(self.ai_enabled) + usize::from(self.notes_enabled)) as f32;
-        let words = metrics.scale(
-            HEADER_FULL_ROW + WORKSPACE_TAB_ROOM * workspace_tabs + NOTICE_WORDS_ROOM * notices,
-        ) + super::titlebar::window_controls_width(Platform::current());
+        let words = metrics.scale(HEADER_FULL_ROW + NOTICE_WORDS_ROOM * notices)
+            + super::titlebar::window_controls_width(Platform::current());
         if self.viewport_width >= words.max(metrics.scale(super::update::TOPBAR_FULL_CHIP_WIDTH)) {
             NoticeForm::Words
         } else {
@@ -1189,16 +1412,34 @@ impl ShelluneView {
         }
     }
 
-    /// The top row's settings button.
-    ///
-    /// In a compact row it also carries the notices that lead into the settings - a
-    /// failed or conflicting sync, a newer release - as a mark in the first one's tone,
-    /// their words in its tooltip, and a press that opens the page the first one leads
-    /// to: the sync settings, else the update card. A full row draws them on their own
-    /// (R2, R9).
-    fn settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Icon, tooltip and locked state shared by the rail and terminal top-bar vault buttons.
+    fn vault_control_parts(&self) -> (Icon, String, bool) {
+        let security = copy::security_for(self.workspace.locale());
+        let locked = self.vault_locked();
+        let verifying = self.security_verifying();
+        let tip = if verifying {
+            security.lock_state_verifying.to_owned()
+        } else if locked {
+            security.topbar_unlock_tip.to_owned()
+        } else {
+            security.topbar_lock_tip.to_owned()
+        };
+        (if locked { Icon::Lock } else { Icon::Unlock }, tip, locked)
+    }
+
+    /// Toggles the vault lock/unlock flow from either the left rail or terminal top bar.
+    fn toggle_vault_lock_control(&mut self, cx: &mut Context<Self>) {
+        if self.vault_locked() {
+            self.security_begin(Vec::new(), cx);
+        } else {
+            self.security_lock_now(cx);
+        }
+    }
+
+    /// Tooltip and folded sync/update notice state shared by the rail and terminal top-bar
+    /// settings controls.
+    fn settings_control_parts(&self) -> (String, Option<(&'static str, Tone)>, bool) {
         let ux = copy::ux();
-        let metrics = self.metrics();
         let folded = self.topbar_notice_form() == NoticeForm::Folded;
         let sync = self.sync_notice().filter(|_| folded);
         let update = self.update_notice().filter(|_| folded);
@@ -1216,8 +1457,33 @@ impl ShelluneView {
             tooltip.push_str(" \u{b7} ");
             tooltip.push_str(&label);
         }
+        (tooltip, sync, update.is_some())
+    }
+
+    /// Routes a click on the settings button directly to sync/update settings when those
+    /// notices are folded onto it, otherwise to Settings.
+    fn activate_settings_control(
+        &mut self,
+        leads_to_sync: bool,
+        leads_to_update: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if leads_to_sync {
+            self.open_sync_settings(window, cx);
+        } else if leads_to_update {
+            self.open_update_settings(window, cx);
+        } else {
+            self.select(Destination::Settings, window, cx);
+        }
+    }
+
+    /// The top row's settings button, shown in terminal views while the left activity rail
+    /// is auto-hidden (R2, R9).
+    fn settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let (tooltip, sync, leads_to_update) = self.settings_control_parts();
         let leads_to_sync = sync.is_some();
-        let leads_to_update = update.is_some();
         self.bar_icon(
             "nav.settings",
             Icon::Settings,
@@ -1234,13 +1500,7 @@ impl ShelluneView {
             button.child(notice_badge(tone, "topbar.update", metrics))
         })
         .on_click(cx.listener(move |this, _event, window, cx| {
-            if leads_to_sync {
-                this.open_sync_settings(window, cx);
-            } else if leads_to_update {
-                this.open_update_settings(window, cx);
-            } else {
-                this.select(Destination::Settings, window, cx);
-            }
+            this.activate_settings_control(leads_to_sync, leads_to_update, window, cx);
         }))
     }
 
@@ -1300,148 +1560,16 @@ impl ShelluneView {
             .tooltip(components::tooltip(SharedString::from(tooltip)))
     }
 
-    /// The pinned first tab: the hosts home.
+    /// Opens the new-terminal launcher (local shells, quick connect, and saved hosts).
     ///
-    /// It has the shape of every other tab (R2) and the parts a page has: no state dot
-    /// and no close button, since the home is not a session and cannot be closed. It
-    /// sits outside the scrolling strip, so it is always one click away.
-    ///
-    /// It is its icon alone at every width, as a browser's pinned tab is: the sidebar
-    /// of the page it opens already heads its list "All hosts", so the word beside the
-    /// icon only repeated it and took the session tabs' room. The name, the count and
-    /// the shortcut are in its tooltip, so nothing of it is lost (R2, R9).
-    fn home_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let selected = self.home_is_shown();
-        let compact = self.header_compact();
-        // Every saved record the page lists, desktop and serial ones too.
-        let count = self.book.hosts().len() + self.book.connections().len();
-        // The hint reads the binding in force, so a rebound or unbound shortcut is
-        // described as it really is (R5).
-        let shortcut = crate::app::keymap::page_action(Destination::Hosts)
-            .and_then(|spec| self.keymap.label(spec.id));
-        // The count of saved records is the sidebar's: beside the word it read as part
-        // of the name ("Hosts 1"), so the tab names the page and its tooltip counts.
-        let name = if count > 0 {
-            format!("{} ({count})", strings.nav_hosts)
-        } else {
-            strings.nav_hosts.to_owned()
-        };
-        let tooltip = match shortcut {
-            Some(shortcut) => format!("{name} · {shortcut}"),
-            None => name,
-        };
-        super::browser_tab("nav.hosts", "nav.hosts".to_owned(), selected, None, metrics)
-            // Pinned and always there, so it is only as wide as its icon: the room it
-            // does not take is the session tabs'. The padding is the same on both sides
-            // so the icon sits in the middle of a square-ish target.
-            .flex_none()
-            .justify_center()
-            .min_w(metrics.tab_height())
-            .pr(metrics.scale(spacing::SNUG - 2.0))
-            .tooltip(components::tooltip(SharedString::from(tooltip)))
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.select(Destination::Hosts, window, cx);
-            }))
-            .child(super::tab_icon(Icon::Server, selected, metrics))
-            // A roomy head names the page beside its icon: an unlabelled square at the
-            // start of the strip read as a stray button rather than as the place the
-            // hosts live. A compact head keeps the icon alone for the session tabs.
-            .when(!compact, |tab| {
-                tab.gap(metrics.scale(spacing::NARROW)).child(
-                    div()
-                        .flex_none()
-                        .debug_selector(|| "nav.hosts.label".to_owned())
-                        .child(components::line_text(strings.nav_hosts)),
-                )
-            })
-    }
-
-    /// Pinned top-bar entry for the full-screen AI chat workspace (R1).
-    fn ai_nav_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let shared = copy::shared_for(locale);
-        let ai_strings = copy::ai_for(locale);
-        let selected = self.workspace.destination() == Destination::Ai;
-        let compact = self.header_compact();
-        let shortcut = crate::app::keymap::page_action(Destination::Ai)
-            .and_then(|spec| self.keymap.label(spec.id));
-        let tooltip = match shortcut {
-            Some(shortcut) => format!("{} · {shortcut}", ai_strings.panel_title),
-            None => ai_strings.panel_title.to_owned(),
-        };
-        super::browser_tab("nav.ai", "nav.ai".to_owned(), selected, None, metrics)
-            .flex_none()
-            .justify_center()
-            .min_w(metrics.tab_height())
-            .pr(metrics.scale(spacing::SNUG - spacing::HALF))
-            .tooltip(components::tooltip(SharedString::from(tooltip)))
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.select(Destination::Ai, window, cx);
-            }))
-            .child(super::tab_icon(Icon::Sparkle, selected, metrics))
-            .when(!compact, |tab| {
-                tab.gap(metrics.scale(spacing::NARROW)).child(
-                    div()
-                        .flex_none()
-                        .debug_selector(|| "nav.ai.label".to_owned())
-                        .child(components::line_text(shared.nav_ai)),
-                )
-            })
-    }
-
-    /// Pinned top-bar entry for the full-screen Runbook notes workspace (R1, R5).
-    fn notes_nav_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let shared = copy::shared_for(locale);
-        let notes_strings = copy::notes_for(locale);
-        let selected = self.workspace.destination() == Destination::Notes;
-        let compact = self.header_compact();
-        let count = self.notes.notes().len();
-        let name = if count > 0 {
-            format!("{} ({count})", notes_strings.title)
-        } else {
-            notes_strings.title.to_owned()
-        };
-        let shortcut = crate::app::keymap::page_action(Destination::Notes)
-            .and_then(|spec| self.keymap.label(spec.id));
-        let tooltip = match shortcut {
-            Some(shortcut) => format!("{name} · {shortcut}"),
-            None => name,
-        };
-        super::browser_tab("nav.notes", "nav.notes".to_owned(), selected, None, metrics)
-            .flex_none()
-            .justify_center()
-            .min_w(metrics.tab_height())
-            .pr(metrics.scale(spacing::SNUG - spacing::HALF))
-            .tooltip(components::tooltip(SharedString::from(tooltip)))
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.select(Destination::Notes, window, cx);
-            }))
-            .child(super::tab_icon(Icon::File, selected, metrics))
-            .when(!compact, |tab| {
-                tab.gap(metrics.scale(spacing::NARROW)).child(
-                    div()
-                        .flex_none()
-                        .debug_selector(|| "nav.notes.label".to_owned())
-                        .child(components::line_text(shared.nav_notes)),
-                )
-            })
-    }
-
-    /// "+" opens the default shell in a new tab; the chevron lists every shell, quick
-    /// connect and the saved hosts.
-    ///
-    /// A compact row has "+" alone: the shells are in the palette and on the hosts
-    /// home's own menu, one click away on the hosts tab, and quick connect is on that
-    /// page too (R9).
+    /// When no terminal tabs are open in a full top bar, renders as an explicit
+    /// `+ New terminal` lightweight pill so the trigger is immediately unambiguous (R2).
+    /// Once tabs are open — or in compact mode — renders as a compact `+` icon button.
     fn new_tab_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
         let compact = self.header_compact();
+        let has_tabs = !self.workspace.layout().tabs().is_empty();
         let open = self.shell_menu_open && !self.shell_menu_home;
         let size = if compact {
             metrics.hit_target()
@@ -1449,40 +1577,96 @@ impl ShelluneView {
             metrics.compact_control_height()
         };
         let new_shell = self.keymap.label("shell.new");
-        // One control: the press opens the launcher - the shells, the saved hosts and
-        // a typed address in one searchable list - and Enter there opens the default
-        // shell, so a new local tab is still one press and a key away. The shortcut
-        // opens the default shell directly.
         let tooltip = match new_shell {
-            Some(shortcut) => format!("{} · {} {shortcut}", ux.new_tab_menu, ux.new_tab),
+            Some(shortcut) => format!("{} \u{b7} {} {shortcut}", ux.new_tab_menu, ux.new_tab),
             None => ux.new_tab_menu.to_owned(),
+        };
+        let on_click = cx.listener(|this, _event, window, cx| {
+            if this.shell_menu_open && !this.shell_menu_home {
+                this.close_shell_menu(cx);
+            } else {
+                this.open_launcher(window, cx);
+            }
+        });
+        let button = if !has_tabs && !compact {
+            let resting_ink = theme::swatch(if open {
+                palette::TEXT_PRIMARY
+            } else {
+                palette::TEXT_SECONDARY
+            });
+            let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
+            let hover_fill = theme::swatch(palette::SURFACE_HOVER);
+            let hover_border = theme::swatch(palette::BORDER_STRONG);
+            div()
+                .group(components::ICON_GROUP)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::NARROW))
+                .h(metrics.compact_control_height())
+                .px(metrics.scale(spacing::SNUG))
+                .rounded_full()
+                .bg(theme::swatch(if open {
+                    palette::SURFACE_SELECTED
+                } else {
+                    palette::SURFACE
+                }))
+                .border_1()
+                .border_color(theme::swatch(if open {
+                    palette::BORDER_STRONG
+                } else {
+                    palette::BORDER
+                }))
+                .text_size(metrics.label_size())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(resting_ink)
+                .cursor_pointer()
+                .when(!open, |pill| {
+                    pill.hover(move |style| {
+                        style
+                            .bg(hover_fill)
+                            .border_color(hover_border)
+                            .text_color(hover_ink)
+                    })
+                })
+                .child(
+                    icons::icon(Icon::Plus, metrics.small_icon_size(), resting_ink).when(
+                        !open,
+                        |svg| {
+                            svg.group_hover(components::ICON_GROUP, move |style| {
+                                style.text_color(hover_ink)
+                            })
+                        },
+                    ),
+                )
+                .child(components::line_text(ux.new_terminal))
+                .id("header.primary")
+                .debug_selector(|| "header.primary".to_owned())
+                .when(!open, |pill| {
+                    pill.tooltip(components::tooltip(SharedString::from(tooltip)))
+                })
+                .on_click(on_click)
+        } else {
+            components::icon_only_button(Icon::Plus, metrics)
+                .size(size)
+                .rounded(px(radius::MEDIUM))
+                .when(open, |button| {
+                    button.bg(theme::swatch(palette::SURFACE_SELECTED))
+                })
+                .id("header.primary")
+                .debug_selector(|| "header.primary".to_owned())
+                .when(!open, |button| {
+                    button.tooltip(components::tooltip(SharedString::from(tooltip)))
+                })
+                .on_click(on_click)
         };
         let control = div()
             .relative()
             .flex()
             .flex_none()
             .items_center()
-            .ml(metrics.scale(spacing::HAIRLINE))
-            .child(
-                components::icon_only_button(Icon::Plus, metrics)
-                    .size(size)
-                    .rounded(px(radius::MEDIUM))
-                    .when(open, |button| {
-                        button.bg(theme::swatch(palette::SURFACE_SELECTED))
-                    })
-                    .id("header.primary")
-                    .debug_selector(|| "header.primary".to_owned())
-                    .when(!open, |button| {
-                        button.tooltip(components::tooltip(SharedString::from(tooltip)))
-                    })
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        if this.shell_menu_open && !this.shell_menu_home {
-                            this.close_shell_menu(cx);
-                        } else {
-                            this.open_launcher(window, cx);
-                        }
-                    })),
-            );
+            .when(has_tabs, |row| row.ml(metrics.scale(spacing::HAIRLINE)))
+            .child(button);
         // Records where the control is drawn, for the menu that hangs from it.
         let anchor = self.shell_menu_anchor.clone();
         control.child(

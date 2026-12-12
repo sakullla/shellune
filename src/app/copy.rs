@@ -4092,6 +4092,10 @@ pub struct UxStrings {
     pub picker_no_match: &'static str,
     /// Generic "Clear filter" button label for empty search states
     pub clear_filter: &'static str,
+    /// Empty-state top-bar trigger label to open a new terminal session
+    pub new_terminal: &'static str,
+    /// Tooltip for the terminal-mode top-bar button that returns to Hosts and reveals the rail
+    pub workspace_return: &'static str,
 }
 
 impl UxStrings {
@@ -4766,6 +4770,8 @@ impl UxStrings {
             self.picker_search_credentials,
             self.picker_no_match,
             self.clear_filter,
+            self.new_terminal,
+            self.workspace_return,
         ]
     }
 }
@@ -5441,6 +5447,8 @@ included",
     picker_search_credentials: "Search shared passwords\u{2026}",
     picker_no_match: "No matching items",
     clear_filter: "Clear filter",
+    new_terminal: "New terminal",
+    workspace_return: "Hosts & workspaces",
 };
 
 /// Simplified Chinese.
@@ -6111,6 +6119,8 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     picker_search_credentials: "搜索共享密码\u{2026}",
     picker_no_match: "无匹配项",
     clear_filter: "清除筛选",
+    new_terminal: "新建终端",
+    workspace_return: "返回主机与工作区",
 };
 
 /// The redesigned-shell strings of the current language.
@@ -9440,6 +9450,16 @@ notes_strings! {
     insert_snippet_empty: "No saved snippets yet", "暂无已保存的快捷命令";
     /// Parameter fill hint when prefilled from live session metadata
     template_builtin_hint: "Live from active session", "实时取自当前活跃会话";
+    /// Empty-state secondary button: start a note from a template
+    from_template: "From template", "从模板创建";
+    /// Empty-state secondary button: import Markdown notes
+    import_markdown_action: "Import Markdown", "导入 Markdown";
+    /// Navigation rail item: every note in the library
+    nav_all_notes: "All notes", "全部笔记";
+    /// Navigation rail item: notes scoped globally
+    nav_global_notes: "Global notes", "全局笔记";
+    /// Compact search placeholder for the single-row notes list toolbar
+    search_short: "Search notes…", "搜索笔记…";
 }
 
 /// The notes strings of one language.
@@ -10203,6 +10223,18 @@ ai_strings! {
     code_save_note: "Save block as note", "单块存为笔记";
     /// Model badge tooltip / default tag in picker
     model_default_badge: "Default", "默认";
+    /// Prominent sidebar primary/tonal action to start a new AI conversation
+    new_conversation: "New conversation", "新建对话";
+    /// Tooltip when collapsing the open AI conversation sidebar
+    sidebar_collapse: "Collapse sidebar", "收起侧栏";
+    /// Tooltip when expanding the collapsed AI conversation sidebar
+    sidebar_expand: "Show conversations", "展开对话列表";
+    /// Compact search placeholder inside the AI conversation sidebar
+    sidebar_search_short: "Search conversations…", "搜索对话…";
+    /// Compact segmented scope label for temporary/session AI threads
+    scope_sessions_short: "Temp", "临时";
+    /// Tooltip hint on the fullscreen conversation title indicating double-click rename
+    rename_thread_hint: "Double-click to rename", "双击重命名对话";
 }
 
 /// The AI strings of one language.

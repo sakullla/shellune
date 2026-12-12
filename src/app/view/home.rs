@@ -847,31 +847,7 @@ impl ShelluneView {
     /// The inset card the main column sits in: the page's floor with a hairline edge and
     /// a soft lift, rounded, a margin of chrome around it on the right and below.
     fn home_card(&self, main: Stateful<Div>) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .pr(metrics.scale(spacing::TIGHT))
-            .pb(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .debug_selector(|| "home.card".to_owned())
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .rounded(px(radius::XLARGE))
-                    .bg(theme::swatch(super::PAGE_FLOOR))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .elevation(theme::Elevation::Raised)
-                    .overflow_hidden()
-                    .relative()
-                    .child(main)
-                    .child(super::sheet_corners()),
-            )
+        super::workspace_inset_sheet(main, false, Some("home.card"), self.metrics())
     }
 
     /// The sidebar: every record, the favourites, the recent hosts, the groups, and the
