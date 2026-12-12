@@ -24,7 +24,8 @@ use shellune_ai::{
 };
 use shellune_core::{
     AiProtocol, AiProviderConfig, AiProviderId, AiReasoningEffort, GroupPath, HostId, MdBlock,
-    NoteId, NoteScope, SecretString, SessionId, ai_requires_insecure_http_confirmation,
+    NoteId, NoteScope, SecretString, SessionId, SessionKind,
+    ai_requires_insecure_http_confirmation,
 };
 use shellune_mcp::{
     ApprovalContext, ApprovalOperation, CreateNoteInput, DEFAULT_COMMAND_BLOCKS_LIMIT,
@@ -424,24 +425,46 @@ impl ShelluneView {
     }
 
     /// Cleans up any active Assistant tool loops, pending tool approvals, and per-session
-    /// non-high-risk tool grants associated with a closed terminal session (R3, R4).
+    /// non-high-risk tool grants associated with a closed or restarted terminal session (R3, R4).
     pub(super) fn ai_on_session_closed(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         let session_scope = format!("session:{session_id}");
+        let host_scope =
+            self.workspace
+                .session(session_id)
+                .and_then(|session| match session.kind() {
+                    SessionKind::Remote { host }
+                    | SessionKind::Rdp { host }
+                    | SessionKind::Vnc { host }
+                    | SessionKind::Serial { host }
+                    | SessionKind::Telnet { host } => Some(format!("host:{host}")),
+                    SessionKind::Local { .. } => None,
+                });
+        let matches_scope =
+            |scope: &str| scope == session_scope || host_scope.as_deref() == Some(scope);
         let affected_convs: Vec<String> = self
             .ai_panel
             .streams
             .iter()
             .filter(|(_, stream)| {
-                (stream.session_id == Some(session_id) || stream.scope == session_scope)
+                let bound_to_session = stream.session_id == Some(session_id)
+                    || stream.scope == session_scope
+                    || (stream.session_id.is_none() && matches_scope(&stream.scope));
+                bound_to_session
                     && (stream.assistant_mode
                         || stream.current_approval.is_some()
                         || stream.running_tool.is_some())
             })
             .map(|(conv_id, _)| conv_id.clone())
             .collect();
-        for conv_id in affected_convs {
-            self.ai_cancel_stream_for(&conv_id, cx);
+        for conv_id in &affected_convs {
+            self.ai_cancel_stream_for(conv_id, cx);
+            self.ai_panel.clear_session_allowed_tools(conv_id);
         }
+        let active_session_thread = self.ai_panel.active_threads.get(&session_scope).cloned();
+        let active_host_thread = host_scope
+            .as_ref()
+            .and_then(|hs| self.ai_panel.active_threads.get(hs))
+            .cloned();
         let grant_convs: Vec<String> = self
             .ai_panel
             .session_allowed_tools
@@ -449,8 +472,10 @@ impl ShelluneView {
             .filter(|conv_id| {
                 self.ai_history
                     .get(conv_id)
-                    .is_some_and(|conv| conv.effective_scope() == session_scope)
-                    || conv_id.as_str() == session_scope.as_str()
+                    .is_some_and(|conv| matches_scope(conv.effective_scope()))
+                    || matches_scope(conv_id.as_str())
+                    || active_session_thread.as_deref() == Some(conv_id.as_str())
+                    || active_host_thread.as_deref() == Some(conv_id.as_str())
             })
             .cloned()
             .collect();
@@ -470,18 +495,26 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Clears transient AI panel UI state (confirm bars, rename input, edit mode,
-    /// chip preview, slash popover dismissal) without touching conversation history.
-    pub(super) fn ai_reset_transient_ui(&mut self) {
+    /// Clears transient UI overlays (confirm bars, rename input, slash dismissal,
+    /// keyboard reply index) without discarding draft-owned state (`editing_turn`,
+    /// `edit_snapshot`, `preview_chip`), which [`Self::ai_sync_composer_draft`] saves
+    /// and restores per conversation.
+    fn ai_reset_non_draft_transient_ui(&mut self) {
         self.ai_panel.pending_clear = false;
         self.ai_panel.pending_delete_thread = None;
         self.ai_panel.renaming_thread = None;
-        self.ai_panel.editing_turn = None;
-        self.ai_panel.edit_snapshot = None;
-        self.ai_panel.preview_chip = None;
         self.ai_panel.slash_highlight = 0;
         self.ai_panel.slash_dismissed_text = None;
         self.ai_panel.keyboard_reply = None;
+    }
+
+    /// Clears transient AI panel UI state (confirm bars, rename input, edit mode,
+    /// chip preview, slash popover dismissal) without touching conversation history.
+    pub(super) fn ai_reset_transient_ui(&mut self) {
+        self.ai_reset_non_draft_transient_ui();
+        self.ai_panel.editing_turn = None;
+        self.ai_panel.edit_snapshot = None;
+        self.ai_panel.preview_chip = None;
     }
 
     /// Synchronizes the active composer draft (`prompt`, `context`, `preview_chip`,
@@ -550,13 +583,19 @@ impl ShelluneView {
     }
 
     /// Handles one Escape step inside the AI panel (fullscreen, modal, or side panel)
-    /// in strict priority order: slash menu -> in-chat find -> chip preview -> rename bar
-    /// -> edit turn (restoring snapshot) -> delete/clear confirm bars (R2, R4, R10).
+    /// in strict priority order: narrow sidebar drawer -> slash menu -> in-chat find
+    /// -> chip preview -> rename bar -> edit turn (restoring snapshot) -> delete/clear
+    /// confirm bars (R2, R4, R10).
     pub(super) fn ai_handle_escape_layer(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.workspace.destination() == Destination::Ai && self.ai_panel.sidebar_drawer_open {
+            self.ai_panel.sidebar_drawer_open = false;
+            cx.notify();
+            return true;
+        }
         let conv_id = self.ai_conversation_id();
         let has_messages = self
             .ai_history
@@ -665,6 +704,10 @@ impl ShelluneView {
         if self.ai_panel.settings_host_rule_host.take().is_some() {
             self.ai_panel.settings_host_rule_prompt = None;
             self.ai_panel.settings_host_rule_problem = None;
+            cx.notify();
+            return true;
+        }
+        if self.ai_panel.settings_global_rule.take().is_some() {
             cx.notify();
             return true;
         }
@@ -1088,12 +1131,9 @@ impl ShelluneView {
         }
         if !assistant_mode {
             self.ai_panel.clear_session_allowed_tools(&conv_id);
-            if self
-                .ai_panel
-                .streams
-                .get(&conv_id)
-                .is_some_and(|s| s.current_approval.is_some())
-            {
+            if self.ai_panel.streams.get(&conv_id).is_some_and(|s| {
+                s.assistant_mode || s.current_approval.is_some() || s.running_tool.is_some()
+            }) {
                 self.ai_cancel_stream_for(&conv_id, cx);
             }
         }
@@ -1180,9 +1220,9 @@ impl ShelluneView {
         self.ai_panel
             .draft_assistant_modes
             .insert(thread_id.clone(), prev_mode);
-        self.ai_reset_transient_ui();
-        self.drop_ai_pickers();
         self.ai_sync_composer_draft(&thread_id, cx);
+        self.ai_reset_non_draft_transient_ui();
+        self.drop_ai_pickers();
         self.ai_panel.transcript_conversation = Some(thread_id.clone());
         self.ai_panel.jump_to_bottom();
         self.focus_ai_prompt_pending = true;
@@ -1210,9 +1250,9 @@ impl ShelluneView {
         } else {
             self.ai_panel.fullscreen_thread_override = None;
         }
-        self.ai_reset_transient_ui();
-        self.drop_ai_pickers();
         self.ai_sync_composer_draft(&thread_id, cx);
+        self.ai_reset_non_draft_transient_ui();
+        self.drop_ai_pickers();
         self.ai_panel.transcript_conversation = Some(thread_id);
         self.ai_panel.jump_to_bottom();
         cx.notify();
@@ -1758,6 +1798,19 @@ impl ShelluneView {
                     Some(active.provider_id),
                     msg,
                 );
+                if !active.thinking.trim().is_empty()
+                    && let Some(msg_id) =
+                        self.ai_history
+                            .get(&active.conversation_id)
+                            .and_then(|conv| {
+                                let idx = conv.messages.len().checked_sub(1)?;
+                                conv.message_id_at(idx)
+                            })
+                {
+                    self.ai_panel
+                        .turn_thinking
+                        .insert((active.conversation_id.clone(), msg_id), active.thinking);
+                }
             }
             let slack = self.metrics().scale(AI_FOLLOW_SLACK);
             if visible {
@@ -3139,13 +3192,22 @@ impl ShelluneView {
                     json_opt_usize(&args, "max_bytes").unwrap_or(DEFAULT_SFTP_READ_MAX_BYTES);
                 let rx = self.internal_tool_sftp_read_file(&sid, path.clone(), max_bytes, cx);
                 let target = Some(format!("{sid}:{path}"));
-                if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+                let expected_request_id = self.ai_panel.streams.get_mut(conv_id).map(|stream| {
                     stream.running_tool = Some(call.name.clone());
-                }
+                    stream.request_id
+                });
+                let Some(expected_request_id) = expected_request_id else {
+                    return;
+                };
                 let conv_owned = conv_id.to_owned();
                 cx.spawn(async move |view, cx| {
                     let res = rx.await;
                     let _ = view.update(cx, |this, cx| {
+                        if this.ai_panel.streams.get(&conv_owned).map(|s| s.request_id)
+                            != Some(expected_request_id)
+                        {
+                            return;
+                        }
                         let dur = started.elapsed().as_millis() as u64;
                         match res {
                             Ok(Ok(resp)) => {
@@ -3230,13 +3292,22 @@ impl ShelluneView {
         encode: impl FnOnce(T) -> String + 'static,
         cx: &mut Context<Self>,
     ) {
-        if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+        let expected_request_id = self.ai_panel.streams.get_mut(conv_id).map(|stream| {
             stream.running_tool = Some(call.name.clone());
-        }
+            stream.request_id
+        });
+        let Some(expected_request_id) = expected_request_id else {
+            return;
+        };
         let conv_owned = conv_id.to_owned();
         cx.spawn(async move |view, cx| {
             let res = rx.await;
             let _ = view.update(cx, |this, cx| {
+                if this.ai_panel.streams.get(&conv_owned).map(|s| s.request_id)
+                    != Some(expected_request_id)
+                {
+                    return;
+                }
                 let dur = started.elapsed().as_millis() as u64;
                 match res {
                     Ok(Ok(val)) => {
@@ -4137,19 +4208,18 @@ impl ShelluneView {
         let shared = copy::shared_for(locale);
         let can_dock = self.can_dock_to_side_panel();
         let narrow = window.viewport_size().width < metrics.scale(AI_SIDEBAR_BREAKPOINT);
-        let sidebar_visible = if narrow {
-            !self.ai_panel.sidebar_open
-        } else {
-            self.ai_panel.sidebar_open
-        };
 
         let sidebar_toggle = components::icon_only_button(Icon::TabList, metrics)
             .flex_none()
             .id("ai.fullscreen.sidebar.toggle")
             .debug_selector(|| "ai.fullscreen.sidebar.toggle".to_owned())
             .tooltip(components::tooltip(strings.sidebar_toggle))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.ai_panel.sidebar_open = !this.ai_panel.sidebar_open;
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                if narrow {
+                    this.ai_panel.sidebar_drawer_open = !this.ai_panel.sidebar_drawer_open;
+                } else {
+                    this.ai_panel.sidebar_open = !this.ai_panel.sidebar_open;
+                }
                 cx.notify();
             }));
 
@@ -4235,63 +4305,77 @@ impl ShelluneView {
                     .child(dock_button),
             );
 
-        let sidebar = sidebar_visible.then(|| self.ai_fullscreen_sidebar(narrow, cx));
-        let main_canvas = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .items_center()
-            .px(metrics.scale(spacing::LOOSE))
-            .py(metrics.scale(spacing::SNUG))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(self.ai_panel_body(true, px(0.0), cx)),
-            );
-
-        let workspace_row = div()
-            .relative()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .when(!narrow, |row| row.children(sidebar).child(main_canvas))
-            .when(narrow, |row| {
-                // On narrow viewports, sidebar opens as an overlay drawer over the canvas.
-                let overlay_sidebar = sidebar_visible.then(|| self.ai_fullscreen_sidebar(true, cx));
-                row.child(self.ai_fullscreen_narrow_canvas(cx)).when_some(
-                    overlay_sidebar,
-                    |r, drawer| {
-                        r.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .bg(theme::scrim())
-                                .child(drawer)
-                                .child(div().flex_1().h_full().on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.ai_panel.sidebar_open = !this.ai_panel.sidebar_open;
-                                        cx.notify();
-                                    }),
-                                )),
-                        )
-                    },
-                )
-            });
+        let workspace_row = if narrow {
+            // On narrow viewports, sidebar opens as an overlay drawer over the canvas.
+            let overlay_sidebar = self
+                .ai_panel
+                .sidebar_drawer_open
+                .then(|| self.ai_fullscreen_sidebar(true, cx));
+            div()
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(self.ai_fullscreen_narrow_canvas(cx))
+                .when_some(overlay_sidebar, |row, drawer| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .bg(theme::scrim())
+                            .child(drawer)
+                            .child(div().flex_1().h_full().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    this.ai_panel.sidebar_drawer_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                })
+        } else {
+            let sidebar = self
+                .ai_panel
+                .sidebar_open
+                .then(|| self.ai_fullscreen_sidebar(false, cx));
+            let main_canvas = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .items_center()
+                .px(metrics.scale(spacing::LOOSE))
+                .py(metrics.scale(spacing::SNUG))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(self.ai_panel_body(true, px(0.0), cx)),
+                );
+            div()
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .children(sidebar)
+                .child(main_canvas)
+        };
 
         div()
             .flex()
@@ -4489,7 +4573,7 @@ impl ShelluneView {
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.ai_select_thread(tid.clone(), cx);
                             if as_drawer {
-                                this.ai_panel.sidebar_open = !this.ai_panel.sidebar_open;
+                                this.ai_panel.sidebar_drawer_open = false;
                             }
                         }))
                         .child(
@@ -4575,7 +4659,7 @@ impl ShelluneView {
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 let _ = this.ai_new_thread(cx);
                                 if as_drawer {
-                                    this.ai_panel.sidebar_open = !this.ai_panel.sidebar_open;
+                                    this.ai_panel.sidebar_drawer_open = false;
                                 }
                             })),
                     ),
@@ -10495,14 +10579,9 @@ impl ShelluneView {
 
         let fetched_models_block: Option<Div> = match editor.models_state.as_ref() {
             Some(AiModelsFetchState::Loaded { models }) if !models.is_empty() => {
+                let dropdown_open = editor.model_dropdown_open;
                 let filter_text = editor.model_filter.read(cx).text().trim().to_owned();
-                let model_input_text = editor.model.read(cx).text().trim().to_owned();
-                let effective_query = if !filter_text.is_empty() {
-                    filter_text.as_str()
-                } else {
-                    model_input_text.as_str()
-                };
-                let filtered = filter_model_candidates(models, effective_query);
+                let filtered = filter_model_candidates(models, &filter_text);
                 let shown_count = filtered.len();
                 let total_count = models.len();
                 let summary_label = copy::fill(
@@ -10515,107 +10594,163 @@ impl ShelluneView {
                 let current_default = editor.model.read(cx).text().trim().to_owned();
                 let hover_bg = theme::swatch(palette::SURFACE_HOVER);
 
-                let mut rows = div()
-                    .id("settings.ai.models.scroll")
+                let toggle_header = div()
+                    .id("settings.ai.models.toggle")
+                    .debug_selector(|| "settings.ai.models.toggle".to_owned())
                     .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .max_h(metrics.scale(AI_MODEL_DROPDOWN_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .gap(px(components::HAIRLINE_WIDTH));
-
-                if filtered.is_empty() {
-                    rows = rows.child(
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        if let Some(editor) = this.ai_provider_editor.as_mut() {
+                            editor.model_dropdown_open = !editor.model_dropdown_open;
+                        }
+                        cx.notify();
+                    }))
+                    .child(icons::icon(
+                        if dropdown_open {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        metrics.icon_size(),
+                        theme::swatch(palette::TEXT_MUTED),
+                    ))
+                    .child(
                         div()
-                            .p(metrics.scale(spacing::TIGHT))
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(copy::fill(
-                                strings.models_dropdown_empty_match,
-                                &[("query", effective_query)],
-                            ))),
+                            .child(SharedString::from(summary_label)),
                     );
-                } else {
-                    for (midx, model_id) in filtered.into_iter().enumerate() {
-                        let is_default = current_default == *model_id;
-                        let in_list = is_default || editor.models.iter().any(|m| m == model_id);
-                        let chosen_default = model_id.clone();
-                        let chosen_toggle = model_id.clone();
-                        rows = rows.child(
+
+                let rows = dropdown_open.then(|| {
+                    let mut list = div()
+                        .id("settings.ai.models.scroll")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .max_h(metrics.scale(AI_MODEL_DROPDOWN_MAX_HEIGHT))
+                        .overflow_y_scroll()
+                        .gap(px(components::HAIRLINE_WIDTH));
+
+                    if filtered.is_empty() {
+                        list = list.child(
                             div()
-                                .id(("settings.ai.model.pick", midx))
-                                .debug_selector(move || format!("settings.ai.model.pick.{midx}"))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(metrics.scale(spacing::TIGHT))
-                                .px(metrics.scale(spacing::TIGHT))
-                                .py(metrics.scale(spacing::HALF))
-                                .rounded(px(radius::SMALL))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    if let Some(editor) = this.ai_provider_editor.as_mut() {
-                                        let field = editor.model.clone();
-                                        field.update(cx, |f, cx| f.set_text(&chosen_default, cx));
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap(metrics.scale(spacing::HALF))
-                                        .child(
-                                            div()
-                                                .id(("settings.ai.model.toggle", midx))
-                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    if let Some(editor) =
-                                                        this.ai_provider_editor.as_mut()
-                                                    {
-                                                        if let Some(pos) = editor
-                                                            .models
-                                                            .iter()
-                                                            .position(|m| m == &chosen_toggle)
-                                                        {
-                                                            editor.models.remove(pos);
-                                                        } else {
-                                                            editor
-                                                                .models
-                                                                .push(chosen_toggle.clone());
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(components::checkbox_box(in_list, metrics)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_family(
-                                                    crate::app::terminal::monospace_family(),
-                                                )
-                                                .text_size(metrics.caption_size())
-                                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                                .child(SharedString::from(model_id.clone())),
-                                        ),
-                                )
-                                .when(is_default, |r| {
-                                    r.child(components::chip(
-                                        strings.default_badge,
-                                        Tone::Positive,
-                                        metrics,
-                                    ))
-                                }),
+                                .p(metrics.scale(spacing::TIGHT))
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(SharedString::from(copy::fill(
+                                    strings.models_dropdown_empty_match,
+                                    &[("query", filter_text.as_str())],
+                                ))),
                         );
+                    } else {
+                        for (midx, model_id) in filtered.into_iter().enumerate() {
+                            let is_default = current_default == *model_id;
+                            let in_list = is_default || editor.models.iter().any(|m| m == model_id);
+                            let chosen_default = model_id.clone();
+                            let chosen_toggle = model_id.clone();
+                            list = list.child(
+                                div()
+                                    .id(("settings.ai.model.pick", midx))
+                                    .debug_selector(move || {
+                                        format!("settings.ai.model.pick.{midx}")
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .px(metrics.scale(spacing::TIGHT))
+                                    .py(metrics.scale(spacing::HALF))
+                                    .rounded(px(radius::SMALL))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        if let Some(editor) = this.ai_provider_editor.as_mut() {
+                                            let field = editor.model.clone();
+                                            field.update(cx, |f, cx| {
+                                                f.set_text(&chosen_default, cx);
+                                            });
+                                            editor.models.retain(|m| m != &chosen_default);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(metrics.scale(spacing::HALF))
+                                            .child(
+                                                div()
+                                                    .id(("settings.ai.model.toggle", midx))
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _w, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(editor) =
+                                                                this.ai_provider_editor.as_mut()
+                                                            {
+                                                                let primary = editor
+                                                                    .model
+                                                                    .read(cx)
+                                                                    .text()
+                                                                    .trim()
+                                                                    .to_owned();
+                                                                if chosen_toggle == primary {
+                                                                    editor.models.retain(|m| {
+                                                                        m != &chosen_toggle
+                                                                    });
+                                                                    cx.notify();
+                                                                    return;
+                                                                }
+                                                                if let Some(pos) =
+                                                                    editor.models.iter().position(
+                                                                        |m| m == &chosen_toggle,
+                                                                    )
+                                                                {
+                                                                    editor.models.remove(pos);
+                                                                } else {
+                                                                    editor.models.push(
+                                                                        chosen_toggle.clone(),
+                                                                    );
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(components::checkbox_box(
+                                                        in_list, metrics,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(
+                                                        crate::app::terminal::monospace_family(),
+                                                    )
+                                                    .text_size(metrics.caption_size())
+                                                    .text_color(theme::swatch(
+                                                        palette::TEXT_PRIMARY,
+                                                    ))
+                                                    .child(SharedString::from(model_id.clone())),
+                                            ),
+                                    )
+                                    .when(is_default, |r| {
+                                        r.child(components::chip(
+                                            strings.default_badge,
+                                            Tone::Positive,
+                                            metrics,
+                                        ))
+                                    }),
+                            );
+                        }
                     }
-                }
+                    list
+                });
 
                 Some(
                     div()
@@ -10636,20 +10771,19 @@ impl ShelluneView {
                                 .items_center()
                                 .justify_between()
                                 .gap(metrics.scale(spacing::TIGHT))
-                                .child(
-                                    div()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                                        .child(SharedString::from(summary_label)),
-                                )
-                                .child(
-                                    div()
-                                        .w(metrics.scale(AI_OPTION_FIELD_WIDTH))
-                                        .debug_selector(|| "settings.ai.models.filter".to_owned())
-                                        .child(editor.model_filter.clone()),
-                                ),
+                                .child(toggle_header)
+                                .when(dropdown_open, |row| {
+                                    row.child(
+                                        div()
+                                            .w(metrics.scale(AI_OPTION_FIELD_WIDTH))
+                                            .debug_selector(|| {
+                                                "settings.ai.models.filter".to_owned()
+                                            })
+                                            .child(editor.model_filter.clone()),
+                                    )
+                                }),
                         )
-                        .child(rows),
+                        .children(rows),
                 )
             }
             Some(AiModelsFetchState::Loaded { .. }) => Some(

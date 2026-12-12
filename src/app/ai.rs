@@ -1060,6 +1060,8 @@ pub struct AiPanelState {
     pub fullscreen_thread_override: Option<String>,
     /// Whether the full-screen conversation sidebar is open on wide viewports (R4).
     pub sidebar_open: bool,
+    /// Whether the narrow-viewport overlay sidebar drawer is open (decoupled from wide `sidebar_open`, R4, R10).
+    pub sidebar_drawer_open: bool,
     /// Active scope filter in the full-screen conversation sidebar (R4).
     pub sidebar_scope: AiScopeFilter,
     /// Global thread search field in the full-screen sidebar (R4).
@@ -1175,6 +1177,7 @@ impl AiPanelState {
             active_threads: HashMap::new(),
             fullscreen_thread_override: None,
             sidebar_open: true,
+            sidebar_drawer_open: false,
             sidebar_scope: AiScopeFilter::All,
             sidebar_search: None,
             sidebar_scroll: ScrollHandle::new(),
@@ -1855,5 +1858,15 @@ mod tests {
         assert!(md.contains("## Assistant (`gpt-4.1`)"));
         assert!(md.contains("Tool `read_terminal_output` (prod-web): **ok**"));
         assert!(md.contains("Port 80 is in use."));
+    }
+
+    #[test]
+    fn sidebar_drawer_defaults_closed_independent_of_wide_sidebar() {
+        let state = AiPanelState::default();
+        assert!(state.sidebar_open, "wide sidebar defaults open");
+        assert!(
+            !state.sidebar_drawer_open,
+            "narrow overlay drawer defaults closed"
+        );
     }
 }

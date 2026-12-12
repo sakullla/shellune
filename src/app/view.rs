@@ -8469,6 +8469,7 @@ impl ShelluneView {
         }
         if matches!(why, ResourceEnd::Closed | ResourceEnd::Restarted) {
             self.notes_panel.clear_session_state(id);
+            self.ai_on_session_closed(id, cx);
         }
         // Forwards first: a listener that outlived its connection would keep a port
         // bound and a rule "running" with nothing behind it (R17).
@@ -8623,7 +8624,6 @@ impl ShelluneView {
     /// the same way, so a tab can be closed while its connection is still being made,
     /// and the other sessions keep answering.
     pub fn close_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        self.ai_on_session_closed(id, cx);
         self.end_session_resources(id, ResourceEnd::Closed, cx);
         // A host that was only saved as an unsaved quick connection goes with the
         // session it belonged to; the record of a session that is still open does not.
@@ -22614,7 +22614,10 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let target = match tab {
-            SessionSidePanel::Ai => Destination::Ai,
+            SessionSidePanel::Ai => {
+                self.ai_panel.fullscreen_thread_override = None;
+                Destination::Ai
+            }
             SessionSidePanel::Notes => Destination::Notes,
         };
         self.select(target, window, cx);
