@@ -253,16 +253,17 @@ pub fn bar(id: impl Into<ElementId>, handle: ScrollHandle) -> impl IntoElement {
                     if let Some(grab) = grab {
                         if event.pressed_button == Some(MouseButton::Left) {
                             let offset = handle.offset();
-                            handle.set_offset(point(
-                                offset.x,
-                                geometry.offset_for(event.position.y - grab),
-                            ));
+                            let next_y = geometry.offset_for(event.position.y - grab);
                             cx.stop_propagation();
+                            if (next_y - offset.y).abs() > px(0.0) {
+                                handle.set_offset(point(offset.x, next_y));
+                                window.refresh();
+                            }
                         } else {
                             // The button came up outside the window.
                             state.update(cx, |state, _| state.grab = None);
+                            window.refresh();
                         }
-                        window.refresh();
                         return;
                     }
                     let hovered = hitbox.is_hovered(window);
@@ -475,15 +476,16 @@ pub fn horizontal_bar(id: impl Into<ElementId>, handle: ScrollHandle) -> impl In
                     if let Some(grab) = grab {
                         if event.pressed_button == Some(MouseButton::Left) {
                             let offset = handle.offset();
-                            handle.set_offset(point(
-                                geometry.offset_for(event.position.x - grab),
-                                offset.y,
-                            ));
+                            let next_x = geometry.offset_for(event.position.x - grab);
                             cx.stop_propagation();
+                            if (next_x - offset.x).abs() > px(0.0) {
+                                handle.set_offset(point(next_x, offset.y));
+                                window.refresh();
+                            }
                         } else {
                             state.update(cx, |state, _| state.grab = None);
+                            window.refresh();
                         }
-                        window.refresh();
                         return;
                     }
                     let hovered = hitbox.is_hovered(window);

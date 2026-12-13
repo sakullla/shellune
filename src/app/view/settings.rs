@@ -80,6 +80,24 @@ const SCROLLBACK_FIELD_WIDTH: f32 = 116.0;
 /// Maximum width of a validation refusal under a Connection number field.
 const NUMBER_PROBLEM_WIDTH: f32 = 220.0;
 
+/// Overscan around the visible scroll viewport for Terminal sub-blocks, in pixels.
+const TERMINAL_BLOCK_OVERSCAN: f32 = 280.0;
+
+/// Overscan around the visible scroll viewport for Keyboard Shortcuts rows, in pixels.
+const KEYS_ROW_OVERSCAN: f32 = 260.0;
+
+/// Estimated unscaled height of one standard Keyboard Shortcuts row before first measurement.
+const KEYS_ROW_DEFAULT_HEIGHT: f32 = 60.0;
+
+/// Overscan around the visible scroll viewport for Installed Font Picker rows, in pixels.
+const FONT_PICKER_ROW_OVERSCAN: f32 = 120.0;
+
+/// Estimated unscaled height of one font option row inside the font picker dropdown.
+const FONT_PICKER_ROW_DEFAULT_HEIGHT: f32 = 30.0;
+
+/// Estimated unscaled height of one section header row inside the font picker dropdown.
+const FONT_PICKER_HEADER_DEFAULT_HEIGHT: f32 = 26.0;
+
 /// Corner radius of the cursor in the terminal preview.
 const PREVIEW_CURSOR_RADIUS: f32 = 1.0;
 
@@ -179,6 +197,36 @@ impl TerminalFontPickerTarget {
     }
 }
 
+/// Cached filtered font catalog so scrolling the font picker does not re-normalize and
+/// re-filter hundreds of installed system fonts on every frame.
+struct CachedFontCatalog {
+    target: TerminalFontPickerTarget,
+    query: String,
+    installed_rev: u64,
+    catalog: std::rc::Rc<terminal::FontPickerCatalog>,
+}
+
+/// Measured row heights for virtualizing the installed-font picker dropdown list.
+struct FontPickerVirtualState {
+    key: Option<(TerminalFontPickerTarget, String, u64, theme::Zoom)>,
+    option_height: gpui::Pixels,
+    header_height: gpui::Pixels,
+    #[cfg(test)]
+    last_hydrated_rows: usize,
+}
+
+impl FontPickerVirtualState {
+    fn new() -> Self {
+        Self {
+            key: None,
+            option_height: px(FONT_PICKER_ROW_DEFAULT_HEIGHT),
+            header_height: px(FONT_PICKER_HEADER_DEFAULT_HEIGHT),
+            #[cfg(test)]
+            last_hydrated_rows: 0,
+        }
+    }
+}
+
 /// State of the searchable installed-font combobox pickers in Terminal settings (R12).
 pub(super) struct TerminalFontPickerState {
     pub open_target: Option<TerminalFontPickerTarget>,
@@ -188,6 +236,8 @@ pub(super) struct TerminalFontPickerState {
     pub scroll: gpui::ScrollHandle,
     pub primary_trigger_focus: FocusHandle,
     pub cjk_trigger_focus: FocusHandle,
+    catalog_cache: std::cell::RefCell<Option<CachedFontCatalog>>,
+    virtual_state: std::rc::Rc<std::cell::RefCell<FontPickerVirtualState>>,
 }
 
 impl TerminalFontPickerState {
@@ -206,7 +256,37 @@ impl TerminalFontPickerState {
             scroll: gpui::ScrollHandle::new(),
             primary_trigger_focus: cx.focus_handle().tab_stop(true),
             cjk_trigger_focus: cx.focus_handle().tab_stop(true),
+            catalog_cache: std::cell::RefCell::new(None),
+            virtual_state: std::rc::Rc::new(std::cell::RefCell::new(FontPickerVirtualState::new())),
         }
+    }
+
+    fn filtered_catalog(
+        &self,
+        installed: &[String],
+        installed_rev: u64,
+        query: &str,
+        target: TerminalFontPickerTarget,
+    ) -> std::rc::Rc<terminal::FontPickerCatalog> {
+        if let Some(cached) = self.catalog_cache.borrow().as_ref()
+            && cached.target == target
+            && cached.installed_rev == installed_rev
+            && cached.query == query
+        {
+            return cached.catalog.clone();
+        }
+        let catalog = std::rc::Rc::new(terminal::filter_font_candidates(
+            installed,
+            query,
+            target.kind(),
+        ));
+        *self.catalog_cache.borrow_mut() = Some(CachedFontCatalog {
+            target,
+            query: query.to_owned(),
+            installed_rev,
+            catalog: catalog.clone(),
+        });
+        catalog
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -683,6 +763,164 @@ impl SettingsNav {
     }
 }
 
+/// Cached result of resolving the terminal font configuration against `installed_fonts`,
+/// preventing repeated full scans of the system font list on every scroll frame.
+#[derive(Clone)]
+pub(super) struct CachedPreviewFont {
+    primary_pref: Option<String>,
+    cjk_pref: Option<String>,
+    ligatures: bool,
+    installed_rev: u64,
+    resolved: terminal::ResolvedTerminalFont,
+    gpui_font: gpui::Font,
+}
+
+/// Layout signature that invalidates measured Terminal sub-block heights.
+#[derive(Clone, PartialEq, Eq)]
+struct TerminalVirtualKey {
+    viewport_width: gpui::Pixels,
+    zoom: theme::Zoom,
+    locale: Locale,
+    preview_in_scroll: bool,
+    primary_missing: bool,
+    cjk_missing: bool,
+    preview_font_px_tenths: u16,
+    line_height_hundredths: u16,
+    custom_shells_len: usize,
+    shell_profile_open: bool,
+    font_picker_open: bool,
+}
+
+/// Measured content-space bounds `(top_y, height)` for the five vertical blocks of
+/// `Category::Terminal`: `[Preview (when unpinned), Appearance, Typography, Cursor/Buffer, Behavior]`.
+pub(super) struct TerminalVirtualState {
+    key: Option<TerminalVirtualKey>,
+    blocks: [Option<(gpui::Pixels, gpui::Pixels)>; 5],
+    #[cfg(test)]
+    last_hydrated_blocks: usize,
+}
+
+impl TerminalVirtualState {
+    pub(super) fn new() -> Self {
+        Self {
+            key: None,
+            blocks: [None; 5],
+            #[cfg(test)]
+            last_hydrated_blocks: 0,
+        }
+    }
+
+    fn sync_key(&mut self, key: TerminalVirtualKey) {
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            self.blocks = [None; 5];
+        }
+    }
+}
+
+/// Layout signature that invalidates measured Keyboard Shortcuts row heights.
+#[derive(Clone, PartialEq, Eq)]
+struct KeysVirtualKey {
+    viewport_width: gpui::Pixels,
+    zoom: theme::Zoom,
+    locale: Locale,
+    scope: Option<keymap::Context>,
+    query: String,
+    row_count: usize,
+    custom_count: usize,
+    warning_mask: u128,
+}
+
+/// Measured row heights and container anchor for virtualizing Keyboard Shortcuts rows
+/// inside `settings.scroll`.
+pub(super) struct KeysVirtualState {
+    key: Option<KeysVirtualKey>,
+    /// Content-space Y of the shortcut rows container inside `settings.scroll`.
+    origin_y: Option<gpui::Pixels>,
+    /// Exact measured height of each hydrated row, or `None` when not yet measured.
+    heights: Vec<Option<gpui::Pixels>>,
+    /// Estimated or learned height of one standard (non-warning) row.
+    default_height: gpui::Pixels,
+    /// Whether `default_height` has been refined from an actual measured standard row.
+    default_measured: bool,
+    #[cfg(test)]
+    last_hydrated_rows: usize,
+}
+
+impl KeysVirtualState {
+    pub(super) fn new() -> Self {
+        Self {
+            key: None,
+            origin_y: None,
+            heights: Vec::new(),
+            default_height: px(KEYS_ROW_DEFAULT_HEIGHT),
+            default_measured: false,
+            #[cfg(test)]
+            last_hydrated_rows: 0,
+        }
+    }
+
+    fn sync_key(&mut self, key: KeysVirtualKey, fallback_height: gpui::Pixels) {
+        let layout_metrics_changed = self.key.as_ref().is_none_or(|prev| {
+            prev.viewport_width != key.viewport_width
+                || prev.zoom != key.zoom
+                || prev.locale != key.locale
+        });
+        if self.key.as_ref() != Some(&key) {
+            let row_count = key.row_count;
+            self.key = Some(key);
+            self.heights = vec![None; row_count];
+            if layout_metrics_changed {
+                self.origin_y = None;
+                self.default_height = fallback_height;
+                self.default_measured = false;
+            }
+        }
+    }
+
+    fn row_height(&self, index: usize) -> gpui::Pixels {
+        self.heights
+            .get(index)
+            .copied()
+            .flatten()
+            .unwrap_or(self.default_height)
+    }
+}
+
+/// Maps a Terminal settings item to its sub-block index (`1..=4`; `0` is the preview).
+fn terminal_block_for_item(item: Item) -> Option<usize> {
+    match item {
+        Item::Scheme => Some(1),
+        Item::FontSize | Item::FontFamily | Item::LineHeight | Item::FontLigatures => Some(2),
+        Item::Cursor | Item::Scrollback => Some(3),
+        Item::Clipboard | Item::Highlight | Item::DefaultShell => Some(4),
+        _ => None,
+    }
+}
+
+/// Maps a settings target focus id to the Terminal sub-block that owns it.
+fn terminal_block_for_control_focus(id: &str) -> Option<usize> {
+    if id.starts_with("settings.scheme") {
+        Some(1)
+    } else if id.starts_with("settings.font")
+        || id.starts_with("settings.line_height")
+        || id.starts_with("settings.terminal.font")
+        || id.starts_with("settings.terminal.cjk_font")
+        || id.starts_with("settings.terminal.ligatures")
+    {
+        Some(2)
+    } else if id.starts_with("settings.cursor") || id.starts_with("settings.scrollback") {
+        Some(3)
+    } else if id.starts_with("settings.clipboard")
+        || id.starts_with("settings.highlight")
+        || id.starts_with("settings.shell")
+    {
+        Some(4)
+    } else {
+        None
+    }
+}
+
 impl ShelluneView {
     /// Whether the sidebar folds into the single-row top category bar (`< 780px`) (R13).
     fn settings_folded(&self) -> bool {
@@ -847,11 +1085,47 @@ impl ShelluneView {
             .child(page)
     }
 
-    /// Retained for compatibility with legacy tests; single-category rendering no longer
-    /// needs off-screen category virtualization.
+    /// Whether off-screen virtualization for heavy Settings views (Terminal sub-blocks,
+    /// Installed Font Picker rows, and Keyboard Shortcuts rows) is active on this frame.
+    fn settings_virtualization_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.settings_virtualize_in_test
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    /// Enables or disables settings scroll virtualization inside GPUI tests.
     #[cfg(test)]
     pub fn set_settings_virtualize_for_test(&mut self, enabled: bool) {
         self.settings_virtualize_in_test = enabled;
+    }
+
+    /// Number of Keyboard Shortcuts rows hydrated on the most recent virtualized frame.
+    #[cfg(test)]
+    #[must_use]
+    pub fn settings_keys_hydrated_rows_for_test(&self) -> usize {
+        self.settings_keys_virtual.borrow().last_hydrated_rows
+    }
+
+    /// Number of Terminal sub-blocks hydrated on the most recent frame.
+    #[cfg(test)]
+    #[must_use]
+    pub fn settings_terminal_hydrated_blocks_for_test(&self) -> usize {
+        self.settings_terminal_virtual.borrow().last_hydrated_blocks
+    }
+
+    /// Number of Font Picker rows hydrated on the most recent virtualized frame.
+    #[cfg(test)]
+    #[must_use]
+    pub fn settings_font_picker_hydrated_rows_for_test(&self) -> usize {
+        self.terminal_font_picker
+            .virtual_state
+            .borrow()
+            .last_hydrated_rows
     }
 
     /// The category currently shown in the Settings canvas.
@@ -1106,10 +1380,79 @@ impl ShelluneView {
             });
 
         if category == Category::Terminal {
+            let can_virtualize_terminal =
+                self.settings_virtualization_enabled() && self.settings_nav.search.is_none();
+            let (resolved, _) = self.settings_preview_font_cached();
+            let preview_font_px = self.workspace.local_font_size().clamp(11.0, 20.0);
+            let term_key = TerminalVirtualKey {
+                viewport_width: self.viewport_width,
+                zoom: self.workspace.zoom(),
+                locale,
+                preview_in_scroll: include_terminal_preview,
+                primary_missing: resolved.primary_missing,
+                cjk_missing: resolved.cjk_missing,
+                preview_font_px_tenths: (preview_font_px * 10.0).round() as u16,
+                line_height_hundredths: (self.terminal_line_height * 100.0).round() as u16,
+                custom_shells_len: self.workspace.custom_shells().len(),
+                shell_profile_open: self.shell_profile.is_some(),
+                font_picker_open: self.terminal_font_picker.is_open(),
+            };
+            self.settings_terminal_virtual
+                .borrow_mut()
+                .sync_key(term_key);
             if include_terminal_preview {
-                section = section.child(self.settings_terminal_preview());
+                let preview_placeholder = can_virtualize_terminal
+                    .then(|| self.settings_terminal_block_placeholder_height(0))
+                    .flatten();
+                #[cfg(test)]
+                {
+                    self.settings_terminal_virtual
+                        .borrow_mut()
+                        .last_hydrated_blocks = usize::from(preview_placeholder.is_none());
+                }
+                let preview_block = if let Some(height) = preview_placeholder {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .h(height)
+                        .debug_selector(|| "settings.terminal.preview.placeholder".to_owned())
+                } else {
+                    self.settings_terminal_preview()
+                };
+                let scroll = self.settings_scroll.clone();
+                let virtual_state = self.settings_terminal_virtual.clone();
+                section = section
+                    .child(preview_block)
+                    .child(self.settings_terminal_groups(highlighted, can_virtualize_terminal, cx))
+                    .on_children_prepainted(move |children_bounds, _window, _cx| {
+                        let scroll_bounds = scroll.bounds();
+                        if scroll_bounds.size.height <= px(0.0) {
+                            return;
+                        }
+                        if let Some(preview_bounds) = children_bounds.first()
+                            && preview_bounds.size.height > px(0.0)
+                        {
+                            let top_y = preview_bounds.origin.y
+                                - scroll_bounds.origin.y
+                                - scroll.offset().y;
+                            virtual_state.borrow_mut().blocks[0] =
+                                Some((top_y, preview_bounds.size.height));
+                        }
+                    });
+            } else {
+                #[cfg(test)]
+                {
+                    self.settings_terminal_virtual
+                        .borrow_mut()
+                        .last_hydrated_blocks = 0;
+                }
+                section = section.child(self.settings_terminal_groups(
+                    highlighted,
+                    can_virtualize_terminal,
+                    cx,
+                ));
             }
-            section = section.child(self.settings_terminal_groups(highlighted, cx));
             return section;
         }
 
@@ -1908,8 +2251,7 @@ impl ShelluneView {
         let scheme = self.terminal_scheme();
         let app_appearance = theme::appearance();
         let pal = scheme.palette(app_appearance);
-        let resolved = self.settings_preview_resolved_font();
-        let preview_font = resolved.to_gpui_font();
+        let (resolved, preview_font) = self.settings_preview_font_cached();
         let font_size = self.workspace.local_font_size();
         let preview_font_px = font_size.clamp(11.0, 20.0);
         let line_height_px = (preview_font_px * self.terminal_line_height).round();
@@ -1993,6 +2335,31 @@ impl ShelluneView {
                     .bg(green),
             );
 
+        let preview_run = |text: &str, color: gpui::Rgba| gpui::TextRun {
+            len: text.len(),
+            font: preview_font.clone(),
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let prompt_line = gpui::StyledText::new("deploy@prod:~/shellune $ git status -sb")
+            .with_runs(vec![
+                preview_run("deploy@prod", green),
+                preview_run(":", muted),
+                preview_run("~/shellune", blue),
+                preview_run(" $ git status -sb", fg),
+            ]);
+        let diff_line_text = format!(" M src/app/terminal.rs  +42 / -8  {CJK_PREVIEW_SAMPLE}");
+        let diff_line = gpui::StyledText::new(diff_line_text).with_runs(vec![
+            preview_run(" M ", yellow),
+            preview_run("src/app/terminal.rs  ", fg),
+            preview_run("+42", green),
+            preview_run(" / ", muted),
+            preview_run("-8  ", red),
+            preview_run(CJK_PREVIEW_SAMPLE, magenta),
+        ]);
+
         div()
             .flex()
             .flex_col()
@@ -2066,28 +2433,8 @@ impl ShelluneView {
                     .text_size(px(preview_font_px))
                     .line_height(px(line_height_px))
                     .text_color(fg)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .child(div().text_color(green).child("deploy@prod"))
-                            .child(div().text_color(muted).child(":"))
-                            .child(div().text_color(blue).child("~/shellune"))
-                            .child(div().text_color(fg).child(" $ git status -sb")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .child(div().text_color(yellow).child(" M "))
-                            .child(div().text_color(fg).child("src/app/terminal.rs  "))
-                            .child(div().text_color(green).child("+42"))
-                            .child(div().text_color(muted).child(" / "))
-                            .child(div().text_color(red).child("-8  "))
-                            .child(div().text_color(magenta).child(CJK_PREVIEW_SAMPLE)),
-                    )
+                    .child(div().w_full().min_w_0().child(prompt_line))
+                    .child(div().w_full().min_w_0().child(diff_line))
                     .child(
                         div()
                             .flex()
@@ -2121,6 +2468,90 @@ impl ShelluneView {
                             ),
                     ),
             )
+    }
+
+    /// Cached `(ResolvedTerminalFont, gpui::Font)` for Terminal settings so scrolling does
+    /// not rescan `self.installed_fonts` on every frame.
+    fn settings_preview_font_cached(&self) -> (terminal::ResolvedTerminalFont, gpui::Font) {
+        let rev = self.installed_fonts_rev;
+        if let Some(cached) = self.settings_preview_font_cache.borrow().as_ref()
+            && cached.primary_pref == self.terminal_font_family
+            && cached.cjk_pref == self.terminal_cjk_font_family
+            && cached.ligatures == self.terminal_ligatures
+            && cached.installed_rev == rev
+        {
+            return (cached.resolved.clone(), cached.gpui_font.clone());
+        }
+        let resolved = self.settings_preview_resolved_font();
+        let gpui_font = resolved.to_gpui_font();
+        *self.settings_preview_font_cache.borrow_mut() = Some(CachedPreviewFont {
+            primary_pref: self.terminal_font_family.clone(),
+            cjk_pref: self.terminal_cjk_font_family.clone(),
+            ligatures: self.terminal_ligatures,
+            installed_rev: rev,
+            resolved: resolved.clone(),
+            gpui_font: gpui_font.clone(),
+        });
+        (resolved, gpui_font)
+    }
+
+    /// Cached installed flags for `TERMINAL_FONT_PRESETS`, refreshed only when
+    /// `installed_fonts_rev` changes instead of scanning all system fonts on every frame.
+    fn settings_preset_installed_flags(&self) -> Vec<bool> {
+        let rev = self.installed_fonts_rev;
+        if let Some((cached_rev, flags)) = self.settings_preset_installed_cache.borrow().as_ref()
+            && *cached_rev == rev
+        {
+            return flags.clone();
+        }
+        let has_catalog = !self.installed_fonts.is_empty();
+        let flags: Vec<bool> = terminal::TERMINAL_FONT_PRESETS
+            .iter()
+            .map(|preset| {
+                !has_catalog || terminal::font_family_available(preset, &self.installed_fonts)
+            })
+            .collect();
+        *self.settings_preset_installed_cache.borrow_mut() = Some((rev, flags.clone()));
+        flags
+    }
+
+    /// Returns a measured placeholder height when Terminal sub-block `block_index`
+    /// (`0` = unpinned preview, `1..=4` = groups) sits outside the visible scroll viewport
+    /// plus overscan and holds no active target/picker/editor.
+    fn settings_terminal_block_placeholder_height(
+        &self,
+        block_index: usize,
+    ) -> Option<gpui::Pixels> {
+        if block_index == 2 && self.terminal_font_picker.is_open() {
+            return None;
+        }
+        if block_index == 4 && self.shell_profile.is_some() {
+            return None;
+        }
+        if let Some(item) = self.settings_pending_reveal_item.get()
+            && terminal_block_for_item(item) == Some(block_index)
+        {
+            return None;
+        }
+        if let Some((target_id, _)) = self.settings_nav.control_focus.as_ref()
+            && terminal_block_for_control_focus(target_id) == Some(block_index)
+        {
+            return None;
+        }
+        let area = self.settings_scroll.bounds();
+        if area.size.height <= px(0.0) {
+            return None;
+        }
+        let (top_y, height) = self.settings_terminal_virtual.borrow().blocks[block_index]?;
+        if height <= px(0.0) {
+            return None;
+        }
+        let offset_y = self.settings_scroll.offset().y;
+        let vis_top = -offset_y;
+        let vis_bottom = vis_top + area.size.height;
+        let overscan = px(TERMINAL_BLOCK_OVERSCAN);
+        let offscreen = top_y + height < vis_top - overscan || top_y > vis_bottom + overscan;
+        offscreen.then_some(height)
     }
 
     /// The font the terminal preview is drawn in: the same resolution, fallbacks and
@@ -2216,7 +2647,12 @@ impl ShelluneView {
 
     /// Renders the Terminal category as four clearly titled, hairline-divided setting cards
     /// with decoupled sibling Font Ligatures row (R12, R13).
-    fn settings_terminal_groups(&self, highlighted: Option<Item>, cx: &mut Context<Self>) -> Div {
+    fn settings_terminal_groups(
+        &self,
+        highlighted: Option<Item>,
+        can_virtualize: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
         let groups: [(&'static str, &[Item]); 4] = [
@@ -2248,7 +2684,28 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::LOOSE))
             .debug_selector(|| "settings.group.terminal".to_owned());
 
-        for (heading, items) in groups {
+        for (group_index, (heading, items)) in groups.into_iter().enumerate() {
+            let block_index = group_index + 1;
+            if can_virtualize
+                && let Some(height) = self.settings_terminal_block_placeholder_height(block_index)
+            {
+                let selector = format!("settings.terminal.group.{group_index}.placeholder");
+                stack = stack.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .h(height)
+                        .debug_selector(move || selector.clone()),
+                );
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.settings_terminal_virtual
+                    .borrow_mut()
+                    .last_hydrated_blocks += 1;
+            }
             let count = items.len();
             let mut card = components::settings_surface_card(metrics)
                 .p(px(0.0))
@@ -2274,7 +2731,22 @@ impl ShelluneView {
             );
         }
 
-        stack
+        let scroll = self.settings_scroll.clone();
+        let virtual_state = self.settings_terminal_virtual.clone();
+        stack.on_children_prepainted(move |children_bounds, _window, _cx| {
+            let scroll_bounds = scroll.bounds();
+            if scroll_bounds.size.height <= px(0.0) {
+                return;
+            }
+            let offset_y = scroll.offset().y;
+            let mut state = virtual_state.borrow_mut();
+            for (group_index, child_bounds) in children_bounds.iter().take(4).enumerate() {
+                if child_bounds.size.height > px(0.0) {
+                    let top_y = child_bounds.origin.y - scroll_bounds.origin.y - offset_y;
+                    state.blocks[group_index + 1] = Some((top_y, child_bounds.size.height));
+                }
+            }
+        })
     }
 
     /// Upgraded Terminal color scheme gallery: roomy responsive swatch cards with taller
@@ -2357,15 +2829,31 @@ impl ShelluneView {
                     pal.ansi[4],
                     pal.ansi[5],
                 ];
-                let mut dot_row = div().flex().items_center().gap(px(SCHEME_DOT_GAP));
-                for color in dots {
-                    dot_row = dot_row.child(
-                        div()
-                            .size(px(SCHEME_DOT_SIZE))
-                            .rounded_full()
-                            .bg(gpui::rgb(color)),
-                    );
-                }
+                let dots_width = SCHEME_DOT_SIZE * dots.len() as f32
+                    + SCHEME_DOT_GAP * (dots.len().saturating_sub(1)) as f32;
+                let dot_row = gpui::canvas(
+                    |_bounds, _window, _cx| {},
+                    move |bounds, (), window, _cx| {
+                        let dot = px(SCHEME_DOT_SIZE);
+                        let step = px(SCHEME_DOT_SIZE + SCHEME_DOT_GAP);
+                        let radius = dot / 2.0;
+                        let y = bounds.origin.y + (bounds.size.height - dot) / 2.0;
+                        for (idx, color) in dots.into_iter().enumerate() {
+                            let x = bounds.origin.x + step * idx as f32;
+                            window.paint_quad(gpui::quad(
+                                gpui::Bounds::new(gpui::point(x, y), gpui::size(dot, dot)),
+                                radius,
+                                gpui::rgb(color),
+                                px(0.0),
+                                gpui::transparent_black(),
+                                gpui::BorderStyle::default(),
+                            ));
+                        }
+                    },
+                )
+                .flex_none()
+                .w(px(dots_width))
+                .h(px(SCHEME_DOT_SIZE));
                 div()
                     .flex()
                     .items_center()
@@ -2662,8 +3150,12 @@ impl ShelluneView {
             .read(cx)
             .text()
             .to_owned();
-        let catalog =
-            terminal::filter_font_candidates(&self.installed_fonts, &query, target.kind());
+        let catalog = self.terminal_font_picker.filtered_catalog(
+            &self.installed_fonts,
+            self.installed_fonts_rev,
+            &query,
+            target,
+        );
         let total = catalog.total_selectable();
         match stroke.key.as_str() {
             "escape" => {
@@ -2688,9 +3180,7 @@ impl ShelluneView {
                 if total > 0 {
                     let current = self.terminal_font_picker.highlighted_index.min(total - 1);
                     self.terminal_font_picker.highlighted_index = current.saturating_sub(1);
-                    let child_idx =
-                        catalog.scroll_child_index(self.terminal_font_picker.highlighted_index);
-                    self.terminal_font_picker.scroll.scroll_to_item(child_idx);
+                    self.scroll_terminal_font_picker_to_highlighted(&catalog);
                     cx.notify();
                 }
                 window.prevent_default();
@@ -2701,9 +3191,7 @@ impl ShelluneView {
                 if total > 0 {
                     let current = self.terminal_font_picker.highlighted_index.min(total - 1);
                     self.terminal_font_picker.highlighted_index = (current + 1).min(total - 1);
-                    let child_idx =
-                        catalog.scroll_child_index(self.terminal_font_picker.highlighted_index);
-                    self.terminal_font_picker.scroll.scroll_to_item(child_idx);
+                    self.scroll_terminal_font_picker_to_highlighted(&catalog);
                     cx.notify();
                 }
                 window.prevent_default();
@@ -2722,6 +3210,57 @@ impl ShelluneView {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Keeps the keyboard-highlighted font picker option scrolled into view, working both
+    /// with direct children and with the virtualized row list.
+    fn scroll_terminal_font_picker_to_highlighted(&self, catalog: &terminal::FontPickerCatalog) {
+        let child_idx = catalog.scroll_child_index(self.terminal_font_picker.highlighted_index);
+        let total_rows = catalog.total_selectable()
+            + usize::from(!catalog.recommended.is_empty())
+            + usize::from(!catalog.other.is_empty());
+        if !self.settings_virtualization_enabled() || total_rows <= 20 {
+            self.terminal_font_picker.scroll.scroll_to_item(child_idx);
+            return;
+        }
+        let gap = px(components::HAIRLINE_WIDTH);
+        let (opt_h, hdr_h) = {
+            let vstate = self.terminal_font_picker.virtual_state.borrow();
+            (vstate.option_height, vstate.header_height)
+        };
+        let mut headers_before = 0usize;
+        let rec_header = (!catalog.recommended.is_empty())
+            .then_some(usize::from(catalog.include_system_default));
+        let other_header = (!catalog.other.is_empty()).then_some(
+            usize::from(catalog.include_system_default)
+                + usize::from(!catalog.recommended.is_empty())
+                + catalog.recommended.len(),
+        );
+        if rec_header.is_some_and(|pos| pos < child_idx) {
+            headers_before += 1;
+        }
+        if other_header.is_some_and(|pos| pos < child_idx) {
+            headers_before += 1;
+        }
+        let options_before = child_idx.saturating_sub(headers_before);
+        let top = (opt_h + gap) * options_before as f32 + (hdr_h + gap) * headers_before as f32;
+        let bottom = top + opt_h;
+        let scroll = &self.terminal_font_picker.scroll;
+        let viewport_h = {
+            let h = scroll.bounds().size.height;
+            if h > px(0.0) {
+                h
+            } else {
+                self.metrics().scale(FONT_PICKER_LIST_MAX_HEIGHT)
+            }
+        };
+        let cur_top = -scroll.offset().y;
+        let cur_bottom = cur_top + viewport_h;
+        if top < cur_top {
+            scroll.set_offset(gpui::point(px(0.0), -top));
+        } else if bottom > cur_bottom {
+            scroll.set_offset(gpui::point(px(0.0), -(bottom - viewport_h).max(px(0.0))));
         }
     }
 
@@ -2902,8 +3441,12 @@ impl ShelluneView {
             .read(cx)
             .text()
             .to_owned();
-        let catalog =
-            terminal::filter_font_candidates(&self.installed_fonts, &query, target.kind());
+        let catalog = self.terminal_font_picker.filtered_catalog(
+            &self.installed_fonts,
+            self.installed_fonts_rev,
+            &query,
+            target,
+        );
         let total = catalog.total_selectable();
         let highlighted = if total > 0 {
             self.terminal_font_picker.highlighted_index.min(total - 1)
@@ -3055,93 +3598,243 @@ impl ShelluneView {
                 .child(components::badge(count, Tone::Neutral, metrics))
         };
 
-        if catalog.include_system_default {
-            let idx = option_idx;
-            option_idx += 1;
-            let default_detail = match target {
-                TerminalFontPickerTarget::Primary => terminal::monospace_family().to_owned(),
-                TerminalFontPickerTarget::Cjk => ux.settings_font_cjk_auto.to_owned(),
-            };
-            list = list.child(build_row(
-                idx,
-                ux.settings_font_system_default.to_owned(),
-                Some((default_detail, None)),
-                None,
-                active_value.is_none(),
-                idx == highlighted,
-                FontPickerOption::SystemDefault,
-                cx,
-            ));
+        let scroll = self.terminal_font_picker.scroll.clone();
+        let can_virtualize_picker = self.settings_virtualization_enabled();
+        let gap = px(components::HAIRLINE_WIDTH);
+        enum FontPickerRow<'a> {
+            Header(&'static str, usize),
+            SystemDefault(usize),
+            Installed(usize, &'a str),
+            Custom(usize, &'a str),
         }
-
+        let mut flat_rows: Vec<FontPickerRow<'_>> = Vec::with_capacity(total + 3);
+        if catalog.include_system_default {
+            flat_rows.push(FontPickerRow::SystemDefault(option_idx));
+            option_idx += 1;
+        }
         if !catalog.recommended.is_empty() {
             let group_title = match target {
                 TerminalFontPickerTarget::Primary => ux.settings_font_group_recommended,
                 TerminalFontPickerTarget::Cjk => ux.settings_font_group_cjk,
             };
-            list = list.child(section_header(group_title, catalog.recommended.len()));
+            flat_rows.push(FontPickerRow::Header(
+                group_title,
+                catalog.recommended.len(),
+            ));
             for name in &catalog.recommended {
-                let idx = option_idx;
+                flat_rows.push(FontPickerRow::Installed(option_idx, name.as_str()));
                 option_idx += 1;
-                let selected = active_value.is_some_and(|v| v.eq_ignore_ascii_case(name));
-                list = list.child(build_row(
-                    idx,
-                    name.clone(),
-                    Some((sample_text.to_owned(), Some(name.clone()))),
-                    None,
-                    selected,
-                    idx == highlighted,
-                    FontPickerOption::Installed(name.clone()),
-                    cx,
-                ));
             }
         }
-
         if !catalog.other.is_empty() {
-            list = list.child(section_header(
+            flat_rows.push(FontPickerRow::Header(
                 ux.settings_font_group_other,
                 catalog.other.len(),
             ));
             for name in &catalog.other {
-                let idx = option_idx;
+                flat_rows.push(FontPickerRow::Installed(option_idx, name.as_str()));
                 option_idx += 1;
-                let selected = active_value.is_some_and(|v| v.eq_ignore_ascii_case(name));
-                list = list.child(build_row(
-                    idx,
-                    name.clone(),
-                    Some((sample_text.to_owned(), Some(name.clone()))),
-                    None,
-                    selected,
-                    idx == highlighted,
-                    FontPickerOption::Installed(name.clone()),
-                    cx,
-                ));
             }
         }
+        if let Some(custom) = catalog.custom_entry.as_deref() {
+            flat_rows.push(FontPickerRow::Custom(option_idx, custom));
+        }
 
-        if let Some(custom) = catalog.custom_entry {
-            let idx = option_idx;
-            let label = copy::fill(ux.settings_font_use_custom, &[("font", custom.as_str())]);
-            let selected = active_value.is_some_and(|v| v.eq_ignore_ascii_case(&custom));
-            list = list.child(build_row(
-                idx,
-                label,
-                None,
-                Some((ux.settings_font_custom_badge, Tone::Warning)),
-                selected,
-                idx == highlighted,
-                FontPickerOption::Custom(custom),
-                cx,
+        let picker_key = (
+            target,
+            query.clone(),
+            self.installed_fonts_rev,
+            self.workspace.zoom(),
+        );
+        let (option_h, header_h) = {
+            let mut vstate = self.terminal_font_picker.virtual_state.borrow_mut();
+            if vstate.key.as_ref() != Some(&picker_key) {
+                vstate.key = Some(picker_key);
+                vstate.option_height = metrics.scale(FONT_PICKER_ROW_DEFAULT_HEIGHT);
+                vstate.header_height = metrics.scale(FONT_PICKER_HEADER_DEFAULT_HEIGHT);
+            }
+            (vstate.option_height, vstate.header_height)
+        };
+        let row_height = |row: &FontPickerRow<'_>| match row {
+            FontPickerRow::Header(_, _) => header_h,
+            _ => option_h,
+        };
+
+        let render_flat_row = |row: &FontPickerRow<'_>, cx: &mut Context<Self>| match row {
+            FontPickerRow::Header(title, count) => section_header(title, *count).into_any_element(),
+            FontPickerRow::SystemDefault(idx) => {
+                let default_detail = match target {
+                    TerminalFontPickerTarget::Primary => terminal::monospace_family().to_owned(),
+                    TerminalFontPickerTarget::Cjk => ux.settings_font_cjk_auto.to_owned(),
+                };
+                build_row(
+                    *idx,
+                    ux.settings_font_system_default.to_owned(),
+                    Some((default_detail, None)),
+                    None,
+                    active_value.is_none(),
+                    *idx == highlighted,
+                    FontPickerOption::SystemDefault,
+                    cx,
+                )
+                .into_any_element()
+            }
+            FontPickerRow::Installed(idx, name) => {
+                let selected = active_value.is_some_and(|v| v.eq_ignore_ascii_case(name));
+                build_row(
+                    *idx,
+                    (*name).to_owned(),
+                    Some((sample_text.to_owned(), Some((*name).to_owned()))),
+                    None,
+                    selected,
+                    *idx == highlighted,
+                    FontPickerOption::Installed((*name).to_owned()),
+                    cx,
+                )
+                .into_any_element()
+            }
+            FontPickerRow::Custom(idx, custom) => {
+                let label = copy::fill(ux.settings_font_use_custom, &[("font", custom)]);
+                let selected = active_value.is_some_and(|v| v.eq_ignore_ascii_case(custom));
+                build_row(
+                    *idx,
+                    label,
+                    None,
+                    Some((ux.settings_font_custom_badge, Tone::Warning)),
+                    selected,
+                    *idx == highlighted,
+                    FontPickerOption::Custom((*custom).to_owned()),
+                    cx,
+                )
+                .into_any_element()
+            }
+        };
+
+        if flat_rows.is_empty() {
+            if self.installed_fonts.is_empty() && query.trim().is_empty() {
+                list = list.child(
+                    div()
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::SNUG))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(ux.settings_font_empty_hint),
+                );
+            }
+        } else if !can_virtualize_picker || flat_rows.len() <= 20 {
+            #[cfg(test)]
+            {
+                self.terminal_font_picker
+                    .virtual_state
+                    .borrow_mut()
+                    .last_hydrated_rows = flat_rows.len();
+            }
+            for row in &flat_rows {
+                list = list.child(render_flat_row(row, cx));
+            }
+        } else {
+            let viewport_h = {
+                let b = scroll.bounds().size.height;
+                if b > px(0.0) {
+                    b
+                } else {
+                    metrics.scale(FONT_PICKER_LIST_MAX_HEIGHT)
+                }
+            };
+            let vis_top = (-scroll.offset().y).max(px(0.0));
+            let vis_bottom = vis_top + viewport_h;
+            let overscan = px(FONT_PICKER_ROW_OVERSCAN);
+            let target_top = (vis_top - overscan).max(px(0.0));
+            let target_bottom = vis_bottom + overscan;
+
+            let total_rows = flat_rows.len();
+            let mut y = px(0.0);
+            let mut start = total_rows;
+            let mut end = total_rows;
+            for (i, row) in flat_rows.iter().enumerate() {
+                let h = row_height(row) + gap;
+                if start == total_rows && y + h >= target_top {
+                    start = i;
+                }
+                if start != total_rows && y > target_bottom {
+                    end = i;
+                    break;
+                }
+                y += h;
+            }
+            if start >= total_rows {
+                start = total_rows.saturating_sub(2);
+                end = total_rows;
+            } else {
+                end = end.max(start + 1).min(total_rows);
+            }
+            let highlighted_flat = (total > 0).then(|| catalog.scroll_child_index(highlighted));
+            let mut hydrated: Vec<usize> = Vec::with_capacity(end - start + 1);
+            if let Some(hi) = highlighted_flat
+                && hi < start
+            {
+                hydrated.push(hi);
+            }
+            hydrated.extend(start..end);
+            if let Some(hi) = highlighted_flat
+                && hi >= end
+                && hi < total_rows
+            {
+                hydrated.push(hi);
+            }
+            #[cfg(test)]
+            {
+                self.terminal_font_picker
+                    .virtual_state
+                    .borrow_mut()
+                    .last_hydrated_rows = hydrated.len();
+            }
+
+            let mut inner = div().flex().flex_col().w_full().min_w_0().gap(gap);
+            let mut hydrated_meta: Vec<(usize, bool)> = Vec::with_capacity(hydrated.len());
+            let mut child_pos = 0usize;
+            let mut cursor = 0usize;
+            for row_idx in hydrated {
+                if row_idx > cursor {
+                    let mut spacer_h = px(0.0);
+                    for r in &flat_rows[cursor..row_idx] {
+                        spacer_h += row_height(r) + gap;
+                    }
+                    spacer_h = (spacer_h - gap).max(px(0.0));
+                    inner = inner.child(div().flex_none().w_full().min_w_0().h(spacer_h));
+                    child_pos += 1;
+                }
+                let is_header = matches!(flat_rows[row_idx], FontPickerRow::Header(_, _));
+                inner = inner.child(render_flat_row(&flat_rows[row_idx], cx));
+                hydrated_meta.push((child_pos, is_header));
+                child_pos += 1;
+                cursor = row_idx + 1;
+            }
+            if cursor < total_rows {
+                let mut spacer_h = px(0.0);
+                for r in &flat_rows[cursor..total_rows] {
+                    spacer_h += row_height(r) + gap;
+                }
+                spacer_h = (spacer_h - gap).max(px(0.0));
+                inner = inner.child(div().flex_none().w_full().min_w_0().h(spacer_h));
+            }
+            let vstate = self.terminal_font_picker.virtual_state.clone();
+            list = list.child(inner.on_children_prepainted(
+                move |children_bounds, _window, _cx| {
+                    let mut state = vstate.borrow_mut();
+                    for &(pos, is_header) in &hydrated_meta {
+                        if let Some(b) = children_bounds.get(pos)
+                            && b.size.height > px(0.0)
+                        {
+                            if is_header {
+                                state.header_height = b.size.height;
+                            } else {
+                                state.option_height = b.size.height;
+                            }
+                        }
+                    }
+                },
             ));
-        } else if self.installed_fonts.is_empty() && query.trim().is_empty() {
-            list = list.child(
-                div()
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::SNUG))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(ux.settings_font_empty_hint),
-            );
         }
 
         div()
@@ -3229,9 +3922,10 @@ impl ShelluneView {
         let ux = copy::ux();
         let hover = theme::swatch(palette::SURFACE_HOVER);
         let hover_border = theme::swatch(palette::BORDER_STRONG);
-        let resolved = self.settings_preview_resolved_font();
+        let (resolved, _) = self.settings_preview_font_cached();
         let current_primary = self.terminal_font_family.as_deref().unwrap_or("");
         let has_catalog = !self.installed_fonts.is_empty();
+        let preset_installed = self.settings_preset_installed_flags();
 
         let mut presets = div()
             .flex()
@@ -3241,8 +3935,7 @@ impl ShelluneView {
             .debug_selector(|| "settings.terminal.font.presets".to_owned());
         for (idx, preset) in terminal::TERMINAL_FONT_PRESETS.iter().enumerate() {
             let active = current_primary.eq_ignore_ascii_case(preset);
-            let installed =
-                !has_catalog || terminal::font_family_available(preset, &self.installed_fonts);
+            let installed = preset_installed.get(idx).copied().unwrap_or(true);
             let name = (*preset).to_owned();
             presets = presets.child(
                 div()
@@ -4473,9 +5166,11 @@ impl ShelluneView {
         let ux = copy::ux();
         let locale = self.workspace.locale();
         let platform = self.keymap.platform();
-        let matches = self.key_rows(cx);
+        let query = self.keys_search.read(cx).text().to_owned();
+        let matches = self.key_rows_indexed_for(&query);
+        let total = matches.len();
 
-        let mut rows: Vec<Div> = Vec::with_capacity(matches.len() + 5);
+        let mut rows: Vec<Div> = Vec::with_capacity(6);
         // A saved set that two actions share a combination in is not applied halfway: the
         // defaults are in force and this line says which two actions collided, which is the
         // one place a conflict can really be read (R16).
@@ -4512,16 +5207,13 @@ impl ShelluneView {
                 .child(self.keys_search.clone()),
         );
         rows.push(self.settings_keys_scope(cx));
-        let selected = self.keys_selected.min(matches.len().saturating_sub(1));
+        let selected = self.keys_selected.min(total.saturating_sub(1));
         let reserved_widths = [
             components::compact_label_reserved_width(ux.keys_change, metrics),
             components::compact_label_reserved_width(ux.keys_unbind, metrics),
             components::compact_label_reserved_width(ux.keys_reset, metrics),
         ];
-        for (index, spec) in matches.iter().enumerate() {
-            rows.push(self.settings_keys_row(spec, index, selected, reserved_widths, cx));
-        }
-        if matches.is_empty() {
+        if total == 0 {
             rows.push(
                 div()
                     .px(metrics.scale(spacing::BASE))
@@ -4531,6 +5223,202 @@ impl ShelluneView {
                     .debug_selector(|| "settings.keys.empty".to_owned())
                     .child(ux.keys_no_match),
             );
+        } else {
+            let can_virtualize_rows =
+                self.settings_virtualization_enabled() && self.settings_nav.search.is_none();
+            let border = theme::swatch(palette::BORDER);
+            if !can_virtualize_rows {
+                let mut list = div().flex().flex_col().w_full().min_w_0();
+                for (index, &(action_index, spec)) in matches.iter().enumerate() {
+                    list = list.child(
+                        self.settings_keys_row(
+                            action_index,
+                            spec,
+                            index,
+                            selected,
+                            reserved_widths,
+                            cx,
+                        )
+                        .when(index + 1 < total, |row| {
+                            row.border_b_1().border_color(border)
+                        }),
+                    );
+                }
+                rows.push(list);
+            } else {
+                let keys_key = KeysVirtualKey {
+                    viewport_width: self.viewport_width,
+                    zoom: self.workspace.zoom(),
+                    locale,
+                    scope: self.settings_nav.scope,
+                    query,
+                    row_count: total,
+                    custom_count: self.keymap.custom_count(),
+                    warning_mask: self.keymap.shell_warning_mask(),
+                };
+                let fallback_height = metrics.scale(KEYS_ROW_DEFAULT_HEIGHT);
+                let (hydrated, spacer_heights) = {
+                    let mut state = self.settings_keys_virtual.borrow_mut();
+                    state.sync_key(keys_key, fallback_height);
+
+                    let area = self.settings_scroll.bounds();
+                    let (start, end) = if area.size.height <= px(0.0) {
+                        (0, total.min(16))
+                    } else {
+                        let offset_y = self.settings_scroll.offset().y;
+                        let vis_top = -offset_y;
+                        let vis_bottom = vis_top + area.size.height;
+                        let rows_origin_y = state.origin_y.unwrap_or_else(|| metrics.scale(100.0));
+                        let overscan = px(KEYS_ROW_OVERSCAN);
+                        let rel_top = vis_top - rows_origin_y - overscan;
+                        let rel_bottom = vis_bottom - rows_origin_y + overscan;
+                        if rel_bottom < px(0.0) {
+                            (0, total.min(2))
+                        } else {
+                            let target_top = rel_top.max(px(0.0));
+                            let mut y = px(0.0);
+                            let mut start = total;
+                            let mut end = total;
+                            for i in 0..total {
+                                let h = state.row_height(i);
+                                if start == total && y + h >= target_top {
+                                    start = i;
+                                }
+                                if start != total && y > rel_bottom {
+                                    end = i;
+                                    break;
+                                }
+                                y += h;
+                            }
+                            if start >= total {
+                                (total.saturating_sub(2), total)
+                            } else {
+                                (start, end.max(start + 1).min(total))
+                            }
+                        }
+                    };
+
+                    let mut hydrated: Vec<usize> = Vec::with_capacity(end - start + 1);
+                    let keep_selected = !self.pointer_input || self.key_capture.is_some();
+                    if keep_selected && selected < start {
+                        hydrated.push(selected);
+                    }
+                    hydrated.extend(start..end);
+                    if keep_selected && selected >= end && selected < total {
+                        hydrated.push(selected);
+                    }
+                    #[cfg(test)]
+                    {
+                        state.last_hydrated_rows = hydrated.len();
+                    }
+
+                    let mut spacers: Vec<(usize, gpui::Pixels)> = Vec::new();
+                    let mut cursor = 0usize;
+                    for &row_idx in &hydrated {
+                        if row_idx > cursor {
+                            let mut h = px(0.0);
+                            for i in cursor..row_idx {
+                                h += state.row_height(i);
+                            }
+                            spacers.push((row_idx, h));
+                        }
+                        cursor = row_idx + 1;
+                    }
+                    if cursor < total {
+                        let mut h = px(0.0);
+                        for i in cursor..total {
+                            h += state.row_height(i);
+                        }
+                        spacers.push((total, h));
+                    }
+                    (hydrated, spacers)
+                };
+
+                let mut list = div().flex().flex_col().w_full().min_w_0();
+                let mut hydrated_meta: Vec<(usize, usize, bool)> =
+                    Vec::with_capacity(hydrated.len());
+                let mut child_pos = 0usize;
+                let mut spacer_iter = spacer_heights.into_iter().peekable();
+                for row_idx in hydrated {
+                    if let Some(&(_, spacer_h)) =
+                        spacer_iter.peek().filter(|(at, _)| *at == row_idx)
+                    {
+                        spacer_iter.next();
+                        list = list.child(div().flex_none().w_full().min_w_0().h(spacer_h));
+                        child_pos += 1;
+                    }
+                    let (action_index, spec) = matches[row_idx];
+                    let has_warning = self
+                        .keymap
+                        .terminal_conflict_warning_at(action_index)
+                        .is_some();
+                    list = list.child(
+                        self.settings_keys_row(
+                            action_index,
+                            spec,
+                            row_idx,
+                            selected,
+                            reserved_widths,
+                            cx,
+                        )
+                        .when(row_idx + 1 < total, |row| {
+                            row.border_b_1().border_color(border)
+                        }),
+                    );
+                    hydrated_meta.push((child_pos, row_idx, has_warning));
+                    child_pos += 1;
+                }
+                if let Some((_, tail_h)) = spacer_iter.next() {
+                    list = list.child(div().flex_none().w_full().min_w_0().h(tail_h));
+                }
+
+                let scroll = self.settings_scroll.clone();
+                let virtual_state = self.settings_keys_virtual.clone();
+                let pending_reveal = self.settings_pending_reveal.get();
+                rows.push(
+                    list.on_children_prepainted(move |children_bounds, _window, _cx| {
+                        let scroll_bounds = scroll.bounds();
+                        if scroll_bounds.size.height <= px(0.0) || children_bounds.is_empty() {
+                            return;
+                        }
+                        let offset = scroll.offset();
+                        let origin_y =
+                            children_bounds[0].origin.y - scroll_bounds.origin.y - offset.y;
+                        let mut state = virtual_state.borrow_mut();
+                        state.origin_y = Some(origin_y);
+                        let mut above_delta = px(0.0);
+                        for &(child_idx, row_idx, has_warning) in &hydrated_meta {
+                            if let Some(bounds) = children_bounds.get(child_idx)
+                                && bounds.size.height > px(0.0)
+                            {
+                                let measured = bounds.size.height;
+                                let prev = state.row_height(row_idx);
+                                if !has_warning && !state.default_measured {
+                                    state.default_height = measured;
+                                    state.default_measured = true;
+                                }
+                                if let Some(slot) = state.heights.get_mut(row_idx) {
+                                    *slot = Some(measured);
+                                }
+                                if bounds.bottom() < scroll_bounds.origin.y
+                                    && (measured - prev).abs() > px(0.5)
+                                {
+                                    above_delta += measured - prev;
+                                }
+                            }
+                        }
+                        if !pending_reveal && above_delta.abs() > px(0.5) {
+                            let max_y = scroll.max_offset().height;
+                            let next_y = if max_y > px(0.0) {
+                                (offset.y - above_delta).clamp(-max_y, px(0.0))
+                            } else {
+                                (offset.y - above_delta).min(px(0.0))
+                            };
+                            scroll.set_offset(gpui::point(offset.x, next_y));
+                        }
+                    }),
+                );
+            }
         }
         rows.push(self.settings_keys_footer(cx));
 
@@ -4634,6 +5522,7 @@ impl ShelluneView {
     /// a pointer: the arrow keys move between rows and Enter opens the one under the ring.
     fn settings_keys_row(
         &self,
+        action_index: usize,
         spec: &'static keymap::ActionSpec,
         index: usize,
         selected: usize,
@@ -4643,9 +5532,9 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let locale = self.workspace.locale();
-        let labels = self.keymap.labels(spec.id);
-        let bound = !self.keymap.is_unbound(spec.id);
-        let default = self.keymap.is_default(spec.id);
+        let labels = self.keymap.labels_at(action_index);
+        let bound = !self.keymap.is_unbound_at(action_index);
+        let default = self.keymap.is_default_at(action_index);
         let state = if !bound {
             ux.keys_unbound
         } else if default {
@@ -4692,18 +5581,18 @@ impl ShelluneView {
                 .into_any_element()
         };
 
-        let shell_warning = self
-            .keymap
-            .terminal_conflict_warning(action)
-            .map(|keystroke| {
-                copy::fill(
-                    ux.keys_shell_conflict_warning,
-                    &[(
-                        "key",
-                        &keymap::keystroke_label(keystroke, self.keymap.platform()),
-                    )],
-                )
-            });
+        let shell_warning =
+            self.keymap
+                .terminal_conflict_warning_at(action_index)
+                .map(|keystroke| {
+                    copy::fill(
+                        ux.keys_shell_conflict_warning,
+                        &[(
+                            "key",
+                            &keymap::keystroke_label(keystroke, self.keymap.platform()),
+                        )],
+                    )
+                });
         let warning_selector = format!("settings.keys.warning.{action}");
 
         div()
@@ -4885,6 +5774,19 @@ impl ShelluneView {
 }
 
 impl ShelluneView {
+    /// Matching shortcut rows paired with their catalogue indices for O(1) binding lookups.
+    fn key_rows_indexed_for(&self, query: &str) -> Vec<(usize, &'static keymap::ActionSpec)> {
+        let scope = self.settings_nav.scope;
+        self.keymap
+            .matching_indexed(query, self.workspace.locale())
+            .into_iter()
+            .filter(|(_, spec)| match scope {
+                Some(scope) => spec.context == scope,
+                None => true,
+            })
+            .collect()
+    }
+
     /// The shortcut rows the page lists: the catalogue narrowed by the search and by the
     /// scope filter, in catalogue order.
     ///
@@ -4892,14 +5794,9 @@ impl ShelluneView {
     /// ring can never sit on a row the page does not show.
     pub(super) fn key_rows(&self, cx: &App) -> Vec<&'static keymap::ActionSpec> {
         let query = self.keys_search.read(cx).text().to_owned();
-        let scope = self.settings_nav.scope;
-        self.keymap
-            .matching(&query, self.workspace.locale())
+        self.key_rows_indexed_for(&query)
             .into_iter()
-            .filter(|spec| match scope {
-                Some(scope) => spec.context == scope,
-                None => true,
-            })
+            .map(|(_, spec)| spec)
             .collect()
     }
 
@@ -5612,5 +6509,180 @@ mod tests {
         cx.run_until_parked();
         let after_lh = cx.update(|_, app| view.read(app).terminal_line_height);
         assert!(after_lh > before_lh);
+    }
+
+    #[gpui::test]
+    async fn settings_keys_virtualizes_offscreen_rows_and_hydrates_on_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(760.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.set_settings_virtualize_for_test(true);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        click(cx, "settings.category.keys");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings.keys.search").is_some());
+        assert!(
+            cx.debug_bounds("settings.keys.row.nav.local").is_some(),
+            "top shortcut rows hydrate when Keys opens"
+        );
+        assert!(
+            cx.debug_bounds("settings.keys.row.terminal.font_reset")
+                .is_none(),
+            "far-below shortcut rows stay virtualized at the top of Keys"
+        );
+        let (hydrated_top, total_rows) = cx.update(|_, app| {
+            let v = view.read(app);
+            (
+                v.settings_keys_hydrated_rows_for_test(),
+                v.settings_key_rows(app).len(),
+            )
+        });
+        assert!(
+            hydrated_top > 0 && hydrated_top < total_rows / 2,
+            "Keys row virtualization should hydrate only the visible window ({hydrated_top}/{total_rows})"
+        );
+
+        let center = cx.debug_bounds("settings.scroll").unwrap().center();
+        for _ in 0..35 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(center.x, center.y),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-140.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            if cx
+                .debug_bounds("settings.keys.row.terminal.font_reset")
+                .is_some()
+            {
+                break;
+            }
+        }
+        assert!(
+            cx.debug_bounds("settings.keys.row.terminal.font_reset")
+                .is_some(),
+            "scrolling down Keys hydrates bottom shortcut rows"
+        );
+        let hydrated_bottom =
+            cx.update(|_, app| view.read(app).settings_keys_hydrated_rows_for_test());
+        assert!(
+            hydrated_bottom > 0 && hydrated_bottom < total_rows / 2,
+            "scrolling down Keys must keep only the visible slice hydrated ({hydrated_bottom}/{total_rows})"
+        );
+    }
+
+    #[gpui::test]
+    async fn settings_terminal_virtualizes_offscreen_blocks_and_hydrates_on_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(760.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.set_settings_virtualize_for_test(true);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        click(cx, "settings.category.terminal");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings.terminal.preview").is_some());
+        assert!(cx.debug_bounds("settings.scheme.0").is_some());
+
+        // Scroll down to the bottom of Terminal so the top Appearance/Scheme card collapses.
+        let center = cx.debug_bounds("settings.scroll").unwrap().center();
+        for _ in 0..16 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(center.x, center.y),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-120.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            if cx
+                .debug_bounds("settings.terminal.group.0.placeholder")
+                .is_some()
+                && cx.debug_bounds("settings.card.default-shell").is_some()
+            {
+                break;
+            }
+        }
+        assert!(
+            cx.debug_bounds("settings.terminal.group.0.placeholder")
+                .is_some(),
+            "off-screen Terminal scheme gallery collapses to a measured placeholder while scrolled down"
+        );
+        assert!(
+            cx.debug_bounds("settings.card.default-shell").is_some(),
+            "lower Terminal Behavior block hydrates when scrolled into view"
+        );
+        let hydrated_down =
+            cx.update(|_, app| view.read(app).settings_terminal_hydrated_blocks_for_test());
+        assert!(
+            hydrated_down > 0 && hydrated_down < 4,
+            "scrolled Terminal section should virtualize off-screen blocks ({hydrated_down}/4)"
+        );
+
+        // Scroll back up so the Appearance/Scheme card re-hydrates and the bottom Behavior group collapses.
+        for _ in 0..16 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(center.x, center.y),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(120.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            if cx
+                .debug_bounds("settings.terminal.group.3.placeholder")
+                .is_some()
+            {
+                break;
+            }
+        }
+        assert!(
+            cx.debug_bounds("settings.terminal.group.3.placeholder")
+                .is_some(),
+            "scrolling back up Terminal collapses the far-below Behavior group"
+        );
+    }
+
+    #[gpui::test]
+    async fn settings_font_picker_virtualizes_large_installed_font_list(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(780.)));
+        let fonts: Vec<String> = (0..120).map(|i| format!("Test Font {i:03}")).collect();
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.set_settings_virtualize_for_test(true);
+                v.set_installed_fonts_for_test(fonts);
+                v.select(Destination::Settings, window, cx);
+                let font_idx = Category::Terminal
+                    .items()
+                    .iter()
+                    .position(|item| *item == Item::FontFamily)
+                    .unwrap();
+                v.settings_select_item(Category::Terminal, font_idx, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        click(cx, "settings.terminal.font.trigger");
+        assert!(cx.debug_bounds("settings.terminal.font.picker").is_some());
+        let hydrated =
+            cx.update(|_, app| view.read(app).settings_font_picker_hydrated_rows_for_test());
+        assert!(
+            hydrated > 0 && hydrated < 30,
+            "installed font picker must virtualize a 120-font catalog instead of rendering all rows ({hydrated})"
+        );
+        assert!(
+            cx.debug_bounds("settings.terminal.font.option.119")
+                .is_none(),
+            "bottom font option stays virtualized while scrolled to the top of the picker"
+        );
     }
 }

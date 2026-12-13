@@ -1448,7 +1448,17 @@ pub struct ShelluneView {
     /// Measured content-space Y offsets of each settings item inside `settings.scroll`.
     settings_item_offsets:
         std::rc::Rc<std::cell::RefCell<HashMap<self::settings::Item, gpui::Pixels>>>,
-    /// Retained for legacy test compatibility.
+    /// Measured heights and viewport cache for virtualizing Terminal sub-blocks.
+    settings_terminal_virtual:
+        std::rc::Rc<std::cell::RefCell<self::settings::TerminalVirtualState>>,
+    /// Measured row heights and viewport cache for virtualizing Keyboard Shortcuts rows.
+    settings_keys_virtual: std::rc::Rc<std::cell::RefCell<self::settings::KeysVirtualState>>,
+    /// Cached resolved terminal preview font so scrolling Terminal settings never rescans
+    /// the platform's installed font list every frame.
+    settings_preview_font_cache: std::cell::RefCell<Option<self::settings::CachedPreviewFont>>,
+    /// Cached installed-status flags for `TERMINAL_FONT_PRESETS`, keyed by `installed_fonts_rev`.
+    settings_preset_installed_cache: std::cell::RefCell<Option<(u64, Vec<bool>)>>,
+    /// Enables settings scroll virtualization inside unit tests that verify it explicitly.
     #[cfg(test)]
     settings_virtualize_in_test: bool,
     /// The tab whose menu is open, and where the pointer opened it.
@@ -1601,6 +1611,8 @@ pub struct ShelluneView {
     terminal_scrollback_field: Entity<TextField>,
     /// Cached installed font family names from `window.text_system().all_font_names()`.
     installed_fonts: Vec<String>,
+    /// Monotonic revision bumped whenever `installed_fonts` changes, invalidating font caches.
+    installed_fonts_rev: u64,
     /// Suppresses observer feedback loops while programmatically syncing terminal fields.
     terminal_fields_syncing: bool,
     /// Whether terminals colour addresses, links and failures in plain output.
@@ -2354,6 +2366,7 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn set_installed_fonts_for_test(&mut self, fonts: Vec<String>) {
         self.installed_fonts = terminal::normalize_installed_fonts(&fonts);
+        self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -4107,6 +4120,14 @@ impl ShelluneView {
             settings_pending_reveal: std::cell::Cell::new(false),
             settings_pending_reveal_item: std::cell::Cell::new(None),
             settings_item_offsets: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            settings_terminal_virtual: std::rc::Rc::new(std::cell::RefCell::new(
+                self::settings::TerminalVirtualState::new(),
+            )),
+            settings_keys_virtual: std::rc::Rc::new(std::cell::RefCell::new(
+                self::settings::KeysVirtualState::new(),
+            )),
+            settings_preview_font_cache: std::cell::RefCell::new(None),
+            settings_preset_installed_cache: std::cell::RefCell::new(None),
             #[cfg(test)]
             settings_virtualize_in_test: false,
             tab_menu: None,
@@ -4184,6 +4205,7 @@ impl ShelluneView {
             terminal_font_picker,
             terminal_scrollback_field,
             installed_fonts: Vec::new(),
+            installed_fonts_rev: 0,
             terminal_fields_syncing: false,
             highlight_output: true,
             os_icons: true,
@@ -32189,6 +32211,7 @@ impl Render for ShelluneView {
         if self.installed_fonts.is_empty() {
             self.installed_fonts =
                 terminal::normalize_installed_fonts(&window.text_system().all_font_names());
+            self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
         }
         theme::set_motion(self.effective_motion());
         // The terminal's frame and the tooltips are drawn outside this pass; they read

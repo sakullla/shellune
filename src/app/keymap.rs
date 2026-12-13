@@ -971,6 +971,27 @@ pub fn is_bindable(keystroke: &str) -> bool {
     parsed.key == "escape" && !modifiers.shift
 }
 
+/// Cached default keystroke lists for one platform, computed once per process so
+/// per-frame checks (`is_default`, `custom_count`, `overrides`) do not allocate
+/// temporary vectors for all catalogue actions on every render.
+fn default_bindings_for(platform: Platform) -> &'static [Vec<String>] {
+    use std::sync::OnceLock;
+    static MACOS: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+    static WINDOWS: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+    static LINUX: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+    let slot = match platform {
+        Platform::MacOs => &MACOS,
+        Platform::Windows => &WINDOWS,
+        Platform::Linux => &LINUX,
+    };
+    slot.get_or_init(|| {
+        ACTIONS
+            .iter()
+            .map(|spec| spec.default_keystrokes(platform))
+            .collect()
+    })
+}
+
 /// The bindings in force: the catalogue's defaults with the user's changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keymap {
@@ -984,11 +1005,10 @@ impl Keymap {
     /// preferences file both get.
     #[must_use]
     pub fn defaults(platform: Platform) -> Self {
-        let bindings = ACTIONS
-            .iter()
-            .map(|spec| spec.default_keystrokes(platform))
-            .collect();
-        Self { platform, bindings }
+        Self {
+            platform,
+            bindings: default_bindings_for(platform).to_vec(),
+        }
     }
 
     /// The platform these bindings were made on.
@@ -1140,10 +1160,10 @@ impl Keymap {
     /// user unbound.
     #[must_use]
     pub fn overrides(&self) -> Vec<KeymapEntry> {
+        let defaults = default_bindings_for(self.platform);
         let mut entries = Vec::new();
         for (index, spec) in ACTIONS.iter().enumerate() {
-            let default = spec.default_keystrokes(self.platform);
-            if self.bindings[index] == default {
+            if self.bindings[index] == defaults[index] {
                 continue;
             }
             entries.push(KeymapEntry::new(
@@ -1158,7 +1178,12 @@ impl Keymap {
     /// How many actions differ from their defaults.
     #[must_use]
     pub fn custom_count(&self) -> usize {
-        self.overrides().len()
+        let defaults = default_bindings_for(self.platform);
+        self.bindings
+            .iter()
+            .zip(defaults.iter())
+            .filter(|(bound, default)| bound != default)
+            .count()
     }
 
     /// Every keystroke bound to one action, in the order it was bound.
@@ -1182,31 +1207,45 @@ impl Keymap {
             .map(|keystroke| keystroke_label(keystroke, self.platform))
     }
 
-    /// Every shortcut of an action as a person reads it.
+    /// Every shortcut of the catalogue entry at `index` as a person reads it.
     #[must_use]
-    pub fn labels(&self, id: &str) -> Vec<String> {
-        self.keystrokes(id)
-            .iter()
-            .map(|keystroke| keystroke_label(keystroke, self.platform))
-            .collect()
+    pub fn labels_at(&self, index: usize) -> Vec<String> {
+        self.bindings
+            .get(index)
+            .map(|keys| {
+                keys.iter()
+                    .map(|keystroke| keystroke_label(keystroke, self.platform))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Whether the action still has exactly its default bindings.
     #[must_use]
     pub fn is_default(&self, id: &str) -> bool {
-        let Some(spec) = action(id) else {
-            return true;
-        };
-        self.keystrokes(id).iter().map(String::as_str).eq(spec
-            .default_keystrokes(self.platform)
-            .iter()
-            .map(String::as_str))
+        index_of(id).is_none_or(|index| self.is_default_at(index))
+    }
+
+    /// Whether the catalogue entry at `index` still has its default bindings.
+    #[must_use]
+    pub fn is_default_at(&self, index: usize) -> bool {
+        let defaults = default_bindings_for(self.platform);
+        match (self.bindings.get(index), defaults.get(index)) {
+            (Some(bound), Some(default)) => bound == default,
+            _ => true,
+        }
     }
 
     /// Whether the action has no shortcut at all.
     #[must_use]
     pub fn is_unbound(&self, id: &str) -> bool {
-        self.keystrokes(id).is_empty()
+        index_of(id).is_none_or(|index| self.is_unbound_at(index))
+    }
+
+    /// Whether the catalogue entry at `index` has no shortcut at all.
+    #[must_use]
+    pub fn is_unbound_at(&self, index: usize) -> bool {
+        self.bindings.get(index).is_none_or(Vec::is_empty)
     }
 
     /// Returns the first keystroke on `id` that may intercept terminal/shell word or
@@ -1214,14 +1253,35 @@ impl Keymap {
     /// or overriding the user's custom binding (R6).
     #[must_use]
     pub fn terminal_conflict_warning(&self, id: &str) -> Option<&str> {
-        let spec = action(id)?;
+        index_of(id).and_then(|index| self.terminal_conflict_warning_at(index))
+    }
+
+    /// Index-based counterpart to [`Self::terminal_conflict_warning`].
+    #[must_use]
+    pub fn terminal_conflict_warning_at(&self, index: usize) -> Option<&str> {
+        let spec = ACTIONS.get(index)?;
         if spec.context != Context::Shell {
             return None;
         }
-        self.keystrokes(id)
+        self.bindings
+            .get(index)?
             .iter()
             .map(String::as_str)
             .find(|keystroke| is_shell_navigation_key(keystroke))
+    }
+
+    /// Bitmask of catalogue actions that currently carry a shell-navigation conflict
+    /// warning, used to invalidate cached shortcut row heights when a warning appears
+    /// or clears.
+    #[must_use]
+    pub fn shell_warning_mask(&self) -> u128 {
+        let mut mask = 0u128;
+        for index in 0..ACTIONS.len().min(128) {
+            if self.terminal_conflict_warning_at(index).is_some() {
+                mask |= 1u128 << index;
+            }
+        }
+        mask
     }
 
     /// Why `keystroke` cannot be given to `id`, or `None` when it can.
@@ -1333,20 +1393,22 @@ impl Keymap {
         bindings
     }
 
-    /// The actions the settings page lists for `query`, in catalogue order.
-    ///
-    /// Every word of the query has to be found in the action's name, its identifier,
-    /// its context or one of its shortcuts, so "终端 复制" and "ctrl-c" both
-    /// find the same row.
+    /// The actions the settings page lists for `query`, in catalogue order, paired with
+    /// their catalogue indices for O(1) binding lookups while rendering rows.
     #[must_use]
-    pub fn matching(&self, query: &str, locale: Locale) -> Vec<&'static ActionSpec> {
+    pub fn matching_indexed(
+        &self,
+        query: &str,
+        locale: Locale,
+    ) -> Vec<(usize, &'static ActionSpec)> {
+        if query.trim().is_empty() {
+            return ACTIONS.iter().enumerate().collect();
+        }
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         ACTIONS
             .iter()
-            .filter(|spec| {
-                if words.is_empty() {
-                    return true;
-                }
+            .enumerate()
+            .filter(|(index, spec)| {
                 let name = format!(
                     "{} {}",
                     spec.name(Locale::English),
@@ -1354,8 +1416,8 @@ impl Keymap {
                 )
                 .to_lowercase();
                 let context = spec.context.label(locale).to_lowercase();
-                let keys = self.labels(spec.id).join(" ").to_lowercase();
-                let keys = format!("{keys} {}", self.keystrokes(spec.id).join(" "));
+                let keys = self.labels_at(*index).join(" ").to_lowercase();
+                let keys = format!("{keys} {}", self.bindings[*index].join(" "));
                 words.iter().all(|word| {
                     name.contains(word.as_str())
                         || spec.id.contains(word.as_str())
@@ -1363,6 +1425,19 @@ impl Keymap {
                         || keys.contains(word.as_str())
                 })
             })
+            .collect()
+    }
+
+    /// The actions the settings page lists for `query`, in catalogue order.
+    ///
+    /// Every word of the query has to be found in the action's name, its identifier,
+    /// its context or one of its shortcuts, so "终端 复制" and "ctrl-c" both
+    /// find the same row.
+    #[must_use]
+    pub fn matching(&self, query: &str, locale: Locale) -> Vec<&'static ActionSpec> {
+        self.matching_indexed(query, locale)
+            .into_iter()
+            .map(|(_, spec)| spec)
             .collect()
     }
 }
