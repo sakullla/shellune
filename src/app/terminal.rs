@@ -112,8 +112,11 @@ const SEARCH_QUERY_MIN_WIDTH: f32 = 80.0;
 /// The widest the find bar's query field grows on a wide pane.
 const SEARCH_FIELD_MAX_WIDTH: f32 = 360.0;
 
-/// The conservative width the overlay layout reserves for the return-to-bottom pill.
-const OVERLAY_PILL_RESERVATION_WIDTH: f32 = 240.0;
+/// The width of the return-to-bottom pill's edge, on each side.
+const PILL_BORDER_WIDTH: f32 = 1.0;
+
+/// The gap between the pieces of the return-to-bottom pill, before zoom.
+const PILL_GAP: f32 = spacing::HAIRLINE + 2.0;
 
 /// The pane width below which overlay hints use the narrow layout.
 const OVERLAY_NARROW_PANE_WIDTH: f32 = 420.0;
@@ -208,6 +211,57 @@ impl OverlayRect {
             && self.right() > other.x
             && self.y < other.bottom()
             && self.bottom() > other.y
+    }
+}
+
+/// How much of the return-to-bottom pill is drawn, widest first (R1).
+///
+/// The pill gives way one piece at a time: the key first, then the longer words, and
+/// finally the short words are cut. The arrow and the line count are never given up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PillStep {
+    /// The words, the line count and the key.
+    Full,
+    /// The words and the line count.
+    NoShortcut,
+    /// The short words and the line count.
+    Short,
+    /// The short words cut to the room left, and the whole line count.
+    Cut,
+}
+
+/// The return-to-bottom pill's text and the width each [`PillStep`] needs, measured
+/// by the window's own text system in the face it is drawn in (R1).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScrollPill {
+    /// The words of the full step: with "new output" while output waits below.
+    pub words: &'static str,
+    /// The short words.
+    pub short: &'static str,
+    /// The line count, drawn whole after the words.
+    pub lines: String,
+    /// The key that does the same, when one is bound.
+    pub shortcut: Option<String>,
+    /// Whether output arrived since the view left the bottom.
+    pub unseen: bool,
+    /// The width of the [`PillStep::Full`], [`PillStep::NoShortcut`] and
+    /// [`PillStep::Short`] steps, edges and padding included.
+    pub widths: [f32; 3],
+}
+
+impl ScrollPill {
+    /// The width the pill asks of the overlay layout: everything drawn.
+    pub fn natural_width(&self) -> f32 {
+        self.widths[0]
+    }
+
+    /// The widest step that fits `room`; the cut step when none does.
+    pub fn step(&self, room: f32) -> PillStep {
+        [PillStep::Full, PillStep::NoShortcut, PillStep::Short]
+            .into_iter()
+            .zip(self.widths)
+            .find(|(_, width)| *width <= room + LAYOUT_SLACK)
+            .map_or(PillStep::Cut, |(step, _)| step)
     }
 }
 
@@ -1960,6 +2014,14 @@ pub struct TerminalPane {
     blocks_part: BlocksPart,
     /// The filter the keyboard is on while [`BlocksPart::Filters`] is active.
     block_filter_cursor: usize,
+    /// Whether the filters are folded into one drop-down, because the panel is too
+    /// narrow to hold every filter on one line. Measured each frame the panel is drawn
+    /// and read by the keyboard (R5).
+    block_filters_folded: std::cell::Cell<bool>,
+    /// Whether the folded filters' list is open.
+    block_filter_menu_open: bool,
+    /// Whether the open details' "More" menu - the copies and the note - is open (R5).
+    block_more_open: bool,
     /// The selected row of the block list, an index into the cached id list.
     block_row: usize,
     /// The block whose details are open, when one is.
@@ -2309,8 +2371,41 @@ pub enum BlocksPart {
     Filters,
     /// On the row list; the row is [`TerminalPane::block_row`].
     Rows,
-    /// On the detail actions: copy command, copy output, copy both, rerun.
+    /// On the detail actions: run again, send to the assistant when it is on, and
+    /// "More". The number indexes [`TerminalPane::detail_actions`].
     Detail(usize),
+    /// In the open "More" menu of the details: the copies and the note. The number
+    /// indexes [`TerminalPane::detail_menu_items`] (R5).
+    DetailMenu(usize),
+}
+
+/// One action standing in the open details (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailAction {
+    /// Send the command again, through the same checks as ever.
+    Rerun,
+    /// Send the block to the assistant.
+    AskAi,
+    /// Open the menu of the copies and the note.
+    More,
+}
+
+/// One command of the details' "More" menu (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailMenuItem {
+    CopyCommand,
+    CopyOutput,
+    CopyBoth,
+    SaveNote,
+}
+
+/// Where a panel's floating menu opens beside the control that opened it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PopoverPlace {
+    /// Aligned to the control's right edge rather than its left.
+    right: bool,
+    /// Above the control rather than below it.
+    upward: bool,
 }
 
 /// The five filters in their drawn order, so a key can walk them.
@@ -2321,12 +2416,6 @@ const BLOCK_FILTERS: [BlockFilter; 5] = [
     BlockFilter::Failed,
     BlockFilter::ExitedZero,
 ];
-
-/// The detail actions in their Tab order.
-const BLOCK_DETAIL_ACTIONS: usize = 4;
-/// At or below this pane width the four detail actions are separate scroll children:
-/// even when their labels wrap, a single row can be taller than the capped panel.
-const BLOCK_DETAIL_ACTION_STACK_WIDTH: f32 = 520.0;
 
 /// What one virtualized row needs before it is visible, snapshotted when the id
 /// list is built (R5).
@@ -2566,6 +2655,9 @@ impl TerminalPane {
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
+            block_filters_folded: std::cell::Cell::new(false),
+            block_filter_menu_open: false,
+            block_more_open: false,
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -2717,6 +2809,9 @@ impl TerminalPane {
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
+            block_filters_folded: std::cell::Cell::new(false),
+            block_filter_menu_open: false,
+            block_more_open: false,
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -2868,6 +2963,9 @@ impl TerminalPane {
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
+            block_filters_folded: std::cell::Cell::new(false),
+            block_filter_menu_open: false,
+            block_more_open: false,
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -3016,6 +3114,9 @@ impl TerminalPane {
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
+            block_filters_folded: std::cell::Cell::new(false),
+            block_filter_menu_open: false,
+            block_more_open: false,
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -3199,6 +3300,9 @@ impl TerminalPane {
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
+            block_filters_folded: std::cell::Cell::new(false),
+            block_filter_menu_open: false,
+            block_more_open: false,
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -3442,6 +3546,9 @@ impl TerminalPane {
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
+            block_filters_folded: std::cell::Cell::new(false),
+            block_filter_menu_open: false,
+            block_more_open: false,
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -3991,6 +4098,9 @@ impl TerminalPane {
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
+            block_filters_folded: std::cell::Cell::new(false),
+            block_filter_menu_open: false,
+            block_more_open: false,
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -7147,6 +7257,7 @@ impl TerminalPane {
         let font_changed = (self.font_size - self.base_font_size).abs() >= f32::EPSILON;
         vec![
             MenuRow::Info,
+            MenuRow::Divider,
             MenuRow::Tool(ToolCommand::Mode, true),
             MenuRow::Tool(ToolCommand::Copy, can_copy),
             MenuRow::Divider,
@@ -7434,14 +7545,17 @@ impl TerminalPane {
             return true;
         }
         if self.blocks_focused {
-            // The same one layer the panel's own Escape steps back: the detail
-            // actions to the rows, the rows past an open detail close it, and only
-            // then the grid (ADR-5).
-            match self.blocks_part {
-                BlocksPart::Detail(_) => self.blocks_part = BlocksPart::Rows,
-                BlocksPart::Rows if self.block_details.is_some() => self.block_details = None,
-                _ => self.blocks_focused = false,
-            }
+            // The same one layer the panel's own Escape steps back: an open menu,
+            // the detail actions to the rows, the rows past an open detail close it,
+            // and only then the grid (ADR-5).
+            self.step_blocks_back();
+            cx.notify();
+            return true;
+        }
+        if self.block_more_open || self.block_filter_menu_open {
+            // A panel menu the pointer opened closes before the find bar does.
+            self.block_more_open = false;
+            self.block_filter_menu_open = false;
             cx.notify();
             return true;
         }
@@ -7567,8 +7681,9 @@ impl TerminalPane {
     fn toggle_block_details(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
         let opening = self.block_details != Some(id);
         self.block_details = if opening { Some(id) } else { None };
+        self.block_more_open = false;
         if opening && self.core.command_block(id).is_some() {
-            self.scroll_detail_action_into_view(0);
+            self.scroll_detail_actions_into_view();
         }
         cx.notify();
     }
@@ -7602,22 +7717,59 @@ impl TerminalPane {
         cx.notify();
     }
 
-    /// The detail action the keyboard is on, activated once: the same copy or rerun
-    /// its click runs (ADR-6).
+    /// The detail action or menu command the keyboard is on, activated once: the
+    /// same rerun, hand-over, menu or copy its click runs (ADR-6).
     fn activate_detail_action(&mut self, cx: &mut Context<Self>) {
-        let BlocksPart::Detail(action) = self.blocks_part else {
-            return;
-        };
         let Some(id) = self.block_details else {
             return;
         };
-        self.run_detail_action(id, action, cx);
+        match self.blocks_part {
+            BlocksPart::Detail(index) => {
+                let Some(action) = self.detail_actions().get(index).copied() else {
+                    return;
+                };
+                if action == DetailAction::More {
+                    // The keys open the menu onto its first command, so the walk
+                    // continues inside it instead of leaving the menu to the pointer.
+                    self.block_more_open = true;
+                    self.blocks_part = BlocksPart::DetailMenu(0);
+                    cx.notify();
+                } else {
+                    self.run_detail_action(id, action, cx);
+                }
+            }
+            BlocksPart::DetailMenu(index) => {
+                if let Some(item) = self.detail_menu_items().get(index).copied() {
+                    self.run_detail_menu_item(id, item, cx);
+                }
+            }
+            BlocksPart::Filters | BlocksPart::Rows => {}
+        }
     }
 
-    /// Number of actions in the open command-block detail bar: Copy command, Copy output,
-    /// Copy both, Rerun, plus Ask AI and Save to note when those modules are enabled.
-    fn detail_action_count(&self) -> usize {
-        BLOCK_DETAIL_ACTIONS + usize::from(self.ai_enabled) + usize::from(self.notes_enabled)
+    /// The actions standing in the open details, in their drawn and Tab order: run
+    /// again, send to the assistant when it is on, and "More" (R5).
+    fn detail_actions(&self) -> Vec<DetailAction> {
+        let mut actions = vec![DetailAction::Rerun];
+        if self.ai_enabled {
+            actions.push(DetailAction::AskAi);
+        }
+        actions.push(DetailAction::More);
+        actions
+    }
+
+    /// The commands of the details' "More" menu, in their drawn order: the three
+    /// copies, and saving to a note when notes are on (R5).
+    fn detail_menu_items(&self) -> Vec<DetailMenuItem> {
+        let mut items = vec![
+            DetailMenuItem::CopyCommand,
+            DetailMenuItem::CopyOutput,
+            DetailMenuItem::CopyBoth,
+        ];
+        if self.notes_enabled {
+            items.push(DetailMenuItem::SaveNote);
+        }
+        items
     }
 
     /// Emits a request to open the Built-in AI Assistant with command block `id` attached.
@@ -7660,35 +7812,53 @@ impl TerminalPane {
         });
     }
 
-    /// Runs the detail action by its stable index, shared by Enter and by the drawn
-    /// button so the keyboard and pointer can never disagree about the same control.
-    fn run_detail_action(&mut self, id: CommandBlockId, action: usize, cx: &mut Context<Self>) {
+    /// Runs one detail action, shared by Enter and by the drawn button so the
+    /// keyboard and pointer can never disagree about the same control.
+    fn run_detail_action(
+        &mut self,
+        id: CommandBlockId,
+        action: DetailAction,
+        cx: &mut Context<Self>,
+    ) {
         match action {
-            0 => self.copy_block_part(id, CopyPart::Command, cx),
-            1 => self.copy_block_part(id, CopyPart::Output, cx),
-            2 => self.copy_block_part(id, CopyPart::Both, cx),
-            3 => self.rerun_block(id, cx),
-            4 if self.ai_enabled => self.ask_ai_for_block(id, cx),
-            _ if self.notes_enabled => self.save_block_to_note(id, cx),
-            _ => {}
+            DetailAction::Rerun => self.rerun_block(id, cx),
+            DetailAction::AskAi => self.ask_ai_for_block(id, cx),
+            DetailAction::More => {
+                self.block_more_open = !self.block_more_open;
+                cx.notify();
+            }
         }
     }
 
-    /// Brings one drawn detail action into the height-capped panel. In a narrow pane
-    /// every action is its own direct scroll child; in a wide one their compact row is
-    /// the child. Either way `scroll_to_item` uses measured bounds during prepaint
-    /// rather than a frame callback the keyboard cannot depend on (ADR-6).
-    fn scroll_detail_action_into_view(&self, action: usize) {
+    /// Runs one command of the details' "More" menu and closes the menu, from its
+    /// click or from Enter. The keyboard goes back to the "More" button it opened from.
+    fn run_detail_menu_item(
+        &mut self,
+        id: CommandBlockId,
+        item: DetailMenuItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.block_more_open = false;
+        if matches!(self.blocks_part, BlocksPart::DetailMenu(_)) {
+            self.blocks_part = BlocksPart::Detail(self.detail_actions().len() - 1);
+        }
+        match item {
+            DetailMenuItem::CopyCommand => self.copy_block_part(id, CopyPart::Command, cx),
+            DetailMenuItem::CopyOutput => self.copy_block_part(id, CopyPart::Output, cx),
+            DetailMenuItem::CopyBoth => self.copy_block_part(id, CopyPart::Both, cx),
+            DetailMenuItem::SaveNote => self.save_block_to_note(id, cx),
+        }
+        cx.notify();
+    }
+
+    /// Brings the detail actions into the height-capped panel. Their one wrapping
+    /// row is a direct child of the panel's scroll element, so `scroll_to_item` uses
+    /// measured bounds during prepaint rather than a frame callback the keyboard
+    /// cannot depend on (ADR-6). With two buttons and "More" the row is short even
+    /// where it wraps, so the row as a whole is what is brought into view (R5).
+    fn scroll_detail_actions_into_view(&self) {
         // Search bar (when open), header, rows region and detail container come first.
-        // A wide pane then has one action-row child; a narrow pane has one child per
-        // action in keyboard order.
-        let action_index = usize::from(self.search_open)
-            + 3
-            + if self.detail_actions_stack() {
-                action
-            } else {
-                0
-            };
+        let action_index = usize::from(self.search_open) + 3;
         self.block_panel_scrolling
             .panel
             .scroll_to_item(action_index);
@@ -7714,7 +7884,10 @@ impl TerminalPane {
                     (part, &self.blocks_part),
                     (BlocksPart::Filters, BlocksPart::Filters)
                         | (BlocksPart::Rows, BlocksPart::Rows)
-                        | (BlocksPart::Detail(_), BlocksPart::Detail(_))
+                        | (
+                            BlocksPart::Detail(_),
+                            BlocksPart::Detail(_) | BlocksPart::DetailMenu(_)
+                        )
                 )
             })
             .unwrap_or(0);
@@ -7725,14 +7898,45 @@ impl TerminalPane {
             (at + len - 1) % len
         };
         self.blocks_part = sections[next];
-        if let BlocksPart::Detail(action) = self.blocks_part {
+        // Leaving a section leaves its menus: a list the keyboard is no longer in
+        // must not stay open over the panel.
+        self.block_more_open = false;
+        self.block_filter_menu_open = false;
+        if let BlocksPart::Detail(_) = self.blocks_part {
             // Details open under a height-capped list, and a long command can wrap
             // for several lines in a narrow pane. Entering the actions scrolls the
             // button that owns the ring into the panel instead of putting that ring
             // nowhere the user can see (R4, ADR-6).
-            self.scroll_detail_action_into_view(action);
+            self.scroll_detail_actions_into_view();
         }
         cx.notify();
+    }
+
+    /// Escape in the blocks panel: exactly one layer back (ADR-6). An open menu is the
+    /// innermost layer and closes first, the keyboard staying on the control that
+    /// opened it (R5); then the detail actions go back to the rows, the rows close
+    /// an open detail, and the list hands the keyboard back to the grid.
+    fn step_blocks_back(&mut self) {
+        match self.blocks_part {
+            BlocksPart::DetailMenu(_) => {
+                self.block_more_open = false;
+                self.blocks_part = BlocksPart::Detail(self.detail_actions().len() - 1);
+            }
+            BlocksPart::Filters if self.block_filter_menu_open => {
+                self.block_filter_menu_open = false;
+            }
+            BlocksPart::Detail(_) if self.block_more_open => self.block_more_open = false,
+            BlocksPart::Detail(_) => self.blocks_part = BlocksPart::Rows,
+            BlocksPart::Rows if self.block_details.is_some() => {
+                self.block_details = None;
+                self.block_more_open = false;
+            }
+            _ => {
+                self.blocks_focused = false;
+                self.block_more_open = false;
+                self.block_filter_menu_open = false;
+            }
+        }
     }
 
     /// One key while the command blocks panel holds the keyboard (ADR-6). Every key
@@ -7751,11 +7955,7 @@ impl TerminalPane {
         // rows past an open detail first close it, and the list hands the keyboard
         // back to the grid (ADR-6).
         if keystroke.key == "escape" && !shift {
-            match self.blocks_part {
-                BlocksPart::Detail(_) => self.blocks_part = BlocksPart::Rows,
-                BlocksPart::Rows if self.block_details.is_some() => self.block_details = None,
-                _ => self.blocks_focused = false,
-            }
+            self.step_blocks_back();
             cx.notify();
             return;
         }
@@ -7773,14 +7973,31 @@ impl TerminalPane {
                     };
                     self.block_filter_cursor = next;
                     // Moving is choosing: the filter row is a row of radio switches,
-                    // not a menu that arms a choice for Enter.
+                    // not a menu that arms a choice for Enter. The folded drop-down
+                    // answers the same keys, so a narrow panel is walked the same way.
                     let filter = BLOCK_FILTERS[next];
                     self.set_block_filter(filter, cx);
+                }
+                // The open drop-down's list is walked by Up and Down, and Enter takes
+                // the filter under the keyboard and closes the list (R5).
+                "up" | "down" if self.block_filter_menu_open => {
+                    let len = BLOCK_FILTERS.len();
+                    let at = self.block_filter_cursor.min(len - 1);
+                    self.block_filter_cursor = if keystroke.key == "up" {
+                        (at + len - 1) % len
+                    } else {
+                        (at + 1) % len
+                    };
                 }
                 "enter" | "space" if !event.is_held => {
                     let filter =
                         BLOCK_FILTERS[self.block_filter_cursor.min(BLOCK_FILTERS.len() - 1)];
-                    self.set_block_filter(filter, cx);
+                    if self.block_filters_folded.get() && !self.block_filter_menu_open {
+                        self.block_filter_menu_open = true;
+                    } else {
+                        self.block_filter_menu_open = false;
+                        self.set_block_filter(filter, cx);
+                    }
                 }
                 "down" if rows > 0 => {
                     self.blocks_part = BlocksPart::Rows;
@@ -7821,25 +8038,57 @@ impl TerminalPane {
                 _ => {}
             },
             BlocksPart::Detail(action) => match keystroke.key.as_str() {
-                // Inside the detail actions Tab walks the actions themselves: copy
-                // command, copy output, copy both, rerun (ADR-6).
+                // Inside the detail actions Tab walks the actions themselves: run
+                // again, send to the assistant and "More" (ADR-6, R5).
                 "tab" | "left" | "right" => {
                     let forward = if keystroke.key == "tab" {
                         !shift
                     } else {
                         keystroke.key == "right"
                     };
-                    let count = self.detail_action_count();
+                    let count = self.detail_actions().len();
                     let next = if forward {
                         (action + 1) % count
                     } else {
                         (action + count - 1) % count
                     };
+                    self.block_more_open = false;
                     self.blocks_part = BlocksPart::Detail(next);
-                    self.scroll_detail_action_into_view(next);
+                    self.scroll_detail_actions_into_view();
+                }
+                "down" if self.detail_actions().get(action) == Some(&DetailAction::More) => {
+                    self.activate_detail_action(cx);
                 }
                 "enter" | "space" if !event.is_held => {
                     self.activate_detail_action(cx);
+                }
+                _ => {}
+            },
+            // Inside the "More" menu the arrows walk its commands, Enter runs one and
+            // Tab leaves the menu for the next action (R5).
+            BlocksPart::DetailMenu(item) => match keystroke.key.as_str() {
+                "up" | "down" => {
+                    let count = self.detail_menu_items().len();
+                    let next = if keystroke.key == "down" {
+                        (item + 1) % count
+                    } else {
+                        (item + count - 1) % count
+                    };
+                    self.blocks_part = BlocksPart::DetailMenu(next);
+                }
+                "home" => self.blocks_part = BlocksPart::DetailMenu(0),
+                "end" => {
+                    self.blocks_part = BlocksPart::DetailMenu(self.detail_menu_items().len() - 1);
+                }
+                "enter" | "space" if !event.is_held => {
+                    self.activate_detail_action(cx);
+                }
+                "tab" => {
+                    let more = self.detail_actions().len() - 1;
+                    let count = self.detail_actions().len();
+                    self.block_more_open = false;
+                    self.blocks_part =
+                        BlocksPart::Detail(if shift { (more + count - 1) % count } else { 0 });
                 }
                 _ => {}
             },
@@ -8266,7 +8515,7 @@ impl TerminalPane {
         // The details scenario is evidence for the copy/rerun actions and the retained
         // output note, not for the top of the list: center the first action in the
         // height-capped panel through the same measured child path the keyboard uses.
-        self.scroll_detail_action_into_view(0);
+        self.scroll_detail_actions_into_view();
         cx.notify();
         true
     }
@@ -8279,8 +8528,9 @@ impl TerminalPane {
     /// index alignment, and runs only after the capture's first laid-out frame.
     #[cfg(feature = "ui-capture")]
     pub fn capture_reveal_block_details_evidence(&mut self, cx: &mut Context<Self>) -> bool {
-        let action_children = if self.detail_actions_stack() { 4 } else { 1 };
-        let output_index = usize::from(self.search_open) + 3 + action_children;
+        // The search bar (when open), the header, the rows, the details and their one
+        // row of actions come before the output.
+        let output_index = usize::from(self.search_open) + 4;
         let panel = &self.block_panel_scrolling.panel;
         let Some(output) = panel.bounds_for_item(output_index) else {
             return false;
@@ -10605,6 +10855,45 @@ impl TerminalPane {
         cx.notify();
     }
 
+    /// The ink one cell's text is drawn in, outside a search, through the same
+    /// dimming decision and ink the row painting uses, for the R4 test.
+    #[cfg(test)]
+    #[must_use]
+    pub fn cell_ink_for_test(&self, row: usize, column: usize) -> Option<gpui::Rgba> {
+        let snapshot = self.core.snapshot();
+        let cell = snapshot.rows.get(row)?.cells.get(column)?;
+        let canvas = color_of(palette::BACKGROUND);
+        let background = cell_background(cell, canvas).unwrap_or(canvas);
+        let dimmed = cell_dimmed(
+            cell.attributes.dim,
+            !self.state.accepts_input(),
+            cell.selected,
+            None,
+        );
+        Some(ink(color_of(cell.foreground), background, dimmed))
+    }
+
+    /// Whether the open details' "More" menu is open, for a test.
+    #[cfg(test)]
+    #[must_use]
+    pub fn block_more_open_for_test(&self) -> bool {
+        self.block_more_open
+    }
+
+    /// Whether the block filters are folded into one drop-down, for a test.
+    #[cfg(test)]
+    #[must_use]
+    pub fn block_filters_folded_for_test(&self) -> bool {
+        self.block_filters_folded.get()
+    }
+
+    /// The current block filter, for a test.
+    #[cfg(test)]
+    #[must_use]
+    pub fn block_filter_for_test(&self) -> BlockFilter {
+        self.block_filter
+    }
+
     /// The words of the menu's reset row, for a test.
     #[cfg(test)]
     pub fn font_reset_label_for_test(&self) -> String {
@@ -10694,6 +10983,9 @@ impl TerminalPane {
             )
         };
         let mut entries: Vec<gpui::AnyElement> = Vec::new();
+        // The grid size is a statement, not a command: no icon, the quieter ink, no
+        // pointer fill and nothing to press, and a hairline under it before the
+        // commands begin (R6).
         entries.push(
             div()
                 .flex()
@@ -10701,15 +10993,10 @@ impl TerminalPane {
                 .items_center()
                 .gap(metrics.scale(spacing::TIGHT))
                 .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::TIGHT + 2.0))
-                .text_size(metrics.label_size())
-                .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
+                .px(metrics.scale(spacing::TIGHT))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(shell_palette::TEXT_MUTED))
                 .debug_selector(|| "terminal.more.size".to_owned())
-                .child(crate::app::icons::icon(
-                    Icon::Maximize,
-                    metrics.small_icon_size(),
-                    theme::swatch(shell_palette::TEXT_MUTED),
-                ))
                 .child(ux.terminal_grid_size)
                 .child(div().flex_1().min_w(metrics.scale(spacing::TIGHT)))
                 .child(
@@ -10717,7 +11004,7 @@ impl TerminalPane {
                         .flex_none()
                         .font_family(monospace_family())
                         .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                        .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
                         .child(SharedString::from(format!(
                             "{} \u{00B7} {:.0}px",
                             self.grid_label(),
@@ -10726,6 +11013,7 @@ impl TerminalPane {
                 )
                 .into_any_element(),
         );
+        entries.push(components::menu_divider(metrics).into_any_element());
         let close = closer.clone();
         entries.push(
             hint(
@@ -10735,7 +11023,7 @@ impl TerminalPane {
                     Some(Icon::Layers),
                     true,
                     false,
-                    selected(1),
+                    selected(2),
                     metrics,
                 ),
                 if integrated {
@@ -10769,7 +11057,7 @@ impl TerminalPane {
                 Some(Icon::Copy),
                 can_copy,
                 false,
-                selected(2),
+                selected(3),
                 metrics,
             ),
             self.shortcuts.copy.clone().unwrap_or_default(),
@@ -10796,7 +11084,7 @@ impl TerminalPane {
                 Some(Icon::Refresh),
                 font_changed,
                 false,
-                selected(6),
+                selected(7),
                 metrics,
             ),
             self.shortcuts.font_reset.clone().unwrap_or_default(),
@@ -10810,7 +11098,7 @@ impl TerminalPane {
                     Some(Icon::TextSize),
                     can_shrink,
                     false,
-                    selected(4),
+                    selected(5),
                     metrics,
                 ),
                 self.shortcuts.font_decrease.clone().unwrap_or_default(),
@@ -10828,7 +11116,7 @@ impl TerminalPane {
                     Some(Icon::TextSize),
                     can_grow,
                     false,
-                    selected(5),
+                    selected(6),
                     metrics,
                 ),
                 self.shortcuts.font_increase.clone().unwrap_or_default(),
@@ -11145,6 +11433,10 @@ impl TerminalPane {
             })
             .map_or(0, |last| last + 1);
         let mut last_ink = None;
+        // A session that is over keeps its last screen in a quieter ink, so it reads
+        // as history rather than a live prompt; selection and search highlights keep
+        // theirs, since those are what a reader is acting on now (R4).
+        let ended = !self.state.accepts_input();
         for (cell_index, rendered) in row.cells[..glyph_cells].iter().enumerate() {
             let span = rendered.width.max(1);
             let search_hit = if rendered.selected {
@@ -11162,7 +11454,16 @@ impl TerminalPane {
             } else if search_hit == Some(true) {
                 theme::swatch(shell_palette::ON_ACCENT)
             } else {
-                let key = (rendered.foreground, background, rendered.attributes.dim);
+                let key = (
+                    rendered.foreground,
+                    background,
+                    cell_dimmed(
+                        rendered.attributes.dim,
+                        ended,
+                        rendered.selected,
+                        search_hit,
+                    ),
+                );
                 match last_ink {
                     Some((previous, ink)) if previous == key => ink,
                     _ => {
@@ -11552,9 +11853,18 @@ impl TerminalPane {
     // separate bottom-panel heuristic for the render path to disagree with.
 
     /// The height the find/block panel may use before the frame-size cap is applied.
-    fn overlay_panel_height(metrics: Metrics) -> f32 {
-        f32::from(metrics.scale(SEARCH_PANEL_MAX_HEIGHT))
-            .clamp(SEARCH_PANEL_MAX_HEIGHT, SEARCH_PANEL_MAX_HEIGHT_CAP)
+    ///
+    /// It is never more than half of the grid's frame, so the terminal it floats over
+    /// keeps at least half of its rows in view, and never less than the header and
+    /// one row of blocks, so a short frame still lists a command (R5).
+    fn overlay_panel_height(metrics: Metrics, frame_height: f32) -> f32 {
+        let cap = f32::from(metrics.scale(SEARCH_PANEL_MAX_HEIGHT))
+            .clamp(SEARCH_PANEL_MAX_HEIGHT, SEARCH_PANEL_MAX_HEIGHT_CAP);
+        let floor = f32::from(
+            metrics.scale(spacing::TIGHT * 2.0 + spacing::HAIRLINE + BLOCK_ROW_HEIGHT)
+                + metrics.hit_target(),
+        );
+        cap.min((frame_height / 2.0).max(floor))
     }
 
     /// The grid frame's logical size, including the padding the absolute overlays
@@ -11614,7 +11924,12 @@ impl TerminalPane {
     }
 
     /// Applies the pure overlay layout to this frame's real size and state.
-    fn overlay_layout(&self, metrics: Metrics, panel_visible: bool) -> OverlayLayout {
+    fn overlay_layout(
+        &self,
+        metrics: Metrics,
+        panel_visible: bool,
+        pill: Option<&ScrollPill>,
+    ) -> OverlayLayout {
         let (width, height) = self.overlay_frame_size(metrics);
         let current_match_row = self.current_match_visible_row();
         // The horizontal span only decides where the scroll-to-bottom pill may sit,
@@ -11638,17 +11953,17 @@ impl TerminalPane {
             // measured only after paint, and feeding that measurement back here strands
             // a grown bar at the previous frame's smaller height. Bottom anchoring
             // already hugs the edge when the content is shorter than the cap.
-            panel_height: Self::overlay_panel_height(metrics),
+            panel_height: Self::overlay_panel_height(metrics, height),
             panel_side: self.overlay_panel_side.get(),
             current_match_row,
             current_match_span,
             row_height: self.cell.height,
             grid_top: f32::from(metrics.scale(GRID_MARGIN_TOP)),
             pill_visible: !self.alternate_screen() && self.core.display_offset() != 0,
-            // The pill's label is localized and can carry a keyboard shortcut. This
-            // is deliberately conservative: it is a collision-reservation width, not
-            // a width imposed on the drawn control.
-            pill_width: f32::from(metrics.scale(OVERLAY_PILL_RESERVATION_WIDTH)),
+            // The pill asks for what its words, count and key measure; the layout
+            // caps that at the frame, and the pill gives up pieces to fit what it
+            // is handed instead of being cut by its own edge (R1).
+            pill_width: pill.map_or(0.0, ScrollPill::natural_width),
             pill_height: f32::from(metrics.hit_target()),
             link_hint_visible: self
                 .hovered_link
@@ -11663,6 +11978,35 @@ impl TerminalPane {
         })
     }
 
+    /// Whether the five filters fold into one drop-down: they do when their chips,
+    /// measured in the weight the chosen one is drawn in, do not fit on one line of
+    /// the panel (R5). No width is assumed per language; the words are measured.
+    fn filters_fold(&self, window: &Window, metrics: Metrics, layout: OverlayLayout) -> bool {
+        let Some(panel) = layout.panel else {
+            return false;
+        };
+        let strings = self.locale.strings();
+        let size = metrics.caption_size();
+        let chip_edges =
+            f32::from(metrics.scale(spacing::SNUG) * 2.0 + px(PILL_BORDER_WIDTH * 2.0));
+        let gap = f32::from(metrics.scale(spacing::TIGHT));
+        let chips: f32 = BLOCK_FILTERS
+            .iter()
+            .map(|filter| {
+                caption_width_weighted(
+                    window,
+                    filter_name(*filter, strings),
+                    size,
+                    FontWeight::MEDIUM,
+                ) + chip_edges
+                    + LAYOUT_SLACK
+            })
+            .sum::<f32>()
+            + gap * (BLOCK_FILTERS.len() - 1) as f32;
+        let room = panel.width - f32::from(metrics.scale(spacing::TIGHT)) * 2.0;
+        chips > room
+    }
+
     /// The panel floating over the grid: the find bar and the command blocks (R1).
     ///
     /// The bar and the block list read one query, so a search means the same thing
@@ -11672,6 +12016,7 @@ impl TerminalPane {
         &mut self,
         metrics: Metrics,
         layout: OverlayLayout,
+        viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         self.refresh_listed_ids();
@@ -11721,7 +12066,7 @@ impl TerminalPane {
         // bar's note and nothing else, and classic mode draws no headerless rows (R2).
         if self.core.shows_command_blocks() {
             panel = panel
-                .child(self.block_header(metrics, strings, cx))
+                .child(self.block_header(metrics, strings, viewport, cx))
                 .child(self.block_rows_region(metrics, strings, cx));
             // The details are direct children of this height-capped scroll panel.
             // Keyboard focus can therefore ask the scroll handle for their real
@@ -11729,39 +12074,11 @@ impl TerminalPane {
             // region would make that slot invisible to the handle (R4).
             if let Some(id) = self.block_details {
                 panel = if let Some(block) = self.core.command_block(id) {
-                    let mut panel = panel.child(self.block_details_view(&block, metrics, strings));
-                    let output_label = if block.output_omitted {
-                        strings.terminal_block_copy_output_retained
-                    } else {
-                        strings.terminal_block_copy_output
-                    };
-                    let both_label = if block.output_omitted {
-                        strings.terminal_block_copy_both_retained
-                    } else {
-                        strings.terminal_block_copy_both
-                    };
-                    let mut labels = vec![
-                        strings.terminal_block_copy_command,
-                        output_label,
-                        both_label,
-                        strings.terminal_block_rerun,
-                    ];
-                    if self.ai_enabled {
-                        labels.push(crate::app::copy::ai_for(self.locale).terminal_ask_block);
-                    }
-                    if self.notes_enabled {
-                        labels.push(crate::app::copy::notes_for(self.locale).terminal_save_block);
-                    }
-                    if self.detail_actions_stack() {
-                        for (action, label) in labels.iter().copied().enumerate() {
-                            panel = panel.child(
-                                self.block_detail_action_view(id, action, label, metrics, cx),
-                            );
-                        }
-                    } else {
-                        panel =
-                            panel.child(self.block_detail_actions_row(id, &labels, metrics, cx));
-                    }
+                    let panel = panel
+                        .child(self.block_details_view(&block, metrics, strings))
+                        .child(
+                            self.block_detail_actions_row(&block, metrics, !at_top, viewport, cx),
+                        );
                     if let Some(output) = self.block_details_output_view(&block, metrics, strings) {
                         panel.child(output)
                     } else {
@@ -11995,10 +12312,9 @@ impl TerminalPane {
         let id = block.id;
         let status = block_status_label(block.status, strings);
         let tone = block_tone(block.status);
-        let duration = match block.duration {
-            Some(duration) => duration_label(Some(duration)),
-            None => strings.terminal_duration_unknown.to_owned(),
-        };
+        // The same words as the row: "<1 ms" for a command too quick to time, and a
+        // dash where no duration is known - a word would read as a measurement (R5).
+        let duration = duration_label(block.duration);
         div()
             .flex()
             .flex_col()
@@ -12033,23 +12349,15 @@ impl TerminalPane {
                         div()
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                            .debug_selector(|| "terminal.block.detail.duration".to_owned())
                             .child(SharedString::from(duration)),
                     ),
             )
     }
 
-    /// The control of one detail action. The same control is either one measured
-    /// scroll child in a narrow pane or part of the single wrapping row in a wide one.
-    fn block_detail_action_control(
-        &self,
-        id: CommandBlockId,
-        action: usize,
-        label: &'static str,
-        metrics: Metrics,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let selected = self.blocks_focused && self.blocks_part == BlocksPart::Detail(action);
-        let ring = if selected {
+    /// The keyboard ring of the detail control the keyboard is on (ADR-6).
+    fn detail_ring(selected: bool) -> Vec<BoxShadow> {
+        if selected {
             vec![BoxShadow {
                 color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55).into(),
                 offset: point(px(0.0), px(0.0)),
@@ -12058,105 +12366,26 @@ impl TerminalPane {
             }]
         } else {
             Vec::new()
-        };
-        let rerun_reason = if action == 3 {
-            self.rerun_block_reason(id)
-        } else {
-            None
-        };
-        let button = if action == 3 {
-            components::compact_button_with_state(
-                "",
-                components::Variant::Secondary,
-                if rerun_reason.is_some() {
-                    components::ControlState::Disabled
-                } else {
-                    components::ControlState::Resting
-                },
-                metrics,
-            )
-        } else {
-            components::compact_button("", components::Variant::Ghost, metrics)
-        };
-        let selector = match action {
-            0 => "terminal.block.detail.copy_command",
-            1 => "terminal.block.detail.copy_output",
-            2 => "terminal.block.detail.copy_both",
-            3 => "terminal.block.detail.rerun",
-            4 if self.ai_enabled => "terminal.block.detail.ask_ai",
-            _ => "terminal.block.detail.save_note",
-        };
-        let control = detail_action_button(button, label, metrics)
-            .shadow(ring)
-            .id(selector)
-            .debug_selector(move || selector.to_owned());
-        if rerun_reason.is_some() {
-            control
-        } else {
-            control.on_click(cx.listener(move |this, _event, _window, cx| {
-                this.run_detail_action(id, action, cx);
-            }))
         }
     }
 
-    /// Whether the detail actions need one measured scroll child each. Below this
-    /// width a wrapping row of all four can itself be taller than the height-capped
-    /// panel; there, aligning the row cannot make the focused button visible (R4).
-    fn detail_actions_stack(&self) -> bool {
-        self.viewport
-            .is_none_or(|viewport| viewport.size.width <= px(BLOCK_DETAIL_ACTION_STACK_WIDTH))
-    }
-
-    /// One detail action as its own direct child of the panel scroll element.
+    /// The details' actions on one wrapping line: run again, send to the assistant
+    /// when it is on, and "More" for the copies and the note (R5).
     ///
-    /// A wrapping row of all four buttons can be taller than the 180px-capped panel in
-    /// a narrow pane. Making each action a measured scroll child lets the keyboard
-    /// bring exactly the focused control into view instead of aligning only the row's
-    /// bottom and leaving the earlier actions clipped above it (R4).
-    fn block_detail_action_view(
-        &self,
-        id: CommandBlockId,
-        action: usize,
-        label: &'static str,
-        metrics: Metrics,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let control = self.block_detail_action_control(id, action, label, metrics, cx);
-        let rerun_reason = if action == 3 {
-            self.rerun_block_reason(id)
-        } else {
-            None
-        };
-        div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(control)
-            .when_some(rerun_reason, |row, reason| {
-                row.child(
-                    div()
-                        .debug_selector(|| "terminal.block.detail.rerun_reason".to_owned())
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                        .child(SharedString::from(reason.to_owned())),
-                )
-            })
-    }
-
-    /// The four detail actions in one wrapping row for a pane wide enough that the
-    /// row itself fits inside the height-capped panel. Keeping the row here preserves
-    /// the compact details layout instead of spending four vertical entries everywhere.
+    /// Two labelled buttons at most stand in the open details; the rest are one
+    /// press away in the menu, which the keyboard reaches the same way. Run again is
+    /// disabled with its reason beside it when it cannot run, not hidden.
     fn block_detail_actions_row(
         &self,
-        id: CommandBlockId,
-        labels: &[&'static str],
+        block: &CommandBlock,
         metrics: Metrics,
+        upward: bool,
+        viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let id = block.id;
+        let strings = self.locale.strings();
+        let rerun_reason = self.rerun_block_reason(id);
         let mut row = div()
             .flex()
             .flex_none()
@@ -12164,11 +12393,60 @@ impl TerminalPane {
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT));
-        for (action, label) in labels.iter().copied().enumerate() {
-            row = row.child(self.block_detail_action_control(id, action, label, metrics, cx));
+            .gap(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "terminal.block.detail.actions".to_owned());
+        for (index, action) in self.detail_actions().into_iter().enumerate() {
+            let selected = self.blocks_focused && self.blocks_part == BlocksPart::Detail(index);
+            let ring = Self::detail_ring(selected);
+            row = row.child(match action {
+                DetailAction::Rerun => {
+                    let button = components::compact_button_with_state(
+                        "",
+                        components::Variant::Secondary,
+                        if rerun_reason.is_some() {
+                            components::ControlState::Disabled
+                        } else {
+                            components::ControlState::Resting
+                        },
+                        metrics,
+                    );
+                    let control =
+                        detail_action_button(button, strings.terminal_block_rerun, metrics)
+                            .shadow(ring)
+                            .id("terminal.block.detail.rerun")
+                            .debug_selector(|| "terminal.block.detail.rerun".to_owned());
+                    if rerun_reason.is_some() {
+                        control.into_any_element()
+                    } else {
+                        control
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.run_detail_action(id, DetailAction::Rerun, cx);
+                            }))
+                            .into_any_element()
+                    }
+                }
+                DetailAction::AskAi => {
+                    let button =
+                        components::compact_button("", components::Variant::Ghost, metrics);
+                    detail_action_button(
+                        button,
+                        crate::app::copy::ai_for(self.locale).terminal_ask_block,
+                        metrics,
+                    )
+                    .shadow(ring)
+                    .id("terminal.block.detail.ask_ai")
+                    .debug_selector(|| "terminal.block.detail.ask_ai".to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.run_detail_action(id, DetailAction::AskAi, cx);
+                    }))
+                    .into_any_element()
+                }
+                DetailAction::More => self
+                    .block_more_control(block, metrics, ring, upward, viewport, cx)
+                    .into_any_element(),
+            });
         }
-        row.when_some(self.rerun_block_reason(id), |row, reason| {
+        row.when_some(rerun_reason, |row, reason| {
             row.child(
                 div()
                     .debug_selector(|| "terminal.block.detail.rerun_reason".to_owned())
@@ -12177,6 +12455,115 @@ impl TerminalPane {
                     .child(SharedString::from(reason.to_owned())),
             )
         })
+    }
+
+    /// The details' "More" button and, while it is open, its menu: copy the command,
+    /// the output or both, and save the block to a note (R5).
+    ///
+    /// The menu floats beside the button, above it when the panel rests on the bottom
+    /// edge and below it when the panel is at the top, so it opens towards the grid
+    /// rather than past the window.
+    fn block_more_control(
+        &self,
+        block: &CommandBlock,
+        metrics: Metrics,
+        ring: Vec<BoxShadow>,
+        upward: bool,
+        viewport: gpui::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
+        let button = components::icon_only_button(Icon::More, metrics)
+            .shadow(ring)
+            .id("terminal.block.detail.more")
+            .debug_selector(|| "terminal.block.detail.more".to_owned())
+            .tooltip(components::tooltip(ux.block_more))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.block_more_open = !this.block_more_open;
+                cx.notify();
+            }));
+        let mut wrapper = div().relative().flex_none().child(button);
+        if self.block_more_open {
+            let menu = self.block_more_menu(block, metrics, cx);
+            wrapper = wrapper.child(block_popover(
+                "terminal.block.detail.more.backdrop",
+                PopoverPlace {
+                    right: true,
+                    upward,
+                },
+                viewport,
+                menu,
+                cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                    this.block_more_open = false;
+                    if matches!(this.blocks_part, BlocksPart::DetailMenu(_)) {
+                        this.blocks_part = BlocksPart::Detail(this.detail_actions().len() - 1);
+                    }
+                    cx.notify();
+                }),
+                metrics,
+            ));
+        }
+        wrapper
+    }
+
+    /// The card of the details' "More" menu.
+    fn block_more_menu(
+        &self,
+        block: &CommandBlock,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let id = block.id;
+        let strings = self.locale.strings();
+        let mut menu = components::menu_card("terminal.block.detail.more.menu", metrics);
+        for (index, item) in self.detail_menu_items().into_iter().enumerate() {
+            let (label, icon, selector) = match item {
+                DetailMenuItem::CopyCommand => (
+                    strings.terminal_block_copy_command,
+                    Icon::Copy,
+                    "terminal.block.detail.copy_command",
+                ),
+                DetailMenuItem::CopyOutput => (
+                    if block.output_omitted {
+                        strings.terminal_block_copy_output_retained
+                    } else {
+                        strings.terminal_block_copy_output
+                    },
+                    Icon::Copy,
+                    "terminal.block.detail.copy_output",
+                ),
+                DetailMenuItem::CopyBoth => (
+                    if block.output_omitted {
+                        strings.terminal_block_copy_both_retained
+                    } else {
+                        strings.terminal_block_copy_both
+                    },
+                    Icon::Copy,
+                    "terminal.block.detail.copy_both",
+                ),
+                DetailMenuItem::SaveNote => (
+                    crate::app::copy::notes_for(self.locale).terminal_save_block,
+                    Icon::File,
+                    "terminal.block.detail.save_note",
+                ),
+            };
+            let selected = self.blocks_focused && self.blocks_part == BlocksPart::DetailMenu(index);
+            menu = menu.child(
+                components::menu_entry_selected(
+                    label,
+                    selector,
+                    Some(icon),
+                    true,
+                    false,
+                    selected,
+                    metrics,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.run_detail_menu_item(id, item, cx);
+                })),
+            );
+        }
+        menu
     }
 
     /// The optional truncation note and retained output under a detail's command and
@@ -12758,11 +13145,13 @@ impl TerminalPane {
     ///
     /// The active one carries the accent edge, the tint and the heavier weight, so
     /// the current condition is read off the header itself rather than remembered;
-    /// the keyboard's filter is ringed while the panel holds the keyboard.
+    /// the keyboard's filter is ringed while the panel holds the keyboard. A panel too
+    /// narrow for the five on one line folds them into one drop-down (R5).
     fn block_header(
         &self,
         metrics: Metrics,
-        strings: &crate::app::copy::Strings,
+        strings: &'static crate::app::copy::Strings,
+        viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut header = div()
@@ -12771,68 +13160,72 @@ impl TerminalPane {
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "terminal.blocks.header".to_owned());
-        for (index, filter) in BLOCK_FILTERS.iter().enumerate() {
-            let filter = *filter;
-            let on = self.block_filter == filter;
-            let ringed = self.blocks_focused
-                && self.blocks_part == BlocksPart::Filters
-                && self.block_filter_cursor == index;
-            let on_bg = theme::swatch(shell_palette::ACCENT_TINT);
-            let on_border = theme::swatch(shell_palette::ACCENT);
-            let on_text = theme::swatch(shell_palette::ACCENT_ON_TINT);
-            let key = match filter {
-                BlockFilter::All => "all",
-                BlockFilter::Running => "running",
-                BlockFilter::Unknown => "unknown",
-                BlockFilter::Failed => "failed",
-                BlockFilter::ExitedZero => "zero",
-            };
-            header = header.child(
-                div()
-                    .id(SharedString::from(format!("terminal.blocks.filter.{key}")))
-                    .debug_selector(move || format!("terminal.blocks.filter.{key}"))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .min_h(metrics.hit_target())
-                    .px(metrics.scale(spacing::SNUG))
-                    .rounded(px(radius::MEDIUM))
-                    .border_1()
-                    .text_size(metrics.caption_size())
-                    .cursor_pointer()
-                    .when(on, |pill| {
-                        pill.bg(on_bg)
-                            .border_color(on_border)
-                            .text_color(on_text)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!on, |pill| {
-                        pill.border_color(theme::clear())
-                            .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
-                    })
-                    .when(ringed, |pill| {
-                        pill.shadow(vec![BoxShadow {
-                            color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55)
-                                .into(),
-                            offset: point(px(0.0), px(0.0)),
-                            blur_radius: px(0.0),
-                            spread_radius: px(SEARCH_FOCUS_HALO),
-                        }])
-                    })
-                    .child(
-                        div()
-                            .debug_selector(move || {
-                                format!(
-                                    "terminal.blocks.filter.{key}.{}",
-                                    if on { "on" } else { "off" }
-                                )
-                            })
-                            .child(filter_name(filter, strings)),
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.set_block_filter(filter, cx);
-                    })),
-            );
+        if self.block_filters_folded.get() {
+            header = header.child(self.block_filter_dropdown(metrics, strings, viewport, cx));
+        } else {
+            for (index, filter) in BLOCK_FILTERS.iter().enumerate() {
+                let filter = *filter;
+                let on = self.block_filter == filter;
+                let ringed = self.blocks_focused
+                    && self.blocks_part == BlocksPart::Filters
+                    && self.block_filter_cursor == index;
+                let on_bg = theme::swatch(shell_palette::ACCENT_TINT);
+                let on_border = theme::swatch(shell_palette::ACCENT);
+                let on_text = theme::swatch(shell_palette::ACCENT_ON_TINT);
+                let key = match filter {
+                    BlockFilter::All => "all",
+                    BlockFilter::Running => "running",
+                    BlockFilter::Unknown => "unknown",
+                    BlockFilter::Failed => "failed",
+                    BlockFilter::ExitedZero => "zero",
+                };
+                header = header.child(
+                    div()
+                        .id(SharedString::from(format!("terminal.blocks.filter.{key}")))
+                        .debug_selector(move || format!("terminal.blocks.filter.{key}"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .min_h(metrics.hit_target())
+                        .px(metrics.scale(spacing::SNUG))
+                        .rounded(px(radius::MEDIUM))
+                        .border_1()
+                        .text_size(metrics.caption_size())
+                        .cursor_pointer()
+                        .when(on, |pill| {
+                            pill.bg(on_bg)
+                                .border_color(on_border)
+                                .text_color(on_text)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!on, |pill| {
+                            pill.border_color(theme::clear())
+                                .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
+                        })
+                        .when(ringed, |pill| {
+                            pill.shadow(vec![BoxShadow {
+                                color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55)
+                                    .into(),
+                                offset: point(px(0.0), px(0.0)),
+                                blur_radius: px(0.0),
+                                spread_radius: px(SEARCH_FOCUS_HALO),
+                            }])
+                        })
+                        .child(
+                            div()
+                                .debug_selector(move || {
+                                    format!(
+                                        "terminal.blocks.filter.{key}.{}",
+                                        if on { "on" } else { "off" }
+                                    )
+                                })
+                                .child(filter_name(filter, strings)),
+                        )
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.set_block_filter(filter, cx);
+                        })),
+                );
+            }
         }
         // The rest of the current condition: an active query narrows the same rows,
         // so it is stated beside the filters rather than only inside the bar (R2).
@@ -12849,6 +13242,92 @@ impl TerminalPane {
             );
         }
         header
+    }
+
+    /// The five filters folded into one drop-down for a narrow panel (R5): the chosen
+    /// filter's name on a trigger, and while it is open the five as a menu whose
+    /// commands are the same filters the chips apply.
+    fn block_filter_dropdown(
+        &self,
+        metrics: Metrics,
+        strings: &'static crate::app::copy::Strings,
+        viewport: gpui::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
+        let open = self.block_filter_menu_open;
+        let ringed = self.blocks_focused && self.blocks_part == BlocksPart::Filters;
+        let trigger = components::select_trigger(
+            filter_name(self.block_filter, strings),
+            None,
+            open,
+            true,
+            components::TriggerShape::default(),
+            metrics,
+        )
+        .when(ringed && !open, |trigger| {
+            trigger.shadow(Self::detail_ring(true))
+        })
+        .id("terminal.blocks.filter")
+        .debug_selector(|| "terminal.blocks.filter".to_owned())
+        .tooltip(components::tooltip(ux.block_filter))
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.block_filter_menu_open = !this.block_filter_menu_open;
+            this.block_filter_cursor = BLOCK_FILTERS
+                .iter()
+                .position(|filter| *filter == this.block_filter)
+                .unwrap_or(0);
+            cx.notify();
+        }));
+        let mut wrapper = div().relative().flex_none().min_w_0().child(trigger);
+        if open {
+            let mut menu = components::menu_card("terminal.blocks.filter.menu", metrics);
+            for (index, filter) in BLOCK_FILTERS.iter().copied().enumerate() {
+                let selector = match filter {
+                    BlockFilter::All => "terminal.blocks.filter.all",
+                    BlockFilter::Running => "terminal.blocks.filter.running",
+                    BlockFilter::Unknown => "terminal.blocks.filter.unknown",
+                    BlockFilter::Failed => "terminal.blocks.filter.failed",
+                    BlockFilter::ExitedZero => "terminal.blocks.filter.zero",
+                };
+                let chosen = self.block_filter == filter;
+                let selected = self.blocks_focused
+                    && self.blocks_part == BlocksPart::Filters
+                    && self.block_filter_cursor == index;
+                menu = menu.child(
+                    components::menu_entry_selected(
+                        filter_name(filter, strings),
+                        selector,
+                        chosen.then_some(Icon::Check),
+                        true,
+                        false,
+                        selected,
+                        metrics,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.block_filter_menu_open = false;
+                        this.block_filter_cursor = index;
+                        this.set_block_filter(filter, cx);
+                        cx.notify();
+                    })),
+                );
+            }
+            wrapper = wrapper.child(block_popover(
+                "terminal.blocks.filter.backdrop",
+                PopoverPlace {
+                    right: false,
+                    upward: false,
+                },
+                viewport,
+                menu,
+                cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                    this.block_filter_menu_open = false;
+                    cx.notify();
+                }),
+                metrics,
+            ));
+        }
+        wrapper
     }
 
     /// An interactive proportional scrollbar along the right edge when history exists.
@@ -13110,14 +13589,13 @@ impl TerminalPane {
         )
     }
 
-    /// A floating pill that shows how many lines above the live prompt the viewport is
-    /// and returns to the bottom in one click.
-    fn scroll_bottom_pill(
-        &self,
-        metrics: Metrics,
-        layout: OverlayLayout,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
+    /// The return-to-bottom pill's text and the width of each step it can be drawn
+    /// at, or `None` while the view is at the bottom (R1).
+    ///
+    /// The widths are shaped by the window's text system at the pill's text size, so
+    /// the overlay layout reserves what the pill really needs in either language and
+    /// at every text size, rather than a guess that a longer label outgrows.
+    fn scroll_pill(&self, window: &Window, metrics: Metrics) -> Option<ScrollPill> {
         if self.alternate_screen() {
             return None;
         }
@@ -13125,17 +13603,76 @@ impl TerminalPane {
         if offset == 0 {
             return None;
         }
-        let frame = layout.pill?;
-        let ux = crate::app::copy::ux_for(self.locale);
-        let template = if self.unseen_output {
-            ux.terminal_jump_bottom_new
+        let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
+        let words = if self.unseen_output {
+            ux.jump_bottom_new
         } else {
-            ux.terminal_jump_bottom
+            ux.jump_bottom
         };
-        let label = crate::app::copy::fill(template, &[("lines", &offset.to_string())]);
+        let lines = crate::app::copy::fill(ux.jump_bottom_lines, &[("lines", &offset.to_string())]);
+        let shortcut = self.shortcuts.jump_bottom.clone();
+        let size = metrics.caption_size();
+        let measure = |text: &str| caption_width(window, text, size);
+        let gap = f32::from(metrics.scale(PILL_GAP));
+        let mut fixed = f32::from(
+            metrics.scale(spacing::SNUG) * 2.0
+                + px(PILL_BORDER_WIDTH * 2.0)
+                + metrics.small_icon_size(),
+        ) + LAYOUT_SLACK * 2.0;
+        if self.unseen_output {
+            fixed += f32::from(metrics.scale(spacing::NARROW)) + gap;
+        }
+        let count = measure(&lines);
+        let with_words = |words: &str| fixed + gap + measure(words) + count;
+        let no_shortcut = with_words(words);
+        let full = match &shortcut {
+            Some(shortcut) => no_shortcut + gap + measure(shortcut),
+            None => no_shortcut,
+        };
+        Some(ScrollPill {
+            words,
+            short: ux.jump_bottom,
+            lines,
+            shortcut,
+            unseen: self.unseen_output,
+            widths: [full, no_shortcut, with_words(ux.jump_bottom)],
+        })
+    }
+
+    /// A floating pill that shows how many lines above the live prompt the viewport is
+    /// and returns to the bottom in one click.
+    ///
+    /// It is drawn at the step that fits the width the layout handed it: the key goes
+    /// first, then the longer words, then the short words are cut. The arrow and the
+    /// line count stay whole, so the pill is never cut by its own edge (R1).
+    fn scroll_bottom_pill(
+        &self,
+        metrics: Metrics,
+        layout: OverlayLayout,
+        pill: Option<&ScrollPill>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let pill = pill?;
+        let frame = layout.pill?;
+        let step = pill.step(frame.width);
+        let words = match step {
+            PillStep::Full | PillStep::NoShortcut => pill.words,
+            PillStep::Short | PillStep::Cut => pill.short,
+        };
+        // Whatever step is drawn, the tooltip says the whole sentence.
+        let ux = crate::app::copy::ux_for(self.locale);
+        let tooltip = crate::app::copy::fill(
+            if pill.unseen {
+                ux.terminal_jump_bottom_new
+            } else {
+                ux.terminal_jump_bottom
+            },
+            &[("lines", &self.core.display_offset().to_string())],
+        );
+        let unseen = pill.unseen;
         let hover = theme::swatch_over(shell_palette::SURFACE_HOVER, shell_palette::RAISED);
         let accent = theme::swatch(shell_palette::ACCENT);
-        let pill = div()
+        let shown = div()
             .id("terminal.scroll_bottom")
             .debug_selector(|| "terminal.scroll_bottom".to_owned())
             .absolute()
@@ -13149,14 +13686,14 @@ impl TerminalPane {
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE + 2.0))
+            .gap(metrics.scale(PILL_GAP))
             .min_h(metrics.hit_target())
             .px(metrics.scale(spacing::SNUG))
             .py(metrics.scale(spacing::HALF))
             .rounded(px(theme::radius::LARGE))
             .bg(theme::swatch(shell_palette::RAISED))
             .border_1()
-            .border_color(if self.unseen_output {
+            .border_color(if unseen {
                 accent
             } else {
                 theme::swatch(shell_palette::BORDER_STRONG)
@@ -13172,31 +13709,58 @@ impl TerminalPane {
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.reveal_input(cx);
             }))
-            .when(self.unseen_output, |pill| {
+            .tooltip(components::tooltip(tooltip))
+            .when(unseen, |pill| {
                 pill.child(
                     div()
+                        .flex_none()
                         .size(metrics.scale(spacing::NARROW))
                         .rounded_full()
                         .bg(accent)
                         .debug_selector(|| "terminal.scroll_bottom.new_output".to_owned()),
                 )
             })
-            .child(crate::app::icons::icon(
+            .child(div().flex_none().child(crate::app::icons::icon(
                 Icon::ChevronDown,
                 metrics.small_icon_size(),
                 accent,
-            ))
-            .child(SharedString::from(label))
-            .when_some(self.shortcuts.jump_bottom.clone(), |pill, shortcut| {
-                pill.child(
-                    div()
-                        .flex_none()
-                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                        .debug_selector(|| "terminal.scroll_bottom.shortcut".to_owned())
-                        .child(SharedString::from(shortcut)),
-                )
-            });
-        Some(pill)
+            )))
+            // The words may be cut; the count after them may not. They are one piece
+            // with no gap of its own, so the words read straight into the count.
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink()
+                    .min_w_0()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink()
+                            .min_w_0()
+                            .truncate()
+                            .debug_selector(|| "terminal.scroll_bottom.words".to_owned())
+                            .child(SharedString::from(words)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "terminal.scroll_bottom.lines".to_owned())
+                            .child(SharedString::from(pill.lines.clone())),
+                    ),
+            )
+            .when_some(
+                pill.shortcut.clone().filter(|_| step == PillStep::Full),
+                |shown, shortcut| {
+                    shown.child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                            .debug_selector(|| "terminal.scroll_bottom.shortcut".to_owned())
+                            .child(SharedString::from(shortcut)),
+                    )
+                },
+            );
+        Some(shown)
     }
 
     fn viewport(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -14046,6 +14610,12 @@ fn cell_background(cell: &RenderedCell, canvas: gpui::Rgba) -> Option<gpui::Rgba
 const TEXT_CONTRAST_FLOOR: f32 = 45.0;
 const DIM_CONTRAST_FLOOR: f32 = 30.0;
 
+/// Whether a cell's text is drawn in the dimmed ink (R4): a program asked for dim
+/// text, or the session is over and the cell is neither selected nor a search hit.
+fn cell_dimmed(dim: bool, ended: bool, selected: bool, search_hit: Option<bool>) -> bool {
+    dim || (ended && !selected && search_hit.is_none())
+}
+
 /// The colour a character is drawn in.
 ///
 /// Dim text is mixed towards its background. Then, like the minimum-contrast
@@ -14540,15 +15110,21 @@ impl Render for TerminalPane {
         }
         let show_blocks =
             !self.alternate_screen() && (self.search_open || self.core.shows_command_blocks());
-        let overlay_layout = self.overlay_layout(metrics, show_blocks);
+        let pill = self.scroll_pill(window, metrics);
+        let overlay_layout = self.overlay_layout(metrics, show_blocks, pill.as_ref());
         self.overlay_panel_side.set(overlay_layout.panel_side);
+        if show_blocks {
+            self.block_filters_folded
+                .set(self.filters_fold(window, metrics, overlay_layout));
+        }
         // Build the floating children before the frame: each uses the one layout
         // decision above, and building them here keeps the render borrow simple.
-        let scroll_bottom = self.scroll_bottom_pill(metrics, overlay_layout, cx);
+        let scroll_bottom = self.scroll_bottom_pill(metrics, overlay_layout, pill.as_ref(), cx);
         let link_target = self.link_target_hint(metrics, overlay_layout);
+        let viewport_size = window.viewport_size();
         let block_panel = if show_blocks {
             Some(theme::enter(
-                self.block_overlay(metrics, overlay_layout, cx),
+                self.block_overlay(metrics, overlay_layout, viewport_size, cx),
                 "terminal.blocks.enter",
                 theme::Enter::Rise,
             ))
@@ -14677,6 +15253,93 @@ pub(crate) fn ports_line(serial: &SerialPane, locale: Locale) -> String {
         }
     }
 }
+/// The width `text` takes on one line at `size`, shaped by the window's own text
+/// system in the face the pane's chrome is drawn in, rounded up so the line is never
+/// cut by a fraction of a pixel (R1, R5).
+fn caption_width(window: &Window, text: &str, size: Pixels) -> f32 {
+    caption_width_weighted(window, text, size, FontWeight::NORMAL)
+}
+
+/// [`caption_width`] in a given weight: a chosen filter is drawn heavier.
+fn caption_width_weighted(window: &Window, text: &str, size: Pixels, weight: FontWeight) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let mut style = window.text_style();
+    style.font_weight = weight;
+    let run = style.to_run(text.len());
+    f32::from(
+        window
+            .text_system()
+            .layout_line(text, size, &[run], None)
+            .width
+            .ceil(),
+    )
+}
+
+/// A menu floating beside the panel control that opened it, over a backdrop that
+/// closes it when the pointer presses anywhere else (R5).
+///
+/// The anchor is a point at one corner of the control's wrapper, so the menu opens
+/// beside the control wherever the panel has scrolled it; the window keeps it inside
+/// by switching sides when there is no room.
+fn block_popover(
+    backdrop: &'static str,
+    place: PopoverPlace,
+    viewport: gpui::Size<Pixels>,
+    menu: gpui::Div,
+    close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    metrics: Metrics,
+) -> gpui::Div {
+    let corner = match (place.upward, place.right) {
+        (true, true) => gpui::Corner::BottomRight,
+        (true, false) => gpui::Corner::BottomLeft,
+        (false, true) => gpui::Corner::TopRight,
+        (false, false) => gpui::Corner::TopLeft,
+    };
+    let gap = metrics.scale(spacing::HAIRLINE);
+    let anchor = div()
+        .absolute()
+        .w(px(0.0))
+        .h(px(0.0))
+        .when(place.right, |anchor| anchor.right_0())
+        .when(!place.right, |anchor| anchor.left_0())
+        .when(place.upward, |anchor| anchor.top_0())
+        .when(!place.upward, |anchor| anchor.bottom_0());
+    anchor
+        .child(
+            gpui::deferred(
+                gpui::anchored().position(gpui::Point::default()).child(
+                    div()
+                        .id(backdrop)
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .occlude()
+                        .on_any_mouse_down(move |event, window, cx| {
+                            cx.stop_propagation();
+                            close(event, window, cx);
+                        }),
+                ),
+            )
+            .with_priority(3),
+        )
+        .child(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(corner)
+                    .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .occlude()
+                            .when(place.upward, |card| card.pb(gap))
+                            .when(!place.upward, |card| card.pt(gap))
+                            .child(menu),
+                    ),
+            )
+            .with_priority(4),
+        )
+}
+
 /// A filter's name in the pane's language.
 fn filter_name(filter: BlockFilter, strings: &crate::app::copy::Strings) -> &'static str {
     match filter {
@@ -15088,6 +15751,50 @@ mod overlay_layout_tests {
     }
 
     #[test]
+    fn the_pill_takes_its_measured_width_and_is_capped_at_the_frame() {
+        // A pill that fits is drawn as wide as it measured, at its resting corner.
+        let mut fits = input(720.0, 460.0);
+        fits.pill_visible = true;
+        fits.pill_width = 310.0;
+        let pill = overlay_layout(fits).pill.expect("the pill is placed");
+        assert_eq!(pill.width, 310.0);
+        assert_eq!(pill.right(), 720.0 - fits.inset);
+
+        // A pill wider than the frame is capped at the frame less its insets, and
+        // stays entirely inside: it gives up pieces of itself, never its edges (R1).
+        for width in [120.0, 200.0, 300.0] {
+            let mut wide = input(width, 300.0);
+            wide.pill_visible = true;
+            wide.pill_width = 480.0;
+            for panel_visible in [false, true] {
+                wide.panel_visible = panel_visible;
+                let pill = overlay_layout(wide).pill.expect("the pill is placed");
+                assert_eq!(pill.width, width - wide.inset * 2.0, "{width}");
+                assert!(pill.x >= wide.inset - 0.5 && pill.right() <= width - wide.inset + 0.5);
+                assert!(pill.y >= 0.0 && pill.bottom() <= 300.0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_pill_gives_way_one_piece_at_a_time() {
+        let pill = ScrollPill {
+            words: "New output \u{00b7} Jump to bottom",
+            short: "Jump to bottom",
+            lines: " (40)".to_owned(),
+            shortcut: Some("Ctrl+Shift+End".to_owned()),
+            unseen: true,
+            widths: [320.0, 240.0, 150.0],
+        };
+        assert_eq!(pill.natural_width(), 320.0);
+        assert_eq!(pill.step(400.0), PillStep::Full);
+        assert_eq!(pill.step(320.0), PillStep::Full);
+        assert_eq!(pill.step(300.0), PillStep::NoShortcut);
+        assert_eq!(pill.step(200.0), PillStep::Short);
+        assert_eq!(pill.step(149.0), PillStep::Cut);
+    }
+
+    #[test]
     fn every_overlay_combination_avoids_rectangles_and_keeps_the_match_visible() {
         let rows = [None, Some(0.0), Some(10.0), Some(19.0)];
         for narrow in [false, true] {
@@ -15420,6 +16127,55 @@ mod ink_tests {
         let dim = ink(rgb(0xe6e9f0), canvas, true);
         assert!(contrast(dim, canvas) < contrast(regular, canvas));
         assert!(contrast(dim, canvas) >= 29.9);
+    }
+
+    #[test]
+    fn an_ended_session_dims_its_text_but_keeps_selection_and_search_hits() {
+        use super::cell_dimmed;
+        // A live pane draws what the program asked for.
+        assert!(!cell_dimmed(false, false, false, None));
+        assert!(cell_dimmed(true, false, false, None));
+        // An ended pane dims every plain cell, and leaves the ones being acted on.
+        assert!(cell_dimmed(false, true, false, None));
+        assert!(
+            !cell_dimmed(false, true, true, None),
+            "a selection keeps its ink"
+        );
+        assert!(
+            !cell_dimmed(false, true, false, Some(false)),
+            "a search hit keeps its ink"
+        );
+        assert!(
+            !cell_dimmed(false, true, false, Some(true)),
+            "the current hit keeps its ink"
+        );
+        // The dimmed ink is quieter than the live one on either kind of terminal, and
+        // never below the floor dim text may sink to.
+        for (text, canvas) in [
+            (0xe6e9f0, 0x0b0c10),
+            (0x1f2329, 0xfcfcfd),
+            (0x6b7280, 0x0b0c10),
+        ] {
+            let live = ink(
+                rgb(text),
+                rgb(canvas),
+                cell_dimmed(false, false, false, None),
+            );
+            let ended = ink(
+                rgb(text),
+                rgb(canvas),
+                cell_dimmed(false, true, false, None),
+            );
+            assert_ne!(
+                live, ended,
+                "{text:06x} on {canvas:06x} reads quieter once ended"
+            );
+            assert!(contrast(ended, rgb(canvas)) <= contrast(live, rgb(canvas)));
+            assert!(
+                contrast(ended, rgb(canvas)) >= super::DIM_CONTRAST_FLOOR - 0.1,
+                "{text:06x} on {canvas:06x} stays readable once ended"
+            );
+        }
     }
 
     #[test]

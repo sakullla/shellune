@@ -582,15 +582,40 @@ async fn block_rows_show_status_summary_duration_and_open_the_details(cx: &mut T
         cx.debug_bounds("terminal.block.detail.status").is_some(),
         "the status, exit and duration line is drawn"
     );
+    // Run again is the one labelled action here (the assistant is off); the copies
+    // wait in "More" and are not drawn until it opens (R5).
     assert!(
-        cx.debug_bounds("terminal.block.detail.copy_command")
-            .is_some()
-            && cx
-                .debug_bounds("terminal.block.detail.copy_output")
-                .is_some()
-            && cx.debug_bounds("terminal.block.detail.copy_both").is_some()
-            && cx.debug_bounds("terminal.block.detail.rerun").is_some(),
-        "the three copy ranges and the rerun are the detail actions"
+        cx.debug_bounds("terminal.block.detail.rerun").is_some()
+            && cx.debug_bounds("terminal.block.detail.more").is_some(),
+        "run again and More are the detail actions"
+    );
+    for copy in [
+        "terminal.block.detail.copy_command",
+        "terminal.block.detail.copy_output",
+        "terminal.block.detail.copy_both",
+    ] {
+        assert!(
+            cx.debug_bounds(copy).is_none(),
+            "{copy} is in the More menu, not on the details"
+        );
+    }
+    click(cx, "terminal.block.detail.more");
+    redraw(cx);
+    for copy in [
+        "terminal.block.detail.copy_command",
+        "terminal.block.detail.copy_output",
+        "terminal.block.detail.copy_both",
+    ] {
+        assert_inside_bounds(
+            bounds_of(cx, copy),
+            bounds_of(cx, "terminal.block.detail.more.menu"),
+            copy,
+        );
+    }
+    click(cx, "terminal.block.detail.more");
+    assert!(
+        !cx.update(|_window, app| pane.read(app).block_more_open_for_test()),
+        "More closes the menu it opened"
     );
 
     click(cx, "terminal.block.details.1");
@@ -826,7 +851,7 @@ async fn terminal_font_keys_step_clamp_and_reset_to_settings(cx: &mut TestAppCon
         cx.run_until_parked();
         let rows = cx.update(|_window, app| pane.read(app).more_menu_selectable_for_test());
         assert_eq!(
-            (rows[4], rows[5]),
+            (rows[5], rows[6]),
             (false, true),
             "at the smallest size only the larger step is offered"
         );
@@ -837,7 +862,7 @@ async fn terminal_font_keys_step_clamp_and_reset_to_settings(cx: &mut TestAppCon
         });
         let rows = cx.update(|_window, app| pane.read(app).more_menu_selectable_for_test());
         assert_eq!(
-            (rows[4], rows[5]),
+            (rows[5], rows[6]),
             (true, false),
             "at the largest size only the smaller step is offered"
         );
@@ -876,4 +901,709 @@ async fn every_command_of_the_tools_menu_starts_its_words_at_one_edge(cx: &mut T
             "{label} sits after the icon's room, not at the entry's edge"
         );
     }
+}
+
+/// The clipboard text of the pane's last copy.
+fn last_copy_of(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_window, app| pane.read(app).last_copy_for_test().map(str::to_owned))
+}
+
+/// Each copy of the details' "More" menu puts exactly its range on the clipboard,
+/// from the pointer and from the keyboard alike (R5).
+#[gpui::test]
+async fn copy_parts_put_exactly_their_range_on_the_clipboard(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    feed_blocks(&pane, cx, &[("echo hello", "first\nsecond", "133;D;0")]);
+    click(cx, "terminal.block.details.1");
+    redraw(cx);
+    let retained = cx.update(|_window, app| pane.read(app).command_blocks()[0].output.clone());
+    let expected = [
+        (
+            "terminal.block.detail.copy_command",
+            "echo hello".to_owned(),
+            "copy command is exactly the command",
+        ),
+        (
+            "terminal.block.detail.copy_output",
+            retained.clone(),
+            "copy output is exactly the retained output, nothing added or cut",
+        ),
+        (
+            "terminal.block.detail.copy_both",
+            format!("echo hello\n{retained}"),
+            "copy both is the command, a newline and the retained output",
+        ),
+    ];
+
+    click(cx, "terminal.block.detail.more");
+    redraw(cx);
+    let command_bounds = bounds_of(cx, "terminal.block.detail.copy_command");
+    let output_bounds = bounds_of(cx, "terminal.block.detail.copy_output");
+    let both_bounds = bounds_of(cx, "terminal.block.detail.copy_both");
+    let overlap = |a: gpui::Bounds<Pixels>, b: gpui::Bounds<Pixels>| {
+        a.left() < b.right() && a.right() > b.left() && a.top() < b.bottom() && a.bottom() > b.top()
+    };
+    assert!(
+        !overlap(command_bounds, output_bounds)
+            && !overlap(output_bounds, both_bounds)
+            && !overlap(command_bounds, both_bounds),
+        "the menu's copies must not overlap: {command_bounds:?} {output_bounds:?} {both_bounds:?}"
+    );
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    assert_fits_inside(
+        bounds_of(cx, "terminal.block.detail.more.menu"),
+        viewport,
+        "terminal.block.detail.more.menu",
+    );
+    click(cx, "terminal.block.detail.more");
+
+    // By pointer: More, then the copy.
+    for (selector, expect, why) in &expected {
+        click(cx, "terminal.block.detail.more");
+        redraw(cx);
+        click(cx, selector);
+        assert_eq!(
+            last_copy_of(&pane, cx).as_deref(),
+            Some(expect.as_str()),
+            "{why}"
+        );
+        assert!(
+            !cx.update(|_window, app| pane.read(app).block_more_open_for_test()),
+            "choosing a copy closes the menu"
+        );
+    }
+
+    // By keyboard, in the other order so each copy replaces a different text: the
+    // panel's key, Tab to the rows and to the actions, the arrow to More, Enter to
+    // open it and the arrows to the copy.
+    let (_, _, blocks_key, _, _) = interface_keys();
+    let before = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes(blocks_key);
+    cx.simulate_keystrokes("tab tab");
+    cx.run_until_parked();
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(0)
+    );
+    // More is the last action, after run again and the hand-over to the assistant.
+    cx.simulate_keystrokes("left");
+    let more = blocks_part_of(&pane, cx);
+    assert_ne!(
+        more,
+        crate::app::terminal::BlocksPart::Detail(0),
+        "More comes after run again"
+    );
+    for (index, (_, expect, why)) in expected.iter().enumerate().rev() {
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            blocks_part_of(&pane, cx),
+            crate::app::terminal::BlocksPart::DetailMenu(0),
+            "Enter on More opens the menu onto its first command"
+        );
+        for _ in 0..index {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            last_copy_of(&pane, cx).as_deref(),
+            Some(expect.as_str()),
+            "{why}"
+        );
+        assert_eq!(
+            blocks_part_of(&pane, cx),
+            more,
+            "the keyboard is back on More once a copy is chosen"
+        );
+    }
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "copying from the menu writes nothing to the shell"
+    );
+}
+
+#[gpui::test]
+async fn the_blocks_keyboard_walk_reaches_every_layer_and_escape_steps_back(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    feed_blocks(
+        &pane,
+        cx,
+        &[
+            ("echo one", "one", "133;D;0"),
+            ("echo two", "two", "133;D;0"),
+            ("echo three", "three", "133;D;2"),
+        ],
+    );
+    redraw(cx);
+    let (_, _, blocks_key, _, _) = interface_keys();
+    let before = sent_bytes(&pane, cx);
+
+    cx.simulate_keystrokes(blocks_key);
+    cx.run_until_parked();
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Filters
+    );
+    // The filters apply while the arrows walk them.
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().blocks),
+        1,
+        "the failed filter is applied by walking onto it"
+    );
+    cx.simulate_keystrokes("left");
+    cx.simulate_keystrokes("left");
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().blocks),
+        3,
+        "and back to all"
+    );
+
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Rows
+    );
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).block_row_for_test()),
+        1,
+        "the arrows select rows"
+    );
+    cx.simulate_keystrokes("up");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).block_row_for_test()),
+        0
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(details_open_for(&pane, cx).is_some());
+    // Tab reaches the details' actions, run again first. Enter is not pressed there:
+    // this walk must write nothing.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(0)
+    );
+    // Tab inside the actions walks them, and Shift+Tab comes round from the first
+    // to the last, More.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(1),
+        "Tab moves to the next action"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(0)
+    );
+    cx.simulate_keystrokes("shift-tab");
+    let more = blocks_part_of(&pane, cx);
+    assert_ne!(more, crate::app::terminal::BlocksPart::Detail(0));
+    // Enter on More opens its menu, the arrows walk it.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::DetailMenu(0)
+    );
+    assert!(cx.update(|_window, app| pane.read(app).block_more_open_for_test()));
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::DetailMenu(1)
+    );
+    cx.simulate_keystrokes("up");
+    // Enter on copy command copies the command exactly, and closes the menu.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).last_copy_for_test().map(str::to_owned)),
+        Some("echo one".to_owned()),
+        "Enter on copy command copies exactly the command"
+    );
+    assert!(!cx.update(|_window, app| pane.read(app).block_more_open_for_test()));
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "the whole walk writes nothing to the shell"
+    );
+
+    // Escape steps back one layer at a time: menu → actions → rows → close details
+    // → grid.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).block_more_open_for_test()));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        more,
+        "the first Escape closes the menu and stays on More"
+    );
+    assert!(!cx.update(|_window, app| pane.read(app).block_more_open_for_test()));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Rows
+    );
+    assert!(
+        details_open_for(&pane, cx).is_some(),
+        "the details are still open"
+    );
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        details_open_for(&pane, cx),
+        None,
+        "the next Escape closes the details"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "still in the panel"
+    );
+    cx.simulate_keystrokes("escape");
+    assert!(
+        !cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "the last Escape hands the keyboard back to the grid"
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "and nothing ever reached the shell"
+    );
+}
+
+/// The open details stand two labelled actions at most - run again, and the hand-over
+/// to the assistant when it is on - and keep the copies and the note in "More", which
+/// the keyboard reaches too (R5).
+#[gpui::test]
+async fn the_open_details_show_two_actions_and_keep_the_rest_in_more(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_ai_enabled(true, cx);
+            pane.set_notes_enabled(true, cx);
+        });
+    });
+    feed_blocks(&pane, cx, &[("echo hi", "hi", "133;D;0")]);
+    click(cx, "terminal.block.details.1");
+    redraw(cx);
+    let actions = bounds_of(cx, "terminal.block.detail.actions");
+    for shown in [
+        "terminal.block.detail.rerun",
+        "terminal.block.detail.ask_ai",
+        "terminal.block.detail.more",
+    ] {
+        assert_inside_bounds(bounds_of(cx, shown), actions, shown);
+    }
+    for kept in [
+        "terminal.block.detail.copy_command",
+        "terminal.block.detail.copy_output",
+        "terminal.block.detail.copy_both",
+        "terminal.block.detail.save_note",
+    ] {
+        assert!(
+            cx.debug_bounds(kept).is_none(),
+            "{kept} waits in More instead of standing in the details"
+        );
+    }
+    assert_pointer_target(cx, "terminal.block.detail.more");
+
+    // The keyboard: the actions are run again, send to AI and More.
+    let (_, _, blocks_key, _, _) = interface_keys();
+    let before = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes(blocks_key);
+    cx.simulate_keystrokes("tab tab right right");
+    cx.run_until_parked();
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(2),
+        "More is the third action when the assistant is on"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    redraw(cx);
+    let menu = bounds_of(cx, "terminal.block.detail.more.menu");
+    for kept in [
+        "terminal.block.detail.copy_command",
+        "terminal.block.detail.copy_output",
+        "terminal.block.detail.copy_both",
+        "terminal.block.detail.save_note",
+    ] {
+        assert_inside_bounds(bounds_of(cx, kept), menu, kept);
+    }
+    assert!(
+        cx.debug_bounds("terminal.block.detail.copy_command.selected")
+            .is_some(),
+        "the keyboard's command is marked in the open menu"
+    );
+    cx.simulate_keystrokes("end");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::DetailMenu(3),
+        "save to note is the menu's last command"
+    );
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(2)
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "walking the actions and the menu writes nothing"
+    );
+}
+
+/// A panel too narrow for the five filters on one line folds them into one drop-down,
+/// which the pointer and the keyboard both use; a wide one keeps the chips (R5).
+#[gpui::test]
+async fn a_narrow_panel_folds_the_filters_into_a_drop_down(cx: &mut TestAppContext) {
+    let (first, _second, cx) = two_panes(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(narrow_window());
+    cx.update(|window, app| window.focus(first.read(app).focus_handle()));
+    cx.run_until_parked();
+    feed_blocks(
+        &first,
+        cx,
+        &[
+            ("echo one", "one", "133;D;0"),
+            ("echo two", "two", "133;D;2"),
+            ("echo three", "three", "133;D;0"),
+        ],
+    );
+    redraw(cx);
+    let count = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| first.read(app).search_state().blocks)
+    };
+    let filter = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| first.read(app).block_filter_for_test())
+    };
+    assert!(
+        cx.update(|_window, app| first.read(app).block_filters_folded_for_test()),
+        "half of a 720 window cannot hold the five filters on one line"
+    );
+    let panel = bounds_of(cx, "terminal.blocks");
+    let trigger = bounds_of(cx, "terminal.blocks.filter");
+    assert_inside_bounds(trigger, panel, "terminal.blocks.filter");
+    assert!(
+        cx.debug_bounds("terminal.blocks.filter.failed").is_none(),
+        "the chips are not drawn beside the drop-down"
+    );
+
+    // The pointer: open the list, pick a filter, the list closes.
+    click(cx, "terminal.blocks.filter");
+    redraw(cx);
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    assert_fits_inside(
+        bounds_of(cx, "terminal.blocks.filter.menu"),
+        viewport,
+        "terminal.blocks.filter.menu",
+    );
+    click(cx, "terminal.blocks.filter.failed");
+    assert_eq!(filter(cx), shellune_terminal::BlockFilter::Failed);
+    assert_eq!(count(cx), 1, "the picked filter applies");
+
+    // The keyboard: Enter opens the list on the current filter, the arrows walk it,
+    // Enter takes one; Left and Right still step through the filters directly.
+    let (_, _, blocks_key, _, _) = interface_keys();
+    let before = sent_bytes(&first, cx);
+    cx.simulate_keystrokes(blocks_key);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.blocks.filter.failed.selected")
+            .is_some(),
+        "the open list marks the current filter for the keyboard"
+    );
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        filter(cx),
+        shellune_terminal::BlockFilter::ExitedZero,
+        "Down then Enter takes the next filter"
+    );
+    assert_eq!(count(cx), 2);
+    cx.simulate_keystrokes("right");
+    assert_eq!(
+        filter(cx),
+        shellune_terminal::BlockFilter::All,
+        "Right steps round to all"
+    );
+    cx.simulate_keystrokes("enter escape");
+    cx.run_until_parked();
+    assert_eq!(
+        blocks_part_of(&first, cx),
+        crate::app::terminal::BlocksPart::Filters,
+        "Escape closes the open list and stays on the filters"
+    );
+    assert_eq!(filter(cx), shellune_terminal::BlockFilter::All);
+    assert_eq!(sent_bytes(&first, cx), before, "the walk writes nothing");
+
+    // Wide enough, the chips are back.
+    cx.simulate_resize(size(px(1920.0), px(900.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| first.read(app).block_filters_folded_for_test()),
+        "half of a 1920 window holds the five filters"
+    );
+    click(cx, "terminal.blocks.filter.zero");
+    assert_eq!(filter(cx), shellune_terminal::BlockFilter::ExitedZero);
+}
+
+/// The blocks panel never takes more than half of the grid's frame, so the terminal
+/// keeps half its rows in view, yet always shows its header and one command (R5).
+#[gpui::test]
+async fn the_blocks_panel_is_never_taller_than_half_the_frame(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    let mut blocks = Vec::new();
+    let commands: Vec<String> = (0..12).map(|i| format!("echo {i}")).collect();
+    for command in &commands {
+        blocks.push((
+            command.as_str(),
+            "line one\nline two\nline three",
+            "133;D;0",
+        ));
+    }
+    feed_blocks(&pane, cx, &blocks);
+    let first = cx.update(|_window, app| pane.read(app).command_blocks()[0].id);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.open_block_details_for_test(first, cx));
+    });
+    // A short window is where half the frame is less than the panel's own cap.
+    let short = size(px(720.0), px(300.0));
+    for (window, zoom) in [
+        (design_window(), Zoom::Regular),
+        (narrow_window(), Zoom::Regular),
+        (narrow_window(), Zoom::Comfortable),
+        (short, Zoom::Regular),
+        (short, Zoom::Comfortable),
+    ] {
+        theme::set_zoom(zoom);
+        cx.simulate_resize(window);
+        cx.run_until_parked();
+        redraw(cx);
+        let frame = bounds_of(cx, "terminal.chrome.regular");
+        let panel = bounds_of(cx, "terminal.blocks");
+        assert!(
+            panel.size.height <= frame.size.height / 2.0 + px(0.5),
+            "the panel {panel:?} is at most half of the frame {frame:?} ({window:?}, {zoom:?})"
+        );
+        let header = bounds_of(cx, "terminal.blocks.header");
+        // One block row is 30 high before zoom.
+        let row = Metrics::new(zoom).scale(30.0);
+        assert!(
+            panel.size.height + px(0.5) >= header.size.height + row,
+            "the panel {panel:?} still holds its header {header:?} and a row of {row:?}"
+        );
+    }
+    theme::set_zoom(Zoom::Regular);
+}
+
+/// Parks a pane in its scrollback with output waiting below.
+fn park_with_new_output(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) {
+    let mut history = String::new();
+    for line in 0..200 {
+        history.push_str(&format!("history line {line}\r\n"));
+    }
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(history.as_bytes(), cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.scroll_for_test(40, cx)));
+    if cx.update(|_window, app| pane.read(app).display_offset()) == 0 {
+        cx.update(|_window, app| pane.update(app, |pane, cx| pane.scroll_for_test(-40, cx)));
+    }
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(b"fresh line\r\n", cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.update(|_window, app| pane.read(app).display_offset()) > 0);
+    assert!(cx.update(|_window, app| pane.read(app).unseen_output_for_test()));
+}
+
+/// The pill lies inside `frame`, and its arrow and line count are whole inside it, with
+/// the words, cut or not, before the count (R1).
+fn assert_pill_whole(cx: &mut VisualTestContext, frame: gpui::Bounds<Pixels>, what: &str) {
+    let pill = bounds_of(cx, "terminal.scroll_bottom");
+    assert_inside_bounds(pill, frame, &format!("{what}: the pill"));
+    let lines = bounds_of(cx, "terminal.scroll_bottom.lines");
+    assert!(lines.size.width > px(0.0), "{what}: the count is drawn");
+    assert_inside_bounds(lines, pill, &format!("{what}: the line count"));
+    let words = bounds_of(cx, "terminal.scroll_bottom.words");
+    assert!(
+        words.left() >= pill.left() - px(0.5) && words.right() <= lines.left() + px(0.5),
+        "{what}: the words {words:?} end where the count {lines:?} begins, inside {pill:?}"
+    );
+}
+
+/// The return-to-bottom pill takes its measured width and gives up its key, then its
+/// longer words, then cuts its short words - its arrow and line count are never cut -
+/// in both languages, at 720x480 and 115%, and in a narrow split pane (R1).
+#[gpui::test]
+async fn the_return_to_bottom_pill_is_never_cut(cx: &mut TestAppContext) {
+    {
+        let (view, cx) = remote_view(cx);
+        let id = live_remote(cx, &view);
+        let pane = cx
+            .update(|_window, app| view.read(app).pane_of(id).cloned())
+            .expect("the remote session has a terminal");
+        park_with_new_output(&pane, cx);
+        for locale in [Locale::English, Locale::Chinese] {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    cx.notify();
+                });
+            });
+            redraw(cx);
+            let frame = bounds_of(cx, "terminal.chrome.regular");
+            assert_pill_whole(cx, frame, &format!("1120x720 {locale:?}"));
+        }
+        cx.simulate_resize(narrow_window());
+        largest_text_size(&view, cx);
+        cx.run_until_parked();
+        redraw(cx);
+        let frame = bounds_of(cx, "terminal.chrome.regular");
+        assert_pill_whole(cx, frame, "720x480 115% Chinese");
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        assert_fits_inside(
+            bounds_of(cx, "terminal.scroll_bottom"),
+            viewport,
+            "terminal.scroll_bottom",
+        );
+    }
+    close_test_windows(cx);
+    {
+        // Side by side, the left pane parked: its pill is measured against that half.
+        let (first, _second, cx) = two_panes(cx);
+        cx.update(|_window, app| {
+            first.update(app, |pane, cx| {
+                pane.set_locale(Locale::Chinese, cx);
+                pane.set_shortcuts(
+                    TerminalShortcuts {
+                        jump_bottom: Some("Ctrl+Shift+End".to_owned()),
+                        ..TerminalShortcuts::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        theme::set_zoom(Zoom::Comfortable);
+        cx.simulate_resize(size(px(400.0), px(480.0)));
+        cx.run_until_parked();
+        park_with_new_output(&first, cx);
+        let left_half = |cx: &mut VisualTestContext| {
+            let viewport = cx.update(|window, _app| window.viewport_size());
+            gpui::Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(viewport.width / 2.0, viewport.height),
+            )
+        };
+        let frame = left_half(cx);
+        assert_pill_whole(cx, frame, "a 200 wide split pane at 115%");
+        assert!(
+            cx.debug_bounds("terminal.scroll_bottom.shortcut").is_none(),
+            "a pane this narrow gives up the key first"
+        );
+        for window in [narrow_window(), size(px(1920.0), px(900.0))] {
+            cx.simulate_resize(window);
+            cx.run_until_parked();
+            redraw(cx);
+            let frame = left_half(cx);
+            assert_pill_whole(cx, frame, &format!("a split pane in {window:?}"));
+        }
+        let pill = bounds_of(cx, "terminal.scroll_bottom");
+        assert_inside_bounds(
+            bounds_of(cx, "terminal.scroll_bottom.shortcut"),
+            pill,
+            "a wide pane draws the key inside the pill",
+        );
+        theme::set_zoom(Zoom::Regular);
+    }
+}
+
+/// A session that is over draws its last screen in the dimmed ink, and that output
+/// can still be selected and copied (R4).
+#[gpui::test]
+async fn an_ended_session_dims_its_last_screen_and_its_output_still_copies(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("old output line\r\nsecond line", cx);
+    let ink_at = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).cell_ink_for_test(0, 0))
+            .expect("the first cell is drawn")
+    };
+    let live = ink_at(cx);
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.end_for_test(cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    let ended = ink_at(cx);
+    assert_ne!(live, ended, "the ended pane's text is drawn quieter");
+
+    let from = grid_point_at(cx, &pane, 0.5, 0.25);
+    let to = grid_point_at(cx, &pane, 0.5, 9.75);
+    assert_eq!(
+        drag_in_grid(cx, &pane, from, to, Modifiers::default()),
+        Some("old output".to_owned()),
+        "the old output is still selected by a drag"
+    );
+    click(cx, "terminal.more");
+    click(cx, "terminal.more.copy");
+    assert_eq!(
+        last_copy_of(&pane, cx).as_deref(),
+        Some("old output"),
+        "and copied by the tools menu"
+    );
+}
+
+/// The tools menu's grid size row is a statement: it cannot be walked to, a hairline
+/// separates it from the commands, and pressing it changes nothing (R6).
+#[gpui::test]
+async fn the_grid_size_row_states_and_does_nothing_when_pressed(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("x", cx);
+    click(cx, "terminal.more");
+    redraw(cx);
+    let rows = cx.update(|_window, app| pane.read(app).more_menu_selectable_for_test());
+    assert_eq!(
+        (rows[0], rows[1], rows[2]),
+        (false, false, true),
+        "the size row and the hairline under it are skipped; the first command is next"
+    );
+    let size_row = bounds_of(cx, "terminal.more.size");
+    let mode = bounds_of(cx, "terminal.more.mode");
+    assert!(
+        size_row.bottom() < mode.top(),
+        "the hairline's gap separates the statement from the commands: {size_row:?} {mode:?}"
+    );
+    let font = cx.update(|_window, app| pane.read(app).font_size());
+    let presentation = cx.update(|_window, app| pane.read(app).presentation());
+    let before = sent_bytes(&pane, cx);
+    click(cx, "terminal.more.size");
+    assert!(
+        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "pressing the statement leaves the menu open"
+    );
+    assert_eq!(cx.update(|_window, app| pane.read(app).font_size()), font);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).presentation()),
+        presentation
+    );
+    assert_eq!(sent_bytes(&pane, cx), before, "and writes nothing");
 }
