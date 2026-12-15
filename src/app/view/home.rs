@@ -120,6 +120,10 @@ const FILTER_PANEL_WIDTH: f32 = 380.0;
 /// instead of pulling a row's name, facts and actions apart across the screen.
 const CONTENT_MAX_WIDTH: f32 = 1080.0;
 
+/// The widest the card grid becomes: a row keeps the narrower column, a grid of cards
+/// takes the room a third column needs on a wide window.
+const GRID_CONTENT_MAX_WIDTH: f32 = 1320.0;
+
 /// The height of a row's tag pill, matching [`components::tag`], before zoom.
 const TAG_HEIGHT: f32 = 20.0;
 
@@ -164,12 +168,21 @@ pub(crate) enum HostLayout {
 
 /// The height of one host card, before zoom: its padding, the tile beside the two
 /// lines of name and address, a subtle divider, and the line of facts and actions under them.
-const HOST_CARD_HEIGHT: f32 = 112.0;
+const HOST_CARD_HEIGHT: f32 = 100.0;
 
 /// The narrowest a card becomes before the grid drops a column, before zoom.
-/// Keeps three balanced columns at the default window width while giving the footer room
-/// for the group tag, relative timestamp, and actions side by side without clipping.
-const HOST_CARD_MIN_WIDTH: f32 = 276.0;
+///
+/// A card is read by its name and address first, and the footer carries the group, the
+/// time, the warnings and the actions beside them. Below this width the address and the
+/// footer both started truncating, so the default window shows two roomy cards a line
+/// rather than three cramped ones; a third column needs a window about 1300 wide.
+const HOST_CARD_MIN_WIDTH: f32 = 340.0;
+
+/// The edge of a card's compact warning badge, in logical pixels before zoom.
+const CARD_WARNING_SIZE: f32 = 22.0;
+
+/// The edge of the drawing inside a card's warning badge, in logical pixels before zoom.
+const CARD_WARNING_ICON: f32 = 12.0;
 
 /// Compact icon target size inside a host card's header and footer, before zoom.
 const CARD_TOOL_SIZE: f32 = 24.0;
@@ -445,6 +458,17 @@ impl ShelluneView {
     ///
     /// It is read from the window's width the way the recent strip reads its room, so
     /// the keyboard, the scrolling and the drawing agree on one number in the same frame.
+    /// The widest the page's column is drawn: the grid of cards takes a wider one than
+    /// a list of rows, whose name, facts and actions are not pulled apart across a
+    /// wide screen.
+    fn content_max_width(&self) -> f32 {
+        if self.host_layout == HostLayout::Grid {
+            GRID_CONTENT_MAX_WIDTH
+        } else {
+            CONTENT_MAX_WIDTH
+        }
+    }
+
     pub(crate) fn hosts_grid_columns(&self) -> Option<usize> {
         if self.host_layout != HostLayout::Grid {
             return None;
@@ -456,7 +480,7 @@ impl ShelluneView {
             SIDEBAR_WIDTH
         };
         let content = (self.viewport_width - metrics.scale(sidebar))
-            .min(metrics.scale(CONTENT_MAX_WIDTH))
+            .min(metrics.scale(GRID_CONTENT_MAX_WIDTH))
             - metrics.scale(spacing::WIDE * 2.0);
         let fits = ((content + metrics.scale(HOST_GRID_GAP))
             / metrics.scale(HOST_CARD_MIN_WIDTH + HOST_GRID_GAP))
@@ -1876,7 +1900,7 @@ impl ShelluneView {
                     .border_color(theme::swatch(palette::BORDER))
                     .child(
                         self.home_toolbar(window, cx)
-                            .max_w(metrics.scale(CONTENT_MAX_WIDTH)),
+                            .max_w(metrics.scale(self.content_max_width())),
                     ),
             )
             .child(
@@ -1888,7 +1912,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .when(!short, |column| column.min_h_0())
-                    .child(body.w_full().max_w(metrics.scale(CONTENT_MAX_WIDTH))),
+                    .child(body.w_full().max_w(metrics.scale(self.content_max_width()))),
             )
     }
 
@@ -4984,60 +5008,93 @@ fn host_row_element(
                         }),
                 ),
         );
-    let beside = (card
-        || host.key_missing.is_some()
-        || host.vault_missing.is_some()
-        || host.credential_missing.is_some())
-    .then(|| {
+    // Beside the name a card carries only what belongs to the name: a live session's
+    // pill. The protocol tag was always "SSH" on a card, and the warnings pushed the
+    // name out of its own row, so a card said what was missing and never who it was.
+    // On a card the warnings sit at its foot as compact badges instead.
+    let beside = if card {
+        host.open
+            .then(|| card_live_pill(number, "hosts", metrics, ux).into_any_element())
+    } else {
+        (host.key_missing.is_some()
+            || host.vault_missing.is_some()
+            || host.credential_missing.is_some())
+        .then(|| {
+            let mut badges = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HALF))
+                .min_w_0();
+            if let Some((label, tip)) = host.key_missing.clone() {
+                badges = badges.child(
+                    div()
+                        .id(SharedString::from(format!("hosts.key-missing.{number}")))
+                        .debug_selector(move || format!("hosts.key-missing.{number}"))
+                        .min_w_0()
+                        .flex_shrink()
+                        .tooltip(components::tooltip(tip))
+                        .child(components::chip_within(label, Tone::Warning, metrics)),
+                );
+            }
+            if let Some((label, tip)) = host.vault_missing.clone() {
+                badges = badges.child(
+                    div()
+                        .id(SharedString::from(format!("hosts.vault-missing.{number}")))
+                        .debug_selector(move || format!("hosts.vault-missing.{number}"))
+                        .min_w_0()
+                        .flex_shrink()
+                        .tooltip(components::tooltip(tip))
+                        .child(components::chip_within(label, Tone::Warning, metrics)),
+                );
+            }
+            if let Some((label, tip)) = host.credential_missing.clone() {
+                badges = badges.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "hosts.credential-missing.{number}"
+                        )))
+                        .debug_selector(move || format!("hosts.credential-missing.{number}"))
+                        .min_w_0()
+                        .flex_shrink()
+                        .tooltip(components::tooltip(tip))
+                        .child(components::chip_within(label, Tone::Warning, metrics)),
+                );
+            }
+            badges.into_any_element()
+        })
+    };
+    // The same warnings as badges at a card's foot: one for each thing the record is
+    // missing, in the tone and silhouette of the chip a row shows.
+    let warnings = card.then(|| {
         let mut badges = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
-            .min_w_0();
-        if card && host.open {
-            badges = badges.child(card_live_pill(number, "hosts", metrics, ux));
-        }
-        if card {
-            badges = badges.child(components::tag(
-                SharedString::new_static(SSH_LABEL),
+            .gap(metrics.scale(spacing::HAIRLINE));
+        if let Some((_, tip)) = host.key_missing.clone() {
+            badges = badges.child(card_warning_badge(
+                Icon::Key,
+                tip,
+                format!("hosts.key-missing.{number}"),
                 metrics,
             ));
         }
-        if let Some((label, tip)) = host.key_missing.clone() {
-            badges = badges.child(
-                div()
-                    .id(SharedString::from(format!("hosts.key-missing.{number}")))
-                    .debug_selector(move || format!("hosts.key-missing.{number}"))
-                    .min_w_0()
-                    .flex_shrink()
-                    .tooltip(components::tooltip(tip))
-                    .child(components::chip_within(label, Tone::Warning, metrics)),
-            );
+        if let Some((_, tip)) = host.vault_missing.clone() {
+            badges = badges.child(card_warning_badge(
+                Icon::Lock,
+                tip,
+                format!("hosts.vault-missing.{number}"),
+                metrics,
+            ));
         }
-        if let Some((label, tip)) = host.vault_missing.clone() {
-            badges = badges.child(
-                div()
-                    .id(SharedString::from(format!("hosts.vault-missing.{number}")))
-                    .debug_selector(move || format!("hosts.vault-missing.{number}"))
-                    .min_w_0()
-                    .flex_shrink()
-                    .tooltip(components::tooltip(tip))
-                    .child(components::chip_within(label, Tone::Warning, metrics)),
-            );
-        }
-        if let Some((label, tip)) = host.credential_missing.clone() {
-            badges = badges.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "hosts.credential-missing.{number}"
-                    )))
-                    .debug_selector(move || format!("hosts.credential-missing.{number}"))
-                    .min_w_0()
-                    .flex_shrink()
-                    .tooltip(components::tooltip(tip))
-                    .child(components::chip_within(label, Tone::Warning, metrics)),
-            );
+        if let Some((_, tip)) = host.credential_missing.clone() {
+            badges = badges.child(card_warning_badge(
+                Icon::Key,
+                tip,
+                format!("hosts.credential-missing.{number}"),
+                metrics,
+            ));
         }
         badges.into_any_element()
     });
@@ -5173,7 +5230,15 @@ fn host_row_element(
                 metrics,
             ))
             .child(card_foot(
-                card_facts(number, "hosts", host.group.clone(), last, query, metrics),
+                card_facts(
+                    number,
+                    "hosts",
+                    host.group.clone(),
+                    last,
+                    warnings,
+                    query,
+                    metrics,
+                ),
                 tools,
                 connect_button,
                 metrics,
@@ -5259,7 +5324,9 @@ fn connection_row_element(
                 row.child(card_live_pill(number, "hosts.connection", metrics, ux))
             })
             .child(proto_tag);
-        if let Some((label, tip)) = connection.vault_missing.clone() {
+        // A card keeps its warnings for its foot, as a host card does, so the name and
+        // the protocol are what its first line says.
+        if let Some((label, tip)) = connection.vault_missing.clone().filter(|_| !card) {
             badges = badges.child(
                 div()
                     .id(SharedString::from(format!(
@@ -5272,7 +5339,7 @@ fn connection_row_element(
                     .child(components::chip_within(label, Tone::Warning, metrics)),
             );
         }
-        if let Some((label, tip)) = connection.credential_missing.clone() {
+        if let Some((label, tip)) = connection.credential_missing.clone().filter(|_| !card) {
             badges = badges.child(
                 div()
                     .id(SharedString::from(format!(
@@ -5287,6 +5354,30 @@ fn connection_row_element(
         }
         badges.into_any_element()
     };
+    let warnings = card.then(|| {
+        let mut badges = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE));
+        if let Some((_, tip)) = connection.vault_missing.clone() {
+            badges = badges.child(card_warning_badge(
+                Icon::Lock,
+                tip,
+                format!("hosts.connection.vault-missing.{number}"),
+                metrics,
+            ));
+        }
+        if let Some((_, tip)) = connection.credential_missing.clone() {
+            badges = badges.child(card_warning_badge(
+                Icon::Key,
+                tip,
+                format!("hosts.connection.credential-missing.{number}"),
+                metrics,
+            ));
+        }
+        badges.into_any_element()
+    });
     let card_tool_size = metrics.scale(CARD_TOOL_SIZE);
     let tools = row_tools()
         .child(
@@ -5470,6 +5561,7 @@ fn connection_row_element(
                     "hosts.connection",
                     connection.group.clone(),
                     last,
+                    warnings,
                     query,
                     metrics,
                 ),
@@ -5544,17 +5636,15 @@ fn card_frame(state: ControlState, picked: bool, open: bool, metrics: Metrics) -
             card.hover(|style| {
                 style
                     .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::CARD))
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    // The card under the pointer lifts a little off the page: it is
-                    // the one a press or a double press will act on.
+                    // The pointer's card takes the accent at its edge: a grid of grey
+                    // frames gives the eye nothing to land on, and the one card a
+                    // press or a double press will act on should say so itself.
+                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.55))
+                    // The card under the pointer lifts a little off the page.
                     .elevation(theme::Elevation::Raised)
             })
         })
 }
-
-/// The protocol a host card names at its foot. It is a protocol's name, the same in
-/// every language.
-const SSH_LABEL: &str = "SSH";
 
 /// Only returns a full name/target tooltip when a card's words are long enough to
 /// potentially truncate; short cards stay clean and unobscured under the pointer.
@@ -5660,6 +5750,35 @@ fn card_live_pill(
         .child(components::line_text(connected_label))
 }
 
+/// One warning of a card, as a round badge in the warning tone: the drawing says what
+/// is missing and the tooltip says it in words.
+///
+/// A card shows many hosts at once, and the full chip on every one of them left each
+/// card with a warning and no name. The badge keeps the tone and the silhouette of that
+/// chip - a tinted disc with an edge - and gives the name back its row.
+fn card_warning_badge(
+    icon: Icon,
+    tip: SharedString,
+    selector: String,
+    metrics: Metrics,
+) -> Stateful<Div> {
+    let ink = theme::swatch(palette::WARNING);
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(metrics.scale(CARD_WARNING_SIZE))
+        .rounded_full()
+        .bg(theme::swatch(palette::WARNING_TINT))
+        .border_1()
+        .border_color(theme::faded(ink, 0.28))
+        .tooltip(components::tooltip(tip))
+        .child(icons::icon(icon, metrics.scale(CARD_WARNING_ICON), ink))
+}
+
 /// The quiet facts at a card's foot: the group tag and when it was last reached.
 /// Keeping the live-session pill in the card header leaves the footer plenty of room so
 /// neither the group tag nor the relative timestamp is ever clipped by the action bar.
@@ -5668,6 +5787,7 @@ fn card_facts(
     prefix: &'static str,
     group: Option<SharedString>,
     last: Option<(SharedString, SharedString)>,
+    warnings: Option<AnyElement>,
     query: &str,
     metrics: Metrics,
 ) -> Div {
@@ -5721,6 +5841,8 @@ fn card_facts(
                         .child(components::line_text(last)),
                 )
         }))
+        // The warnings come last, so a card reads group, time, then what it lacks.
+        .children(warnings)
 }
 
 /// The keycap a row shows while Enter in the search opens it, named by its tooltip.

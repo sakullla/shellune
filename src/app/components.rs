@@ -15,8 +15,8 @@ use gpui::prelude::*;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, AnyView, App, Div, ElementId, Pixels, Rgba, SharedString,
-    StyledText, Window, div, px,
+    Animation, AnimationExt, AnyElement, AnyView, App, BoxShadow, Div, ElementId, Pixels, Rgba,
+    SharedString, StyledText, Window, div, linear_color_stop, linear_gradient, point, px,
 };
 
 use crate::app::icons::{self, Icon};
@@ -393,6 +393,17 @@ impl ControlFace {
     }
 }
 
+/// How far the glow around the control the keyboard is on reaches, in logical pixels
+/// before zoom: the blur and the spread of its shadow.
+const FOCUS_GLOW_BLUR: f32 = 4.0;
+const FOCUS_GLOW_SPREAD: f32 = 2.0;
+
+/// How strongly the focus glow is drawn, as a share of the focus colour.
+const FOCUS_GLOW_ALPHA: f32 = 0.3;
+
+/// The direction of the primary button's wash, in degrees: from its top edge down.
+const PRIMARY_WASH_ANGLE: f32 = 180.0;
+
 /// Applies a face to a control: fill, hairline border, border width and label colour.
 ///
 /// The border is always there, transparent when the face has none, so a control does
@@ -413,10 +424,30 @@ fn painted(base: Div, face: ControlFace) -> Div {
     } else {
         base
     };
-    if face.fill_token().is_some() {
-        base.bg(face.fill_color())
+    // The control the keyboard is on glows softly in the focus colour: a two-pixel ring
+    // alone is found only where the eye already is, and a long form has many fields.
+    let base = if face.border_width_px() >= 2.0 && face.border_token() == Some(palette::FOCUS_RING)
+    {
+        base.shadow(vec![BoxShadow {
+            color: theme::faded(theme::swatch(palette::FOCUS_RING), FOCUS_GLOW_ALPHA).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(FOCUS_GLOW_BLUR),
+            spread_radius: px(FOCUS_GLOW_SPREAD),
+        }])
     } else {
         base
+    };
+    match face.fill_token() {
+        // The primary action's resting fill is a soft wash of its own accent, lighter at
+        // the top: the one solid colour in the interface gets a little depth, and the
+        // label on it keeps the contrast of the lighter end.
+        Some(token) if token == palette::ACCENT => base.bg(linear_gradient(
+            PRIMARY_WASH_ANGLE,
+            linear_color_stop(gpui::Hsla::from(theme::swatch(palette::ACCENT_HOVER)), 0.0),
+            linear_color_stop(gpui::Hsla::from(theme::swatch(palette::ACCENT)), 1.0),
+        )),
+        Some(_) => base.bg(face.fill_color()),
+        None => base,
     }
 }
 

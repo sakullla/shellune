@@ -2890,6 +2890,8 @@ pub struct UxStrings {
     pub host_connect_split_down: &'static str,
     /// Search hosts and commands
     pub search: &'static str,
+    /// The word on the top bar's command palette trigger
+    pub topbar_commands: &'static str,
     /// This computer
     pub home_local_section: &'static str,
     /// Opens in a new tab
@@ -4825,6 +4827,7 @@ pub static ENGLISH_UX: UxStrings = UxStrings {
     host_connect_split_right: "Connect in split right",
     host_connect_split_down: "Connect in split down",
     search: "Search hosts and commands",
+    topbar_commands: "Commands",
     home_local_section: "This computer",
     home_local_hint: "Opens in a new tab",
     home_hosts_section: "Servers",
@@ -5510,6 +5513,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     host_connect_split_right: "右侧分屏连接",
     host_connect_split_down: "下方分屏连接",
     search: "搜索主机与命令",
+    topbar_commands: "命令",
     home_local_section: "本机",
     home_local_hint: "在新标签中打开",
     home_hosts_section: "服务器",

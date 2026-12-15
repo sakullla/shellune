@@ -26090,9 +26090,12 @@ async fn the_hosts_are_cards_in_lines_the_arrows_walk_and_the_switch_turns_them_
 #[gpui::test]
 async fn the_other_ways_to_start_step_aside_when_the_book_does_not_fit(cx: &mut TestAppContext) {
     let dir = TempDir::new("home-more-ways-fit");
+    // Six hosts are three lines of the two cards a line the design window holds. Seven
+    // were three lines of three before the cards were widened, and the fourth line they
+    // now need leaves the offer no room there.
     seed(
         &dir.store(),
-        (0..7)
+        (0..6)
             .map(|index| {
                 stored_host(
                     &format!("host{index}"),
