@@ -18,11 +18,11 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyTooltip, App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId,
-    FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollHandle,
-    SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, point, px,
-    size,
+    AnyElement, AnyTooltip, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase, Div, Element,
+    ElementId, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba,
+    ScrollHandle, SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window,
+    div, point, px, size,
 };
 use indexmap::{Equivalent, IndexMap};
 use shellune_core::{
@@ -38,6 +38,14 @@ use crate::app::theme::{self, Metrics, palette, radius, spacing};
 
 /// The tallest a code block's text is drawn before it scrolls, before zoom.
 pub const CODE_MAX_HEIGHT: f32 = 240.0;
+
+/// The widest the language of a code block is drawn in the worded toolbar of an AI
+/// reply, before zoom; a longer name is cut short there.
+const CODE_LABELED_LANG_MAX_WIDTH: f32 = 96.0;
+
+/// How much wider than its room a laid out row may measure and still count as fitting:
+/// layout rounding, not a real overflow.
+const FIT_ROUNDING: f32 = 0.5;
 
 /// How far each level of a nested list is indented, before zoom.
 const LIST_INDENT: f32 = 16.0;
@@ -435,6 +443,26 @@ pub type TaskToggleHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// Called when a user secondary-clicks a safe Markdown link to copy its URL.
 pub type LinkCopyHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
+/// Called with a code block's index when its More button is pressed (R8).
+pub type CodeMoreHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// The open More menu of one code block: the block's index and the menu, drawn by the
+/// caller, which the block takes once and hangs under its More button (R8).
+pub type CodeMoreMenu = (usize, Rc<RefCell<Option<AnyElement>>>);
+
+/// The code toolbar of an AI reply: Copy, Insert and Run in words, and the saves in a
+/// More menu. Where the words do not fit, the three fall back to icons named by their
+/// tooltips, on the same single row (R8). Notes keep the icon toolbar.
+#[derive(Clone)]
+pub struct LabeledCodeToolbar {
+    /// The terminal Insert and Run reach, named in their tooltips.
+    pub target: Option<SharedString>,
+    /// Opens the More menu of a block.
+    pub on_more: CodeMoreHandler,
+    /// The More menu that is open, if any.
+    pub open_more: Option<CodeMoreMenu>,
+}
+
 /// Shared partial-text selection state across rendered Markdown blocks (ADR-2).
 #[derive(Default)]
 struct MarkdownSelectionState {
@@ -624,6 +652,8 @@ pub struct MarkdownOptions {
     pub find_query: Option<SharedString>,
     /// Optional 0-based global match index highlighted as the active find match (R5).
     pub active_find_index: Option<usize>,
+    /// The labelled code toolbar of an AI reply; `None` draws the icon toolbar (R8).
+    pub labeled_code: Option<LabeledCodeToolbar>,
 }
 
 impl MarkdownOptions {
@@ -640,7 +670,15 @@ impl MarkdownOptions {
             heading_anchors: None,
             find_query: None,
             active_find_index: None,
+            labeled_code: None,
         }
+    }
+
+    /// The same document with the labelled code toolbar of an AI reply (R8).
+    #[must_use]
+    pub fn with_labeled_code_toolbar(mut self, toolbar: LabeledCodeToolbar) -> Self {
+        self.labeled_code = Some(toolbar);
+        self
     }
 
     /// The same document with buttons on its code blocks.
@@ -1967,115 +2005,34 @@ fn code_card(
     // One compact row: the language on the left and three square buttons of one size
     // on the right, so Copy, Insert and Run read as a set and none outweighs another.
     // The row never wraps: the language gives way, truncated, before a button does.
-    let header_prefix = prefix.clone();
-    let mut header = div()
-        .debug_selector(move || format!("{header_prefix}.code.header.{index}"))
-        .flex()
-        .flex_none()
-        .flex_nowrap()
-        .items_center()
-        .w_full()
-        .min_w_0()
-        .h(metrics.compact_control_height())
-        .gap(metrics.scale(spacing::HALF))
-        .pl(metrics.scale(spacing::TIGHT))
-        .pr(metrics.scale(spacing::HALF))
-        .border_b_1()
-        .border_color(theme::swatch(palette::BORDER))
-        .child({
-            let prefix = prefix.clone();
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(monospace_family())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(move || format!("{prefix}.code.lang.{index}"))
-                .child(SharedString::from(language))
-        });
-    if let Some(actions) = options.actions.as_ref() {
-        let action_block = Rc::new(block.clone());
-        let copy_selector = format!("{prefix}.code.copy.{index}");
-        let copied =
-            options.copied_key.as_ref().map(SharedString::as_ref) == Some(copy_selector.as_str());
-        let terminal_hint = |hint| {
-            if actions.live_terminal {
-                hint
-            } else {
-                strings.code_no_terminal
+    let header: AnyElement = match (options.actions.as_ref(), options.labeled_code.as_ref()) {
+        (Some(actions), Some(labeled)) => {
+            labeled_code_header(block, &language, options, actions, labeled, metrics)
+        }
+        (actions, _) => {
+            let mut header = code_header_frame(&prefix, index, &language, None, metrics);
+            if let Some(actions) = actions {
+                header = icon_code_buttons(header, block, options, actions, metrics);
             }
-        };
-        let risky = is_risky_shell_command(&block.code);
-        header = header
-            .child(code_button(
-                CodeAction::Copy,
-                if copied {
-                    strings.copied_short
-                } else {
-                    strings.code_copy_hint
-                },
-                copied,
-                false,
-                true,
-                &action_block,
-                &prefix,
-                actions,
-                metrics,
-            ))
-            .child(code_button(
-                CodeAction::Insert,
-                terminal_hint(strings.code_insert_hint),
-                false,
-                false,
-                actions.live_terminal,
-                &action_block,
-                &prefix,
-                actions,
-                metrics,
-            ))
-            .child(code_button(
-                CodeAction::Run,
-                terminal_hint(if risky {
-                    strings.code_run_risky_hint
-                } else {
-                    strings.code_run_hint
-                }),
-                false,
-                risky && actions.live_terminal,
-                actions.live_terminal,
-                &action_block,
-                &prefix,
-                actions,
-                metrics,
-            ));
-        if actions.allow_save_snippet {
-            header = header.child(code_button(
-                CodeAction::SaveSnippet,
-                strings.code_save_snippet,
-                false,
-                false,
-                true,
-                &action_block,
-                &prefix,
-                actions,
-                metrics,
-            ));
+            header.into_any_element()
         }
-        if actions.allow_save_note {
-            header = header.child(code_button(
-                CodeAction::SaveNote,
-                strings.code_save_note,
-                false,
-                false,
-                true,
-                &action_block,
-                &prefix,
-                actions,
-                metrics,
-            ));
-        }
-    }
+    };
+    // An open More menu hangs under the More button, which ends the header's row.
+    let more_menu = options
+        .labeled_code
+        .as_ref()
+        .and_then(|labeled| labeled.open_more.as_ref())
+        .filter(|(block, _)| *block == index)
+        .and_then(|(_, menu)| menu.borrow_mut().take())
+        .map(|menu| {
+            div()
+                .absolute()
+                .top_0()
+                .right(metrics.scale(spacing::HALF))
+                .w(metrics.hit_target())
+                .h(metrics.compact_control_height())
+                .child(menu)
+        });
     let body_prefix = prefix.clone();
     let code_id = SharedString::from(format!("{body_prefix}.code.body.{index}"));
     let scroll_handle = scroll_handle_for(&code_id);
@@ -2092,7 +2049,16 @@ fn code_card(
         .bg(theme::swatch(palette::CANVAS))
         .overflow_hidden()
         .debug_selector(move || format!("{prefix}.code_block.{index}"))
-        .child(header)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .child(header)
+                .children(more_menu),
+        )
         .child(
             div()
                 .relative()
@@ -2133,13 +2099,319 @@ fn code_card(
         )
 }
 
-/// One of a code block's buttons: a square icon of the same size as its neighbours,
-/// named by its tooltip. An unavailable one stays in its place in the disabled ink and
-/// its tooltip says why; Copy turns into a check in the positive colour once it copied.
+/// The row a code block's buttons sit in, holding the block's language on the left,
+/// which gives way, truncated, before a button does.
+fn code_header_frame(
+    prefix: &SharedString,
+    index: usize,
+    language: &str,
+    lang_max: Option<Pixels>,
+    metrics: Metrics,
+) -> Div {
+    let header_prefix = prefix.clone();
+    let lang_prefix = prefix.clone();
+    div()
+        .debug_selector(move || format!("{header_prefix}.code.header.{index}"))
+        .flex()
+        .flex_none()
+        .flex_nowrap()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .h(metrics.compact_control_height())
+        .gap(metrics.scale(spacing::HALF))
+        .pl(metrics.scale(spacing::TIGHT))
+        .pr(metrics.scale(spacing::HALF))
+        .border_b_1()
+        .border_color(theme::swatch(palette::BORDER))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(monospace_family())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .debug_selector(move || format!("{lang_prefix}.code.lang.{index}"))
+                .when_some(lang_max, |lang, max| lang.max_w(max))
+                .child(SharedString::from(language.to_owned())),
+        )
+}
+
+/// The icon toolbar notes and the other documents use: Copy, Insert and Run as three
+/// squares of one size, then the saves the caller allows.
+fn icon_code_buttons(
+    mut header: Div,
+    block: &NoteCodeBlock,
+    options: &MarkdownOptions,
+    actions: &CodeActions,
+    metrics: Metrics,
+) -> Div {
+    let strings = copy::shared_for(options.locale);
+    let prefix = &options.prefix;
+    let index = block.index;
+    let action_block = Rc::new(block.clone());
+    let copy_selector = format!("{prefix}.code.copy.{index}");
+    let copied =
+        options.copied_key.as_ref().map(SharedString::as_ref) == Some(copy_selector.as_str());
+    let terminal_hint = |hint: &'static str| {
+        SharedString::from(if actions.live_terminal {
+            hint
+        } else {
+            strings.code_no_terminal
+        })
+    };
+    let risky = is_risky_shell_command(&block.code);
+    header = header
+        .child(code_button(
+            CodeAction::Copy,
+            SharedString::from(if copied {
+                strings.copied_short
+            } else {
+                strings.code_copy_hint
+            }),
+            copied,
+            false,
+            true,
+            &action_block,
+            prefix,
+            actions,
+            metrics,
+        ))
+        .child(code_button(
+            CodeAction::Insert,
+            terminal_hint(strings.code_insert_hint),
+            false,
+            false,
+            actions.live_terminal,
+            &action_block,
+            prefix,
+            actions,
+            metrics,
+        ))
+        .child(code_button(
+            CodeAction::Run,
+            terminal_hint(if risky {
+                strings.code_run_risky_hint
+            } else {
+                strings.code_run_hint
+            }),
+            false,
+            risky && actions.live_terminal,
+            actions.live_terminal,
+            &action_block,
+            prefix,
+            actions,
+            metrics,
+        ));
+    if actions.allow_save_snippet {
+        header = header.child(code_button(
+            CodeAction::SaveSnippet,
+            SharedString::from(strings.code_save_snippet),
+            false,
+            false,
+            true,
+            &action_block,
+            prefix,
+            actions,
+            metrics,
+        ));
+    }
+    if actions.allow_save_note {
+        header = header.child(code_button(
+            CodeAction::SaveNote,
+            SharedString::from(strings.code_save_note),
+            false,
+            false,
+            true,
+            &action_block,
+            prefix,
+            actions,
+            metrics,
+        ));
+    }
+    header
+}
+
+/// The labelled toolbar of an AI reply's code block (R8): Copy, Insert and Run in
+/// words and a More button for the saves. When the words do not fit the row the block
+/// is given, the same row is drawn with the three as icons named by their tooltips.
+fn labeled_code_header(
+    block: &NoteCodeBlock,
+    language: &str,
+    options: &MarkdownOptions,
+    actions: &CodeActions,
+    labeled: &LabeledCodeToolbar,
+    metrics: Metrics,
+) -> AnyElement {
+    let wide = labeled_code_row(true, block, language, options, actions, labeled, metrics);
+    let narrow = labeled_code_row(false, block, language, options, actions, labeled, metrics);
+    FitSwitch {
+        wide: Some(wide.into_any_element()),
+        narrow: Some(narrow.into_any_element()),
+        height: metrics.compact_control_height(),
+        key: SharedString::from(format!("{}.code.header.{}", options.prefix, block.index)),
+        drawn: None,
+    }
+    .into_any_element()
+}
+
+/// One form of [`labeled_code_header`]: with `words`, the buttons carry their names.
+fn labeled_code_row(
+    words: bool,
+    block: &NoteCodeBlock,
+    language: &str,
+    options: &MarkdownOptions,
+    actions: &CodeActions,
+    labeled: &LabeledCodeToolbar,
+    metrics: Metrics,
+) -> Div {
+    let strings = copy::shared_for(options.locale);
+    let ux = copy::ai_ux::ai_ux_for(options.locale);
+    let prefix = &options.prefix;
+    let index = block.index;
+    let action_block = Rc::new(block.clone());
+    let copy_selector = format!("{prefix}.code.copy.{index}");
+    let copied =
+        options.copied_key.as_ref().map(SharedString::as_ref) == Some(copy_selector.as_str());
+    let live = actions.live_terminal;
+    let risky = is_risky_shell_command(&block.code);
+    let copy_hint = SharedString::from(if copied {
+        strings.copied_short
+    } else {
+        strings.code_copy_hint
+    });
+    let (insert_hint, run_hint) = labeled_terminal_hints(
+        live,
+        labeled.target.as_ref().map(AsRef::as_ref),
+        risky,
+        options.locale,
+    );
+    let buttons: [(CodeAction, &'static str, SharedString, bool, bool, bool); 3] = [
+        (
+            CodeAction::Copy,
+            if copied {
+                strings.copied_short
+            } else {
+                ux.code_copy_label
+            },
+            copy_hint,
+            copied,
+            false,
+            true,
+        ),
+        (
+            CodeAction::Insert,
+            ux.code_insert_label,
+            insert_hint,
+            false,
+            false,
+            live,
+        ),
+        (
+            CodeAction::Run,
+            ux.code_run_label,
+            run_hint,
+            false,
+            risky && live,
+            live,
+        ),
+    ];
+    // A long language name is cut short in the worded row rather than costing the
+    // buttons their words.
+    let lang_max = words.then(|| metrics.scale(CODE_LABELED_LANG_MAX_WIDTH));
+    let mut header = code_header_frame(prefix, index, language, lang_max, metrics);
+    for (action, label, hint, check, caution, enabled) in buttons {
+        header = header.child(if words {
+            worded_code_button(
+                action,
+                label,
+                hint,
+                check,
+                caution,
+                enabled,
+                &action_block,
+                prefix,
+                actions,
+                metrics,
+            )
+        } else {
+            code_button(
+                action,
+                hint,
+                check,
+                caution,
+                enabled,
+                &action_block,
+                prefix,
+                actions,
+                metrics,
+            )
+        });
+    }
+    let more_selector = format!("{prefix}.code.more.{index}");
+    let named_more = more_selector.clone();
+    let on_more = labeled.on_more.clone();
+    header.child(
+        components::icon_only_button(Icon::More, metrics)
+            .id(SharedString::from(more_selector))
+            .debug_selector(move || named_more.clone())
+            .tooltip(components::tooltip(ux.code_more))
+            .on_click(move |_event, window, cx| {
+                cx.stop_propagation();
+                on_more(index, window, cx);
+            }),
+    )
+}
+
+/// The tooltips of a labelled toolbar's Insert and Run: they name the terminal they
+/// reach when one is `live`, Run warns about a `risky` command, and without a live
+/// terminal both say why they are unavailable (R8).
+pub(crate) fn labeled_terminal_hints(
+    live: bool,
+    target: Option<&str>,
+    risky: bool,
+    locale: Locale,
+) -> (SharedString, SharedString) {
+    let strings = copy::shared_for(locale);
+    let ux = copy::ai_ux::ai_ux_for(locale);
+    let target = target.filter(|name| !name.trim().is_empty());
+    let named = |with_target: &'static str, without: &'static str| -> SharedString {
+        match (live, target) {
+            (false, _) => SharedString::from(strings.code_no_terminal),
+            (true, Some(name)) => SharedString::from(copy::fill(with_target, &[("name", name)])),
+            (true, None) => SharedString::from(without),
+        }
+    };
+    let insert = named(ux.code_insert_target, strings.code_insert_hint);
+    let run = if risky {
+        named(ux.code_run_risky_target, strings.code_run_risky_hint)
+    } else {
+        named(ux.code_run_target, strings.code_run_hint)
+    };
+    (insert, run)
+}
+
+/// The selector name and icon of a code block's button for `action`.
+fn code_action_parts(action: CodeAction) -> (&'static str, Icon) {
+    match action {
+        CodeAction::Copy => ("copy", Icon::Copy),
+        CodeAction::Insert => ("insert", Icon::Terminal),
+        CodeAction::Run => ("run", Icon::Play),
+        CodeAction::SaveSnippet => ("save_snippet", Icon::Star),
+        CodeAction::SaveNote => ("save_note", Icon::File),
+    }
+}
+
+/// A code block's button in words, with its icon before them: as tall as the row, quiet
+/// until pointed at. An unavailable one keeps its place in the disabled ink and its
+/// tooltip says why; Run of a destructive command sits on the danger tint; Copy turns
+/// into a check in the positive colour once it copied.
 #[allow(clippy::too_many_arguments)]
-fn code_button(
+fn worded_code_button(
     action: CodeAction,
-    hint: &'static str,
+    label: &'static str,
+    hint: SharedString,
     show_check: bool,
     caution: bool,
     enabled: bool,
@@ -2148,13 +2420,197 @@ fn code_button(
     actions: &CodeActions,
     metrics: Metrics,
 ) -> AnyElement {
-    let (name, icon) = match action {
-        CodeAction::Copy => ("copy", Icon::Copy),
-        CodeAction::Insert => ("insert", Icon::Terminal),
-        CodeAction::Run => ("run", Icon::Play),
-        CodeAction::SaveSnippet => ("save_snippet", Icon::Star),
-        CodeAction::SaveNote => ("save_note", Icon::File),
-    };
+    let (name, icon) = code_action_parts(action);
+    let icon = if show_check { Icon::Check } else { icon };
+    let selector = format!("{prefix}.code.{name}.{}", block.index);
+    let label_selector = format!("{selector}.label");
+    let ink = theme::swatch(if !enabled {
+        palette::DISABLED_TEXT
+    } else if caution {
+        palette::DANGER
+    } else if show_check {
+        palette::POSITIVE
+    } else {
+        palette::TEXT_SECONDARY
+    });
+    let hover_ink = theme::swatch(if caution {
+        palette::DANGER
+    } else {
+        palette::TEXT_PRIMARY
+    });
+    let hover_fill = theme::swatch(if caution {
+        palette::DANGER_TINT
+    } else {
+        palette::SURFACE_HOVER
+    });
+    let named = selector.clone();
+    let button = div()
+        .id(SharedString::from(selector))
+        .debug_selector(move || named.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.scale(spacing::HALF))
+        .h(metrics.compact_control_height())
+        .px(metrics.scale(spacing::TIGHT))
+        .rounded(px(radius::SMALL))
+        .text_size(metrics.caption_size())
+        .text_color(ink)
+        .when(caution, |button| {
+            button.bg(theme::swatch(palette::DANGER_TINT))
+        })
+        .child(icons::icon(icon, metrics.small_icon_size(), ink).flex_none())
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .debug_selector(move || label_selector.clone())
+                .child(label),
+        )
+        .tooltip(components::tooltip(hint));
+    if !enabled {
+        return button.into_any_element();
+    }
+    let handler = actions.on_action.clone();
+    let block = block.clone();
+    button
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_fill).text_color(hover_ink))
+        .on_click(move |_event, window, cx| {
+            cx.stop_propagation();
+            handler(action, &block, window, cx);
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the labelled code toolbar named by its header selector was last drawn
+    /// in words, for the tests.
+    static LABELED_CODE_DRAWN: RefCell<HashMap<SharedString, bool>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Whether code block `index` of the document named `prefix` last drew its labelled
+/// toolbar in words (`Some(true)`) or as icons (`Some(false)`), for a test.
+#[cfg(test)]
+pub fn labeled_code_in_words_for_test(prefix: &str, index: usize) -> Option<bool> {
+    let key = SharedString::from(format!("{prefix}.code.header.{index}"));
+    LABELED_CODE_DRAWN.with(|drawn| drawn.borrow().get(&key).copied())
+}
+
+/// Draws `wide` when its natural width fits the width its parent gives this element,
+/// else `narrow`; both on one row of `height`. Which one fits is read from the laid
+/// out row itself, so it holds in every language and at every text size.
+struct FitSwitch {
+    wide: Option<AnyElement>,
+    narrow: Option<AnyElement>,
+    height: Pixels,
+    key: SharedString,
+    drawn: Option<AnyElement>,
+}
+
+impl IntoElement for FitSwitch {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for FitSwitch {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = self.height.into();
+        style.min_size.width = px(0.0).into();
+        style.flex_shrink = 1.0;
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let Some(mut wide) = self.wide.take() else {
+            return;
+        };
+        let height = AvailableSpace::Definite(self.height);
+        let natural = wide
+            .layout_as_root(size(AvailableSpace::MaxContent, height), window, cx)
+            .width;
+        let fits = natural <= bounds.size.width + px(FIT_ROUNDING);
+        let mut drawn = match self.narrow.take() {
+            Some(narrow) if !fits => narrow,
+            _ => wide,
+        };
+        drawn.layout_as_root(
+            size(AvailableSpace::Definite(bounds.size.width), height),
+            window,
+            cx,
+        );
+        drawn.prepaint_at(bounds.origin, window, cx);
+        #[cfg(test)]
+        LABELED_CODE_DRAWN.with(|drawn| {
+            drawn.borrow_mut().insert(self.key.clone(), fits);
+        });
+        self.drawn = Some(drawn);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(drawn) = self.drawn.as_mut() {
+            drawn.paint(window, cx);
+        }
+    }
+}
+
+/// One of a code block's buttons: a square icon of the same size as its neighbours,
+/// named by its tooltip. An unavailable one stays in its place in the disabled ink and
+/// its tooltip says why; Copy turns into a check in the positive colour once it copied.
+#[allow(clippy::too_many_arguments)]
+fn code_button(
+    action: CodeAction,
+    hint: SharedString,
+    show_check: bool,
+    caution: bool,
+    enabled: bool,
+    block: &Rc<NoteCodeBlock>,
+    prefix: &SharedString,
+    actions: &CodeActions,
+    metrics: Metrics,
+) -> AnyElement {
+    let (name, icon) = code_action_parts(action);
     let selector = format!("{prefix}.code.{name}.{}", block.index);
     let state = if enabled {
         ControlState::Resting

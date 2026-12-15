@@ -141,6 +141,58 @@ fn the_send_shortcut_streams_a_reply_and_a_failed_turn_can_be_retried(cx: &mut T
     assert!(cx.debug_bounds("ai.retry").is_some());
     let (error, retryable) = cx.update(|_window, app| view.read(app).ai_retry_state_for_test());
     assert!(error.is_some() && retryable);
+    // The notice is the transcript's last entry, right under the question that failed,
+    // and opens with the kind's short reason: the provider answered 500 (R9).
+    let lines = bounds_of(cx, "ai.transcript.lines");
+    let asked = bounds_of(cx, "ai.msg.0");
+    let notice = bounds_of(cx, "ai.error");
+    assert_inside_bounds(notice, lines, "the notice in the transcript");
+    assert!(notice.top() >= asked.bottom(), "{notice:?} under {asked:?}");
+    assert!(
+        notice.bottom() <= bounds_of(cx, "ai.composer").top(),
+        "the notice is above the composer"
+    );
+    let kind = cx.update(|_window, app| view.read(app).ai_failure_kind_for_test());
+    assert_eq!(
+        kind,
+        Some(crate::app::ai::AiFailureKind::ServiceUnavailable { status: 500 })
+    );
+    // Its icon and words sit on one line; its buttons on the next, side by side.
+    let icon = bounds_of(cx, "ai.failure.icon");
+    let reason = bounds_of(cx, "ai.failure.reason");
+    assert!(
+        (icon.center().y - reason.center().y).abs() < px(1.0),
+        "the icon is centred on its words: {icon:?} {reason:?}"
+    );
+    assert!(icon.left() < reason.left());
+    let retry = bounds_of(cx, "ai.retry");
+    for selector in [
+        "ai.failure.change_model",
+        "ai.failure.provider_settings",
+        "ai.failure.details",
+    ] {
+        let button = bounds_of(cx, selector);
+        assert!(
+            (button.center().y - retry.center().y).abs() < px(0.5),
+            "{selector} sits in the row of Retry"
+        );
+        assert_inside_bounds(button, notice, selector);
+    }
+    assert!(retry.top() >= reason.bottom() - px(0.5));
+    // The raw error waits behind Details; it is the client's own redacted words.
+    assert!(cx.debug_bounds("ai.failure.detail").is_none());
+    click(cx, "ai.failure.details");
+    let detail = bounds_of(cx, "ai.failure.detail");
+    assert_inside_bounds(
+        detail,
+        bounds_of(cx, "ai.error"),
+        "the details unfold in the notice",
+    );
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("upstream exploded"))
+    );
     server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
         "Local-model",
         &["Run `df -h`."],
@@ -265,43 +317,97 @@ fn many_providers_share_one_drop_down_and_clearing_the_chat_asks_first(cx: &mut 
     assert!(cx.debug_bounds("ai.empty_chat").is_some());
 }
 
+/// A reply's code block names Copy, Insert and Run in words, keeps the saves in its
+/// More menu, and a long line scrolls inside the block (R8). A note's code block keeps
+/// its row of icons.
 #[gpui::test]
-fn ai_code_buttons_are_one_size_icons_with_reasons_and_long_lines_scroll(cx: &mut TestAppContext) {
+fn ai_code_blocks_name_their_actions_keep_the_saves_in_more_and_long_lines_scroll(
+    cx: &mut TestAppContext,
+) {
     use shellune_storage::AiMessageRole::{Assistant, User};
-    let dir = TempDir::new("ai-code-icons");
+    let dir = TempDir::new("ai-code-labeled");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
     cx.simulate_resize(narrow_window());
     ai_with_replies(cx, &view, &[(User, "how?"), (Assistant, AI_CODE_REPLY)]);
 
-    // Copy, Insert and Run are three squares of one size in one row.
+    // Copy, Insert and Run carry their names, in one row of one height on the card.
+    assert_eq!(
+        crate::app::markdown::labeled_code_in_words_for_test("ai.msg.1", 0),
+        Some(true),
+        "the narrow window still has room for the words"
+    );
     let copy = bounds_of(cx, "ai.msg.1.code.copy.0");
     let insert = bounds_of(cx, "ai.msg.1.code.insert.0");
     let run = bounds_of(cx, "ai.msg.1.code.run.0");
-    for (name, button) in [("insert", insert), ("run", run)] {
-        assert_eq!(button.size, copy.size, "{name} is the size of copy");
+    let more = bounds_of(cx, "ai.msg.1.code.more.0");
+    for (name, button) in [("insert", insert), ("run", run), ("more", more)] {
         assert!(
-            (button.origin.y - copy.origin.y).abs() < px(0.5),
+            (button.center().y - copy.center().y).abs() < px(0.5),
             "{name} sits in the row of copy"
         );
     }
-    assert!(
-        (copy.size.width - copy.size.height).abs() < px(0.5),
-        "the buttons are square icons: {copy:?}"
-    );
+    assert!((insert.size.height - copy.size.height).abs() < px(0.5));
     assert!(copy.right() <= insert.left() && insert.right() <= run.left());
+    assert!(run.right() <= more.left(), "More ends the row");
+    for (button, label) in [
+        (copy, "ai.msg.1.code.copy.0.label"),
+        (insert, "ai.msg.1.code.insert.0.label"),
+        (run, "ai.msg.1.code.run.0.label"),
+    ] {
+        assert_inside_bounds(bounds_of(cx, label), button, label);
+    }
+    assert!(
+        copy.size.width > copy.size.height,
+        "a worded button is wider than an icon: {copy:?}"
+    );
     let card = bounds_of(cx, "ai.msg.1.code_block.0");
     assert!(
-        run.right() <= card.right() + px(0.5),
+        more.right() <= card.right() + px(0.5),
         "the buttons stay on the card"
     );
+    let header = bounds_of(cx, "ai.msg.1.code.header.0");
+    assert!(header.size.height <= copy.size.height + px(0.5), "one row");
+
+    // The saves are not on the row: they wait in More.
+    for selector in ["ai.msg.1.code.save_snippet.0", "ai.msg.1.code.save_note.0"] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} waits in More"
+        );
+    }
+    click(cx, "ai.msg.1.code.more.0");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the More menu is open");
+    assert_eq!(
+        rows,
+        vec![
+            "ai.msg.1.code.save_snippet.0".to_owned(),
+            "ai.msg.1.code.save_note.0".to_owned()
+        ]
+    );
+    let menu = bounds_of(cx, "ai.msg.1.code.save_snippet.0");
+    assert!(
+        menu.top() >= more.bottom() - px(0.5),
+        "the menu hangs under More"
+    );
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+
     // The dialog is not beside a terminal: Insert and Run stay in place, unavailable.
     let before = cx.update(|_window, app| view.read(app).toast_titles().len());
     click(cx, "ai.msg.1.code.run.0");
+    click(cx, "ai.msg.1.code.insert.0");
     assert_eq!(
         cx.update(|_window, app| view.read(app).toast_titles().len()),
         before,
-        "an unavailable Run does nothing"
+        "an unavailable Run or Insert does nothing"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_code_target_for_test(app)),
+        None,
+        "no terminal is named"
     );
     // Copy works and says so in place.
     click(cx, "ai.msg.1.code.copy.0");
@@ -322,6 +428,208 @@ fn ai_code_buttons_are_one_size_icons_with_reasons_and_long_lines_scroll(cx: &mu
     assert!(room > 0.0, "the long line scrolls inside its block: {room}");
     let body = bounds_of(cx, "ai.msg.1.code.body.0");
     assert!(body.right() <= card.right() + px(0.5));
+
+    // A code block drawn anywhere else - a note, the probe - keeps its square icons.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.show_markdown_probe_for_test("```sh\nnginx -t\n```\n", cx);
+        });
+    });
+    cx.run_until_parked();
+    let probe_copy = bounds_of(cx, "probe.code.copy.0");
+    let probe_run = bounds_of(cx, "probe.code.run.0");
+    assert!(
+        (probe_copy.size.width - probe_copy.size.height).abs() < px(0.5),
+        "a note's buttons stay square icons: {probe_copy:?}"
+    );
+    assert_eq!(probe_run.size, probe_copy.size);
+    assert!(cx.debug_bounds("probe.code.copy.0.label").is_none());
+    assert!(cx.debug_bounds("probe.code.more.0").is_none());
+    assert_eq!(
+        crate::app::markdown::labeled_code_in_words_for_test("probe", 0),
+        None
+    );
+}
+
+/// Insert and Run name the terminal they reach, Run warns about a destructive command
+/// and, with no live terminal, both say why they are unavailable (R8).
+#[test]
+fn labeled_code_hints_name_the_terminal_or_say_why_not() {
+    use crate::app::markdown::labeled_terminal_hints;
+    let shared = crate::app::copy::shared_for(Locale::English);
+    let (insert, run) = labeled_terminal_hints(true, Some("web"), false, Locale::English);
+    assert_eq!(insert.as_ref(), "Insert into web (not run)");
+    assert_eq!(run.as_ref(), "Run in web (asks before sending)");
+    let (_, risky) = labeled_terminal_hints(true, Some("web"), true, Locale::English);
+    assert!(
+        risky.contains("web") && risky.starts_with("Caution"),
+        "{risky}"
+    );
+    let (insert, run) = labeled_terminal_hints(true, Some("web"), false, Locale::Chinese);
+    assert_eq!(insert.as_ref(), "插入到 web（不执行）");
+    assert_eq!(run.as_ref(), "在 web 中运行（发送前确认）");
+    // A live terminal without a name falls back to the plain hints.
+    let (insert, run) = labeled_terminal_hints(true, Some("  "), false, Locale::English);
+    assert_eq!(insert.as_ref(), shared.code_insert_hint);
+    assert_eq!(run.as_ref(), shared.code_run_hint);
+    // No live terminal: both say why, whatever the name.
+    let (insert, run) = labeled_terminal_hints(false, Some("web"), true, Locale::English);
+    assert_eq!(insert.as_ref(), shared.code_no_terminal);
+    assert_eq!(run.as_ref(), shared.code_no_terminal);
+}
+
+/// Beside a live terminal, Insert and Run name its tab; the docked panel draws the
+/// words where they fit and the icons where they do not, always on one row inside the
+/// panel (R8).
+#[gpui::test]
+fn the_side_panel_code_toolbar_names_the_terminal_and_keeps_one_row(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-side-code-labeled");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "how?".to_owned()),
+            (Assistant, AI_CODE_REPLY.to_owned()),
+        ],
+    );
+    let session = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a live session");
+    let tab = cx.update(|_window, app| view.read(app).tab_trusted_title_for_test(session));
+    assert!(!tab.is_empty());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_code_target_for_test(app)),
+        Some(tab),
+        "Insert and Run name the terminal's tab"
+    );
+
+    let mut seen_words = false;
+    let mut drawn = Vec::new();
+    for (zoom, locale) in [
+        (Zoom::Regular, Locale::English),
+        (Zoom::Comfortable, Locale::Chinese),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_zoom(zoom);
+                view.set_capture_locale(locale, cx);
+            });
+        });
+        let row =
+            cx.update(|_window, app| view.read(app).metrics_for_test().compact_control_height());
+        let mut words_before = false;
+        let mut width = crate::app::view::SIDE_PANEL_MIN_WIDTH;
+        while width <= 640.0 {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.set_side_panel_width_for_test(width, cx)
+                });
+            });
+            cx.run_until_parked();
+            let what = format!("{zoom:?} {locale:?} at a {width} panel");
+            let panel = bounds_of(cx, "ai.side_panel");
+            let header = bounds_of(cx, "ai.msg.1.code.header.0");
+            assert!(header.size.height <= row + px(0.5), "{what}: one row");
+            let words = crate::app::markdown::labeled_code_in_words_for_test("ai.msg.1", 0)
+                .expect("the toolbar is drawn");
+            drawn.push((what.clone(), header.size.width, words));
+            for selector in [
+                "ai.msg.1.code.copy.0",
+                "ai.msg.1.code.insert.0",
+                "ai.msg.1.code.run.0",
+                "ai.msg.1.code.more.0",
+            ] {
+                let button = bounds_of(cx, selector);
+                assert_inside_horizontally(button, panel, &format!("{what}: {selector}"));
+                assert_inside_horizontally(
+                    button,
+                    header,
+                    &format!("{what}: {selector} in the row"),
+                );
+            }
+            let run = bounds_of(cx, "ai.msg.1.code.run.0");
+            if words {
+                assert!(run.size.width > run.size.height, "{what}: Run in words");
+                seen_words = true;
+                words_before = true;
+            } else {
+                assert!(
+                    !words_before,
+                    "{what}: a wider panel never goes back to icons"
+                );
+                assert!(
+                    (run.size.width - run.size.height).abs() < px(0.5),
+                    "{what}: Run as an icon: {run:?}"
+                );
+            }
+            width += 20.0;
+        }
+    }
+    // The test font is narrow enough for the words at the least panel; the shipped
+    // fonts and longer translations reach the icons, which the probe below pins.
+    assert!(seen_words, "a wide panel draws the words: {drawn:?}");
+}
+
+/// Where a reply's code row is too narrow for Copy, Insert and Run in words, the same
+/// row draws them as icons named by their tooltips, still on one line with More at its
+/// end; from the width the words fit on, they are drawn (R8).
+#[gpui::test]
+fn a_narrow_code_row_draws_its_actions_as_icons_on_one_line(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-code-row-fallback");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let row = cx.update(|_window, app| view.read(app).metrics_for_test().compact_control_height());
+    let mut seen_icons = false;
+    let mut seen_words = false;
+    // From the least row the four icons fit in.
+    let mut width = 160.0;
+    while width <= 480.0 {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.show_labeled_markdown_probe_for_test(
+                    "```a-long-language-name\nsystemctl reload nginx\n```\n",
+                    width,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let what = format!("a {width} row");
+        let probe = bounds_of(cx, "probe.markdown");
+        let header = bounds_of(cx, "probe.code.header.0");
+        assert!(header.size.height <= row + px(0.5), "{what}: one line");
+        let words = crate::app::markdown::labeled_code_in_words_for_test("probe", 0)
+            .expect("the labelled row is drawn");
+        let copy = bounds_of(cx, "probe.code.copy.0");
+        let run = bounds_of(cx, "probe.code.run.0");
+        let more = bounds_of(cx, "probe.code.more.0");
+        assert!(
+            copy.right() <= run.left() && run.right() <= more.left(),
+            "{what}"
+        );
+        assert_inside_horizontally(more, probe, &format!("{what}: More"));
+        assert!(
+            (more.center().y - copy.center().y).abs() < px(0.5),
+            "{what}: one row"
+        );
+        if words {
+            assert!(copy.size.width > copy.size.height, "{what}: words");
+            seen_words = true;
+        } else {
+            assert!(!seen_words, "{what}: a wider row never goes back to icons");
+            assert!(
+                (copy.size.width - copy.size.height).abs() < px(0.5),
+                "{what}: Copy as an icon: {copy:?}"
+            );
+            seen_icons = true;
+        }
+        width += 20.0;
+    }
+    assert!(seen_icons, "a narrow row draws the icons");
+    assert!(seen_words, "a wide row draws the words");
 }
 
 #[gpui::test]
@@ -345,9 +653,14 @@ fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestA
     };
     assert!(pinned(cx, 3), "the last reply shows its actions");
     assert!(!pinned(cx, 1), "an earlier reply waits for the pointer");
-    // Every reply keeps the room of its actions, shown or not, so nothing jumps.
+    // A question's Edit and Copy wait for the pointer too (R7).
+    assert!(!pinned(cx, 0), "the first question waits for the pointer");
+    assert!(!pinned(cx, 2), "the last question waits for the pointer");
+    // Every message keeps the room of its actions, shown or not, so nothing jumps.
     assert!(cx.debug_bounds("ai.msg.1.actions").is_some());
     assert!(cx.debug_bounds("ai.msg.3.actions").is_some());
+    assert!(cx.debug_bounds("ai.msg.0.actions").is_some());
+    assert!(cx.debug_bounds("ai.msg.0.edit").is_some());
     assert!(cx.debug_bounds("ai.msg.1.edit").is_none());
 
     // A menu opened on an earlier reply keeps its row shown.
@@ -368,6 +681,34 @@ fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestA
         Some(3)
     );
     assert!(cx.debug_bounds("ai.msg.3.keyboard").is_some());
+    // ↑ stops on the question before the reply: its Edit and Copy show (R7).
+    press_key(cx, "up");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(2)
+    );
+    assert!(pinned(cx, 2), "the keyboard shows the question's actions");
+    assert!(cx.debug_bounds("ai.msg.2.keyboard").is_some());
+    // Enter on a question opens its own menu: edit and resend, and copy.
+    press_key(cx, "enter");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the question's menu is open");
+    assert_eq!(
+        rows,
+        vec![
+            "ai.msg.2.menu.edit".to_owned(),
+            "ai.msg.2.menu.copy".to_owned()
+        ]
+    );
+    assert!(pinned(cx, 2));
+    click(cx, "ai.msg.2.menu.copy");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("two".to_owned())
+    );
+    assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+    // The keys come back to the transcript and walk on to the earlier reply.
     press_key(cx, "up");
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
@@ -375,6 +716,18 @@ fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestA
     );
     assert!(pinned(cx, 1));
     assert!(cx.debug_bounds("ai.msg.1.keyboard").is_some());
+    // ↑ reaches the first question and stops there.
+    press_key(cx, "up");
+    press_key(cx, "up");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(0)
+    );
+    press_key(cx, "down");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(1)
+    );
     // Tab goes back to the composer and the mark goes with the keys.
     press_key(cx, "tab");
     assert_eq!(
@@ -1948,5 +2301,408 @@ fn the_side_panel_model_trigger_cuts_the_provider_before_the_model(cx: &mut Test
         cx.update(|_window, app| view.read(app).ai_model_tooltip_for_test())
             .as_deref(),
         Some("Fixture OpenAI \u{00B7} gpt-fixture")
+    );
+}
+
+/// A question and the reply to it that read the same relative time say it once: the
+/// first message of a run shows its time and the next ones only when it reads
+/// differently. Every header names its full local date and time on hover (R7).
+#[gpui::test]
+fn messages_of_one_moment_share_one_time_and_each_header_names_the_full_date(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-time-once");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let now = crate::app::notes::now_unix();
+    // Ten minutes past three hours ago, so the reply 20 s later still reads "3 h ago".
+    let earlier = now - 3 * 3600 - 600;
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for (role, text, at) in [
+                (User, "why is web slow?", earlier),
+                (Assistant, "The pool is full.", earlier + 20),
+                (User, "and now?", now),
+                (Assistant, "It recovered.", now),
+            ] {
+                view.ai_push_history_at_for_test("global", role, text, at, cx);
+            }
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("ai.msg.0.time").is_some(),
+        "the first says when"
+    );
+    assert!(
+        cx.debug_bounds("ai.msg.1.time").is_none(),
+        "its reply of the same hour does not say it again"
+    );
+    assert!(
+        cx.debug_bounds("ai.msg.2.time").is_some(),
+        "a later question reads differently and says so"
+    );
+    assert!(cx.debug_bounds("ai.msg.3.time").is_none());
+
+    // The header names the full local date and time, the hidden times too.
+    let locale = Locale::English;
+    let ux = crate::app::copy::ai_ux::ai_ux_for(locale);
+    for (idx, at, template) in [
+        (0, earlier, ux.msg_sent_at),
+        (1, earlier + 20, ux.msg_replied_at),
+        (3, now, ux.msg_replied_at),
+    ] {
+        let expected = crate::app::copy::fill(
+            template,
+            &[(
+                "when",
+                &crate::app::copy::ai_ux::local_date_time(at, locale),
+            )],
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).ai_message_stamp_for_test(idx)),
+            Some(expected)
+        );
+    }
+    assert!(
+        cx.debug_bounds("ai.msg.1.role").is_some(),
+        "the hover target"
+    );
+}
+
+/// Text scrolled under the transcript's top edge fades out while there is more above;
+/// at the top there is no fade. The fade takes no pointer: the wheel over it still
+/// scrolls the transcript (R7).
+#[gpui::test]
+fn the_transcript_fades_its_top_only_while_scrolled_down(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-top-fade");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let answer = "An answer about the same outage, long enough to fill the page. ".repeat(30);
+    let mut messages = Vec::new();
+    for _ in 0..3 {
+        messages.push((User, "what broke?"));
+        messages.push((Assistant, answer.as_str()));
+    }
+    ai_with_replies(cx, &view, &messages);
+    redraw(cx);
+
+    let fade = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).ai_transcript_fade_for_test())
+    };
+    let (offset, max, _, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(max > 1.0, "the transcript overflows: {max}");
+    assert!(offset < -1.0, "it opens at its end: {offset}");
+    assert!(fade(cx), "text above the top edge fades out");
+    let transcript = bounds_of(cx, "ai.transcript");
+    let band = bounds_of(cx, "ai.transcript.fade");
+    assert!(
+        (band.top() - transcript.top()).abs() < px(1.0),
+        "the fade is at the top"
+    );
+    assert!(band.size.height < transcript.size.height / 4.0);
+
+    // The wheel over the fade reaches the transcript under it.
+    let over_fade = band.center();
+    cx.simulate_event(ScrollWheelEvent {
+        position: over_fade,
+        delta: ScrollDelta::Lines(point(0.0, 3.0)),
+        modifiers: Modifiers::default(),
+        touch_phase: Default::default(),
+    });
+    cx.run_until_parked();
+    let (moved, _, _, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(
+        moved > offset + 1.0,
+        "the wheel over the fade scrolled: {offset} -> {moved}"
+    );
+
+    // At the top there is nothing above, so nothing fades.
+    wheel_ai_transcript(cx, 1000.0);
+    redraw(cx);
+    let (offset, _, _, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(offset, 0.0);
+    assert!(!fade(cx), "no fade at the top");
+}
+
+/// A failed turn offers, besides Retry, another model - the composer's model list
+/// opens - and the provider's own settings - Settings opens on that provider's editor
+/// (R9).
+#[gpui::test]
+fn a_failed_turn_offers_another_model_and_the_provider_settings(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-failure-actions");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let ids = seed_plain_ai_providers(&dir, &["Local", "Backup"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("check disk", cx);
+        });
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 401,
+        headers: Vec::new(),
+        body: r#"{"error":{"message":"invalid api key"}}"#.to_owned(),
+    });
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_failure_kind_for_test()),
+        Some(crate::app::ai::AiFailureKind::Auth)
+    );
+    let (error, _) = cx.update(|_window, app| view.read(app).ai_retry_state_for_test());
+    assert!(error.is_some());
+    assert!(
+        cx.debug_bounds("ai.failure.detail").is_none(),
+        "details start folded"
+    );
+
+    // Change model opens the composer's model list.
+    click(cx, "ai.failure.change_model");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the model list is open");
+    assert!(
+        !rows.is_empty() && rows.iter().all(|row| row.starts_with("ai.provider.pick.")),
+        "{rows:?}"
+    );
+    let list = bounds_of(cx, "ai.provider.pick.0");
+    let trigger = bounds_of(cx, "ai.provider.trigger");
+    assert!(
+        (list.left() - trigger.left()).abs() < px(260.0),
+        "the list hangs at the model button"
+    );
+    click(cx, "ai.provider.pick.1");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_active_provider_for_test()),
+        Some(ids[1]),
+        "the next turn goes to the model picked"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_retry_state_for_test())
+            .1,
+        "the failure and its Retry stay"
+    );
+
+    // Provider settings opens Settings on the editor of the conversation's provider.
+    click(cx, "ai.failure.provider_settings");
+    assert_eq!(destination_of(&view, cx), Destination::Settings);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_id_for_test()),
+        Some(Some(ids[1]))
+    );
+}
+
+/// Every kind of failure opens its notice with a short reason in both languages; none
+/// repeats the provider's own message, which waits behind Details (R9).
+#[test]
+fn every_failure_kind_has_a_short_reason_without_the_raw_message() {
+    use crate::app::ai::AiFailureKind;
+    use shellune_ai::AiError;
+    let secret = "sk-live-0123456789abcdef";
+    let errors = [
+        (
+            AiError::Authentication {
+                status: 401,
+                message: format!("bad key {secret}"),
+            },
+            AiFailureKind::Auth,
+        ),
+        (
+            AiError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(30),
+                message: secret.to_owned(),
+            },
+            AiFailureKind::RateLimited {
+                retry_after: Some(30),
+            },
+        ),
+        (
+            AiError::RateLimited {
+                status: 529,
+                retry_after_secs: None,
+                message: secret.to_owned(),
+            },
+            AiFailureKind::RateLimited { retry_after: None },
+        ),
+        (AiError::Timeout, AiFailureKind::Timeout),
+        (
+            AiError::Network {
+                reason: secret.to_owned(),
+            },
+            AiFailureKind::Network,
+        ),
+        (
+            AiError::Provider {
+                status: 503,
+                message: secret.to_owned(),
+            },
+            AiFailureKind::ServiceUnavailable { status: 503 },
+        ),
+        (
+            AiError::Provider {
+                status: 400,
+                message: secret.to_owned(),
+            },
+            AiFailureKind::Provider { status: 400 },
+        ),
+        (
+            AiError::Provider {
+                status: 0,
+                message: secret.to_owned(),
+            },
+            AiFailureKind::Provider { status: 0 },
+        ),
+        (
+            AiError::InvalidResponse {
+                reason: secret.to_owned(),
+            },
+            AiFailureKind::InvalidResponse,
+        ),
+        (
+            AiError::InvalidConfig {
+                reason: secret.to_owned(),
+            },
+            AiFailureKind::Config,
+        ),
+        (
+            AiError::InsecureHttpNotConfirmed {
+                host: "example.invalid".to_owned(),
+            },
+            AiFailureKind::Config,
+        ),
+        (AiError::EmptyRequest, AiFailureKind::Other),
+    ];
+    let mut english = std::collections::HashSet::new();
+    for (error, kind) in errors {
+        assert_eq!(AiFailureKind::of(&error), kind, "{error}");
+        for locale in [Locale::English, Locale::Chinese] {
+            let reason = kind.reason(locale);
+            assert!(!reason.trim().is_empty(), "{kind:?}");
+            assert!(!reason.contains(secret), "{kind:?}: {reason}");
+            assert!(
+                !reason.contains('{'),
+                "{kind:?} fills its placeholders: {reason}"
+            );
+            assert!(reason.chars().count() <= 100, "{kind:?} is short: {reason}");
+        }
+        english.insert(kind.reason(Locale::English));
+    }
+    assert!(
+        AiFailureKind::RateLimited {
+            retry_after: Some(30)
+        }
+        .reason(Locale::English)
+        .contains("30")
+    );
+    assert!(
+        AiFailureKind::ServiceUnavailable { status: 503 }
+            .reason(Locale::Chinese)
+            .contains("503")
+    );
+    assert!(
+        english.len() >= 10,
+        "the kinds read differently: {english:?}"
+    );
+}
+
+/// The token count's tooltip says whether the provider reported the usage or it is
+/// estimated from the text, and the mode switch's tooltip names the mode in force and
+/// tells the two modes apart (R10).
+#[gpui::test]
+fn the_token_count_and_the_mode_switch_explain_themselves(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-usage-mode-hints");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "http://127.0.0.1:9/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let ux = crate::app::copy::ai_ux::ai_ux_for(Locale::English);
+    let strings = crate::app::copy::ai_for(Locale::English);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::User,
+                "how full is the disk?",
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.thread.usage").is_some());
+    let (count, tip) = cx
+        .update(|_window, app| view.read(app).ai_usage_for_test())
+        .expect("a count is shown");
+    assert!(count.starts_with('~'), "an estimate is marked: {count}");
+    assert!(
+        tip.starts_with("Estimated from the text") && tip.contains("no usage"),
+        "{tip}"
+    );
+
+    // A reply whose provider reported its usage: the count is the reported one.
+    let conversation = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut reply = shellune_storage::AiHistoryMessage::new(
+                shellune_storage::AiMessageRole::Assistant,
+                "About 80%.",
+                crate::app::notes::now_unix(),
+            );
+            reply.usage = Some(shellune_storage::AiStoredUsage {
+                input_units: 1200,
+                output_units: 300,
+                total_units: 1500,
+            });
+            view.ai_push_message_for_test(&conversation, reply, cx);
+        });
+    });
+    cx.run_until_parked();
+    let (count, tip) = cx
+        .update(|_window, app| view.read(app).ai_usage_for_test())
+        .expect("a count is shown");
+    assert!(!count.starts_with('~'), "{count}");
+    assert!(
+        tip.starts_with("Reported by the provider") && tip.contains("1500"),
+        "{tip}"
+    );
+
+    // The mode switch names the mode in force and says what both do.
+    let tip = cx.update(|_window, app| view.read(app).ai_mode_tooltip_for_test());
+    let assistant_first = tip.starts_with(&format!("Mode: {}.", strings.mode_assistant));
+    let first_mode = if assistant_first {
+        strings.mode_assistant
+    } else {
+        strings.mode_pure_chat
+    };
+    assert!(tip.starts_with(&format!("Mode: {first_mode}.")), "{tip}");
+    assert_eq!(
+        tip,
+        crate::app::copy::fill(ux.mode_hint, &[("mode", first_mode)])
+    );
+    assert!(
+        tip.contains("Pure Chat only talks") && tip.contains("approval"),
+        "{tip}"
+    );
+    click(cx, "ai.mode.toggle");
+    let switched = cx.update(|_window, app| view.read(app).ai_mode_tooltip_for_test());
+    assert_ne!(switched, tip, "the tooltip follows the mode");
+    let second_mode = if first_mode == strings.mode_assistant {
+        strings.mode_pure_chat
+    } else {
+        strings.mode_assistant
+    };
+    assert!(
+        switched.starts_with(&format!("Mode: {second_mode}.")),
+        "{switched}"
     );
 }

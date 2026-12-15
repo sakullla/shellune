@@ -78,6 +78,9 @@ tokio = { workspace = true }
 image = "0.25.1"
 # Built-in AI tool payload parsing/formatting and capture results use the workspace serde_json.
 serde_json = { workspace = true }
+# AI message times and conversation date groups are shown in the local time zone. The
+# crate is already in the graph through russh-sftp, so no new package enters it.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(windows)'.dependencies]
 # The custom title bar drives the window through the system: the caption starts the

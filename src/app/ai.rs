@@ -1080,6 +1080,98 @@ pub struct AiLastRequest {
     pub retryable: bool,
     /// Whether the failure indicates the provider/model rejected tool calling (offers Pure Chat retry).
     pub unsupported_tools: bool,
+    /// What kind of failure it was, for the short reason the notice opens with; kept in
+    /// memory only, like the rest of the record (R9).
+    pub failure_kind: Option<AiFailureKind>,
+}
+
+/// The kind of a failed AI turn, read from the client's structured error so the notice
+/// can say in a few words what went wrong (R9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiFailureKind {
+    /// The provider refused the key or its permissions.
+    Auth,
+    /// The provider limited the request rate; with the wait it asked for, if any.
+    RateLimited {
+        /// The `Retry-After` hint in seconds.
+        retry_after: Option<u64>,
+    },
+    /// Connecting or waiting for the reply took too long.
+    Timeout,
+    /// The provider could not be reached.
+    Network,
+    /// The service is down for now (a 5xx status).
+    ServiceUnavailable {
+        /// The HTTP status.
+        status: u16,
+    },
+    /// Another error status, or 0 for an error reported inside the stream.
+    Provider {
+        /// The HTTP status.
+        status: u16,
+    },
+    /// The reply could not be read.
+    InvalidResponse,
+    /// The provider's settings are not usable.
+    Config,
+    /// Anything else.
+    Other,
+}
+
+impl AiFailureKind {
+    /// The kind of `error`.
+    #[must_use]
+    pub fn of(error: &shellune_ai::AiError) -> Self {
+        use shellune_ai::AiError;
+        match error {
+            AiError::Authentication { .. } => Self::Auth,
+            AiError::RateLimited {
+                retry_after_secs, ..
+            } => Self::RateLimited {
+                retry_after: *retry_after_secs,
+            },
+            AiError::Timeout => Self::Timeout,
+            AiError::Network { .. } => Self::Network,
+            AiError::Provider { status, .. } if (500..600).contains(status) => {
+                Self::ServiceUnavailable { status: *status }
+            }
+            AiError::Provider { status, .. } => Self::Provider { status: *status },
+            AiError::InvalidResponse { .. } => Self::InvalidResponse,
+            AiError::InvalidConfig { .. } | AiError::InsecureHttpNotConfirmed { .. } => {
+                Self::Config
+            }
+            AiError::EmptyRequest | AiError::Cancelled => Self::Other,
+        }
+    }
+
+    /// The short reason a failure notice opens with, in `locale`.
+    #[must_use]
+    pub fn reason(self, locale: Locale) -> String {
+        let strings = copy::ai_ux::ai_ux_for(locale);
+        match self {
+            Self::Auth => strings.failure_auth.to_owned(),
+            Self::RateLimited {
+                retry_after: Some(secs),
+            } => copy::fill(
+                strings.failure_rate_limited_after,
+                &[("secs", &secs.to_string())],
+            ),
+            Self::RateLimited { retry_after: None } => strings.failure_rate_limited.to_owned(),
+            Self::Timeout => strings.failure_timeout.to_owned(),
+            Self::Network => strings.failure_network.to_owned(),
+            Self::ServiceUnavailable { status } => copy::fill(
+                strings.failure_unavailable,
+                &[("status", &status.to_string())],
+            ),
+            Self::Provider { status: 0 } => strings.failure_provider_stream.to_owned(),
+            Self::Provider { status } => {
+                copy::fill(strings.failure_provider, &[("status", &status.to_string())])
+            }
+            Self::InvalidResponse => strings.failure_invalid_response.to_owned(),
+            Self::Config => strings.failure_config.to_owned(),
+            Self::Other => strings.failure_other.to_owned(),
+        }
+    }
 }
 
 /// The least change of the transcript offset that counts as the reader scrolling,
@@ -1153,6 +1245,8 @@ pub struct AiPanelState {
     pub start_errors: HashMap<String, String>,
     /// Per-conversation last turn records (for Retry and failure display).
     pub last_requests: HashMap<String, AiLastRequest>,
+    /// Conversations whose failure notice shows its raw, redacted details (R9).
+    pub failure_details_open: HashSet<String>,
     /// Strictly in-memory per-conversation allowlist of non-high-risk write tool names
     /// granted via "Approve & allow in this chat" (never persisted to disk, R3, R11).
     pub session_allowed_tools: HashMap<String, HashSet<String>>,
@@ -1170,7 +1264,8 @@ pub struct AiPanelState {
     pub transcript_focus: Option<FocusHandle>,
     /// Last offset observed while deciding whether the reader follows the end.
     pub last_scroll_offset: Pixels,
-    /// Reply index the keyboard is on while the transcript has the keys.
+    /// Message index - a question or a reply - the keyboard is on while the transcript
+    /// has the keys (R7).
     pub keyboard_reply: Option<(String, usize)>,
     /// Whether the transcript had the keyboard when the window was last drawn.
     pub transcript_has_keys: bool,
@@ -1245,6 +1340,7 @@ impl AiPanelState {
             next_request_id: 1,
             start_errors: HashMap::new(),
             last_requests: HashMap::new(),
+            failure_details_open: HashSet::new(),
             session_allowed_tools: HashMap::new(),
             pending_clear: false,
             follow_bottom: true,
@@ -1350,14 +1446,18 @@ impl AiPanelState {
     pub fn mark_unfinished(
         &mut self,
         conversation: &str,
-        failure: Option<String>,
+        failure: Option<(String, AiFailureKind)>,
         unsupported_tools: bool,
     ) {
         if let Some(last) = self.last_requests.get_mut(conversation) {
+            let (failure, kind) = failure.unzip();
             last.failure = failure;
+            last.failure_kind = kind;
             last.retryable = true;
             last.unsupported_tools = unsupported_tools;
         }
+        // A new failure starts with its raw details folded away.
+        self.failure_details_open.remove(conversation);
     }
 
     /// Whether `conversation` itself has an active streaming request or tool loop.

@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,10 +42,10 @@ use super::ShelluneView;
 use super::notes::AI_MODAL_WIDTH;
 use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::ai::{
-    AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState, AiLastRequest, AiModelsFetchState,
-    AiPendingToolApproval, AiProviderEditor, AiProviderOriginal, AiProviderPreset,
-    AiProviderSaveError, AiScopeFilter, AiStreamState, AiSurfaceMode, AiVaultKeyError,
-    OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
+    AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState, AiFailureKind, AiLastRequest,
+    AiModelsFetchState, AiPendingToolApproval, AiProviderEditor, AiProviderOriginal,
+    AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState, AiSurfaceMode,
+    AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
     ai_error_looks_like_unsupported_tools, ai_tool_is_read_only, default_base_url_for_protocol,
     estimate_tokens, filter_model_candidates, format_compact_tokens, format_conversation_markdown,
     is_protocol_default_base_url, new_draft_thread_id, parse_optional_output_limit,
@@ -111,6 +112,10 @@ const AI_SLASH_MENU_MAX_HEIGHT: f32 = 180.0;
 
 /// How many recent command blocks the attach menu offers.
 const AI_ATTACH_BLOCKS: usize = 20;
+
+/// How far from its top the transcript may sit and still count as at its top: layout
+/// rounding, not a scroll.
+const AI_SCROLL_ROUNDING: f32 = 0.5;
 
 /// How close to the end of the transcript still counts as "at the end", before zoom.
 const AI_FOLLOW_SLACK: f32 = 24.0;
@@ -256,6 +261,13 @@ enum AiReplyAction {
     AppendMenu,
     Regenerate,
     Code(CodeAction, usize),
+}
+
+/// Action backing each row of a question's keyboard menu (R7).
+#[derive(Clone, Copy, Debug)]
+enum AiUserAction {
+    Edit,
+    Copy,
 }
 
 /// Action backing each row in the grouped `+ Attach` picker (R5).
@@ -1603,6 +1615,8 @@ impl ShelluneView {
                     | PickerKind::AiMore
                     | PickerKind::AiSaveNote(_)
                     | PickerKind::AiReplyActions(_)
+                    | PickerKind::AiUserMessage(_)
+                    | PickerKind::AiCodeMore(..)
                     | PickerKind::AiHostRule
             )
         ) {
@@ -2383,6 +2397,7 @@ impl ShelluneView {
                 failure: None,
                 retryable: false,
                 unsupported_tools: false,
+                failure_kind: None,
             },
         );
         self.ai_panel.pending_clear = false;
@@ -2720,22 +2735,12 @@ impl ShelluneView {
                     let is_assistant = active.assistant_mode;
                     let unsupported_tools =
                         is_assistant && ai_error_looks_like_unsupported_tools(&error);
-                    let display_error = match &error {
-                        AiError::RateLimited {
-                            retry_after_secs: Some(secs),
-                            ..
-                        } => {
-                            let strings = copy::ai_for(self.workspace.locale());
-                            let wait = copy::fill(
-                                strings.rate_limit_retry_after,
-                                &[("secs", &secs.to_string())],
-                            );
-                            format!("{wait} ({error})")
-                        }
-                        _ => error.to_string(),
-                    };
+                    // The notice opens with the kind's own short reason (the wait a
+                    // rate limit asked for among them); the error itself, already
+                    // redacted by the client, is the detail it unfolds to (R9).
+                    let failure = (error.to_string(), AiFailureKind::of(&error));
                     self.ai_panel
-                        .mark_unfinished(conv_id, Some(display_error), unsupported_tools);
+                        .mark_unfinished(conv_id, Some(failure), unsupported_tools);
                     self.ai_finalize_stream(conv_id, true, cx);
                     false
                 }
@@ -5261,14 +5266,16 @@ impl ShelluneView {
                     .justify_center()
                     .when(fills, |wrap| wrap.flex_1())
                     .when(fullscreen, |wrap| wrap.px(h_pad))
-                    .child(self.ai_empty_state(mode, cx)),
+                    .child(self.ai_empty_state(mode, cx))
+                    .children(self.ai_failure_notice(&conv_id, cx)),
             );
         } else {
             let last_reply = messages
                 .iter()
                 .rposition(|msg| msg.role == AiMessageRole::Assistant);
             let keyboard = self.ai_keyboard_reply();
-            let mut rendered_messages: Vec<Div> = Vec::with_capacity(messages.len() + 1);
+            let times = ai_times_shown(messages, now_unix(), self.workspace.locale());
+            let mut rendered_messages: Vec<Div> = Vec::with_capacity(messages.len() + 2);
             for (idx, msg) in messages.iter().enumerate() {
                 let pinned = self.ai_reply_actions_pinned(idx, last_reply, keyboard);
                 let msg_id = self
@@ -5283,12 +5290,18 @@ impl ShelluneView {
                     pinned,
                     keyboard == Some(idx),
                     last_reply == Some(idx),
+                    times.get(idx).copied().unwrap_or(true),
                     in_chat_find_query.as_deref(),
                     cx,
                 ));
             }
             if let Some(stream) = self.ai_panel.streams.get(&conv_id) {
                 rendered_messages.push(self.ai_streaming_bubble(stream, cx));
+            }
+            // The last turn failed or was stopped: the notice is the transcript's last
+            // entry, right under the turn it is about, and scrolls with it (R9).
+            if let Some(notice) = self.ai_failure_notice(&conv_id, cx) {
+                rendered_messages.push(notice);
             }
             if fullscreen {
                 lines = lines.child(
@@ -5310,6 +5323,29 @@ impl ShelluneView {
         // The way back to the newest text has a strip of its own under the scrolled
         // text, so it never lies over a reply or a code block's buttons (ADR-2).
         let jump_strip = metrics.compact_control_height();
+        // Text scrolled up under the transcript's top edge fades out instead of being
+        // cut mid-line, so it reads as more above. Only while there is more above,
+        // and the fade takes no pointer (R7).
+        let scrolled_down = self.ai_transcript_fades_top();
+        let canvas = theme::swatch(match mode {
+            AiSurfaceMode::Fullscreen { .. } => super::PAGE_FLOOR,
+            AiSurfaceMode::SidePanel => palette::SURFACE,
+            AiSurfaceMode::Modal => palette::OVERLAY,
+        });
+        let top_fade = scrolled_down.then(|| {
+            div()
+                .debug_selector(|| "ai.transcript.fade".to_owned())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(metrics.compact_control_height())
+                .bg(gpui::linear_gradient(
+                    180.0,
+                    gpui::linear_color_stop(gpui::Hsla::from(canvas), 0.0),
+                    gpui::linear_color_stop(gpui::Hsla::from(canvas).opacity(0.0), 1.0),
+                ))
+        });
         root = root.child(
             div()
                 .debug_selector(|| "ai.transcript".to_owned())
@@ -5323,6 +5359,7 @@ impl ShelluneView {
                 .child(lines)
                 // Dragging the bar moves only the handle; the render-time sync above
                 // reads the new offset into following and the unread mark (R2).
+                .children(top_fade)
                 .child(crate::app::scrollbar::bar(
                     "ai.transcript.scrollbar",
                     self.ai_panel.scroll.clone(),
@@ -5332,8 +5369,9 @@ impl ShelluneView {
                 }),
         );
 
-        // The last turn failed or was stopped: say so, and offer to send it again.
-        if let Some(problem) = self.ai_retry_banner(&conv_id, cx) {
+        // The last attempt could not start (no provider, a locked vault): say so here,
+        // over the composer the answer is typed in again.
+        if let Some(problem) = self.ai_start_error_banner(&conv_id) {
             if fullscreen {
                 root = root.child(
                     div()
@@ -6131,11 +6169,7 @@ impl ShelluneView {
                 .cursor_pointer()
                 .id("ai.mode.toggle")
                 .debug_selector(|| "ai.mode.toggle".to_owned())
-                .tooltip(components::tooltip(if assistant_mode {
-                    strings.mode_assistant_hint
-                } else {
-                    strings.mode_pure_chat_hint
-                }))
+                .tooltip(components::tooltip(self.ai_mode_tooltip(assistant_mode)))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.ai_set_assistant_mode(!assistant_mode, cx);
                 }));
@@ -6287,47 +6321,7 @@ impl ShelluneView {
             );
         }
         // Compact token usage summary beside Send/Stop with exact breakdown in tooltip.
-        let usage_indicator = self.ai_history.get(conversation).and_then(|conv| {
-            if conv.messages.is_empty() {
-                return None;
-            }
-            let mut reported_in = 0u64;
-            let mut reported_out = 0u64;
-            let mut reported_total = 0u64;
-            let mut has_reported = false;
-            for m in &conv.messages {
-                if let Some(u) = m.usage {
-                    has_reported = true;
-                    reported_in = reported_in.saturating_add(u.input_units);
-                    reported_out = reported_out.saturating_add(u.output_units);
-                    reported_total = reported_total.saturating_add(u.total_units);
-                }
-            }
-            if has_reported && reported_total > 0 {
-                let compact = format_compact_tokens(reported_total, false);
-                let detail = copy::fill(
-                    strings.usage_badge,
-                    &[
-                        ("total", &reported_total.to_string()),
-                        ("input", &reported_in.to_string()),
-                        ("output", &reported_out.to_string()),
-                    ],
-                );
-                Some((compact, detail))
-            } else {
-                let est: u64 = conv
-                    .messages
-                    .iter()
-                    .map(|m| estimate_tokens(&m.content))
-                    .sum();
-                (est > 0).then(|| {
-                    (
-                        format_compact_tokens(est, true),
-                        copy::fill(strings.usage_estimated, &[("total", &est.to_string())]),
-                    )
-                })
-            }
-        });
+        let usage_indicator = self.ai_usage_indicator(conversation);
 
         // The usage and Send sit at the far end, pushed there by an auto margin rather
         // than a spacer: a spacer costs the row one more gap, and a short row needs
@@ -6355,6 +6349,79 @@ impl ShelluneView {
                 .when(!usage_shown, |send| send.ml_auto())
                 .child(action_button),
         )
+    }
+
+    /// The composer's token count for `conversation` and its tooltip, which says
+    /// whether the provider reported the usage or it is estimated from the text (R10).
+    fn ai_usage_indicator(&self, conversation: &str) -> Option<(String, String)> {
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let conv = self.ai_history.get(conversation)?;
+        if conv.messages.is_empty() {
+            return None;
+        }
+        let mut reported_in = 0u64;
+        let mut reported_out = 0u64;
+        let mut reported_total = 0u64;
+        let mut has_reported = false;
+        for m in &conv.messages {
+            if let Some(u) = m.usage {
+                has_reported = true;
+                reported_in = reported_in.saturating_add(u.input_units);
+                reported_out = reported_out.saturating_add(u.output_units);
+                reported_total = reported_total.saturating_add(u.total_units);
+            }
+        }
+        if has_reported && reported_total > 0 {
+            let compact = format_compact_tokens(reported_total, false);
+            let detail = copy::fill(
+                strings.usage_badge,
+                &[
+                    ("total", &reported_total.to_string()),
+                    ("input", &reported_in.to_string()),
+                    ("output", &reported_out.to_string()),
+                ],
+            );
+            let detail = copy::fill(
+                copy::ai_ux::ai_ux_for(locale).usage_reported_hint,
+                &[("detail", &detail)],
+            );
+            Some((compact, detail))
+        } else {
+            let est: u64 = conv
+                .messages
+                .iter()
+                .map(|m| estimate_tokens(&m.content))
+                .sum();
+            (est > 0).then(|| {
+                let detail = copy::fill(strings.usage_estimated, &[("total", &est.to_string())]);
+                (
+                    format_compact_tokens(est, true),
+                    copy::fill(
+                        copy::ai_ux::ai_ux_for(locale).usage_estimated_hint,
+                        &[("detail", &detail)],
+                    ),
+                )
+            })
+        }
+    }
+
+    /// Whether the transcript is scrolled down from its top, so the text above its top
+    /// edge fades out there (R7).
+    fn ai_transcript_fades_top(&self) -> bool {
+        self.ai_panel.scroll.offset().y < -px(AI_SCROLL_ROUNDING)
+    }
+
+    /// The mode switch's tooltip: the mode in force, and what each mode does (R10).
+    fn ai_mode_tooltip(&self, assistant_mode: bool) -> String {
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let mode = if assistant_mode {
+            strings.mode_assistant
+        } else {
+            strings.mode_pure_chat
+        };
+        copy::fill(copy::ai_ux::ai_ux_for(locale).mode_hint, &[("mode", mode)])
     }
 
     /// The question before the conversation is cleared.
@@ -7202,75 +7269,247 @@ impl ShelluneView {
         ai_bubble_row(true).child(bubble)
     }
 
-    /// The banner under the transcript of `conversation` after a turn there failed,
-    /// was stopped or could not start, with "Retry" (and "Switch to Pure Chat & Retry"
-    /// if the model rejected tool calling, R3).
-    fn ai_retry_banner(&self, conversation: &str, cx: &mut Context<Self>) -> Option<Div> {
+    /// The banner over the composer of `conversation` when its last attempt could not
+    /// start: no provider, a locked vault. A turn that was sent and failed is told in
+    /// the transcript instead ([`Self::ai_failure_notice`]).
+    fn ai_start_error_banner(&self, conversation: &str) -> Option<Div> {
         let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let retry = self.ai_panel.retry_for(conversation);
-        let unsupported_tools = retry.is_some_and(|last| last.unsupported_tools);
-        let (tone, selector, text) = match (self.ai_panel.start_error_for(conversation), retry) {
-            (Some(error), _) => (Tone::Danger, "ai.error", error.to_owned()),
-            (None, Some(last)) => match last.failure.as_ref() {
-                Some(failure) if last.unsupported_tools => (
-                    Tone::Warning,
-                    "ai.error",
-                    format!("{} ({failure})", strings.tools_unsupported_hint),
-                ),
-                Some(failure) => (Tone::Danger, "ai.error", failure.clone()),
-                None => (
-                    Tone::Warning,
-                    "ai.stopped",
-                    strings.stopped_notice.to_owned(),
-                ),
-            },
-            (None, None) => return None,
-        };
-        let can_retry = retry.is_some();
+        let error = self.ai_panel.start_error_for(conversation)?;
         Some(
-            components::banner(tone, metrics)
-                .debug_selector(move || selector.to_owned())
+            components::banner(Tone::Danger, metrics)
+                .debug_selector(|| "ai.error".to_owned())
+                .flex_row()
                 .flex_wrap()
                 .items_center()
                 .gap(metrics.scale(spacing::TIGHT))
+                .child(
+                    icons::icon(
+                        Icon::AlertCircle,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::DANGER),
+                    )
+                    .flex_none(),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .text_size(metrics.caption_size())
                         .whitespace_normal()
-                        .child(SharedString::from(text)),
-                )
-                .when(unsupported_tools, |banner| {
-                    banner.child(
-                        components::compact_button(
-                            strings.switch_pure_and_retry,
-                            Variant::Primary,
-                            metrics,
-                        )
-                        .flex_none()
-                        .id("ai.retry_pure_chat")
-                        .debug_selector(|| "ai.retry_pure_chat".to_owned())
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.ai_switch_pure_chat_and_retry(cx);
-                            },
-                        )),
-                    )
-                })
-                .when(can_retry, |banner| {
-                    banner.child(
-                        components::compact_button(strings.retry, Variant::Secondary, metrics)
-                            .flex_none()
-                            .id("ai.retry")
-                            .debug_selector(|| "ai.retry".to_owned())
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.ai_retry_last(cx);
-                            })),
-                    )
-                }),
+                        .child(SharedString::from(error.to_owned())),
+                ),
         )
+    }
+
+    /// The notice after the last turn of `conversation` when it failed or was stopped,
+    /// drawn as the transcript's last entry (R9): an icon and a short reason by kind,
+    /// the redacted error one press away, and the ways on - Retry (and "Switch to Pure
+    /// Chat & Retry" when the model rejected tool calling), another model, and the
+    /// provider's settings. Only the latest failure is kept, so only it is shown. A
+    /// start error is shown over the composer instead.
+    fn ai_failure_notice(&self, conversation: &str, cx: &mut Context<Self>) -> Option<Div> {
+        if self.ai_panel.start_error_for(conversation).is_some() {
+            return None;
+        }
+        let last = self.ai_panel.retry_for(conversation)?;
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let ux = copy::ai_ux::ai_ux_for(locale);
+        let unsupported_tools = last.unsupported_tools;
+        let failure = last.failure.clone();
+        let failed = failure.is_some();
+        let (tone, icon, selector) = match (&failure, unsupported_tools) {
+            (Some(_), false) => (Tone::Danger, Icon::AlertCircle, "ai.error"),
+            (Some(_), true) => (Tone::Warning, Icon::AlertTriangle, "ai.error"),
+            (None, _) => (Tone::Warning, Icon::Info, "ai.stopped"),
+        };
+        let reason = match (&failure, unsupported_tools) {
+            (Some(_), true) => strings.tools_unsupported_hint.to_owned(),
+            (Some(_), false) => last
+                .failure_kind
+                .unwrap_or(AiFailureKind::Other)
+                .reason(locale),
+            (None, _) => strings.stopped_notice.to_owned(),
+        };
+        let details_open = failed && self.ai_panel.failure_details_open.contains(conversation);
+        let provider = failed
+            .then(|| self.ai_resolve_model_for(conversation))
+            .flatten()
+            .map(|resolved| resolved.provider.id());
+        let toggle_conversation = conversation.to_owned();
+
+        let head = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                icons::icon(icon, metrics.small_icon_size(), tone.text())
+                    .flex_none()
+                    .debug_selector(|| "ai.failure.icon".to_owned()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .whitespace_normal()
+                    .debug_selector(|| "ai.failure.reason".to_owned())
+                    .child(SharedString::from(reason)),
+            );
+
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HALF))
+            .debug_selector(|| "ai.failure.actions".to_owned())
+            .when(unsupported_tools, |row| {
+                row.child(
+                    components::compact_button(
+                        strings.switch_pure_and_retry,
+                        Variant::Primary,
+                        metrics,
+                    )
+                    .flex_none()
+                    .id("ai.retry_pure_chat")
+                    .debug_selector(|| "ai.retry_pure_chat".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.ai_switch_pure_chat_and_retry(cx);
+                    })),
+                )
+            })
+            .child(
+                components::icon_label_button_sized(
+                    Icon::Refresh,
+                    strings.retry,
+                    if unsupported_tools {
+                        Variant::Secondary
+                    } else {
+                        Variant::Primary
+                    },
+                    ButtonSize::Compact,
+                    metrics,
+                )
+                .flex_none()
+                .id("ai.retry")
+                .debug_selector(|| "ai.retry".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.ai_retry_last(cx);
+                })),
+            )
+            .when(failed, |row| {
+                row.child(
+                    components::compact_button(ux.failure_change_model, Variant::Ghost, metrics)
+                        .flex_none()
+                        .id("ai.failure.change_model")
+                        .debug_selector(|| "ai.failure.change_model".to_owned())
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.ai_open_model_picker(window, cx);
+                        })),
+                )
+            })
+            .when_some(provider, |row, provider| {
+                row.child(
+                    components::compact_button(
+                        ux.failure_provider_settings,
+                        Variant::Ghost,
+                        metrics,
+                    )
+                    .flex_none()
+                    .id("ai.failure.provider_settings")
+                    .debug_selector(|| "ai.failure.provider_settings".to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_ai_provider_settings(cx);
+                        this.open_edit_ai_provider(provider, cx);
+                    })),
+                )
+            })
+            .when(failed, |row| {
+                row.child(
+                    components::icon_label_button_sized(
+                        if details_open {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        if details_open {
+                            ux.failure_details_hide
+                        } else {
+                            ux.failure_details_show
+                        },
+                        Variant::Ghost,
+                        ButtonSize::Compact,
+                        metrics,
+                    )
+                    .flex_none()
+                    .id("ai.failure.details")
+                    .debug_selector(|| "ai.failure.details".to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        let open = &mut this.ai_panel.failure_details_open;
+                        if !open.remove(&toggle_conversation) {
+                            open.insert(toggle_conversation.clone());
+                        }
+                        cx.notify();
+                    })),
+                )
+            });
+
+        let detail = failure.filter(|_| details_open).map(|failure| {
+            div()
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HALF))
+                .rounded(px(radius::SMALL))
+                .bg(theme::swatch(palette::CANVAS))
+                .font_family(crate::app::terminal::monospace_family())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .whitespace_normal()
+                .debug_selector(|| "ai.failure.detail".to_owned())
+                .child(SharedString::from(failure))
+        });
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::TIGHT))
+                .px(metrics.scale(spacing::SNUG))
+                .py(metrics.scale(spacing::TIGHT))
+                .rounded(px(radius::LARGE))
+                .bg(tone.chip_background())
+                .border_1()
+                .border_color(theme::faded(tone.text(), 0.22))
+                .debug_selector(move || selector.to_owned())
+                .child(head)
+                .child(actions)
+                .children(detail),
+        )
+    }
+
+    /// Opens the composer's model drop-down, as the failure notice's "Change model"
+    /// does: the list hangs under the model button over the composer (R9).
+    fn ai_open_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self
+            .ai_providers
+            .providers()
+            .iter()
+            .map(|provider| provider.all_models().len())
+            .sum();
+        if !self.picker_is_open(PickerKind::AiProvider) {
+            self.toggle_picker(PickerKind::AiProvider, count, window, cx);
+        }
     }
 
     /// The composer's attach button - a `+` named by its tooltip - with its grouped
@@ -8023,6 +8262,7 @@ impl ShelluneView {
         always_show_actions: bool,
         keyboard_on: bool,
         is_last_reply: bool,
+        show_time: bool,
         find_query: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -8038,8 +8278,11 @@ impl ShelluneView {
         };
         let content = SharedString::new(msg.content.as_str());
         let group = SharedString::from(format!("ai-msg-{idx}"));
-        let timestamp = (msg.created_unix > 0)
+        // A time the message before already said is not said again; the full local
+        // date and time of every message is one hover away on its header (R7).
+        let timestamp = (msg.created_unix > 0 && show_time)
             .then(|| copy::relative_time(msg.created_unix, now_unix(), locale));
+        let stamp = ai_message_stamp(msg, locale).map(SharedString::from);
         let conv_id = self.ai_conversation_id();
         let streaming_here = self.ai_panel.is_streaming_conversation(&conv_id);
         let can_edit = !is_assistant && !streaming_here;
@@ -8068,10 +8311,15 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::TIGHT))
             .child(
                 div()
+                    .id(("ai.msg.role", idx))
+                    .debug_selector(move || format!("ai.msg.{idx}.role"))
                     .flex_none()
                     .text_size(metrics.caption_size())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .when_some(stamp.clone(), |role, stamp| {
+                        role.tooltip(components::tooltip(stamp))
+                    })
                     .child(role_label),
             )
             .when_some(model_tag, |row, model| {
@@ -8083,10 +8331,14 @@ impl ShelluneView {
             .when_some(timestamp, |row, ts| {
                 row.child(
                     div()
+                        .id(("ai.msg.time", idx))
                         .flex_none()
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
                         .debug_selector(move || format!("ai.msg.{idx}.time"))
+                        .when_some(stamp.clone(), |time, stamp| {
+                            time.tooltip(components::tooltip(stamp))
+                        })
                         .child(SharedString::from(ts)),
                 )
             })
@@ -8112,12 +8364,38 @@ impl ShelluneView {
                 let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
                 let is_copied = self.is_copied_feedback(copy_key.as_ref());
                 let copied = content.clone();
+                let menu_kind = PickerKind::AiUserMessage(idx);
+                let (menu_items, menu_actions) = if self.picker_is_open(menu_kind) {
+                    self.ai_user_menu_items(idx)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let menu = self.picker_popover(
+                    menu_kind,
+                    menu_items,
+                    move |this, index, window, cx| {
+                        if let Some(&action) = menu_actions.get(index) {
+                            this.ai_user_menu_pick(idx, action, window, cx);
+                        }
+                    },
+                    cx,
+                );
+                // Like a reply's, a question's Edit and Copy wait for the pointer or the
+                // keyboard, so a long conversation is not a column of buttons (R7).
                 row.child(
                     div()
+                        .relative()
                         .flex()
                         .flex_none()
                         .items_center()
                         .gap(metrics.scale(spacing::HALF))
+                        .debug_selector(move || format!("ai.msg.{idx}.actions"))
+                        .when(!always_show_actions, |tools| {
+                            tools
+                                .opacity(0.0)
+                                .group_hover(group.clone(), |style| style.opacity(1.0))
+                        })
+                        .children(menu)
                         .when(can_edit, |tools| {
                             tools.child(
                                 components::icon_only_button(Icon::Pencil, metrics)
@@ -8199,7 +8477,12 @@ impl ShelluneView {
                         )),
                 );
             }
-            return ai_bubble_row(false).child(bubble);
+            let bubble = bubble.when(keyboard_on, |bubble| {
+                bubble
+                    .border_color(theme::swatch(palette::FOCUS_RING))
+                    .child(ai_keyboard_mark(idx))
+            });
+            return ai_bubble_row(false).child(bubble.relative());
         }
 
         // Collapsible scrollable thought process block keyed by stable (conv_id, msg_id) (R4).
@@ -8314,9 +8597,11 @@ impl ShelluneView {
             self.markdown_code_actions_for(SharedString::from(format!("ai.msg.{idx}")), cx);
         actions.allow_save_snippet = true;
         actions.allow_save_note = self.notes_enabled;
+        let toolbar = self.ai_code_toolbar(idx, cx);
         let mut options = self
             .markdown_options(format!("ai.msg.{idx}"), cx)
-            .with_actions(actions);
+            .with_actions(actions)
+            .with_labeled_code_toolbar(toolbar);
         if let Some(q) = find_query {
             options = options.with_find_query(Some(SharedString::from(q.to_owned())), None);
         }
@@ -8381,16 +8666,8 @@ impl ShelluneView {
             .border_l_2()
             .border_color(edge)
             .pl(metrics.scale(spacing::TIGHT));
-        ai_bubble_row(true).child(bubble.when(keyboard_on, |bubble| {
-            bubble.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_0()
-                    .debug_selector(move || format!("ai.msg.{idx}.keyboard")),
-            )
-        }))
+        ai_bubble_row(true)
+            .child(bubble.when(keyboard_on, |bubble| bubble.child(ai_keyboard_mark(idx))))
     }
 
     /// Whether the actions under reply `idx` are shown without the pointer on it: on
@@ -8405,6 +8682,26 @@ impl ShelluneView {
             || keyboard == Some(idx)
             || self.picker_is_open(PickerKind::AiSaveNote(idx))
             || self.picker_is_open(PickerKind::AiReplyActions(idx))
+            || self.picker_is_open(PickerKind::AiUserMessage(idx))
+    }
+
+    /// Every message of the conversation on screen, questions and replies, by index:
+    /// the stops of ↑/↓ in the transcript (R7).
+    fn ai_message_indices(&self) -> Vec<usize> {
+        let conv_id = self.ai_conversation_id();
+        self.ai_history
+            .get(&conv_id)
+            .map(|conv| (0..conv.messages.len()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether message `idx` of the conversation on screen is a question.
+    fn ai_message_is_user(&self, idx: usize) -> bool {
+        let conv_id = self.ai_conversation_id();
+        self.ai_history
+            .get(&conv_id)
+            .and_then(|conv| conv.messages.get(idx))
+            .is_some_and(|msg| msg.role == AiMessageRole::User)
     }
 
     /// The assistant replies of the conversation on screen, by message index.
@@ -8423,19 +8720,28 @@ impl ShelluneView {
             .unwrap_or_default()
     }
 
-    /// The reply the keyboard is on: the one it moved to, else the last one. Only
-    /// while the transcript has the keys.
+    /// The message the keyboard is on: the one it moved to, else the last reply, else
+    /// the last message. Only while the transcript has the keys.
     fn ai_keyboard_reply(&self) -> Option<usize> {
         if !self.ai_panel.transcript_has_keys {
             return None;
         }
-        let replies = self.ai_reply_indices();
-        self.ai_keyboard_reply_in(&replies)
-            .or_else(|| replies.last().copied())
+        let messages = self.ai_message_indices();
+        self.ai_keyboard_reply_in(&messages)
+            .or_else(|| self.ai_keyboard_home(&messages))
     }
 
-    /// The reply the keyboard moved to, if it is one of `replies` of the
-    /// conversation on screen; a reply chosen in another conversation is not.
+    /// Where the keyboard lands in the transcript before it moves: the last reply,
+    /// else the last message.
+    fn ai_keyboard_home(&self, messages: &[usize]) -> Option<usize> {
+        self.ai_reply_indices()
+            .last()
+            .copied()
+            .or_else(|| messages.last().copied())
+    }
+
+    /// The message the keyboard moved to, if it is one of `replies` of the
+    /// conversation on screen; a message chosen in another conversation is not.
     fn ai_keyboard_reply_in(&self, replies: &[usize]) -> Option<usize> {
         let conv_id = self.ai_conversation_id();
         self.ai_panel
@@ -8445,20 +8751,21 @@ impl ShelluneView {
             .map(|(_, idx)| *idx)
     }
 
-    /// The keys the transcript answers for its replies: ↑/↓ move between replies and
-    /// Enter opens every action of the one the keyboard is on. Returns whether the key
-    /// was used.
+    /// The keys the transcript answers for its messages: ↑/↓ move between questions
+    /// and replies alike, and Enter opens every action of the one the keyboard is on -
+    /// a question's edit and copy, a reply's own and its code blocks'. Returns whether
+    /// the key was used (R7).
     fn ai_transcript_reply_key(
         &mut self,
         key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let replies = self.ai_reply_indices();
-        let Some(&last) = replies.last() else {
+        let replies = self.ai_message_indices();
+        let Some(home) = self.ai_keyboard_home(&replies) else {
             return false;
         };
-        let current = self.ai_keyboard_reply_in(&replies).unwrap_or(last);
+        let current = self.ai_keyboard_reply_in(&replies).unwrap_or(home);
         let conv_id = self.ai_conversation_id();
         let position = replies
             .iter()
@@ -8480,8 +8787,13 @@ impl ShelluneView {
             }
             "enter" => {
                 self.ai_panel.keyboard_reply = Some((conv_id, current));
-                let count = self.ai_reply_menu_items(current, cx).0.len();
-                self.toggle_picker(PickerKind::AiReplyActions(current), count, window, cx);
+                if self.ai_message_is_user(current) {
+                    let count = self.ai_user_menu_items(current).0.len();
+                    self.toggle_picker(PickerKind::AiUserMessage(current), count, window, cx);
+                } else {
+                    let count = self.ai_reply_menu_items(current, cx).0.len();
+                    self.toggle_picker(PickerKind::AiReplyActions(current), count, window, cx);
+                }
                 true
             }
             _ => false,
@@ -8867,6 +9179,131 @@ impl ShelluneView {
                 }
             }
         }
+    }
+
+    /// The rows of question `idx`'s keyboard menu: edit and resend - unavailable while
+    /// the conversation is replying, saying why - and copy (R7).
+    fn ai_user_menu_items(&self, idx: usize) -> (Vec<PickerItem>, Vec<AiUserAction>) {
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let ux = copy::ai_ux::ai_ux_for(locale);
+        let streaming = self
+            .ai_panel
+            .is_streaming_conversation(&self.ai_conversation_id());
+        let edit = PickerItem::new(format!("ai.msg.{idx}.menu.edit"), strings.edit_and_resend)
+            .icon(Icon::Pencil)
+            .group(ux.user_menu_group)
+            .enabled(!streaming);
+        let items = vec![
+            if streaming {
+                edit.detail(ux.user_menu_edit_busy)
+            } else {
+                edit
+            },
+            PickerItem::new(format!("ai.msg.{idx}.menu.copy"), strings.copy_message)
+                .icon(Icon::Copy)
+                .group(ux.user_menu_group),
+        ];
+        (items, vec![AiUserAction::Edit, AiUserAction::Copy])
+    }
+
+    /// Does what a row of question `idx`'s keyboard menu says.
+    fn ai_user_menu_pick(
+        &mut self,
+        idx: usize,
+        action: AiUserAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            AiUserAction::Edit => self.ai_start_edit_turn(idx, window, cx),
+            AiUserAction::Copy => {
+                if let Some(content) = self.ai_reply_text(idx) {
+                    self.copy_text_with_feedback(content, format!("ai.msg.{idx}.copy"), cx);
+                }
+            }
+        }
+    }
+
+    /// The rows of the More menu of code block `block` in reply `idx`: save it as a
+    /// snippet, and as a note when notes are on (R8).
+    fn ai_code_more_items(&self, idx: usize, block: usize) -> (Vec<PickerItem>, Vec<CodeAction>) {
+        let strings = copy::ai_for(self.workspace.locale());
+        let mut items = vec![
+            PickerItem::new(
+                format!("ai.msg.{idx}.code.save_snippet.{block}"),
+                strings.code_save_snippet,
+            )
+            .icon(Icon::Star),
+        ];
+        let mut actions = vec![CodeAction::SaveSnippet];
+        if self.notes_enabled {
+            items.push(
+                PickerItem::new(
+                    format!("ai.msg.{idx}.code.save_note.{block}"),
+                    strings.code_save_note,
+                )
+                .icon(Icon::File),
+            );
+            actions.push(CodeAction::SaveNote);
+        }
+        (items, actions)
+    }
+
+    /// The labelled code toolbar of reply `idx` (R8): Insert and Run name the terminal
+    /// they reach, and the saves wait in each block's More menu.
+    fn ai_code_toolbar(
+        &self,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> crate::app::markdown::LabeledCodeToolbar {
+        let open_block = match self.open_picker_kind() {
+            Some(PickerKind::AiCodeMore(message, block)) if message == idx => Some(block),
+            _ => None,
+        };
+        let open_more = open_block.and_then(|block| {
+            let (items, actions) = self.ai_code_more_items(idx, block);
+            let menu = self.picker_popover(
+                PickerKind::AiCodeMore(idx, block),
+                items,
+                move |this, index, window, cx| {
+                    if let Some(&action) = actions.get(index) {
+                        this.ai_reply_menu_pick(
+                            idx,
+                            AiReplyAction::Code(action, block),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            )?;
+            Some((block, Rc::new(std::cell::RefCell::new(Some(menu)))))
+        });
+        let view = cx.entity().downgrade();
+        crate::app::markdown::LabeledCodeToolbar {
+            target: self.ai_code_target(cx),
+            on_more: Rc::new(move |block, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    let count = view.ai_code_more_items(idx, block).0.len();
+                    view.toggle_picker(PickerKind::AiCodeMore(idx, block), count, window, cx);
+                });
+            }),
+            open_more,
+        }
+    }
+
+    /// The name of the terminal a code block's Insert and Run reach: the tab of the
+    /// active pane, by the name the user or the app gave it - never a program's own
+    /// title, which a program could set to anything (R8).
+    fn ai_code_target(&self, cx: &App) -> Option<SharedString> {
+        if !self.ai_code_terminal_live(cx) {
+            return None;
+        }
+        self.active
+            .map(|id| self.tab_trusted_title(id))
+            .filter(|name| !name.trim().is_empty())
+            .map(SharedString::from)
     }
 
     /// The notes a reply can be appended to, latest first, with scope badges (R5).
@@ -12065,6 +12502,7 @@ impl ShelluneView {
                         ),
                         retryable: true,
                         unsupported_tools: false,
+                        failure_kind: Some(AiFailureKind::ServiceUnavailable { status: 503 }),
                     },
                 );
             }
@@ -12579,6 +13017,81 @@ impl ShelluneView {
             .map(|resolved| resolved.full_name())
     }
 
+    /// The composer's token count and its tooltip for the conversation on screen, for
+    /// a test.
+    #[cfg(test)]
+    pub(crate) fn ai_usage_for_test(&self) -> Option<(String, String)> {
+        self.ai_usage_indicator(&self.ai_conversation_id())
+    }
+
+    /// The mode switch's tooltip for the conversation on screen, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_mode_tooltip_for_test(&self) -> String {
+        self.ai_mode_tooltip(self.ai_assistant_mode_for(&self.ai_conversation_id()))
+    }
+
+    /// The tooltip of message `idx`'s header in the conversation on screen: when it
+    /// was sent, as a full local date and time, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_message_stamp_for_test(&self, idx: usize) -> Option<String> {
+        let conv_id = self.ai_conversation_id();
+        let msg = self.ai_history.get(&conv_id)?.messages.get(idx)?;
+        ai_message_stamp(msg, self.workspace.locale())
+    }
+
+    /// Adds one message sent at `created_unix` to a conversation's local history, for
+    /// a test.
+    #[cfg(test)]
+    pub(crate) fn ai_push_history_at_for_test(
+        &mut self,
+        conversation_id: &str,
+        role: AiMessageRole,
+        content: &str,
+        created_unix: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_history.push_message(
+            conversation_id.to_owned(),
+            None,
+            AiHistoryMessage::new(role, content, created_unix),
+        );
+        cx.notify();
+    }
+
+    /// Whether the transcript's top fade is drawn, as the last frame decided, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_transcript_fade_for_test(&self) -> bool {
+        self.ai_transcript_fades_top()
+    }
+
+    /// The terminal a code block's Insert and Run name in their tooltips, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_code_target_for_test(&self, cx: &App) -> Option<String> {
+        self.ai_code_target(cx).map(|name| name.to_string())
+    }
+
+    /// Adds one whole message to a conversation's local history, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_push_message_for_test(
+        &mut self,
+        conversation_id: &str,
+        message: AiHistoryMessage,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_history
+            .push_message(conversation_id.to_owned(), None, message);
+        cx.notify();
+    }
+
+    /// The kind of the kept failure of the conversation on screen, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_failure_kind_for_test(&self) -> Option<AiFailureKind> {
+        self.ai_panel
+            .last_requests
+            .get(&self.ai_conversation_id())
+            .and_then(|last| last.failure_kind)
+    }
+
     /// The conversation a running reply belongs to and how much of it has arrived,
     /// for a test.
     #[cfg(test)]
@@ -12973,6 +13486,55 @@ fn ai_inline_problem(
     })
 }
 
+/// The mark the tests find on the message the keyboard is on.
+fn ai_keyboard_mark(idx: usize) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_0()
+        .debug_selector(move || format!("ai.msg.{idx}.keyboard"))
+}
+
+/// The tooltip of a message's header: when it was sent or arrived, as a full date and
+/// time in the local time zone (R7). A message without a time has none.
+fn ai_message_stamp(msg: &AiHistoryMessage, locale: copy::Locale) -> Option<String> {
+    (msg.created_unix > 0).then(|| {
+        let ux = copy::ai_ux::ai_ux_for(locale);
+        let template = if msg.role == AiMessageRole::Assistant {
+            ux.msg_replied_at
+        } else {
+            ux.msg_sent_at
+        };
+        copy::fill(
+            template,
+            &[(
+                "when",
+                &copy::ai_ux::local_date_time(msg.created_unix, locale),
+            )],
+        )
+    })
+}
+
+/// Which messages show their relative time: the first does, and each later one only
+/// when it reads differently from the one before, so a burst of messages is not a
+/// column of "just now" (R7).
+fn ai_times_shown(messages: &[AiHistoryMessage], now: u64, locale: copy::Locale) -> Vec<bool> {
+    let mut previous: Option<String> = None;
+    messages
+        .iter()
+        .map(|msg| {
+            if msg.created_unix == 0 {
+                return false;
+            }
+            let label = copy::relative_time(msg.created_unix, now, locale);
+            let shown = previous.as_deref() != Some(label.as_str());
+            previous = Some(label);
+            shown
+        })
+        .collect()
+}
+
 /// The row a message sits in: a reply on the left, the user's words on the right.
 fn ai_bubble_row(is_assistant: bool) -> Div {
     div()
@@ -12986,8 +13548,10 @@ fn ai_bubble_row(is_assistant: bool) -> Div {
 
 /// A message in the transcript: a reply takes the whole width on the panel's own
 /// canvas with no card of its own, so its Markdown and code blocks get every pixel;
-/// the user's own words keep a definite-width tinted bubble on the right so Taffy
-/// measures wrapped text at its real width instead of inflating its height.
+/// the user's own words keep a definite-width bubble on the right so Taffy measures
+/// wrapped text at its real width instead of inflating its height. The bubble is a
+/// neutral surface, not the accent: the accent is kept for what can be acted on (R7).
+/// Its edge is clear until the keyboard is on it.
 fn ai_bubble(is_assistant: bool, metrics: Metrics) -> Div {
     let bubble = div()
         .flex()
@@ -13003,7 +13567,9 @@ fn ai_bubble(is_assistant: bool, metrics: Metrics) -> Div {
             .px(metrics.scale(spacing::SNUG))
             .py(metrics.scale(spacing::TIGHT))
             .rounded(px(radius::LARGE))
-            .bg(theme::swatch(palette::ACCENT_TINT))
+            .bg(theme::swatch(palette::SURFACE_SELECTED))
+            .border_1()
+            .border_color(gpui::transparent_black())
     }
 }
 

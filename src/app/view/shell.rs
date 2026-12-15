@@ -46,6 +46,14 @@ enum SnippetFilter {
     Folder,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The width the Markdown probe is drawn at with the labelled code toolbar of an
+    /// AI reply, when a test asks for it.
+    static LABELED_MARKDOWN_PROBE: std::cell::Cell<Option<f32>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The least width a saved command's name and preview keep before its actions wrap.
 const SNIPPET_DETAIL_MIN_WIDTH: f32 = 160.0;
 
@@ -4557,6 +4565,12 @@ pub(crate) enum PickerKind {
     /// Every action of an AI reply (by message index) and of its code blocks, for the
     /// keyboard: the transcript opens it with Enter on the reply it is on.
     AiReplyActions(usize),
+    /// A question's actions (by message index) for the keyboard: edit and resend, and
+    /// copy (R7).
+    AiUserMessage(usize),
+    /// The More menu of a code block in an AI reply, by message index and block index:
+    /// save as a snippet or a note (R8).
+    AiCodeMore(usize, usize),
     /// Host picker for AI per-host system rules in Settings (R2).
     AiHostRule,
     /// The notes list's group filter.
@@ -5408,18 +5422,27 @@ impl ShelluneView {
         )
     }
 
-    /// The Markdown the tests draw through the shared renderer, with code buttons.
+    /// The Markdown the tests draw through the shared renderer, with code buttons: the
+    /// icon toolbar, or the labelled one of an AI reply at the width a test chose.
     #[cfg(test)]
     pub(super) fn markdown_probe(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let source = self.markdown_probe.as_ref()?;
         let blocks = shellune_core::parse_markdown(source);
-        let options = self.markdown_options("probe", cx);
+        let labeled = LABELED_MARKDOWN_PROBE.with(std::cell::Cell::get);
+        let mut options = self.markdown_options("probe", cx);
+        if labeled.is_some() {
+            options = options.with_labeled_code_toolbar(crate::app::markdown::LabeledCodeToolbar {
+                target: Some(SharedString::from("probe")),
+                on_more: Rc::new(|_, _, _| {}),
+                open_more: None,
+            });
+        }
         Some(
             div()
                 .absolute()
                 .top(px(120.0))
                 .left(px(48.0))
-                .w(px(480.0))
+                .w(px(labeled.unwrap_or(480.0)))
                 .occlude()
                 .debug_selector(|| "probe.markdown".to_owned())
                 .child(crate::app::markdown::render_markdown(
@@ -5434,6 +5457,21 @@ impl ShelluneView {
     /// Draws `source` through the shared Markdown renderer, for a test.
     #[cfg(test)]
     pub(crate) fn show_markdown_probe_for_test(&mut self, source: &str, cx: &mut Context<Self>) {
+        LABELED_MARKDOWN_PROBE.with(|probe| probe.set(None));
+        self.markdown_probe = Some(source.to_owned());
+        cx.notify();
+    }
+
+    /// Draws `source` through the shared Markdown renderer `width` wide, with the
+    /// labelled code toolbar of an AI reply, for a test.
+    #[cfg(test)]
+    pub(crate) fn show_labeled_markdown_probe_for_test(
+        &mut self,
+        source: &str,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        LABELED_MARKDOWN_PROBE.with(|probe| probe.set(Some(width)));
         self.markdown_probe = Some(source.to_owned());
         cx.notify();
     }
