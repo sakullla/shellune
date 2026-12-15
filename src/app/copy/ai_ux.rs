@@ -71,6 +71,37 @@ locale_table! {
         /// Tooltip of the mode switch: the mode in force and what each mode does.
         mode_hint: "Mode: {mode}. Assistant can use terminal and file tools; sensitive actions ask for your approval. Pure Chat only talks and calls no tools. Click to switch.",
             "当前模式：{mode}。排障助手可调用终端、文件等工具，敏感操作需你审批；纯聊天只对话，不调用任何工具。点击切换。";
+        /// Empty page suggestion: attach the active terminal's recent output and ask.
+        empty_recent_output: "Ask about the recent terminal output", "附上最近终端输出提问";
+        /// The line under it: what is attached.
+        empty_recent_output_detail: "Attaches the last 100 lines of {name}", "附上 {name} 最近 100 行输出";
+        /// The question the recent-output suggestion puts in the composer.
+        recent_output_prompt: "What does this terminal output show? Is anything wrong?",
+            "这段终端输出说明了什么？有没有问题？";
+        /// Tooltip of a contextual suggestion: it attaches, it does not send.
+        empty_attach_hint: "Attaches it to your message. Nothing is sent until you press Send.",
+            "附加到输入框，按发送前不会发出任何内容。";
+        /// Conversation list heading: updated today.
+        history_today: "Today", "今天";
+        /// Conversation list heading: updated yesterday.
+        history_yesterday: "Yesterday", "昨天";
+        /// Conversation list heading: updated in the five days before yesterday.
+        history_week: "Previous 7 days", "过去 7 天";
+        /// Conversation list heading: anything older.
+        history_earlier: "Earlier", "更早";
+        /// The line under the empty conversation list.
+        sidebar_empty_hint: "Start one and it is kept here.", "新建一个对话，它会保存在这里。";
+        /// Tooltip of the All filter.
+        scope_all_hint: "All: every saved conversation", "全部：所有已保存的对话";
+        /// Tooltip of the Global filter.
+        scope_global_hint: "Global: conversations started away from any terminal, such as on this page",
+            "全局：不在任何终端旁开始的对话，例如在本页面开始的";
+        /// Tooltip of the Hosts filter.
+        scope_hosts_hint: "Hosts: conversations started beside a saved host's session; they stay with that host",
+            "主机：在已保存主机的会话旁开始的对话，归属于该主机";
+        /// Tooltip of the Temp filter.
+        scope_sessions_hint: "Temp: conversations started beside a terminal that is not a saved host. They stay listed, but belong to no host once it closes",
+            "临时：在未保存为主机的终端旁开始的对话。终端关闭后仍保留在列表中，但不再归属任何主机";
     }
 }
 
@@ -108,7 +139,6 @@ pub fn day_number_at(unix: u64, offset_secs: i32) -> i64 {
 
 /// The local calendar day `unix` falls on, as days since 1970-01-01.
 #[must_use]
-#[allow(dead_code)] // The conversation list groups its rows by it.
 pub fn local_day_number(unix: u64) -> i64 {
     day_number_at(unix, local_offset_secs(unix))
 }

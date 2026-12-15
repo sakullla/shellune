@@ -633,7 +633,7 @@ fn a_narrow_code_row_draws_its_actions_as_icons_on_one_line(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestAppContext) {
+fn no_message_shows_its_actions_until_hovered_focused_or_opened(cx: &mut TestAppContext) {
     use shellune_storage::AiMessageRole::{Assistant, User};
     let dir = TempDir::new("ai-reply-actions-shown");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
@@ -651,7 +651,8 @@ fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestA
     let pinned = |cx: &mut VisualTestContext, idx| {
         cx.update(|_window, app| view.read(app).ai_reply_actions_pinned_for_test(idx))
     };
-    assert!(pinned(cx, 3), "the last reply shows its actions");
+    // At rest no row of icons shows, not even under the last reply (R7).
+    assert!(!pinned(cx, 3), "the last reply waits for the pointer");
     assert!(!pinned(cx, 1), "an earlier reply waits for the pointer");
     // A question's Edit and Copy wait for the pointer too (R7).
     assert!(!pinned(cx, 0), "the first question waits for the pointer");
@@ -680,6 +681,7 @@ fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestA
         cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
         Some(3)
     );
+    assert!(pinned(cx, 3), "the keyboard shows the last reply's actions");
     assert!(cx.debug_bounds("ai.msg.3.keyboard").is_some());
     // ↑ stops on the question before the reply: its Edit and Copy show (R7).
     press_key(cx, "up");
@@ -688,6 +690,10 @@ fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestA
         Some(2)
     );
     assert!(pinned(cx, 2), "the keyboard shows the question's actions");
+    assert!(
+        !pinned(cx, 3),
+        "the last reply hides again once the keys leave it"
+    );
     assert!(cx.debug_bounds("ai.msg.2.keyboard").is_some());
     // Enter on a question opens its own menu: edit and resend, and copy.
     press_key(cx, "enter");
@@ -735,6 +741,16 @@ fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestA
         None
     );
     assert!(!pinned(cx, 1));
+    assert!(
+        !pinned(cx, 3),
+        "back at rest, the last reply hides its actions"
+    );
+
+    // The last reply's menu shows its row while open, like any other.
+    click(cx, "ai.msg.3.more");
+    assert!(pinned(cx, 3));
+    press_key(cx, "escape");
+    assert!(!pinned(cx, 3));
 }
 
 #[gpui::test]
@@ -2705,4 +2721,420 @@ fn the_token_count_and_the_mode_switch_explain_themselves(cx: &mut TestAppContex
         switched.starts_with(&format!("Mode: {second_mode}.")),
         "{switched}"
     );
+}
+
+/// Rests the pointer on `selector` until its tooltip is drawn, and returns the words
+/// the tooltip says.
+fn ai_tooltip_of(cx: &mut VisualTestContext, selector: &'static str) -> Option<String> {
+    hover(cx, selector);
+    let _ = crate::app::components::take_shown_tooltip();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+    redraw(cx);
+    crate::app::components::take_shown_tooltip()
+}
+
+/// A display-only terminal on screen with the AI docked beside it on an empty
+/// conversation; the terminal ran `blocks` (R11).
+fn ai_beside_blocks<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &TempDir,
+    base_url: &str,
+    blocks: &[(&str, &str, &str)],
+) -> (Entity<ShelluneView>, &'a mut VisualTestContext) {
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(dir, &["Local"], base_url);
+    let (view, cx) = sync_window(cx, dir, &secrets, Destination::LocalShells);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_capture_session(LocalShell::new("sh", "sh"), b"", Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane().cloned())
+        .expect("the terminal is on screen");
+    feed_blocks(&pane, cx, blocks);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("ai.side_panel").is_some(),
+        "the AI is docked beside the terminal"
+    );
+    (view, cx)
+}
+
+/// Beside a terminal whose last command failed, the empty page suggests diagnosing it
+/// and asking about the recent output. Each card attaches its context, puts a question
+/// in the composer and gives it the keyboard, but sends nothing (R11).
+#[gpui::test]
+fn a_suggestion_beside_a_terminal_attaches_its_context_and_waits_for_send(cx: &mut TestAppContext) {
+    use shellune_ai::ContextChip;
+    let dir = TempDir::new("ai-suggest-attach");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx) = ai_beside_blocks(
+        cx,
+        &dir,
+        &server.base_url("/v1"),
+        &[
+            ("cargo build", "Finished", "133;D;0"),
+            (
+                "cargo clippy --workspace",
+                "error: one lint failed",
+                "133;D;1",
+            ),
+        ],
+    );
+    let diagnose = bounds_of(cx, "ai.empty.diagnose_failed");
+    let recent = bounds_of(cx, "ai.empty.recent_output");
+    let example = bounds_of(cx, "ai.example.0");
+    assert!(
+        diagnose.bottom() <= recent.top() && recent.bottom() <= example.top(),
+        "the terminal's suggestions come before the generic examples: \
+         {diagnose:?} {recent:?} {example:?}"
+    );
+    let ux = crate::app::copy::ai_ux::ai_ux_for(Locale::English);
+    assert_eq!(
+        ai_tooltip_of(cx, "ai.empty.diagnose_failed").as_deref(),
+        Some(ux.empty_attach_hint),
+        "the card says it attaches and does not send"
+    );
+    let conversation = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+
+    click(cx, "ai.empty.diagnose_failed");
+    let chips = cx.update(|_window, app| view.read(app).ai_context_for_test().chips().to_vec());
+    assert!(
+        chips.iter().any(|chip| matches!(
+            chip,
+            ContextChip::CommandBlock(block)
+                if block.command.contains("cargo clippy") && block.exit_code == Some(1)
+        )),
+        "the failed command is attached: {chips:?}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some(
+            crate::app::copy::ai_for(Locale::English)
+                .diagnose_failed_prompt
+                .to_owned()
+        ),
+        "the question is prepared in the composer"
+    );
+    assert!(
+        cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "the composer has the keyboard, ready for Send"
+    );
+    assert!(server.recorded_requests().is_empty(), "nothing was sent");
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conversation))
+            .is_empty(),
+        "no turn was recorded"
+    );
+    assert!(
+        cx.debug_bounds("ai.empty_chat").is_some(),
+        "the conversation is still empty"
+    );
+
+    // Something typed is never replaced: the output is attached beside the draft.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("my own words", cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.empty.recent_output");
+    let chips = cx.update(|_window, app| view.read(app).ai_context_for_test().chips().to_vec());
+    assert!(
+        chips
+            .iter()
+            .any(|chip| matches!(chip, ContextChip::RecentTerminalOutput { .. })),
+        "the recent output is attached: {chips:?}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("my own words".to_owned())
+    );
+
+    // With the composer empty, the card prepares its own question.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_ai_prompt_for_test("", cx));
+    });
+    cx.run_until_parked();
+    click(cx, "ai.empty.recent_output");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some(ux.recent_output_prompt.to_owned())
+    );
+    assert!(cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
+    assert!(server.recorded_requests().is_empty(), "nothing was sent");
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+}
+
+/// The failed-command suggestion shows only when a command failed, and away from a
+/// terminal the empty page has only the generic examples (R11).
+#[gpui::test]
+fn the_empty_page_suggests_from_a_terminal_only_what_it_holds(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-suggest-conditions");
+    let (_view, vcx) = ai_beside_blocks(
+        cx,
+        &dir,
+        "https://ai.example.invalid/v1",
+        &[("cargo build", "Finished", "133;D;0")],
+    );
+    assert!(
+        vcx.debug_bounds("ai.empty.diagnose_failed").is_none(),
+        "no failed command, no diagnosis card"
+    );
+    assert!(
+        vcx.debug_bounds("ai.empty.recent_output").is_some(),
+        "a terminal beside the AI offers its recent output"
+    );
+    assert!(vcx.debug_bounds("ai.example.0").is_some());
+    close_test_windows(cx);
+
+    // Away from any terminal: the generic examples alone.
+    let dir = TempDir::new("ai-suggest-no-terminal");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.empty_chat").is_some());
+    assert!(cx.debug_bounds("ai.empty.diagnose_failed").is_none());
+    assert!(cx.debug_bounds("ai.empty.recent_output").is_none());
+    for selector in ["ai.example.0", "ai.example.1", "ai.example.2"] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+}
+
+/// A conversation falls under the section of the local day it was last updated on:
+/// the day turns at local midnight, today's and yesterday's sections are one day
+/// each, the previous 7 days end a week back, and a section with nothing is left out
+/// (R12).
+#[test]
+fn the_conversation_list_sections_by_local_day_and_leaves_empty_ones_out() {
+    const DAY: u64 = 86_400;
+    let sections = ShelluneView::ai_history_sections_for_test;
+    // 2023-11-14 22:13:20 UTC is 06:13:20 on the 15th eight hours east.
+    let now = 1_700_000_000;
+    let east = 8 * 3600;
+    // Local midnight of the 15th, eight hours east.
+    let midnight = 1_699_977_600;
+    let updated = [
+        now,
+        midnight,
+        midnight - 1,
+        midnight - DAY,
+        midnight - DAY - 1,
+        midnight - 5 * DAY - 1,
+        midnight - 6 * DAY - 1,
+        0,
+    ];
+    assert_eq!(
+        sections(&updated, now, east),
+        vec![
+            ("today", 0..2),
+            ("yesterday", 2..4),
+            ("week", 4..6),
+            ("earlier", 6..8),
+        ]
+    );
+    // At UTC the same moments fall on other days: the zone decides.
+    assert_eq!(
+        sections(&[now, midnight - 1], now, 0),
+        vec![("today", 0..2)],
+        "both are on the 14th at UTC"
+    );
+    // A section with nothing in it is not drawn.
+    assert_eq!(
+        sections(&[now, midnight - 30 * DAY], now, east),
+        vec![("today", 0..1), ("earlier", 1..2)]
+    );
+    // A time ahead of the clock reads as today; no conversation, no section.
+    assert_eq!(sections(&[now + 2 * DAY], now, east), vec![("today", 0..1)]);
+    assert!(sections(&[], now, east).is_empty());
+}
+
+/// The full-screen list is sectioned by date, newest first; a search's matches are
+/// sectioned the same way; every scope filter says what it holds (R12).
+#[gpui::test]
+fn the_conversation_list_shows_date_sections_and_explains_its_filters(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::User;
+    const DAY: u64 = 86_400;
+    let dir = TempDir::new("ai-history-sections");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let now = crate::app::notes::now_unix();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for (id, text, at) in [
+                ("global", "nginx returns 502", now),
+                ("thread:yesterday", "rotate logs", now - DAY),
+                ("thread:week", "exit code 137", now - 3 * DAY),
+                ("thread:earlier", "nginx timer backup", now - 40 * DAY),
+            ] {
+                view.ai_push_history_at_for_test(id, User, text, at, cx);
+            }
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.sidebar").is_some());
+
+    // Each heading sits right above the first conversation of its section.
+    let sections = [
+        ("ai.sidebar.group.today", "ai.sidebar.item.0"),
+        ("ai.sidebar.group.yesterday", "ai.sidebar.item.1"),
+        ("ai.sidebar.group.week", "ai.sidebar.item.2"),
+        ("ai.sidebar.group.earlier", "ai.sidebar.item.3"),
+    ];
+    let mut above = None;
+    for (heading, first) in sections {
+        let heading_box = bounds_of(cx, heading);
+        let row = bounds_of(cx, first);
+        assert!(
+            heading_box.bottom() <= row.top() + px(0.5),
+            "{heading} is above {first}: {heading_box:?} {row:?}"
+        );
+        if let Some(previous) = above {
+            assert!(
+                heading_box.top() + px(0.5) >= previous,
+                "{heading} follows the section before it"
+            );
+        }
+        above = Some(row.bottom());
+    }
+
+    let drawn = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).ai_sidebar_sections_for_test(app))
+    };
+    assert_eq!(
+        drawn(cx),
+        vec![
+            ("today", 0..1),
+            ("yesterday", 1..2),
+            ("week", 2..3),
+            ("earlier", 3..4),
+        ]
+    );
+
+    // A search is sectioned too, and sections it empties are not drawn.
+    type_into(cx, "ai.sidebar.search", "nginx");
+    redraw(cx);
+    assert_eq!(drawn(cx), vec![("today", 0..1), ("earlier", 1..2)]);
+    let today = bounds_of(cx, "ai.sidebar.group.today");
+    let earlier = bounds_of(cx, "ai.sidebar.group.earlier");
+    let first = bounds_of(cx, "ai.sidebar.item.0");
+    let second = bounds_of(cx, "ai.sidebar.item.1");
+    assert!(
+        today.bottom() <= first.top() + px(0.5)
+            && first.bottom() <= earlier.top() + px(0.5)
+            && earlier.bottom() <= second.top() + px(0.5),
+        "the matches sit under their own headings: {today:?} {first:?} {earlier:?} {second:?}"
+    );
+    // A search without a match says so, draws no heading and offers nothing to start.
+    type_into(cx, "ai.sidebar.search", "zzzz");
+    redraw(cx);
+    assert!(drawn(cx).is_empty());
+    assert!(cx.debug_bounds("ai.sidebar.empty").is_some());
+    assert!(cx.debug_bounds("ai.sidebar.empty.new").is_none());
+    clear_field(cx, "ai.sidebar.search", 9);
+    redraw(cx);
+    assert_eq!(drawn(cx).len(), 4);
+
+    // Every filter explains itself, each in its own words.
+    let ux = crate::app::copy::ai_ux::ai_ux_for(Locale::English);
+    let mut hints = Vec::new();
+    for (selector, hint) in [
+        ("ai.sidebar.scope.all", ux.scope_all_hint),
+        ("ai.sidebar.scope.global", ux.scope_global_hint),
+        ("ai.sidebar.scope.hosts", ux.scope_hosts_hint),
+        ("ai.sidebar.scope.sessions", ux.scope_sessions_hint),
+    ] {
+        assert_eq!(
+            ai_tooltip_of(cx, selector).as_deref(),
+            Some(hint),
+            "{selector}"
+        );
+        hints.push(hint);
+    }
+    hints.sort_unstable();
+    hints.dedup();
+    assert_eq!(hints.len(), 4);
+}
+
+/// An empty list explains itself and offers a new conversation, which opens (R12).
+#[gpui::test]
+fn an_empty_conversation_list_offers_a_new_conversation(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-history-empty");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let empty = bounds_of(cx, "ai.sidebar.empty");
+    let button = bounds_of(cx, "ai.sidebar.empty.new");
+    let sidebar = bounds_of(cx, "ai.sidebar");
+    assert_inside_box(empty, sidebar, "the empty list is inside the sidebar");
+    assert_inside_box(
+        button,
+        sidebar,
+        "its New conversation button is inside the sidebar",
+    );
+    let before = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+
+    click(cx, "ai.sidebar.empty.new");
+    let after = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    assert_ne!(before, after, "a new conversation is started");
+    assert!(cx.debug_bounds("ai.empty_chat").is_some());
+}
+
+/// The two capture scenes of the empty page beside a terminal and the sectioned list
+/// install their fixtures and reach the state they claim (R11, R12).
+#[cfg(feature = "ui-capture")]
+#[gpui::test]
+fn the_suggestion_and_sectioned_list_captures_reach_their_states(cx: &mut TestAppContext) {
+    for (id, drawn) in [
+        (
+            "ai-empty-terminal",
+            ["ai.empty.diagnose_failed", "ai.empty.recent_output"],
+        ),
+        (
+            "ai-history-grouped",
+            ["ai.sidebar.group.today", "ai.sidebar.group.earlier"],
+        ),
+    ] {
+        let scenario = crate::app::capture::scenarios::SCENARIOS
+            .iter()
+            .find(|scenario| scenario.id == id)
+            .unwrap_or_else(|| panic!("missing capture scenario {id}"));
+        let dir = TempDir::new(&format!("capture-fixture-{id}"));
+        (scenario.prepare)(&dir.path()).unwrap_or_else(|error| panic!("{id}: {error}"));
+        let destination = (scenario.start)().destination();
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, vcx) = sync_window(cx, &dir, &secrets, destination);
+        let variant = scenario.variant(crate::app::capture::scenarios::Variant::dark());
+        vcx.simulate_resize(size(px(variant.width), px(variant.height)));
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            view.update(app, |view, cx| {
+                crate::app::capture::scenarios::install(scenario, variant, view, window, cx)
+                    .unwrap_or_else(|error| panic!("{id}: {error}"));
+            });
+        });
+        for _ in 0..3 {
+            vcx.update(|window, _app| window.refresh());
+            vcx.run_until_parked();
+        }
+        vcx.update(|_window, app| {
+            (scenario.ready)(view.read(app), app).unwrap_or_else(|error| panic!("{id}: {error}"));
+        });
+        for selector in drawn {
+            assert!(vcx.debug_bounds(selector).is_some(), "{id}: {selector}");
+        }
+        close_test_windows(cx);
+    }
 }

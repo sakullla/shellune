@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures_channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton, ScrollWheelEvent,
+    App, ClickEvent, Context, Div, Entity, FontWeight, KeyDownEvent, MouseButton, ScrollWheelEvent,
     SharedString, Window, div, px, relative,
 };
 
@@ -59,6 +59,7 @@ use crate::app::markdown::{
 };
 use crate::app::nav::Destination;
 use crate::app::notes::now_unix;
+use crate::app::terminal::TerminalPane;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Elevated as _, Elevation, Metrics, Tone, palette, radius, spacing};
@@ -4430,25 +4431,13 @@ impl ShelluneView {
             .child(workspace_row)
     }
 
-    /// Collapsible cross-scope conversation sidebar for the full-screen Chat workspace (R3, R4).
-    fn ai_fullscreen_sidebar(&mut self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let strings = copy::ai_for(locale);
-        let active_conv_id = self.ai_conversation_id();
-        let search_placeholder = strings.sidebar_search_short;
-        let search_field = self
-            .ai_panel
-            .sidebar_search
-            .get_or_insert_with(|| {
-                let field = cx.new(|cx| TextField::new(search_placeholder, cx));
-                cx.observe(&field, |_, _, cx| cx.notify()).detach();
-                field
-            })
-            .clone();
-        let query = search_field.read(cx).text().trim().to_ascii_lowercase();
-        let scope_filter = self.ai_panel.sidebar_scope;
-
+    /// The conversations the list shows for `query` under `scope_filter`, newest
+    /// first: a title or any message containing the query, ASCII case aside.
+    fn ai_sidebar_threads(
+        &self,
+        query: &str,
+        scope_filter: AiScopeFilter,
+    ) -> Vec<&shellune_storage::AiConversation> {
         let mut threads: Vec<&shellune_storage::AiConversation> = self
             .ai_history
             .conversations()
@@ -4469,16 +4458,38 @@ impl ShelluneView {
                 }
                 if conv
                     .display_title()
-                    .is_some_and(|t| contains_ascii_case_insensitive(&t, &query))
+                    .is_some_and(|t| contains_ascii_case_insensitive(&t, query))
                 {
                     return true;
                 }
                 conv.messages
                     .iter()
-                    .any(|m| contains_ascii_case_insensitive(&m.content, &query))
+                    .any(|m| contains_ascii_case_insensitive(&m.content, query))
             })
             .collect();
         threads.sort_by_key(|a| std::cmp::Reverse(a.updated_unix));
+        threads
+    }
+
+    /// Collapsible cross-scope conversation sidebar for the full-screen Chat workspace (R3, R4).
+    fn ai_fullscreen_sidebar(&mut self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let active_conv_id = self.ai_conversation_id();
+        let search_placeholder = strings.sidebar_search_short;
+        let search_field = self
+            .ai_panel
+            .sidebar_search
+            .get_or_insert_with(|| {
+                let field = cx.new(|cx| TextField::new(search_placeholder, cx));
+                cx.observe(&field, |_, _, cx| cx.notify()).detach();
+                field
+            })
+            .clone();
+        let query = search_field.read(cx).text().trim().to_ascii_lowercase();
+        let scope_filter = self.ai_panel.sidebar_scope;
+        let threads = self.ai_sidebar_threads(&query, scope_filter);
 
         let new_hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.5);
         let new_chat_button = div()
@@ -4537,25 +4548,32 @@ impl ShelluneView {
             .w_full()
             .flex_nowrap()
             .debug_selector(|| "ai.sidebar.scopes".to_owned());
-        for (filter, label, sel) in [
+        let ux = copy::ai_ux::ai_ux_for(locale);
+        // Each filter says what it holds, since "Temp" and "Global" are not
+        // self-explanatory (R12).
+        for (filter, label, hint, sel) in [
             (
                 AiScopeFilter::All,
                 strings.scope_all,
+                ux.scope_all_hint,
                 "ai.sidebar.scope.all",
             ),
             (
                 AiScopeFilter::Global,
                 strings.scope_global,
+                ux.scope_global_hint,
                 "ai.sidebar.scope.global",
             ),
             (
                 AiScopeFilter::Hosts,
                 strings.scope_hosts,
+                ux.scope_hosts_hint,
                 "ai.sidebar.scope.hosts",
             ),
             (
                 AiScopeFilter::Sessions,
                 strings.scope_sessions_short,
+                ux.scope_sessions_hint,
                 "ai.sidebar.scope.sessions",
             ),
         ] {
@@ -4573,6 +4591,7 @@ impl ShelluneView {
                 .rounded(px(radius::SMALL))
                 .text_size(metrics.caption_size())
                 .cursor_pointer()
+                .tooltip(components::tooltip(hint))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.ai_panel.sidebar_scope = filter;
                     cx.notify();
@@ -4613,21 +4632,102 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HALF));
 
         if threads.is_empty() {
+            // An empty list says why and, when nothing is searched for, offers the way
+            // to start; a search with no match only says so (R12).
+            let searching = !query.is_empty();
             list = list.child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .w_full()
+                    .min_w_0()
                     .px(metrics.scale(spacing::TIGHT))
                     .py(metrics.scale(spacing::LOOSE))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .whitespace_normal()
-                    .child(if query.is_empty() {
-                        strings.sidebar_empty
-                    } else {
-                        strings.sidebar_empty_search
+                    .debug_selector(|| "ai.sidebar.empty".to_owned())
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .whitespace_normal()
+                            .child(if searching {
+                                strings.sidebar_empty_search
+                            } else {
+                                strings.sidebar_empty
+                            }),
+                    )
+                    .when(!searching, |empty| {
+                        empty
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .whitespace_normal()
+                                    .child(ux.sidebar_empty_hint),
+                            )
+                            .child(
+                                components::icon_label_button_sized(
+                                    Icon::Plus,
+                                    strings.new_conversation,
+                                    Variant::Secondary,
+                                    ButtonSize::Compact,
+                                    metrics,
+                                )
+                                .flex_none()
+                                .max_w_full()
+                                .id("ai.sidebar.empty.new")
+                                .debug_selector(|| "ai.sidebar.empty.new".to_owned())
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        let _ = this.ai_new_thread(cx);
+                                        if as_drawer {
+                                            this.ai_panel.sidebar_drawer_open = false;
+                                        }
+                                    },
+                                )),
+                            )
                     }),
             );
         } else {
+            // Newest first, under Today, Yesterday, Previous 7 days and Earlier by the
+            // local day each was last updated; a search's matches are sectioned the
+            // same way, and a section with nothing in it is left out (R12).
+            let updated: Vec<u64> = threads.iter().map(|conv| conv.updated_unix).collect();
+            let today = copy::ai_ux::local_day_number(now);
+            let mut headings = ai_history_sections(&updated, today, copy::ai_ux::local_day_number)
+                .into_iter()
+                .map(|(group, rows)| (rows.start, group))
+                .peekable();
             for (idx, conv) in threads.into_iter().enumerate() {
+                if let Some(&(start, group)) = headings.peek()
+                    && start == idx
+                {
+                    headings.next();
+                    let key = group.key();
+                    list = list.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .min_w_0()
+                            .px(metrics.scale(spacing::TIGHT))
+                            .pt(metrics.scale(if idx == 0 {
+                                spacing::HALF
+                            } else {
+                                spacing::TIGHT
+                            }))
+                            .text_size(metrics.caption_size())
+                            .font_weight(metrics.medium_weight())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .truncate()
+                            .debug_selector(move || format!("ai.sidebar.group.{key}"))
+                            .child(group.heading(locale)),
+                    );
+                }
                 let tid = conv.id.clone();
                 let rename_tid = tid.clone();
                 let delete_tid = tid.clone();
@@ -5277,7 +5377,7 @@ impl ShelluneView {
             let times = ai_times_shown(messages, now_unix(), self.workspace.locale());
             let mut rendered_messages: Vec<Div> = Vec::with_capacity(messages.len() + 2);
             for (idx, msg) in messages.iter().enumerate() {
-                let pinned = self.ai_reply_actions_pinned(idx, last_reply, keyboard);
+                let pinned = self.ai_reply_actions_pinned(idx, keyboard);
                 let msg_id = self
                     .ai_history
                     .get(&conv_id)
@@ -6461,9 +6561,10 @@ impl ShelluneView {
     }
 
     /// What an empty conversation shows: a centered Sparkle emblem, concise privacy
-    /// reassurance, an optional one-click failed-command diagnosis card when the active
-    /// terminal's last command failed, and three starter prompt cards with comfortable
-    /// 8px gaps (R4, R6).
+    /// reassurance, then, beside a terminal, a card that attaches its latest failed
+    /// command (only when one failed) and one that attaches its recent output, and
+    /// three starter prompt cards with comfortable 8px gaps. Every card only prepares
+    /// the composer; none sends (R4, R6, R11).
     fn ai_empty_state(&self, mode: AiSurfaceMode, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
@@ -6481,34 +6582,10 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::TIGHT))
             .mt(metrics.scale(spacing::SNUG));
 
-        // Contextual quick action when the active terminal's latest completed command failed.
-        let latest_failed = self
-            .active_pane()
-            .filter(|_| self.shows_terminal(self.workspace.destination()))
-            .and_then(|pane| {
-                let pane_ref = pane.read(cx);
-                let cwd = pane_ref.directory();
-                let (_, blocks) = pane_ref.recent_command_blocks(10);
-                blocks.rev().find_map(|block| match block.status {
-                    BlockStatus::Exited(code) if code != 0 => {
-                        let cmd_preview = block
-                            .command
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .unwrap_or("")
-                            .to_owned();
-                        (!cmd_preview.is_empty()).then_some((
-                            block.id,
-                            code,
-                            cmd_preview,
-                            cwd.clone(),
-                        ))
-                    }
-                    _ => None,
-                })
-            });
-        if let Some((block_id, exit_code, cmd_preview, cwd)) = latest_failed {
+        // Beside a terminal, suggestions about it come first. Each only attaches its
+        // context and prepares a question; nothing is sent until the user does (R11).
+        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
+        if let Some((block_id, exit_code, cmd_preview, cwd)) = self.ai_latest_failed_block(cx) {
             let title = copy::fill(
                 strings.diagnose_failed_title,
                 &[("code", &exit_code.to_string())],
@@ -6535,8 +6612,9 @@ impl ShelluneView {
                             .bg(hover_bg)
                             .border_color(theme::swatch(palette::DANGER))
                     })
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.ai_diagnose_command_block(block_id, cwd.clone(), cx);
+                    .tooltip(components::tooltip(ux.empty_attach_hint))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.ai_prepare_diagnosis(block_id, cwd.clone(), window, cx);
                     }))
                     .child(
                         icons::icon(
@@ -6569,6 +6647,73 @@ impl ShelluneView {
                                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                                     .truncate()
                                     .child(SharedString::from(cmd_preview)),
+                            ),
+                    ),
+            );
+        }
+        if self.ai_empty_terminal_pane().is_some() {
+            let name = self
+                .active
+                .map(|id| self.tab_trusted_title(id))
+                .unwrap_or_default();
+            let detail = copy::fill(ux.empty_recent_output_detail, &[("name", &name)]);
+            let card_group = SharedString::from("ai-recent-output-card");
+            let hover_bg = theme::swatch(palette::SURFACE_HOVER);
+            let hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.45);
+            let icon_hover = theme::swatch(palette::ACCENT);
+            prompts = prompts.child(
+                div()
+                    .id("ai.empty.recent_output")
+                    .debug_selector(|| "ai.empty.recent_output".to_owned())
+                    .group(card_group.clone())
+                    .flex()
+                    .items_start()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::SNUG))
+                    .py(metrics.scale(spacing::SNUG))
+                    .rounded(px(radius::LARGE))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .bg(theme::swatch(palette::CARD))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg).border_color(hover_border))
+                    .tooltip(components::tooltip(ux.empty_attach_hint))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.ai_prepare_recent_output(window, cx);
+                    }))
+                    .child(
+                        icons::icon(
+                            Icon::Terminal,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        )
+                        .flex_none()
+                        .mt(metrics.scale(spacing::HAIRLINE))
+                        .group_hover(card_group, move |style| style.text_color(icon_hover)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .truncate()
+                                    .child(ux.empty_recent_output),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .truncate()
+                                    .child(SharedString::from(detail)),
                             ),
                     ),
             );
@@ -6715,15 +6860,60 @@ impl ShelluneView {
             .child(prompts)
     }
 
-    /// Attaches a failed command block (with real recorded cwd) and sends a diagnosis prompt.
-    fn ai_diagnose_command_block(
+    /// The active terminal the empty page may suggest about: only while the AI sits
+    /// beside it, never when the terminal is merely open somewhere else (R11).
+    fn ai_empty_terminal_pane(&self) -> Option<&Entity<TerminalPane>> {
+        self.active_pane()
+            .filter(|_| self.shows_terminal(self.workspace.destination()))
+    }
+
+    /// The newest command of that terminal that exited non-zero, as the block, its
+    /// exit code, its first command line and the pane's directory (R11).
+    fn ai_latest_failed_block(
+        &self,
+        cx: &App,
+    ) -> Option<(CommandBlockId, i32, String, Option<String>)> {
+        let pane = self.ai_empty_terminal_pane()?.read(cx);
+        let cwd = pane.directory();
+        let (_, blocks) = pane.recent_command_blocks(10);
+        blocks.rev().find_map(|block| match block.status {
+            BlockStatus::Exited(code) if code != 0 => {
+                let preview = block
+                    .command
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("")
+                    .to_owned();
+                (!preview.is_empty()).then_some((block.id, code, preview, cwd.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    /// Puts `prompt` in the composer unless something is typed there already, and gives
+    /// the composer the keyboard. A suggestion prepares a question; it never sends (R11).
+    fn ai_prefill_prompt(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_ai_prompt_field(cx);
+        if let Some(area) = self.ai_panel.prompt.clone() {
+            if area.read(cx).text().trim().is_empty() {
+                area.update(cx, |area, cx| area.replace_all(prompt, cx));
+            }
+            window.focus(area.read(cx).focus_handle());
+        }
+        cx.notify();
+    }
+
+    /// The empty page's failed-command suggestion: attaches the block (with its real
+    /// recorded directory) and prepares the diagnosis question without sending it (R11).
+    fn ai_prepare_diagnosis(
         &mut self,
         block_id: CommandBlockId,
         cwd: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let conv_id = self.ai_conversation_id();
-        if !self.ai_enabled || self.ai_panel.is_streaming_conversation(&conv_id) {
+        if !self.ai_enabled {
             return;
         }
         let Some(block) = self
@@ -6746,14 +6936,22 @@ impl ShelluneView {
             cx,
         );
         let prompt = copy::ai_for(self.workspace.locale()).diagnose_failed_prompt;
-        self.ensure_ai_prompt_field(cx);
-        if let Some(area) = self.ai_panel.prompt.as_ref() {
-            area.update(cx, |area, cx| area.replace_all(prompt, cx));
-        }
-        if !self.ai_providers.providers().is_empty() {
-            self.ai_send_prompt(cx);
-        } else {
-            cx.notify();
+        self.ai_prefill_prompt(prompt, window, cx);
+    }
+
+    /// The empty page's recent-output suggestion: attaches the active terminal's recent
+    /// output and, once it is attached, prepares a question about it without sending (R11).
+    fn ai_prepare_recent_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_attach_recent_terminal_output(cx);
+        let attached = self
+            .ai_panel
+            .context
+            .chips()
+            .iter()
+            .any(|chip| matches!(chip, ContextChip::RecentTerminalOutput { .. }));
+        if attached {
+            let prompt = copy::ai_ux::ai_ux_for(self.workspace.locale()).recent_output_prompt;
+            self.ai_prefill_prompt(prompt, window, cx);
         }
     }
 
@@ -8670,16 +8868,12 @@ impl ShelluneView {
             .child(bubble.when(keyboard_on, |bubble| bubble.child(ai_keyboard_mark(idx))))
     }
 
-    /// Whether the actions under reply `idx` are shown without the pointer on it: on
-    /// the last reply, on the one the keyboard is on, and on one whose menu is open.
-    fn ai_reply_actions_pinned(
-        &self,
-        idx: usize,
-        last_reply: Option<usize>,
-        keyboard: Option<usize>,
-    ) -> bool {
-        last_reply == Some(idx)
-            || keyboard == Some(idx)
+    /// Whether the actions under message `idx` are shown without the pointer on it:
+    /// while the keyboard is on it or while one of its menus is open. No message keeps
+    /// them shown otherwise, not even the last reply, so a resting transcript is
+    /// free of icons (R7).
+    fn ai_reply_actions_pinned(&self, idx: usize, keyboard: Option<usize>) -> bool {
+        keyboard == Some(idx)
             || self.picker_is_open(PickerKind::AiSaveNote(idx))
             || self.picker_is_open(PickerKind::AiReplyActions(idx))
             || self.picker_is_open(PickerKind::AiUserMessage(idx))
@@ -12640,11 +12834,107 @@ impl ShelluneView {
         Ok(())
     }
 
+    /// Whether the empty page beside a terminal offers both contextual suggestions:
+    /// the AI side panel is open on an empty conversation and the terminal holds a
+    /// failed command (R11).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_ai_suggestions_ready(&self, cx: &App) -> Result<(), String> {
+        if self.session_side_panel != Some(super::SessionSidePanel::Ai) {
+            return Err("the AI side panel is not open".to_owned());
+        }
+        let conversation = self.ai_conversation_id();
+        if self
+            .ai_history
+            .get(&conversation)
+            .is_some_and(|stored| !stored.messages.is_empty())
+        {
+            return Err("the AI conversation is not empty".to_owned());
+        }
+        if self.ai_panel.is_streaming() {
+            return Err("the static AI fixture unexpectedly has a live stream".to_owned());
+        }
+        if self.ai_empty_terminal_pane().is_none() {
+            return Err("no terminal is beside the AI".to_owned());
+        }
+        if self.ai_latest_failed_block(cx).is_none() {
+            return Err("the terminal holds no failed command to suggest".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether the full-screen conversation list holds conversations of every date
+    /// section, newest first (R12).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_ai_history_grouped_ready(
+        &self,
+        messages: usize,
+        cx: &App,
+    ) -> Result<(), String> {
+        self.capture_ai_ready(Some(messages), cx)?;
+        let mut updated: Vec<u64> = self
+            .ai_history
+            .conversations()
+            .iter()
+            .map(|conv| conv.updated_unix)
+            .collect();
+        updated.sort_by_key(|unix| std::cmp::Reverse(*unix));
+        let today = copy::ai_ux::local_day_number(now_unix());
+        let sections = ai_history_sections(&updated, today, copy::ai_ux::local_day_number);
+        if sections.len() != 4 {
+            return Err(format!(
+                "the conversation list falls into {} date sections, not 4",
+                sections.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// The date sections the conversation list draws now, under its search and
+    /// filter: each section's key and its rows, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_sidebar_sections_for_test(
+        &self,
+        cx: &App,
+    ) -> Vec<(&'static str, std::ops::Range<usize>)> {
+        let query = self
+            .ai_panel
+            .sidebar_search
+            .as_ref()
+            .map(|field| field.read(cx).text().trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let updated: Vec<u64> = self
+            .ai_sidebar_threads(&query, self.ai_panel.sidebar_scope)
+            .iter()
+            .map(|conv| conv.updated_unix)
+            .collect();
+        let today = copy::ai_ux::local_day_number(now_unix());
+        ai_history_sections(&updated, today, copy::ai_ux::local_day_number)
+            .into_iter()
+            .map(|(group, rows)| (group.key(), rows))
+            .collect()
+    }
+
+    /// The date sections of a newest-first list of update times read at `now` in a
+    /// zone `offset_secs` east of UTC: each section's key and its rows, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_history_sections_for_test(
+        updated_newest_first: &[u64],
+        now: u64,
+        offset_secs: i32,
+    ) -> Vec<(&'static str, std::ops::Range<usize>)> {
+        let today = copy::ai_ux::day_number_at(now, offset_secs);
+        ai_history_sections(updated_newest_first, today, |unix| {
+            copy::ai_ux::day_number_at(unix, offset_secs)
+        })
+        .into_iter()
+        .map(|(group, rows)| (group.key(), rows))
+        .collect()
+    }
+
     /// Whether the actions under message `idx` show without the pointer, for tests.
     #[cfg(test)]
     pub(crate) fn ai_reply_actions_pinned_for_test(&self, idx: usize) -> bool {
-        let last = self.ai_reply_indices().last().copied();
-        self.ai_reply_actions_pinned(idx, last, self.ai_keyboard_reply())
+        self.ai_reply_actions_pinned(idx, self.ai_keyboard_reply())
     }
 
     /// The reply the keyboard is on while the transcript has the keys, for tests.
@@ -13514,6 +13804,72 @@ fn ai_message_stamp(msg: &AiHistoryMessage, locale: copy::Locale) -> Option<Stri
             )],
         )
     })
+}
+
+/// The date sections of the conversation list (R12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiHistoryGroup {
+    Today,
+    Yesterday,
+    /// The five days before yesterday, so the three newest sections span a week.
+    Week,
+    Earlier,
+}
+
+impl AiHistoryGroup {
+    /// The section's key, as its selector names it.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Yesterday => "yesterday",
+            Self::Week => "week",
+            Self::Earlier => "earlier",
+        }
+    }
+
+    /// The section's heading.
+    fn heading(self, locale: copy::Locale) -> &'static str {
+        let ux = copy::ai_ux::ai_ux_for(locale);
+        match self {
+            Self::Today => ux.history_today,
+            Self::Yesterday => ux.history_yesterday,
+            Self::Week => ux.history_week,
+            Self::Earlier => ux.history_earlier,
+        }
+    }
+
+    /// The section of a conversation last updated on local `day`, read on `today`.
+    /// A day ahead of today (a clock set back) is today; an unknown time is earlier.
+    fn of(updated_unix: u64, day: i64, today: i64) -> Self {
+        if updated_unix == 0 {
+            return Self::Earlier;
+        }
+        match today - day {
+            ..=0 => Self::Today,
+            1 => Self::Yesterday,
+            2..=6 => Self::Week,
+            _ => Self::Earlier,
+        }
+    }
+}
+
+/// Splits a newest-first list of update times into its date sections: each section
+/// with the range of rows under it, in order, an empty section left out. `day_of`
+/// reads the calendar day of a moment, `today` is the day the list is read on (R12).
+fn ai_history_sections(
+    updated_newest_first: &[u64],
+    today: i64,
+    day_of: impl Fn(u64) -> i64,
+) -> Vec<(AiHistoryGroup, std::ops::Range<usize>)> {
+    let mut sections: Vec<(AiHistoryGroup, std::ops::Range<usize>)> = Vec::new();
+    for (row, &updated) in updated_newest_first.iter().enumerate() {
+        let group = AiHistoryGroup::of(updated, day_of(updated), today);
+        match sections.last_mut() {
+            Some((last, range)) if *last == group => range.end = row + 1,
+            _ => sections.push((group, row..row + 1)),
+        }
+    }
+    sections
 }
 
 /// Which messages show their relative time: the first does, and each later one only

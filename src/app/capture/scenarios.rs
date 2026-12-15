@@ -523,6 +523,72 @@ fn seed_ai_history(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("the AI history fixture could not be written: {error}"))
 }
 
+/// The fixed conversation, updated now, plus four more whose last turns fall on
+/// earlier days of the capture's own clock, so the list shows every date section.
+/// Each is one static question and answer; no model produced or receives them.
+fn seed_ai_history_grouped(root: &Path) -> Result<(), String> {
+    const DAY: u64 = 86_400;
+    seed_ai_providers(root)?;
+    let provider = AiProviderStore::at(root)
+        .load()
+        .map_err(|error| format!("the AI provider fixture could not be read: {error}"))?
+        .default_provider_id();
+    let now = crate::app::notes::now_unix();
+    let mut book = AiHistoryBook::new();
+    for (id, scope, question, answer, at) in [
+        (
+            "global",
+            None,
+            "Why did the fixture deployment return HTTP 502?",
+            "Check the upstream health first. This reply is static fixture text.",
+            now,
+        ),
+        (
+            "thread:fixture-yesterday",
+            Some("global"),
+            "How do I rotate the nginx logs without a restart?",
+            "Send USR1 to the master process after moving the files. Static fixture text.",
+            now.saturating_sub(DAY),
+        ),
+        (
+            "thread:fixture-three-days",
+            Some("session:fixture"),
+            "What does exit code 137 mean?",
+            "The process was killed, usually by the OOM killer. Static fixture text.",
+            now.saturating_sub(3 * DAY),
+        ),
+        (
+            "thread:fixture-five-days",
+            Some("global"),
+            "Compare rsync and scp for a large tree",
+            "rsync resumes and skips unchanged files; scp copies everything. Static fixture text.",
+            now.saturating_sub(5 * DAY),
+        ),
+        (
+            "thread:fixture-earlier",
+            Some("global"),
+            "Write a systemd timer that runs a backup nightly",
+            "Pair a oneshot service with a timer using OnCalendar=daily. Static fixture text.",
+            now.saturating_sub(40 * DAY),
+        ),
+    ] {
+        for (role, content, created_unix) in [
+            (AiMessageRole::User, question, at.saturating_sub(5)),
+            (AiMessageRole::Assistant, answer, at),
+        ] {
+            book.push_message_in_scope(
+                id,
+                scope.map(str::to_owned),
+                provider,
+                AiHistoryMessage::new(role, content, created_unix),
+            );
+        }
+    }
+    AiHistoryStore::at(root)
+        .save(&book)
+        .map_err(|error| format!("the AI history fixture could not be written: {error}"))
+}
+
 /// A long Markdown answer: headings, a list, a code block with an unbroken line and
 /// enough paragraphs that the transcript overflows the window. Static text only.
 const AI_LONG_REPLY: &str = "## Where the 502 comes from\n\nThe gateway returns 502 when the upstream closes the connection before a complete response. This reply is static fixture text; no model produced it.\n\n1. Compare the upstream response time with the gateway's `proxy_read_timeout`.\n2. Check whether the upstream restarts during deploys.\n3. Look for connection resets in the upstream log.\n\n```sh\ncurl -sS -o /dev/null -w '%{http_code} %{time_total}\\n' https://status.example.invalid/health?probe=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\njournalctl -u gateway --since '10 min ago' | grep -E 'upstream (prematurely closed|timed out)'\n```\n\n## What to change first\n\nRaise the timeout only after the upstream's own latency is understood. A retry policy hides slow upstreams instead of fixing them, and doubles the load during an incident.\n\n- Keep the original request ID in the incident log.\n- Record the time of each deploy beside the 502 count.\n- Re-run the probe after each change and compare.\n\n## If the upstream is healthy\n\nLook at the gateway itself: worker limits, keep-alive settings and the connection pool. A pool that is too small queues requests until they time out, which shows up as 502 or 504 depending on where the wait ends.\n\nWhen the numbers are in, write them into the runbook so the next incident starts from them.";
@@ -2717,6 +2783,18 @@ fn show_ai_empty(
     _window: &mut Window,
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
+    view.open_ai_panel(cx);
+    Ok(())
+}
+
+/// A display-only integrated terminal holding a failed command, then the AI beside
+/// it on an empty conversation, so its empty page suggests from that terminal.
+fn show_ai_empty_terminal(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    add_integrated_session(view, window, cx, &capture_blocks_content(false))?;
     view.open_ai_panel(cx);
     Ok(())
 }
@@ -5365,6 +5443,21 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: |view, cx| view.capture_ai_ready(Some(0), cx),
     },
     Scenario {
+        id: "ai-empty-terminal",
+        title: "AI · 终端旁空对话的上下文建议",
+        category: Category::Terminal,
+        fixture: "two static provider records and one display-only integrated session fed \
+                  three OSC 133 command blocks (one passed, one failed with exit 1, one \
+                  still running), with the docked AI side panel open on an empty conversation",
+        evidence: "shows the empty page's contextual suggestions beside the terminal: the \
+                   failed-command card and the recent-output card above the generic \
+                   examples; nothing was attached or sent, and no PTY, model or request ran",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_providers,
+        install: show_ai_empty_terminal,
+        ready: |view, cx| view.capture_ai_suggestions_ready(cx),
+    },
+    Scenario {
         id: "ai-history",
         title: "AI · 全屏历史对话与 Markdown",
         category: Category::Overlay,
@@ -5374,6 +5467,21 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_ai_history,
         install: show_ai_empty,
         ready: |view, cx| view.capture_ai_ready(Some(2), cx),
+    },
+    Scenario {
+        id: "ai-history-grouped",
+        title: "AI · 全屏会话列表按日期分组",
+        category: Category::Overlay,
+        fixture: "the fixed two-turn global conversation plus four static conversations in \
+                  isolated ai_history.json, last updated yesterday, three days, five days and \
+                  forty days before the capture's own clock, in the full-screen Chat workspace",
+        evidence: "shows the conversation list newest first under Today, Yesterday, Previous 7 \
+                   days and Earlier headings beside the scope filters; static text only, no \
+                   model produced it and no request was sent",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_history_grouped,
+        install: show_ai_empty,
+        ready: |view, cx| view.capture_ai_history_grouped_ready(2, cx),
     },
     Scenario {
         id: "ai-provider",
@@ -7071,7 +7179,9 @@ mod ai_mcp_notes_registry_tests {
     fn the_static_ai_mcp_and_notes_states_are_registered_at_the_regular_size() {
         let expected = [
             "ai-empty",
+            "ai-empty-terminal",
             "ai-history",
+            "ai-history-grouped",
             "ai-side",
             "ai-provider",
             "mcp-configuration",
