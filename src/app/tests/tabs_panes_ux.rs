@@ -1,0 +1,828 @@
+//! Tab strip and split pane head tests.
+
+use super::*;
+
+#[gpui::test]
+async fn a_bell_in_a_background_tab_marks_it_without_taking_the_screen(cx: &mut TestAppContext) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let tabs = cx.update(|_window, app| view.read(app).open_tabs());
+    let (background, foreground) = (tabs[0], tabs[1]);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(foreground),
+        "the newest shell is the one on screen"
+    );
+
+    feed_session(cx, &view, background, b"\x07");
+
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(foreground),
+        "a bell in another tab must not switch the tab or move the keyboard"
+    );
+    assert!(
+        unread_of(cx, &view, background).bell,
+        "the tab the bell rang in is marked"
+    );
+    assert!(
+        !unread_of(cx, &view, background).finished,
+        "a ring is not a command end"
+    );
+    assert!(
+        unread_of(cx, &view, foreground).is_empty(),
+        "the tab on screen is not marked for another tab's bell"
+    );
+    assert!(
+        cx.debug_bounds("session.tab.mark.bell.0").is_some(),
+        "the strip marks that tab in words, not only in colour"
+    );
+    assert!(
+        cx.debug_bounds("session.tab.mark.bell.1").is_none(),
+        "the tab on screen carries no mark"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).toast_titles())
+            .is_empty(),
+        "a background bell is not a toast that disappears on its own"
+    );
+
+    // Choosing the mark is choosing that tab: it shows the tab and the pane that rang,
+    // which is what clears the mark.
+    click(cx, "session.tab.mark.bell.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(background)
+    );
+    assert!(
+        unread_of(cx, &view, background).is_empty(),
+        "viewing the tab cleared its mark"
+    );
+    // The strip draws from exactly this state, so a cleared tab has nothing to draw.
+    // (The test window keeps a selector's last bounds, so absence is read from the
+    // model the strip renders rather than from a selector that once existed.)
+    assert!(cx.debug_bounds("session.tab.mark.bell.1").is_none());
+}
+
+#[gpui::test]
+async fn a_tab_keeps_its_dot_title_and_close_inside_itself_at_any_width(cx: &mut TestAppContext) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let tabs = cx.update(|_window, app| view.read(app).open_tabs());
+    let (long, connecting) = (tabs[0], tabs[1]);
+    let long_name = "production-database-primary-eu-west-1 replica and log watcher";
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let workspace = view.workspace_mut_for_test();
+            let tab = workspace
+                .tab_of_session(long)
+                .expect("the first session has a tab");
+            assert!(workspace.rename_tab(tab, Some(long_name.to_owned())));
+            // The second session is connecting again, the state whose word used to
+            // widen the tab past the strip's room.
+            assert!(workspace.session_failed(connecting, SessionFailure::ConnectionLost));
+            assert!(workspace.session_reconnecting(connecting));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    wait_for_loading_card(cx);
+    assert_eq!(
+        session_state(cx, &view, connecting),
+        Some(SessionState::Connecting),
+        "the second tab is connecting"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(long)),
+        long_name,
+        "the whole name is the tab's title; the strip only cuts what it draws"
+    );
+
+    // In a narrow window at 115% text the full row does not always fit, so the row
+    // draws its compact form: the hosts tab as its icon and the current session tab
+    // alone, whole, with the list of every tab beside it to reach the other one.
+    for (viewport, zoom) in [
+        (design_window(), Zoom::Regular),
+        (narrow_window(), Zoom::Regular),
+        (design_window(), Zoom::Comfortable),
+        (compact_header_window(), Zoom::Comfortable),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_zoom(zoom);
+                cx.notify();
+            });
+        });
+        cx.simulate_resize(viewport);
+        cx.run_until_parked();
+        let metrics = Metrics::new(zoom);
+        let compact = cx.update(|_window, app| view.read(app).header_compact_for_test());
+        assert_eq!(
+            compact,
+            viewport == compact_header_window() && zoom == Zoom::Comfortable,
+            "only a window narrower than the full row needs the compact form ({viewport:?}, {zoom:?})"
+        );
+        let min = cx.update(|_window, app| view.read(app).tab_min_width_for_test());
+        assert_hosts_tab_whole(cx, viewport);
+        // The pinned hosts tab is its icon alone at every width; its name is in the
+        // tooltip, and the sidebar of the page it opens names the list.
+        assert!(
+            cx.debug_bounds("nav.hosts.title").is_none(),
+            "the hosts tab draws no word ({viewport:?}, {zoom:?})"
+        );
+        // R11: The lightweight tab overview button stays always reachable whenever tabs exist.
+        let listed = cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test());
+        assert!(
+            listed,
+            "the tab overview control stays reachable whenever tabs exist ({viewport:?}, {zoom:?})"
+        );
+        // Nothing beside the strip is pushed out of the window.
+        let mut beside = vec!["header.primary", "palette.open", "nav.settings"];
+        if listed {
+            beside.push("tabs.list.open");
+        }
+        for selector in beside {
+            assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+            assert_pointer_target(cx, selector);
+        }
+        if Platform::current() == Platform::Windows {
+            for selector in ["window.minimize", "window.maximize", "window.close"] {
+                assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+                assert_pointer_target(cx, selector);
+            }
+        }
+        // The current tab is in view, connecting and whole.
+        assert_tab_in_view(cx, "session.tab.1");
+        assert_tab_holds_its_parts(cx, 1, min, metrics);
+        // The connecting tab breathes when motion is allowed and is still otherwise.
+        let breathing = cx.debug_bounds("session.tab.dot.1.pulse").is_some();
+        assert_eq!(
+            breathing,
+            cx.update(|_window, _app| theme::motion_allowed()),
+            "the connecting tab's dot breathes exactly when motion is allowed"
+        );
+        // The other one is reached with the strip's own scroll button when the window
+        // is too narrow for both, and from the list of every tab in a compact row.
+        if compact {
+            click(cx, "tabs.list.open");
+            click(cx, "tabs.list.row.0");
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).active_session()),
+                Some(long),
+                "the list reaches the tab the compact row does not show"
+            );
+        } else {
+            scroll_tab_strip_to_start(cx, &view);
+        }
+        assert_tab_in_view(cx, "session.tab.0");
+        assert_tab_holds_its_parts(cx, 0, min, metrics);
+        // The long name is cut inside its own tab: the title ends before the close
+        // button starts. In a compact row the close floats over the end of the title
+        // and shows under the pointer, so the title has that room (T9); both still
+        // stay inside the tab.
+        let title = bounds_of(cx, "session.tab.title.0");
+        let close = bounds_of(cx, "session.tab.close.0");
+        if compact {
+            let tab = bounds_of(cx, "session.tab.0");
+            assert!(
+                title.right() <= tab.right() + px(0.5) && close.right() <= tab.right() + px(0.5),
+                "the title and the close stay inside the tab at {zoom:?}: {title:?} {close:?} in {tab:?}"
+            );
+        } else {
+            assert!(
+                title.origin.x + title.size.width <= close.origin.x + px(0.5),
+                "the long title stops before its close button at {zoom:?}: {title:?} then {close:?}"
+            );
+        }
+        assert!(
+            cx.debug_bounds("session.tab.dot.0.pulse").is_none(),
+            "a live tab's dot is still"
+        );
+    }
+}
+
+#[gpui::test]
+async fn the_tab_list_keeps_the_marks_readable_in_the_smallest_window_at_large_text(
+    cx: &mut TestAppContext,
+) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let background = cx.update(|_window, app| view.read(app).open_tabs())[0];
+    let viewport = compact_header_window();
+    // The marks are first read on the strip of the design window, the narrowest that
+    // still draws every tab at this size.
+    cx.simulate_resize(design_window());
+    focus_root(&view, cx);
+    for _ in 0..Zoom::ALL.len() {
+        if cx.update(|_window, app| view.read(app).workspace().zoom()) == Zoom::Comfortable {
+            break;
+        }
+        cx.dispatch_action(CycleTextSize);
+        cx.run_until_parked();
+    }
+    feed_session(cx, &view, background, b"\x07");
+    feed_session(cx, &view, background, REPORTED_COMMAND);
+
+    // The marks stay inside the tab's own box rather than sliding over the
+    // neighbouring tab.
+    let tab = bounds_of(cx, "session.tab.0");
+    for selector in [
+        "session.tab.mark.bell.0",
+        "session.tab.mark.finished.0",
+        "session.tab.close.0",
+    ] {
+        assert_stays_inside_box(bounds_of(cx, selector), tab, selector);
+    }
+    assert_pointer_target(cx, "session.tab.close.0");
+
+    // The same holds in Chinese, where the two words are two full-width characters.
+    cx.dispatch_action(ToggleLanguage);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().locale()),
+        Locale::Chinese,
+        "the marks are measured in Chinese too"
+    );
+    let tab = bounds_of(cx, "session.tab.0");
+    for selector in [
+        "session.tab.mark.bell.0",
+        "session.tab.mark.finished.0",
+        "session.tab.close.0",
+    ] {
+        assert_stays_inside_box(bounds_of(cx, selector), tab, selector);
+    }
+
+    // In the smallest window the compact row shows the current tab alone, so the list
+    // of every tab is the way to read the marks there: it fits the window and writes
+    // each mark out in full.
+    cx.simulate_resize(viewport);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).header_compact_for_test()));
+    assert_fits_inside(
+        bounds_of(cx, "tabs.list.open"),
+        viewport,
+        "the all-tabs control",
+    );
+    assert_pointer_target(cx, "tabs.list.open");
+    click(cx, "tabs.list.open");
+    assert_fits_inside(bounds_of(cx, "tabs.list.dialog"), viewport, "the tab list");
+    let row = bounds_of(cx, "tabs.list.row.0");
+    assert_fits_inside(row, viewport, "the row of the marked tab");
+    for selector in ["tabs.list.mark.bell.0", "tabs.list.mark.finished.0"] {
+        assert_stays_inside_box(bounds_of(cx, selector), row, selector);
+        assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+    }
+    assert_pointer_target(cx, "tabs.list.rename.0");
+
+    // Choosing the row shows that tab and clears what it was carrying (R7).
+    click(cx, "tabs.list.row.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(background)
+    );
+    assert!(
+        unread_of(cx, &view, background).is_empty(),
+        "looking at the tab cleared the marks the list showed"
+    );
+}
+
+/// Session tabs stand in the middle of the head, 28 high, after the terminal workspace-return
+/// button, while workspace navigation (`nav.hosts`) lives on the left activity rail on Hosts (R1, R2).
+#[gpui::test]
+async fn the_tabs_are_pills_in_the_middle_of_the_head(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    assert_eq!(theme::Metrics::default().tab_height(), px(28.0));
+    let rail = bounds_of(cx, "nav.rail");
+    let rail_home = bounds_of(cx, "nav.hosts");
+    assert_inside_box(rail_home, rail, "nav.hosts in left activity rail");
+    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+    new_default_shell(cx);
+    redraw(cx);
+    assert!(
+        bounds_of(cx, "content").left() <= px(1.0),
+        "activity rail auto-hides in terminal views for 100% terminal width"
+    );
+    let head = bounds_of(cx, "topbar");
+    let home = bounds_of(cx, "nav.hosts");
+    assert_inside_box(home, head, "terminal workspace-return button in topbar");
+    let tab = bounds_of(cx, "session.tab.0");
+    assert!(
+        (tab.size.height - px(28.0)).abs() <= px(0.5),
+        "a session tab is 28 high: {tab:?}"
+    );
+    assert!(
+        tab.top() > head.top() + px(1.0)
+            && tab.bottom() < head.bottom() - px(1.0)
+            && (tab.center().y - head.center().y).abs() <= px(1.0),
+        "the session tab stands in the middle of the head, clear of its edges: {tab:?} in {head:?}"
+    );
+    assert!(
+        (tab.center().y - home.center().y).abs() <= px(1.0),
+        "a session tab stands on the same row as the workspace-return button: {tab:?} beside {home:?}"
+    );
+    assert!(tab.left() >= home.right(), "{tab:?} after {home:?}");
+}
+
+/// The one tab of a compact row - 720x480 at 115% text - shows at least four letters of
+/// its name: its close button gives the title its room and shows under the pointer
+/// (T9, R2).
+#[gpui::test]
+async fn the_one_compact_tab_shows_four_letters_of_its_name(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(compact_header_window());
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).header_compact_for_test()));
+    let title = cx.update(|_window, app| view.read(app).tab_title_for_test(id));
+    let index = cx
+        .update(|_window, app| view.read(app).open_tabs())
+        .iter()
+        .position(|open| *open == id)
+        .expect("the session has a tab");
+    assert_eq!(index, 0, "the session's tab is the first");
+    let four: String = title.chars().take(4).chain(['\u{2026}']).collect();
+    let need = cx.update(|window, app| {
+        let metrics = view.read(app).workspace().metrics();
+        crate::app::view::tab_title_width(window, &four, metrics)
+    });
+    let label = bounds_of(cx, "session.tab.title.0");
+    let tab = bounds_of(cx, "session.tab.0");
+    assert!(
+        label.size.width + px(2.0) >= need,
+        "the title {title:?} shows less than {four:?} ({need:?}): {label:?} in {tab:?}"
+    );
+    assert!(
+        label.right() <= tab.right() + px(0.5),
+        "the title stays inside its tab"
+    );
+    // The close is still the tab's own target under the pointer.
+    let close = bounds_of(cx, "session.tab.close.0");
+    assert!(
+        close.left() >= tab.left() && close.right() <= tab.right() + px(0.5),
+        "{close:?} in {tab:?}"
+    );
+    assert!(close.size.width >= px(theme::HIT_TARGET) - px(0.5));
+}
+
+/// Consolidated scenario covering: a_narrow_split_keeps_its_pane_heads_buttons_inside_the_pane, start_all_starts_every_waiting_local_pane.
+#[gpui::test]
+async fn split_pane_header_bounds_and_start_all_waiting_panes(cx: &mut TestAppContext) {
+    // --- a_narrow_split_keeps_its_pane_heads_buttons_inside_the_pane ---
+    async fn step_0(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+        cx.simulate_resize(design_window());
+        cx.run_until_parked();
+        if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+            return;
+        }
+        new_default_shell(cx);
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.split_active_for_test(SplitAxis::LeftRight, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(narrow_window());
+        focus_root(&view, cx);
+        cx.dispatch_action(CycleTextSize);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).workspace().zoom()),
+            Zoom::Comfortable
+        );
+
+        // At 720x480 and 115% text a side-by-side pane is narrower than its head: the
+        // name and the "Active" chip give way, and zoom and close stay whole in the pane.
+        let pane = bounds_of(cx, "pane.active");
+        for control in ["pane.zoom", "pane.close"] {
+            let button = bounds_of(cx, control);
+            assert!(
+                button.left() >= pane.left() && button.right() <= pane.right() + px(0.5),
+                "{control} {button:?} is cut by the edge of its pane {pane:?}"
+            );
+            assert!(
+                button.size.width >= px(theme::HIT_TARGET) - px(0.5),
+                "{control} keeps its pointer target, {button:?}"
+            );
+        }
+    }
+    step_0(cx).await;
+    close_test_windows(cx);
+    // --- start_all_starts_every_waiting_local_pane ---
+    async fn step_1(cx: &mut TestAppContext) {
+        let dir = TempDir::new("start-all");
+        seed(&dir.store(), Vec::new());
+        let root = PaneNode::split(
+            SplitAxis::LeftRight,
+            5000,
+            PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
+            PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
+        )
+        .expect("split");
+        let tab = WorkspaceTab::new("Work", root).expect("title");
+        let snapshot =
+            WorkspaceSnapshot::new(vec![tab], PanelConfig::new(false, PanelSection::None))
+                .expect("snapshot");
+        WorkspaceStore::at(dir.path())
+            .save(&snapshot)
+            .expect("snapshot saves");
+
+        let workspace = Workspace::new();
+        let store = HostStore::at(dir.path());
+        let trust = TrustStore::at(dir.path());
+        let (view, cx) = cx.add_window_view(move |_window, cx| {
+            ShelluneView::with_store_and_trust(cx, workspace, store, trust)
+        });
+        cx.simulate_resize(design_window());
+        cx.run_until_parked();
+        if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+            return;
+        }
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).pending_pane_count_for_test()),
+            2
+        );
+        click(cx, "pane.connect_all");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).pending_pane_count_for_test()),
+            0,
+            "both panes started"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).open_sessions().len()),
+            2
+        );
+    }
+    step_1(cx).await;
+}
+
+#[gpui::test]
+async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background_banner(
+    cx: &mut TestAppContext,
+) {
+    // 1. Restored pending tabs answer right-click with tab.menu (connect, duplicate, rename, accents, move, close).
+    let dir = TempDir::new("pending-tab-and-ssh-dup");
+    seed(
+        &dir.store(),
+        vec![stored_host("prod-ssh", "10.0.0.42", 22, "ops", None)],
+    );
+    let host_id = dir.store().load().expect("hosts").hosts()[0].id();
+    let pending_tabs = vec![
+        WorkspaceTab::new(
+            "pending-one",
+            PaneNode::leaf(PaneTarget::remote(host_id), TerminalMode::Classic),
+        )
+        .expect("tab 1"),
+        WorkspaceTab::new(
+            "pending-two",
+            PaneNode::leaf(PaneTarget::remote(host_id), TerminalMode::Classic),
+        )
+        .expect("tab 2"),
+    ];
+    let first_tab_id = pending_tabs[0].id();
+    let snapshot = WorkspaceSnapshot::new(pending_tabs, PanelConfig::default()).expect("snapshot");
+    WorkspaceStore::at(dir.path())
+        .save(&snapshot)
+        .expect("save workspace");
+
+    let (view, vcx) = cx.add_window_view(|_window, cx| {
+        ShelluneView::with_store_and_trust(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            TrustStore::at(dir.path()),
+        )
+    });
+    vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+
+    right_click(vcx, "session.tab.0");
+    assert!(
+        vcx.debug_bounds("tab.menu").is_some(),
+        "right-clicking a restored pending tab opens tab.menu"
+    );
+    for selector in [
+        "tab.menu.connect",
+        "tab.menu.duplicate",
+        "tab.menu.rename",
+        "tab.menu.forwards",
+        "tab.menu.accents",
+        "tab.menu.move_right",
+        "tab.menu.close",
+        "tab.menu.close_others",
+        "tab.menu.close_right",
+    ] {
+        assert!(
+            vcx.debug_bounds(selector).is_some(),
+            "pending tab right-click menu offers {selector}"
+        );
+    }
+    click(vcx, "tab.menu.move_right");
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).workspace().layout().tabs()[1].id()),
+        first_tab_id,
+        "Move Right reorders a pending tab cleanly"
+    );
+
+    // 2. SSH duplicate_session stays in Destination::LocalShells and opens/switches to a new tab
+    //    instead of jumping back to Destination::Hosts; tab.menu & session.more align on core items.
+    let (ssh_view, ssh_cx) = remote_view(cx);
+    ssh_cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    ssh_cx.simulate_resize(design_window());
+    let ssh_one = live_remote(ssh_cx, &ssh_view);
+    show_remote_terminal(ssh_cx, &ssh_view, ssh_one);
+
+    // Check alignment between tab.menu and session.more when >1 tabs exist after duplicating.
+    right_click(ssh_cx, "session.tab.0");
+    for selector in [
+        "tab.menu.duplicate",
+        "tab.menu.rename",
+        "tab.menu.forwards",
+        "tab.menu.accents",
+        "tab.menu.close",
+    ] {
+        assert!(
+            ssh_cx.debug_bounds(selector).is_some(),
+            "tab.menu missing {selector}"
+        );
+    }
+    click(ssh_cx, "tab.menu.duplicate");
+    ssh_cx.run_until_parked();
+    assert_eq!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).workspace().destination()),
+        Destination::LocalShells,
+        "duplicating an SSH tab must stay in the terminal workspace instead of jumping to Hosts"
+    );
+    assert_eq!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).workspace().layout().tabs().len()),
+        2,
+        "duplicating an SSH tab immediately creates a second session tab"
+    );
+    let duplicated_active = ssh_cx.update(|_window, app| ssh_view.read(app).active_session());
+    assert!(
+        duplicated_active.is_some() && duplicated_active != Some(ssh_one),
+        "duplicated SSH tab becomes the active session immediately"
+    );
+    assert!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).connection_inline_for_test()),
+        "duplicated interactive-auth SSH tab renders its inline connection form"
+    );
+    assert!(
+        ssh_cx.debug_bounds("remote.hide").is_none(),
+        "idle pre-dial duplicated SSH form must not offer remote.hide"
+    );
+
+    // Type a password in the duplicated tab's form, switch back to live ssh_one tab,
+    // then switch back to the duplicated tab via click, select_tab, and Command Palette:
+    // the inline password form, its typed secret, and password field focus all survive.
+    type_into(ssh_cx, "remote.password", "dup-secret-pw");
+    assert_eq!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).remote_password_text_for_test(app)),
+        "dup-secret-pw"
+    );
+    click(ssh_cx, "session.tab.0");
+    assert!(
+        !ssh_cx.update(|_window, app| ssh_view.read(app).connection_inline_for_test()),
+        "switching to live tab hides the inline connection form"
+    );
+    click(ssh_cx, "session.tab.1");
+    assert!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).connection_inline_for_test()),
+        "clicking back to duplicated SSH tab restores its inline password form instead of a stuck spinner"
+    );
+    assert_eq!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).remote_password_text_for_test(app)),
+        "dup-secret-pw",
+        "typed password survives switching tabs away and back"
+    );
+    assert!(
+        ssh_cx.update(|window, app| {
+            ssh_view
+                .read(app)
+                .remote_password_focus_for_test(app)
+                .is_focused(window)
+        }),
+        "clicking back to duplicated SSH tab focuses its password input"
+    );
+
+    // Also verify select_tab(0) -> select_tab(1) preserves the inline form.
+    ssh_cx.update(|window, app| ssh_view.update(app, |v, cx| v.select_tab(0, window, cx)));
+    ssh_cx.run_until_parked();
+    ssh_cx.update(|window, app| ssh_view.update(app, |v, cx| v.select_tab(1, window, cx)));
+    ssh_cx.run_until_parked();
+    assert!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).connection_inline_for_test()),
+        "select_tab(1) restores the duplicated SSH tab's inline password form"
+    );
+
+    // Once the duplicated SSH tab actually starts dialling (in_flight), remote.hide appears
+    // and clicking it steps back to the live terminal tab inside LocalShells rather than Hosts.
+    ssh_cx.update(|_window, app| {
+        ssh_view.update(app, |v, cx| v.script_remote_attempt(Vec::new(), cx));
+    });
+    wait_for_loading_card(ssh_cx);
+    assert!(
+        ssh_cx.debug_bounds("remote.hide").is_some(),
+        "once in_flight, remote.hide is offered"
+    );
+    click(ssh_cx, "remote.hide");
+    assert_eq!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).workspace().destination()),
+        Destination::LocalShells,
+        "hiding an in-flight duplicated SSH connection in a multi-tab workspace stays in LocalShells"
+    );
+    assert_eq!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).active_session()),
+        Some(ssh_one),
+        "hiding the duplicated attempt activates the live terminal tab"
+    );
+
+    // Switch back to live ssh_one tab and verify session.more aligns on rename, accents, forwards, close_others, close_right.
+    click(ssh_cx, "session.tab.0");
+    click(ssh_cx, "session.more");
+    for selector in [
+        "session.more.duplicate",
+        "session.more.rename",
+        "session.more.accents",
+        "session.more.forwards",
+        "session.more.close",
+        "session.more.close_others",
+        "session.more.close_right",
+    ] {
+        assert!(
+            ssh_cx.debug_bounds(selector).is_some(),
+            "session.more missing aligned item {selector}"
+        );
+    }
+    ssh_cx.simulate_keystrokes("escape");
+    ssh_cx.run_until_parked();
+
+    // Narrow/short window layout guard across 720x480, 520x480, 440x480 and Dark/Light themes.
+    for appearance in [theme::Appearance::Dark, theme::Appearance::Light] {
+        theme::set_appearance(appearance);
+        for win_size in [
+            size(px(720.0), px(480.0)),
+            size(px(520.0), px(480.0)),
+            size(px(440.0), px(480.0)),
+        ] {
+            ssh_cx.simulate_resize(win_size);
+            ssh_cx.run_until_parked();
+            let vp = ssh_cx.update(|w, _| w.viewport_size());
+            assert_fits_inside(bounds_of(ssh_cx, "terminal.bar"), vp, "terminal.bar");
+            ssh_cx.dispatch_action(crate::app::keymap::ToggleFocusMode);
+            ssh_cx.run_until_parked();
+            assert_fits_inside(bounds_of(ssh_cx, "focus.mode.exit"), vp, "focus.mode.exit");
+            ssh_cx.dispatch_action(crate::app::keymap::ToggleFocusMode);
+            ssh_cx.run_until_parked();
+        }
+    }
+    theme::set_appearance(theme::Appearance::Dark);
+
+    // 3. Split divider keyboard focus, inactive pane 1-click zoom + header double-click zoom,
+    //    and background inactive split pane disconnect banner + 1-click reconnect.
+    let Some((split_view, split_cx, left_id, right_id)) = split_tab(cx) else {
+        return;
+    };
+    let (left_pane_id, _right_pane_id) = split_cx.update(|_window, app| {
+        let leaves = split_view.read(app).workspace().layout().leaves();
+        (leaves[0].id(), leaves[1].id())
+    });
+
+    // Keyboard-focusing the split divider reveals nudge buttons and nudges with arrow keys.
+    assert!(split_cx.debug_bounds("pane.resize.more").is_none());
+    split_cx.update(|window, app| {
+        split_view.update(app, |v, cx| {
+            v.focus_first_split_divider_for_test(window, cx)
+        });
+    });
+    split_cx.run_until_parked();
+    assert!(
+        split_cx.debug_bounds("pane.resize.less").is_some()
+            && split_cx.debug_bounds("pane.resize.more").is_some(),
+        "focusing the split divider reveals the 24x24 nudge buttons"
+    );
+    let ratio_before =
+        split_cx.update(|_window, app| split_view.read(app).layout_ratios_for_test()[0].1);
+    split_cx.simulate_keystrokes("right escape");
+    split_cx.run_until_parked();
+    let ratio_after =
+        split_cx.update(|_window, app| split_view.read(app).layout_ratios_for_test()[0].1);
+    assert!(
+        ratio_after > ratio_before,
+        "Right arrow nudges focused LeftRight divider"
+    );
+
+    // Inactive pane (left_pane_id) offers 1-click Zoom button without pre-activating.
+    let inactive_zoom_sel: &'static str =
+        Box::leak(format!("pane.zoom.{left_pane_id}").into_boxed_str());
+    let zbounds = split_cx
+        .debug_bounds(inactive_zoom_sel)
+        .expect("inactive split pane header exposes one-click zoom button");
+    assert!(zbounds.size.width >= px(24.0) && zbounds.size.height >= px(24.0));
+    split_cx.simulate_click(zbounds.center(), Modifiers::default());
+    split_cx.run_until_parked();
+    assert_eq!(
+        split_cx.update(|_window, app| split_view.read(app).active_session()),
+        Some(left_id),
+        "clicking zoom on an inactive pane focuses it"
+    );
+    assert!(
+        split_cx.update(|_window, app| {
+            split_view
+                .read(app)
+                .workspace()
+                .layout()
+                .active_tab()
+                .and_then(|t| t.zoomed())
+                == Some(left_pane_id)
+        }),
+        "clicking zoom on an inactive pane zooms it in one click"
+    );
+
+    // Double-clicking the pane header toggles zoom back off, and focus returns cleanly.
+    let head_sel: &'static str = Box::leak(format!("pane.head.{left_pane_id}").into_boxed_str());
+    let head_bounds = split_cx.debug_bounds(head_sel).expect("pane header");
+    let head_point = point(head_bounds.origin.x + px(24.0), head_bounds.center().y);
+    split_cx.simulate_event(gpui::MouseDownEvent {
+        position: head_point,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    split_cx.simulate_event(gpui::MouseUpEvent {
+        position: head_point,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+    });
+    split_cx.run_until_parked();
+    assert!(
+        split_cx.update(|_window, app| {
+            split_view
+                .read(app)
+                .workspace()
+                .layout()
+                .active_tab()
+                .and_then(|t| t.zoomed())
+                .is_none()
+        }),
+        "double-clicking a split pane header toggles zoom"
+    );
+
+    // Focus right_id again so left_id is an INACTIVE background split pane, then drop left_id's connection:
+    // top disconnect banner + Reconnect button must appear on left_id immediately BEFORE activation!
+    let right_bounds = bounds_of(split_cx, "pane.idle");
+    split_cx.simulate_click(right_bounds.center(), Modifiers::default());
+    split_cx.run_until_parked();
+    assert_eq!(
+        split_cx.update(|_window, app| split_view.read(app).active_session()),
+        Some(right_id)
+    );
+    split_cx.update(|_window, app| {
+        if let Some(left_pane) = split_view.read(app).pane_of(left_id).cloned() {
+            let tag = left_pane.read(app).tag();
+            left_pane.update(app, |p, cx| {
+                p.adopt_events(
+                    tag,
+                    vec![SourceEvent::Lost("background channel dropped".to_owned())],
+                    cx,
+                );
+            });
+        }
+        split_view.update(app, |v, cx| {
+            let _ = v
+                .workspace_mut_for_test()
+                .session_failed(left_id, shellune_core::SessionFailure::ConnectionLost);
+            cx.notify();
+        });
+    });
+    split_cx.run_until_parked();
+    assert_eq!(
+        split_cx.update(|_window, app| split_view.read(app).active_session()),
+        Some(right_id),
+        "right pane is still the active pane"
+    );
+    assert!(
+        split_cx.debug_bounds("terminal.failure").is_some()
+            && split_cx.debug_bounds("terminal.failure.next").is_some(),
+        "inactive background split pane immediately displays its top disconnect banner and Reconnect button"
+    );
+}

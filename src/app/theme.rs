@@ -2111,7 +2111,10 @@ mod guard {
         for entry in entries {
             let path = entry.expect("a directory entry").path();
             if path.is_dir() {
-                sources(&path, found);
+                // `tests/` holds the submodules of `tests.rs`: test code, like it.
+                if path.file_name().is_some_and(|name| name != "tests") {
+                    sources(&path, found);
+                }
             } else if path.extension().is_some_and(|ext| ext == "rs")
                 && path.file_name().is_some_and(|name| name != "tests.rs")
             {

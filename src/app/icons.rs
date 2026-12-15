@@ -150,11 +150,17 @@ pub enum Icon {
     Sparkle,
     /// Broadcast input: one tab's terminals typed into together (R1).
     Broadcast,
+    /// Corner brackets around a point: focus mode, which hides the chrome around the
+    /// work. Unlike [`Self::Zoom`] it has a centre, and unlike [`Self::Maximize`] and
+    /// [`Self::Fit`] it has no frame.
+    Focus,
+    /// A box with an arrow leaving its corner: move a pane out into a tab of its own.
+    PopOut,
 }
 
 impl Icon {
     /// Every icon, for the asset listing and the tests.
-    pub const ALL: [Self; 66] = [
+    pub const ALL: [Self; 68] = [
         Self::Terminal,
         Self::Server,
         Self::Layers,
@@ -221,6 +227,8 @@ impl Icon {
         Self::Rows,
         Self::Sparkle,
         Self::Broadcast,
+        Self::Focus,
+        Self::PopOut,
     ];
 
     /// The asset path GPUI asks the source for.
@@ -292,6 +300,8 @@ impl Icon {
             Self::Rows => "icons/rows.svg",
             Self::Sparkle => "icons/sparkle.svg",
             Self::Broadcast => "icons/broadcast.svg",
+            Self::Focus => "icons/focus.svg",
+            Self::PopOut => "icons/pop-out.svg",
         }
     }
 
@@ -459,6 +469,12 @@ impl Icon {
             Self::Broadcast => {
                 r#"<circle cx="12" cy="12" r="1.8"/><path d="M8.6 8.6a4.8 4.8 0 0 0 0 6.8"/><path d="M15.4 8.6a4.8 4.8 0 0 1 0 6.8"/><path d="M5.6 5.6a9 9 0 0 0 0 12.8"/><path d="M18.4 5.6a9 9 0 0 1 0 12.8"/>"#
             }
+            Self::Focus => {
+                r#"<path d="M3.5 8V5A1.5 1.5 0 0 1 5 3.5h3"/><path d="M16 3.5h3A1.5 1.5 0 0 1 20.5 5v3"/><path d="M20.5 16v3a1.5 1.5 0 0 1-1.5 1.5h-3"/><path d="M8 20.5H5A1.5 1.5 0 0 1 3.5 19v-3"/><circle cx="12" cy="12" r="3"/>"#
+            }
+            Self::PopOut => {
+                r#"<path d="M18 13.5v5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6h5"/><path d="M14.5 4H20v5.5"/><path d="M20 4l-8.5 8.5"/>"#
+            }
             Self::Camera => {
                 r#"<path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2l1.5-2h6l1.5 2h2A1.5 1.5 0 0 1 20 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z"/><circle cx="12" cy="12.5" r="3.5"/>"#
             }
@@ -545,6 +561,32 @@ mod tests {
             assert!(svg.contains(r#"viewBox="0 0 24 24""#), "{path}: {svg}");
             assert!(svg.contains(r#"stroke-width="1.6""#), "{path}: {svg}");
             assert!(svg.ends_with("</svg>"), "{path}: {svg}");
+        }
+    }
+
+    #[test]
+    fn focus_and_pop_out_are_drawn_apart_from_the_window_and_zoom_shapes() {
+        for icon in [Icon::Focus, Icon::PopOut] {
+            for other in [Icon::Maximize, Icon::Zoom, Icon::Fit] {
+                assert_ne!(
+                    icon.svg_source(),
+                    other.svg_source(),
+                    "{icon:?} vs {other:?}"
+                );
+            }
+        }
+        assert_ne!(Icon::Focus.svg_source(), Icon::PopOut.svg_source());
+    }
+
+    #[test]
+    fn the_icon_files_in_assets_are_the_drawings_the_binary_embeds() {
+        // The binary serves the inline drawing; the copy under assets/icons is for
+        // reading and review, so it has to be the same document.
+        for (icon, file) in [
+            (Icon::Focus, include_str!("../../assets/icons/focus.svg")),
+            (Icon::PopOut, include_str!("../../assets/icons/pop-out.svg")),
+        ] {
+            assert_eq!(file.trim_end(), icon.svg_source(), "{icon:?}");
         }
     }
 

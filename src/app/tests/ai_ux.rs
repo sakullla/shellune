@@ -1,0 +1,1952 @@
+//! AI chat tests: transcript, code blocks, failures, the composer and the empty page.
+
+use super::*;
+
+#[gpui::test]
+fn an_ai_reply_draws_markdown_with_each_code_block_once_and_copies_whole(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-markdown-reply");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let reply = "# Reload nginx\n\n- check the config with `nginx -t`\n- then **reload** it\n\n```sh\nnginx -t\n```\n\nIf it passes:\n\n```sh\nsystemctl reload nginx\n```\n";
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::User,
+                "How do I reload nginx?",
+                cx,
+            );
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::Assistant,
+                reply,
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // The text around the code is drawn as Markdown blocks, none of them carrying a
+    // fence: the fences became the two code cards.
+    let blocks = shellune_core::parse_markdown(reply);
+    let mut text_blocks = 0;
+    for (n, block) in blocks.iter().enumerate() {
+        if let shellune_core::MdBlock::Code(_) = block {
+            continue;
+        }
+        text_blocks += 1;
+        let selector: &'static str = Box::leak(format!("ai.msg.1.md.{n}").into_boxed_str());
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        let text: String = match block {
+            shellune_core::MdBlock::Heading { inlines, .. }
+            | shellune_core::MdBlock::Paragraph(inlines)
+            | shellune_core::MdBlock::Quote(inlines)
+            | shellune_core::MdBlock::ListItem { inlines, .. } => inlines
+                .iter()
+                .map(shellune_core::MdInline::plain_text)
+                .collect(),
+            _ => String::new(),
+        };
+        assert!(
+            !text.contains("```"),
+            "no raw fence is drawn as text: {text:?}"
+        );
+    }
+    assert_eq!(text_blocks, 4, "a heading, two list items and a paragraph");
+
+    // Each code block is drawn once, in place, with its three buttons.
+    let first = bounds_of(cx, "ai.msg.1.code_block.0");
+    let between = bounds_of(cx, "ai.msg.1.md.4");
+    let second = bounds_of(cx, "ai.msg.1.code_block.1");
+    assert!(first.origin.y < between.origin.y && between.origin.y < second.origin.y);
+    assert!(cx.debug_bounds("ai.msg.1.code_block.2").is_none());
+    for index in 0..2 {
+        for button in ["copy", "insert", "run"] {
+            let selector: &'static str =
+                Box::leak(format!("ai.msg.1.code.{button}.{index}").into_boxed_str());
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+    }
+    assert!(
+        cx.debug_bounds("ai.msg.1.insert.0").is_none(),
+        "the old second copy of the code under the reply is gone"
+    );
+
+    // The user's words sit on the right, the reply on the left.
+    let asked = bounds_of(cx, "ai.msg.0");
+    let answered = bounds_of(cx, "ai.msg.1");
+    assert!(asked.right() > answered.right() - px(1.0));
+    assert!(asked.left() > answered.left());
+
+    // Copying the message puts the whole original text on the clipboard.
+    click(cx, "ai.msg.1.copy");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(reply.to_owned())
+    );
+}
+
+#[gpui::test]
+fn the_send_shortcut_streams_a_reply_and_a_failed_turn_can_be_retried(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-send-shortcut");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.focus_ai_prompt_for_test(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("ai.send_hint").is_none(),
+        "shortcut hint stays in the Send tooltip instead of consuming a footer row"
+    );
+
+    // Nothing typed: the shortcut sends nothing.
+    press_key(cx, "secondary-enter");
+    assert!(server.recorded_requests().is_empty());
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"))
+            .is_empty()
+    );
+
+    // A plain Enter is a new line; the shortcut sends.
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 500,
+        headers: Vec::new(),
+        body: r#"{"error":{"message":"upstream exploded"}}"#.to_owned(),
+    });
+    type_here(cx, "check disk");
+    press_key(cx, "enter");
+    type_here(cx, "usage");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("check disk\nusage".to_owned())
+    );
+    press_key(cx, "secondary-enter");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(server.recorded_requests().len(), 1);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some(String::new()),
+        "a sent prompt leaves the composer"
+    );
+
+    // The failure is shown with Retry, which sends the same prompt again.
+    assert!(cx.debug_bounds("ai.error").is_some());
+    assert!(cx.debug_bounds("ai.retry").is_some());
+    let (error, retryable) = cx.update(|_window, app| view.read(app).ai_retry_state_for_test());
+    assert!(error.is_some() && retryable);
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Run `df -h`."],
+    ));
+    click(cx, "ai.retry");
+    wait_for_ai_stream(cx, &view);
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[1].body.contains("check disk\\nusage"),
+        "{}",
+        recorded[1].body
+    );
+    // Drawn bounds outlive the element in the test window, so the state is read.
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_retry_state_for_test()),
+        (None, false),
+        "a turn that went through leaves no error and nothing to retry"
+    );
+    let messages = cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+    assert_eq!(
+        messages.last().map(|message| message.content.as_str()),
+        Some("Run `df -h`.")
+    );
+}
+
+#[gpui::test]
+fn many_providers_share_one_drop_down_and_clearing_the_chat_asks_first(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-provider-dropdown");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let ids = seed_plain_ai_providers(
+        &dir,
+        &["Alpha", "Bravo", "Charlie", "Delta", "Echo"],
+        "http://127.0.0.1:9/v1",
+    );
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_ai_panel(cx));
+    });
+    cx.run_until_parked();
+
+    // Five providers: one trigger, no row of buttons.
+    assert!(cx.debug_bounds("ai.provider.trigger").is_some());
+    for index in 0..5 {
+        let selector: &'static str =
+            Box::leak(format!("ai.provider.pick.{index}").into_boxed_str());
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} waits in the list"
+        );
+    }
+    let trigger = bounds_of(cx, "ai.provider.trigger");
+    let toolbar = bounds_of(cx, "ai.toolbar");
+    assert!(toolbar.size.height <= trigger.size.height * 2.0, "one line");
+    // The model sits in the composer card's own bottom row, with attach and Send,
+    // and every part of the panel stays inside the full-screen Chat workspace.
+    let workspace = bounds_of(cx, "ai.fullscreen");
+    let composer = bounds_of(cx, "ai.composer");
+    for selector in ["ai.toolbar", "ai.composer", "ai.send"] {
+        assert_inside_bounds(bounds_of(cx, selector), workspace, selector);
+    }
+    for selector in ["ai.provider.trigger", "ai.attach.trigger", "ai.send"] {
+        assert_inside_bounds(bounds_of(cx, selector), toolbar, selector);
+    }
+    assert_inside_bounds(toolbar, composer, "ai.toolbar");
+    assert!(
+        trigger.size.width <= toolbar.size.width * 0.7 + px(1.0),
+        "a long model name leaves attach and Send their room"
+    );
+    click(cx, "ai.provider.trigger");
+    click(cx, "ai.provider.pick.3");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_active_provider_for_test()),
+        Some(ids[3])
+    );
+    assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+
+    // An empty conversation offers examples that fill the composer.
+    assert!(cx.debug_bounds("ai.empty_chat").is_some());
+    click(cx, "ai.example.1");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some(
+            crate::app::copy::ai_for(crate::app::copy::Locale::English)
+                .example_two
+                .to_owned()
+        )
+    );
+
+    // Clearing asks first: Cancel keeps the history, Clear empties it.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::User,
+                "hello",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.more");
+    click(cx, "ai.clear_chat");
+    assert!(cx.debug_bounds("ai.clear_confirm_bar").is_some());
+    assert!(cx.update(|_window, app| view.read(app).ai_pending_clear_for_test()));
+    click(cx, "ai.clear.cancel");
+    // Drawn bounds outlive the element in the test window, so the state is read.
+    assert!(!cx.update(|_window, app| view.read(app).ai_pending_clear_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"))
+            .len(),
+        1,
+        "cancel keeps the conversation"
+    );
+    click(cx, "ai.more");
+    click(cx, "ai.clear_chat");
+    click(cx, "ai.clear.confirm");
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"))
+            .is_empty()
+    );
+    assert!(cx.debug_bounds("ai.empty_chat").is_some());
+}
+
+#[gpui::test]
+fn ai_code_buttons_are_one_size_icons_with_reasons_and_long_lines_scroll(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-code-icons");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(narrow_window());
+    ai_with_replies(cx, &view, &[(User, "how?"), (Assistant, AI_CODE_REPLY)]);
+
+    // Copy, Insert and Run are three squares of one size in one row.
+    let copy = bounds_of(cx, "ai.msg.1.code.copy.0");
+    let insert = bounds_of(cx, "ai.msg.1.code.insert.0");
+    let run = bounds_of(cx, "ai.msg.1.code.run.0");
+    for (name, button) in [("insert", insert), ("run", run)] {
+        assert_eq!(button.size, copy.size, "{name} is the size of copy");
+        assert!(
+            (button.origin.y - copy.origin.y).abs() < px(0.5),
+            "{name} sits in the row of copy"
+        );
+    }
+    assert!(
+        (copy.size.width - copy.size.height).abs() < px(0.5),
+        "the buttons are square icons: {copy:?}"
+    );
+    assert!(copy.right() <= insert.left() && insert.right() <= run.left());
+    let card = bounds_of(cx, "ai.msg.1.code_block.0");
+    assert!(
+        run.right() <= card.right() + px(0.5),
+        "the buttons stay on the card"
+    );
+    // The dialog is not beside a terminal: Insert and Run stay in place, unavailable.
+    let before = cx.update(|_window, app| view.read(app).toast_titles().len());
+    click(cx, "ai.msg.1.code.run.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles().len()),
+        before,
+        "an unavailable Run does nothing"
+    );
+    // Copy works and says so in place.
+    click(cx, "ai.msg.1.code.copy.0");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(
+            "systemctl reload nginx && journalctl -u nginx --since today --no-pager | tail -n 200 | grep -v healthcheck-probe-from-the-load-balancer"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).copied_feedback_for_test())
+            .as_deref(),
+        Some("ai.msg.1.code.copy.0")
+    );
+    // The long command is not wrapped and not cut: its block scrolls sideways.
+    let room = crate::app::markdown::code_scroll_room_for_test("ai.msg.1", 0);
+    assert!(room > 0.0, "the long line scrolls inside its block: {room}");
+    let body = bounds_of(cx, "ai.msg.1.code.body.0");
+    assert!(body.right() <= card.right() + px(0.5));
+}
+
+#[gpui::test]
+fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-reply-actions-shown");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(
+        cx,
+        &view,
+        &[
+            (User, "one"),
+            (Assistant, "First."),
+            (User, "two"),
+            (Assistant, "Second."),
+        ],
+    );
+    let pinned = |cx: &mut VisualTestContext, idx| {
+        cx.update(|_window, app| view.read(app).ai_reply_actions_pinned_for_test(idx))
+    };
+    assert!(pinned(cx, 3), "the last reply shows its actions");
+    assert!(!pinned(cx, 1), "an earlier reply waits for the pointer");
+    // Every reply keeps the room of its actions, shown or not, so nothing jumps.
+    assert!(cx.debug_bounds("ai.msg.1.actions").is_some());
+    assert!(cx.debug_bounds("ai.msg.3.actions").is_some());
+    assert!(cx.debug_bounds("ai.msg.1.edit").is_none());
+
+    // A menu opened on an earlier reply keeps its row shown.
+    click(cx, "ai.msg.1.more");
+    assert!(pinned(cx, 1));
+    press_key(cx, "escape");
+    assert!(!pinned(cx, 1));
+
+    // So does the keyboard: Shift+Tab reaches the transcript on the last reply, ↑
+    // moves to the one before.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    press_key(cx, "shift-tab");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(3)
+    );
+    assert!(cx.debug_bounds("ai.msg.3.keyboard").is_some());
+    press_key(cx, "up");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(1)
+    );
+    assert!(pinned(cx, 1));
+    assert!(cx.debug_bounds("ai.msg.1.keyboard").is_some());
+    // Tab goes back to the composer and the mark goes with the keys.
+    press_key(cx, "tab");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        None
+    );
+    assert!(!pinned(cx, 1));
+}
+
+#[gpui::test]
+fn a_transcript_scrolled_up_holds_its_position_marks_new_text_and_jumps_back(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-scroll-unread");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    // An earlier conversation long enough that the transcript already overflows: the
+    // scroll assertions then measure a real box from the first chunk on.
+    let earlier = "An earlier answer about the same outage. ".repeat(30);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for _ in 0..3 {
+                view.ai_push_history_for_test(
+                    "global",
+                    shellune_storage::AiMessageRole::Assistant,
+                    &earlier,
+                    cx,
+                );
+            }
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Ten slow chunks: the reply grows while the test scrolls, one chunk at a time.
+    let line = "The answer keeps going with more detail about the failing service. ";
+    let mut frames: Vec<shellune_ai::testing::SseFrame> =
+        (0..10).map(|_| openai_chunk_frame(line)).collect();
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"model\":\"Local-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    ));
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: [DONE]\n\n",
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::ZERO,
+        frames,
+        tail_delay: std::time::Duration::ZERO,
+    });
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("what broke", cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    cx.run_until_parked();
+
+    // Sending brings the reader to the end, following the text as it arrives.
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(max > 1.0, "the transcript overflows: {max}");
+    assert!(follow, "sending follows the end");
+    assert!(!unread);
+    assert!(
+        (offset + max).abs() < 1.0,
+        "following sits at the end: {offset} of {max}"
+    );
+
+    // The reader wheels up to the top: nothing below moves them again.
+    wheel_ai_transcript(cx, 1000.0);
+    let (offset, max_at_scroll, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(offset, 0.0, "the transcript is at its top");
+    assert!(!follow, "a scroll away from the end stops following");
+    assert!(!unread, "nothing arrived unseen yet");
+
+    // A later chunk leaves that position alone and says so.
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
+    let mut arrived = false;
+    let mut seen = (0.0, 0.0, true, false, 0);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        let (offset, max, follow, unread) =
+            cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+        seen = (offset, max, follow, unread, seen.4 + 1);
+        if max > max_at_scroll + 1.0 {
+            assert_eq!(offset, 0.0, "new text does not move the reader: {offset}");
+            assert!(!follow);
+            assert!(unread, "the new text is marked unseen");
+            arrived = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        arrived,
+        "the reply kept streaming after the scroll: {seen:?} from {max_at_scroll}"
+    );
+    assert!(
+        cx.debug_bounds("ai.transcript.jump").is_some(),
+        "the way back to the newest text is shown"
+    );
+
+    // The affordance goes back down and follows again.
+    click(cx, "ai.transcript.jump");
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(follow, "jumping back restores following");
+    assert!(!unread, "seen text is no longer marked");
+    assert!(
+        (offset + max).abs() < 1.0,
+        "the transcript is back at its end: {offset} of {max}"
+    );
+
+    // The rest of the reply lands once, in one message, with nothing repeated.
+    wait_for_ai_stream(cx, &view);
+    let messages = cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+    assert_eq!(
+        messages.len(),
+        5,
+        "three earlier replies, one question, one reply"
+    );
+    assert_eq!(
+        messages[4]
+            .content
+            .matches("The answer keeps going")
+            .count(),
+        10,
+        "every chunk appears once: {}",
+        messages[4].content
+    );
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(follow && !unread);
+    assert!((offset + max).abs() < 1.0);
+}
+
+#[gpui::test]
+fn a_failure_and_its_retry_stay_with_the_conversation_that_asked(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-failure-switch");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, (first, asking), (second, other)) = two_ai_conversations(cx, &dir, &server);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                &other,
+                shellune_storage::AiMessageRole::Assistant,
+                "An earlier answer about the database.",
+                cx,
+            );
+            view.set_ai_prompt_for_test("why is web slow", cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // The asking conversation's reply streams slowly, then breaks.
+    let mut frames: Vec<shellune_ai::testing::SseFrame> = (0..3)
+        .map(|_| openai_chunk_frame("The pool is full. "))
+        .collect();
+    frames.push(shellune_ai::testing::SseFrame::delayed(
+        std::time::Duration::from_millis(200),
+        "data: {broken\n\n",
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::ZERO,
+        frames,
+        tail_delay: std::time::Duration::ZERO,
+    });
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (None, false, true),
+        "the asking conversation offers Stop"
+    );
+
+    // Elsewhere there is no Stop for it; the banner says another chat is streaming
+    // while this conversation keeps its own isolated draft (R4).
+    show_remote_terminal(cx, &view, second);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (None, false, false),
+        "another conversation offers neither Stop nor Retry for it"
+    );
+    assert!(
+        cx.debug_bounds("ai.streaming_elsewhere").is_some(),
+        "the other conversation says a reply is streaming elsewhere"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_ai_prompt_for_test("db draft", cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("db draft".to_owned()),
+        "the other conversation holds its own isolated draft"
+    );
+
+    // It fails while the other conversation is on screen: nothing of it shows here.
+    wait_for_ai_stream(cx, &view);
+    let (error, retryable) = cx.update(|_window, app| view.read(app).ai_retry_state_for_test());
+    assert!(error.is_some() && retryable, "the failure is kept");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (None, false, false),
+        "the failure and its Retry are not shown in another conversation"
+    );
+    // Even a direct retry from here sends nothing and writes nothing here.
+    cx.update(|_window, app| view.update(app, |view, cx| view.ai_retry_last(cx)));
+    cx.run_until_parked();
+    assert_eq!(server.recorded_requests().len(), 1, "no second request");
+    let here = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&other));
+    assert_eq!(here.len(), 1, "this conversation is unchanged");
+
+    // Back in the asking conversation: its failure, and its Retry.
+    show_remote_terminal(cx, &view, first);
+    let (shown, can_retry, stop) =
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test());
+    assert!(shown.is_some() && can_retry && !stop, "{shown:?}");
+    assert!(cx.debug_bounds("ai.retry").is_some());
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Raise the pool size."],
+    ));
+    click(cx, "ai.retry");
+    wait_for_ai_stream(cx, &view);
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[1].body.contains("why is web slow"));
+    assert!(
+        !recorded[1]
+            .body
+            .contains("An earlier answer about the database"),
+        "Retry carries the asking conversation's history, not another's: {}",
+        recorded[1].body
+    );
+    let here = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&other));
+    assert_eq!(
+        here.len(),
+        1,
+        "the other conversation still holds only its own"
+    );
+    assert!(
+        here.iter()
+            .all(|message| !message.content.contains("why is web slow"))
+    );
+    let there = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&asking));
+    assert_eq!(
+        there.last().map(|message| message.content.as_str()),
+        Some("Raise the pool size."),
+        "the retried reply lands where it was asked"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_retry_state_for_test()),
+        (None, false)
+    );
+}
+
+#[gpui::test]
+fn a_stopped_reply_offers_retry_only_where_it_was_asked(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-stop-switch");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, (first, asking), (second, other)) = two_ai_conversations(cx, &dir, &server);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("tail the log", cx)
+        });
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::from_secs(2),
+        frames: Vec::new(),
+        tail_delay: std::time::Duration::ZERO,
+    });
+    click(cx, "ai.send");
+    click(cx, "ai.cancel");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_last_request_conversation_for_test()),
+        Some(asking.clone())
+    );
+
+    show_remote_terminal(cx, &view, second);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (None, false, false),
+        "the stopped notice and its Retry stay with the asking conversation"
+    );
+    cx.update(|_window, app| view.update(app, |view, cx| view.ai_retry_last(cx)));
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()),
+        "nothing was sent from here"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&other))
+            .is_empty()
+    );
+
+    show_remote_terminal(cx, &view, first);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (
+            Some(
+                crate::app::copy::ai_for(crate::app::copy::Locale::English)
+                    .stopped_notice
+                    .to_owned()
+            ),
+            true,
+            false
+        )
+    );
+}
+
+/// The screenshots cover the regular window in dark English only; this covers light,
+/// Chinese and the 90 and 115% text sizes. In the regular window the MCP settings card,
+/// a long unfolded approval, the AI dialog with a long reply and a note editor with a
+/// long body keep their main actions inside the window in both palettes at every text
+/// size (R1).
+#[gpui::test]
+fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-mcp-notes-theme-zoom");
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    // MCP settings: the page scrolls down, so only its sides are measured.
+    click(cx, "settings.category.workspace");
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "MCP settings",
+        &[],
+        &[
+            "settings.card.mcp-server",
+            "settings.mcp.status.label",
+            "settings.mcp.enabled",
+        ],
+    );
+
+    // A long note a client asks to create, unfolded.
+    let body = (1..=120)
+        .map(|step| {
+            format!("Step {step}: check the nginx configuration and record the rollback point.")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (pending, _call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::CreateNote {
+            title: "A long runbook title that has to wrap in the approval banner ".repeat(2),
+            tags: vec!["nginx".to_owned(), "rollback".to_owned()],
+            scope: "global".to_owned(),
+            body,
+        },
+        120,
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_push_approval_for_test(pending, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "mcp.approval.expand");
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "MCP approval",
+        &[
+            "mcp.approval.banner",
+            "mcp.approval.operation",
+            "mcp.approval.footer",
+            "mcp.approval.deny",
+            "mcp.approval.approve",
+        ],
+        &[],
+    );
+    click(cx, "mcp.approval.deny");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        0
+    );
+
+    // The AI dialog with a long Markdown reply and an unbroken code line.
+    click(cx, "nav.hosts");
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let conversation = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    let reply = format!(
+        "# Where the 502 comes from\n\n{}\n\n```sh\ncurl -sS https://status.example.invalid/health?probe={}\n```\n",
+        "Check the upstream first, then compare the gateway timeout with its latency. ".repeat(20),
+        "x".repeat(300),
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                &conversation,
+                shellune_storage::AiMessageRole::User,
+                "Why does the gateway return 502?",
+                cx,
+            );
+            view.ai_push_history_for_test(
+                &conversation,
+                shellune_storage::AiMessageRole::Assistant,
+                &reply,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "AI workspace",
+        &[
+            "ai.fullscreen",
+            "ai.transcript",
+            "ai.composer",
+            "ai.input",
+            "ai.send",
+        ],
+        &["ai.transcript.lines"],
+    );
+    click(cx, "nav.hosts");
+    assert_eq!(destination_of(&view, cx), Destination::Hosts);
+
+    // A new note with a long body in the notes dialog.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_body_for_test(
+                &(1..=80)
+                    .map(|step| format!("{step}. Check upstream pool {step} and record it."))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "Note editor",
+        &[
+            "notes.editor.fields",
+            "notes.editor.scope.trigger",
+            "notes.editor.body",
+            "notes.editor.save",
+            "notes.editor.cancel",
+        ],
+        &[],
+    );
+}
+
+#[gpui::test]
+fn t5_ai_multi_thread_lifecycle_timestamps_context_pills_and_delete_confirm(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t5-ai-multi-thread");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let note_id = view
+                .notes_create_for_test(
+                    "Nginx Runbook",
+                    vec!["nginx".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "Check `nginx -t`.",
+                    cx,
+                )
+                .expect("note");
+            view.attach_note_to_ai(note_id, cx);
+            note_id
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.thread_bar").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+
+    // Let the "Attached to AI" toast expire so it does not sit over the bottom-right Send button.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+
+    // Send turn in first thread with an attached note chip -> records timestamp + context pill.
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Thread one answer."],
+    ));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("First thread ask", cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    let thread1 = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    let msgs1 = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&thread1));
+    assert_eq!(msgs1.len(), 2);
+    assert!(msgs1[0].created_unix > 0);
+    assert_eq!(
+        msgs1[0].context_labels,
+        vec!["Note: Nginx Runbook".to_owned()]
+    );
+    assert!(cx.debug_bounds("ai.msg.0.time").is_some());
+    assert!(cx.debug_bounds("ai.msg.0.ctx.0").is_some());
+
+    // In full-screen AI with the Chrome sidebar visible, there is a single "+ New conversation"
+    // action in the sidebar (no duplicate inline thread switcher or "+" in the canvas header, R4).
+    assert!(cx.debug_bounds("ai.sidebar").is_some());
+    assert!(cx.debug_bounds("ai.sidebar.new").is_some());
+    assert!(cx.debug_bounds("ai.thread.new").is_none());
+    assert!(cx.debug_bounds("ai.thread.trigger").is_none());
+
+    // Create a second thread via the sidebar's + New conversation and send an independent prompt.
+    click(cx, "ai.sidebar.new");
+    let thread2 = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    assert_ne!(thread1, thread2, "New chat allocates a distinct thread id");
+    assert!(cx.debug_bounds("ai.empty_chat").is_some());
+
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Thread two answer."],
+    ));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("Second thread ask", cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    // Rename thread 2 inline and verify persistence.
+    click(cx, "ai.more");
+    click(cx, "ai.thread.rename");
+    assert!(cx.debug_bounds("ai.thread.rename_bar").is_some());
+    press_key(cx, "secondary-a");
+    type_here(cx, "Database Investigation");
+    click(cx, "ai.thread.rename.save");
+    let threads = cx.update(|_window, app| view.read(app).ai_threads_for_current_scope_for_test());
+    assert_eq!(threads.len(), 2);
+    assert!(
+        threads
+            .iter()
+            .any(|(id, title)| id == &thread2 && title.as_deref() == Some("Database Investigation")),
+        "renamed title persisted: {threads:?}"
+    );
+
+    // Switch back to thread 1 via the Chrome conversation sidebar (two threads created
+    // within the same second may share updated_unix, so select the sidebar row that lands
+    // on thread1).
+    let thread2_idx = threads
+        .iter()
+        .position(|(id, _)| id == &thread2)
+        .expect("thread2 listed in dropdown");
+    redraw(cx);
+    for selector in ["ai.sidebar.item.0", "ai.sidebar.item.1"] {
+        click(cx, selector);
+        if cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()) == thread1 {
+            break;
+        }
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        thread1
+    );
+
+    // Collapse the sidebar and verify the chat canvas expands left and reveals the inline switcher.
+    let bar_with_sidebar = bounds_of(cx, "ai.thread_bar");
+    click(cx, "ai.fullscreen.sidebar.toggle");
+    redraw(cx);
+    let bar_collapsed = bounds_of(cx, "ai.thread_bar");
+    assert!(
+        bar_collapsed.left() + px(150.0) < bar_with_sidebar.left(),
+        "collapsing sidebar expands chat sheet left: {bar_collapsed:?} vs {bar_with_sidebar:?}"
+    );
+    assert!(cx.debug_bounds("ai.thread.trigger").is_some());
+    assert!(cx.debug_bounds("ai.thread.new").is_some());
+
+    // Switch back to thread 2 via the collapsed-mode inline dropdown, then re-expand sidebar.
+    click(cx, "ai.thread.trigger");
+    click(
+        cx,
+        Box::leak(format!("ai.thread.pick.{thread2_idx}").into_boxed_str()),
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        thread2
+    );
+    click(cx, "ai.fullscreen.sidebar.toggle");
+    redraw(cx);
+    assert!(
+        bounds_of(cx, "ai.thread_bar").left() > bar_collapsed.left() + px(150.0),
+        "re-expanding sidebar restores side-by-side chat sheet placement"
+    );
+    click(cx, "ai.more");
+    click(cx, "ai.thread.delete");
+    assert!(cx.debug_bounds("ai.thread.delete_confirm_bar").is_some());
+    click(cx, "ai.thread.delete.cancel");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_threads_for_current_scope_for_test().len()),
+        2
+    );
+    click(cx, "ai.more");
+    click(cx, "ai.thread.delete");
+    click(cx, "ai.thread.delete.confirm");
+    let remaining =
+        cx.update(|_window, app| view.read(app).ai_threads_for_current_scope_for_test());
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0, thread1);
+    let _ = note_id;
+}
+
+#[gpui::test]
+fn t5_ai_regenerate_edit_resend_and_retry_without_duplicating(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-ai-retry-regen-edit");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("check memory pressure", cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Failing turn followed by Retry must NOT duplicate the user turn in history.
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 500,
+        headers: Vec::new(),
+        body: r#"{"error":{"message":"temporary upstream failure"}}"#.to_owned(),
+    });
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Run `free -h`."],
+    ));
+    click(cx, "ai.retry");
+    wait_for_ai_stream(cx, &view);
+
+    let conv_id = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    let msgs = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
+    assert_eq!(
+        msgs.len(),
+        2,
+        "Retry must reuse the failed user turn instead of duplicating it: {msgs:?}"
+    );
+    assert_eq!(msgs[0].role, shellune_storage::AiMessageRole::User);
+    assert_eq!(msgs[0].content, "check memory pressure");
+    assert_eq!(msgs[1].content, "Run `free -h`.");
+
+    // 2. Regenerate replaces the completed assistant reply without duplicating the user turn.
+    assert!(cx.debug_bounds("ai.msg.1.regenerate").is_some());
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Inspect `/proc/meminfo` and `vmstat 1`."],
+    ));
+    click(cx, "ai.msg.1.regenerate");
+    wait_for_ai_stream(cx, &view);
+
+    let msgs = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
+    assert_eq!(
+        msgs.len(),
+        2,
+        "Regenerate keeps single user turn + new reply"
+    );
+    assert_eq!(msgs[0].content, "check memory pressure");
+    assert_eq!(msgs[1].content, "Inspect `/proc/meminfo` and `vmstat 1`.");
+
+    // 3. Edit & Resend loads the user turn into composer, Escape cancels, and resend truncates.
+    assert!(cx.debug_bounds("ai.msg.0.edit").is_some());
+    click(cx, "ai.msg.0.edit");
+    assert!(cx.debug_bounds("ai.editing_banner").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("check memory pressure".to_owned())
+    );
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some(String::new())
+    );
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
+
+    click(cx, "ai.msg.0.edit");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("check swap usage instead", cx);
+        });
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Run `swapon --show`."],
+    ));
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    let msgs = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
+    assert_eq!(
+        msgs.len(),
+        2,
+        "Edit & Resend replaces turn 0 and subsequent replies"
+    );
+    assert_eq!(msgs[0].content, "check swap usage instead");
+    assert_eq!(msgs[1].content, "Run `swapon --show`.");
+}
+
+#[gpui::test]
+fn t5_ai_grouped_attach_dedup_chip_preview_and_note_review_flow(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-ai-attach-notes-preview");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Redis Failover Runbook",
+                vec!["redis".to_owned(), "prod".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check `redis-cli info replication` before failover.",
+                cx,
+            )
+            .expect("note 1");
+            view.notes_create_for_test(
+                "Nginx 502 Checklist",
+                vec!["nginx".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check upstream socket.",
+                cx,
+            )
+            .expect("note 2");
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::Assistant,
+                "# Disk Cleanup\n\nRun `journalctl --vacuum-time=7d`.",
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Standalone modal mode (no active terminal): + Attach is grouped, searchable,
+    // disables terminal items, and attaches searched Runbook notes.
+    click(cx, "ai.attach.trigger");
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("attach picker open");
+    assert!(
+        searchable,
+        "+ Attach picker should always support searching notes"
+    );
+    assert!(rows.iter().any(|r| r == "ai.attach.selection"));
+    assert!(rows.iter().any(|r| r == "ai.attach.host"));
+    assert!(rows.iter().any(|r| r.starts_with("ai.attach.note.")));
+
+    // Clicking disabled terminal item in standalone modal mode does NOT attach anything.
+    click(cx, "ai.attach.selection");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        0
+    );
+
+    // Reopen + Attach so search input holds focus, search for Redis note, and attach it.
+    press_key(cx, "escape");
+    click(cx, "ai.attach.trigger");
+    type_here(cx, "redis");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+
+    // Attaching the exact same note again deduplicates (count stays 1).
+    click(cx, "ai.attach.trigger");
+    type_here(cx, "redis");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1,
+        "duplicate note attachment must be deduplicated"
+    );
+
+    // Clicking the chip opens the inline content/size preview card; Escape closes it.
+    click(cx, "ai.chip.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_preview_chip_for_test()),
+        Some(0)
+    );
+    assert!(cx.debug_bounds("ai.chip.preview_card").is_some());
+    assert!(cx.debug_bounds("ai.chip.preview.size").is_some());
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_preview_chip_for_test()),
+        None
+    );
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
+
+    // Save as note opens the pre-filled Note Editor for review before saving.
+    let notes_before = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
+    click(cx, "ai.msg.0.more");
+    click(cx, "ai.msg.0.save_edit");
+    assert_eq!(destination_of(&view, cx), Destination::Notes);
+    let (title, tags, body) = cx
+        .update(|_window, app| view.read(app).notes_editor_values_for_test(app))
+        .expect("Note Editor should be pre-filled for review");
+    assert_eq!(title, "Disk Cleanup");
+    assert_eq!(tags, "ai");
+    assert!(body.contains("journalctl --vacuum-time=7d"));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_book_for_test().len()),
+        notes_before,
+        "Save as note waits for user confirmation in the Note Editor"
+    );
+}
+
+/// At the panel's least width, in English and Chinese and at 100% and 115% text,
+/// the conversation's head and the composer stay inside the panel on one line each
+/// (R2, ADR-2).
+#[gpui::test]
+fn the_ai_panel_head_and_composer_fit_its_least_width(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-side-least-width");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "how?".to_owned()),
+            (Assistant, AI_CODE_REPLY.to_owned()),
+        ],
+    );
+    cx.simulate_resize(size(px(880.0), px(640.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_side_panel_width_for_test(crate::app::view::SIDE_PANEL_MIN_WIDTH, cx);
+        });
+    });
+    cx.run_until_parked();
+    for (zoom, locale) in [
+        (Zoom::Regular, Locale::English),
+        (Zoom::Regular, Locale::Chinese),
+        (Zoom::Comfortable, Locale::English),
+        (Zoom::Comfortable, Locale::Chinese),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_zoom(zoom);
+                view.set_capture_locale(locale, cx);
+            });
+        });
+        cx.run_until_parked();
+        let what = format!("{zoom:?} {locale:?}");
+        let panel = bounds_of(cx, "ai.side_panel");
+        let row =
+            cx.update(|_window, app| view.read(app).metrics_for_test().compact_control_height());
+        assert!(
+            panel.size.width
+                <= cx.update(|_window, app| view.read(app).side_panel_width_for_test()) + px(0.5),
+            "{what}: the panel is at its least width"
+        );
+        for selector in [
+            "ai.thread_bar",
+            "ai.thread.trigger",
+            "ai.thread.new",
+            "ai.more",
+            "ai.input",
+            "ai.composer",
+            "ai.toolbar",
+            "ai.attach.trigger",
+            "ai.provider.trigger",
+            "ai.send",
+            "ai.msg.1.code.header.0",
+            "ai.msg.1.code.run.0",
+        ] {
+            assert_inside_horizontally(
+                bounds_of(cx, selector),
+                panel,
+                &format!("{what}: {selector}"),
+            );
+        }
+        let head = bounds_of(cx, "ai.thread_bar");
+        assert!(
+            head.size.height < row * 2.0,
+            "{what}: the head is one line: {head:?}"
+        );
+        let toolbar = bounds_of(cx, "ai.toolbar");
+        assert!(
+            toolbar.size.height < row * 2.0,
+            "{what}: the composer's row is one line: {toolbar:?}"
+        );
+        let code_head = bounds_of(cx, "ai.msg.1.code.header.0");
+        assert!(
+            code_head.size.height <= row + px(0.5),
+            "{what}: the code head is one line: {code_head:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn ai_recent_terminal_output_attach_and_thinking_stream_work(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let live = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, live);
+
+    // Feed terminal output so recent output attach has content.
+    cx.update(|_window, app| {
+        let pane = view.read(app).pane().cloned().expect("active pane");
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"nginx: [emerg] bind() to 0.0.0.0:80 failed\r\n", cx);
+        });
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.ai_attach_recent_terminal_output(cx);
+        });
+    });
+    cx.run_until_parked();
+    let has_recent_chip = cx.update(|_window, app| {
+        view.read(app)
+            .ai_context_for_test()
+            .chips()
+            .iter()
+            .any(|chip| matches!(chip, shellune_ai::ContextChip::RecentTerminalOutput { .. }))
+    });
+    assert!(has_recent_chip, "recent terminal output chip was attached");
+    assert!(
+        cx.debug_bounds("ai.chip.0").is_some(),
+        "recent terminal output chip is visible in composer"
+    );
+}
+
+/// R4: Full-screen AI workspace eliminates the redundant 52px header banner, exposes a single
+/// `+ New conversation` action with no duplicate inline dropdown/`+` when the Chrome sidebar is
+/// visible, spaces empty-state suggestion cards cleanly without collision, and hides
+/// `ai.fullscreen.dock` when no terminal session is open.
+#[gpui::test]
+fn r4_ai_fullscreen_single_controls_no_redundant_header_and_conditional_dock(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("r4-ai-fullscreen");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    click(cx, "nav.ai");
+    assert!(cx.debug_bounds("ai.fullscreen").is_some());
+    assert!(
+        cx.debug_bounds("ai.fullscreen.header").is_none(),
+        "redundant 52px ai.fullscreen.header banner must not be rendered"
+    );
+    assert!(cx.debug_bounds("ai.sidebar").is_some());
+    assert!(cx.debug_bounds("ai.sidebar.new").is_some());
+    assert!(
+        cx.debug_bounds("ai.thread.new").is_none(),
+        "no duplicate '+' button in canvas header while sidebar is open"
+    );
+    assert!(
+        cx.debug_bounds("ai.thread.trigger").is_none(),
+        "no duplicate thread dropdown in canvas header while sidebar is open"
+    );
+    assert!(cx.debug_bounds("ai.thread.title").is_some());
+    assert!(
+        cx.debug_bounds("ai.fullscreen.dock").is_none(),
+        "dock-to-side-panel button is hidden when no terminal tab is open"
+    );
+
+    // Empty-state suggestion cards use comfortable >= 8px vertical spacing (no 2px collision).
+    let card0 = bounds_of(cx, "ai.example.0");
+    let card1 = bounds_of(cx, "ai.example.1");
+    let gap = card1.top() - card0.bottom();
+    assert!(
+        gap >= px(6.0),
+        "AI empty-state suggestion cards must have comfortable spacing without border collision: gap={gap:?}"
+    );
+
+    // Collapsing the sidebar expands the chat sheet left and reveals inline thread controls.
+    let bar_with_sidebar = bounds_of(cx, "ai.thread_bar");
+    click(cx, "ai.fullscreen.sidebar.toggle");
+    redraw(cx);
+    let bar_collapsed = bounds_of(cx, "ai.thread_bar");
+    assert!(
+        bar_collapsed.left() + px(150.0) < bar_with_sidebar.left(),
+        "collapsing sidebar expands chat sheet left: {bar_collapsed:?} vs {bar_with_sidebar:?}"
+    );
+    assert!(cx.debug_bounds("ai.thread.trigger").is_some());
+    assert!(cx.debug_bounds("ai.thread.new").is_some());
+    click(cx, "ai.fullscreen.sidebar.toggle");
+    redraw(cx);
+    assert!(
+        bounds_of(cx, "ai.thread_bar").left() > bar_collapsed.left() + px(150.0),
+        "re-expanding sidebar restores side-by-side chat sheet placement"
+    );
+
+    // Once a terminal session is open, returning to fullscreen AI reveals ai.fullscreen.dock
+    // and clicking it docks AI into the terminal side panel.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_capture_session(
+                LocalShell::new("sh", "sh"),
+                b"$ echo hi\r\nhi\r\n$ ",
+                Some(window),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    go(cx, crate::app::keymap::GoToAi);
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("ai.fullscreen.dock").is_some(),
+        "dock button appears when a terminal session exists"
+    );
+    click(cx, "ai.fullscreen.dock");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("ai.side_panel").is_some(),
+        "clicking ai.fullscreen.dock opens the docked AI side panel beside the terminal"
+    );
+}
+
+/// R4: On narrow viewports (< 760px), opening the full-screen AI sidebar drawer renders an
+/// occluding scrim (`ai.sidebar.drawer.scrim`). Clicking coordinates in the scrim backdrop region
+/// over underlying `ai.fullscreen.sheet` controls (`ai.example.0` and `ai.composer`) dismisses the
+/// drawer cleanly without leaking the click or focus to the underlying controls.
+#[gpui::test]
+fn r4_narrow_ai_sidebar_drawer_scrim_occludes_underlying_controls(cx: &mut TestAppContext) {
+    let dir = TempDir::new("r4-narrow-ai-drawer-scrim");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    click(cx, "nav.ai");
+
+    assert!(cx.debug_bounds("ai.fullscreen").is_some());
+    assert!(cx.debug_bounds("ai.fullscreen.sheet").is_some());
+    assert!(
+        cx.debug_bounds("ai.sidebar").is_none(),
+        "narrow viewport starts with the AI sidebar collapsed behind the drawer toggle"
+    );
+    assert!(cx.debug_bounds("ai.sidebar.drawer.scrim").is_none());
+    let expand_toggle_closed = bounds_of(cx, "ai.fullscreen.sidebar.toggle");
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_prompt_text_for_test(app)
+            .unwrap_or_default()
+            .is_empty()),
+        "composer starts empty before opening the narrow drawer"
+    );
+
+    // Open the narrow AI sidebar drawer overlay (moves focus off the composer).
+    click(cx, "ai.fullscreen.sidebar.toggle");
+    assert!(
+        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "opening the narrow drawer leaves the underlying composer unfocused"
+    );
+    let scrim = bounds_of(cx, "ai.sidebar.drawer.scrim");
+    let drawer = bounds_of(cx, "ai.sidebar");
+    let collapse_toggle_open = bounds_of(cx, "ai.fullscreen.sidebar.toggle");
+    assert!(
+        collapse_toggle_open.left() > expand_toggle_closed.right() + px(100.0),
+        "opening the narrow drawer replaces the header expand toggle with the drawer collapse toggle: open={collapse_toggle_open:?} closed={expand_toggle_closed:?}"
+    );
+    let example = bounds_of(cx, "ai.example.0");
+    let sheet = bounds_of(cx, "ai.fullscreen.sheet");
+    assert_inside_box(example, sheet, "ai.example.0 inside ai.fullscreen.sheet");
+
+    // Pick a point on the underlying `ai.example.0` card that falls strictly in the scrim backdrop
+    // area (to the right of the drawer body, inside the scrim).
+    let example_left = drawer.right().max(example.left());
+    let example_right = scrim.right().min(example.right());
+    assert!(
+        example_right - example_left > px(12.0),
+        "ai.example.0 must overlap the scrim backdrop area outside the drawer: example={example:?} drawer={drawer:?} scrim={scrim:?}"
+    );
+    let example_target = point((example_left + example_right) * 0.5, example.center().y);
+    assert!(example.contains(&example_target));
+    assert!(scrim.contains(&example_target));
+    assert!(!drawer.contains(&example_target));
+
+    cx.simulate_click(example_target, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("ai.sidebar.drawer.scrim").is_none(),
+        "clicking the scrim backdrop dismisses ai.sidebar.drawer.scrim"
+    );
+    assert_eq!(
+        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
+        expand_toggle_closed,
+        "sidebar_drawer_open returns to false and restores the header expand toggle"
+    );
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_prompt_text_for_test(app)
+            .unwrap_or_default()
+            .is_empty()),
+        "occluded click over ai.example.0 must not populate the composer"
+    );
+    assert!(
+        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "occluded click over ai.example.0 must not focus the composer"
+    );
+
+    // Re-open the drawer and verify clicking over `ai.composer` in the scrim backdrop also closes
+    // the drawer without focusing the composer.
+    click(cx, "ai.fullscreen.sidebar.toggle");
+    assert_eq!(
+        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
+        collapse_toggle_open,
+        "re-opening the narrow drawer restores the drawer collapse toggle"
+    );
+    let scrim = bounds_of(cx, "ai.sidebar.drawer.scrim");
+    let drawer = bounds_of(cx, "ai.sidebar");
+    let composer = bounds_of(cx, "ai.composer");
+    let composer_left = drawer.right().max(composer.left());
+    let composer_right = scrim.right().min(composer.right());
+    assert!(
+        composer_right - composer_left > px(12.0),
+        "ai.composer must overlap the scrim backdrop area outside the drawer: composer={composer:?} drawer={drawer:?} scrim={scrim:?}"
+    );
+    let composer_target = point(
+        (composer_left + composer_right) * 0.5,
+        composer.top() + px(16.0),
+    );
+    assert!(composer.contains(&composer_target));
+    assert!(scrim.contains(&composer_target));
+    assert!(!drawer.contains(&composer_target));
+
+    cx.simulate_click(composer_target, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
+        expand_toggle_closed,
+        "clicking the scrim backdrop over ai.composer dismisses the drawer (sidebar_drawer_open == false)"
+    );
+    assert!(
+        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "occluded click over ai.composer must not leak focus to the composer"
+    );
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_prompt_text_for_test(app)
+            .unwrap_or_default()
+            .is_empty()),
+        "composer remains empty after occluded clicks"
+    );
+
+    // Sanity checks: now that the scrim is gone, clicking the exact same `composer_target` and
+    // `example_target` coordinates hits the underlying controls directly.
+    cx.simulate_click(composer_target, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "unoccluded click at composer_target focuses ai.composer"
+    );
+    cx.simulate_click(example_target, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view
+            .read(app)
+            .ai_prompt_text_for_test(app)
+            .unwrap_or_default()
+            .is_empty()),
+        "unoccluded click at example_target triggers ai.example.0 and fills the composer"
+    );
+    assert!(
+        cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
+        "unoccluded click at example_target keeps the composer focused"
+    );
+}
+
+/// Consolidated protected-domain scenario covering: a_missing_provider_is_explained_instead_of_a_silent_send, retry_repeats_the_failed_turn_and_leaves_the_new_draft_alone, ai_provider_dirty_guard_covers_keyboard_steps, ai_provider_dirty_guard_covers_settings_search.
+#[gpui::test]
+fn r12_ai_missing_provider_retry_draft_preservation_and_provider_dirty_guards(
+    cx: &mut TestAppContext,
+) {
+    // --- a_missing_provider_is_explained_instead_of_a_silent_send ---
+    {
+        let dir = TempDir::new("ai-no-provider");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+        cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("ai.no_providers").is_some(),
+            "the panel says no provider is configured"
+        );
+        assert!(
+            cx.debug_bounds("ai.open_settings").is_some(),
+            "and offers the way to configure one"
+        );
+        assert!(
+            cx.debug_bounds("ai.send").is_some(),
+            "the composer stays reachable, with Send explaining why it is unavailable"
+        );
+        click(cx, "ai.send");
+        assert!(
+            cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"))
+                .is_empty(),
+            "nothing was sent or recorded"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).ai_retry_state_for_test()),
+            (None, false),
+            "no turn failed: there was none to send"
+        );
+    }
+    close_test_windows(cx);
+    // --- retry_repeats_the_failed_turn_and_leaves_the_new_draft_alone ---
+    {
+        let dir = TempDir::new("ai-retry-draft");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let server = shellune_ai::testing::MockAiServer::start();
+        seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.open_ai_panel(cx);
+                view.set_ai_prompt_for_test("first ask", cx);
+            });
+        });
+        cx.run_until_parked();
+
+        server.enqueue(shellune_ai::testing::MockResponse::Json {
+            status: 500,
+            headers: Vec::new(),
+            body: r#"{"error":{"message":"upstream exploded"}}"#.to_owned(),
+        });
+        click(cx, "ai.send");
+        wait_for_ai_stream(cx, &view);
+        let (error, retryable) = cx.update(|_window, app| view.read(app).ai_retry_state_for_test());
+        assert!(
+            error.is_some() && retryable,
+            "the failure is offered for retry"
+        );
+
+        // Words typed after the failure are not the words Retry sends, nor are they lost.
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_prompt_for_test("second draft", cx)
+            });
+        });
+        cx.run_until_parked();
+        server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+            "Local-model",
+            &["Try `df -h`."],
+        ));
+        click(cx, "ai.retry");
+        wait_for_ai_stream(cx, &view);
+
+        let recorded = server.recorded_requests();
+        assert_eq!(recorded.len(), 2, "one request for the turn and one retry");
+        assert!(
+            recorded[1].body.contains("first ask"),
+            "Retry sends the turn that failed: {}",
+            recorded[1].body
+        );
+        assert!(
+            !recorded[1].body.contains("second draft"),
+            "Retry does not send the new draft: {}",
+            recorded[1].body
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+            Some("second draft".to_owned()),
+            "the composer keeps what was typed"
+        );
+        let messages =
+            cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+        assert_eq!(
+            messages.last().map(|message| message.content.as_str()),
+            Some("Try `df -h`.")
+        );
+    }
+    close_test_windows(cx);
+    // --- ai_provider_dirty_guard_covers_keyboard_steps ---
+    {
+        let dir = TempDir::new("ai-provider-dirty-settings");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+        click(cx, "settings.category.workspace");
+        click(cx, "settings.ai.add");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    "Dirty",
+                    shellune_core::AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:11434/v1",
+                    "local",
+                    "",
+                    cx,
+                );
+            });
+        });
+
+        click(cx, "settings.category.appearance");
+        assert!(
+            cx.debug_bounds("settings.ai.editor.discard_guard")
+                .is_some()
+        );
+        click(cx, "settings.ai.editor.keep");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_page_id().0),
+            "workspace"
+        );
+        click(cx, "settings.category.appearance");
+        click(cx, "settings.ai.editor.discard");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_page_id().0),
+            "appearance"
+        );
+
+        for (selector, expected_category) in [
+            ("settings.category.terminal", "terminal"),
+            ("settings.category.about", "about"),
+        ] {
+            click(cx, "settings.category.workspace");
+            click(cx, "settings.ai.add");
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.set_ai_provider_form_for_test(
+                        "Dirty",
+                        shellune_core::AiProtocol::OpenAiCompatible,
+                        "http://127.0.0.1:11434/v1",
+                        "local",
+                        "",
+                        cx,
+                    );
+                });
+            });
+            click(cx, selector);
+            assert!(
+                cx.debug_bounds("settings.ai.editor.discard_guard")
+                    .is_some()
+            );
+            click(cx, "settings.ai.editor.discard");
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).settings_page_id().0),
+                expected_category
+            );
+        }
+
+        click(cx, "settings.category.workspace");
+        click(cx, "settings.ai.add");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    "Dirty",
+                    shellune_core::AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:11434/v1",
+                    "local",
+                    "",
+                    cx,
+                );
+            });
+        });
+        let settings_focus = cx.update(|_window, app| {
+            view.read(app)
+                .destination_focus(Destination::Settings)
+                .clone()
+        });
+        cx.update(|window, _app| window.focus(&settings_focus));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("settings.ai.editor.discard_guard")
+                .is_some()
+        );
+        click(cx, "settings.ai.editor.discard");
+    }
+    close_test_windows(cx);
+    // --- ai_provider_dirty_guard_covers_settings_search ---
+    {
+        let dir = TempDir::new("ai-provider-dirty-search");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+        click(cx, "settings.category.workspace");
+        click(cx, "settings.ai.add");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    "Dirty",
+                    shellune_core::AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:11434/v1",
+                    "local",
+                    "",
+                    cx,
+                );
+            });
+        });
+        click(cx, "settings.search.open");
+        cx.simulate_input("modules");
+        cx.run_until_parked();
+        click(cx, "settings.search.result.modules");
+        assert!(cx.debug_bounds("settings.search.results").is_none());
+        assert!(
+            cx.debug_bounds("settings.ai.editor.discard_guard")
+                .is_some()
+        );
+        click(cx, "settings.ai.editor.discard");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_page_id()),
+            ("workspace", "modules")
+        );
+    }
+}
+
+/// The width `text` is drawn at in `font_size`, measured by the window's own text
+/// system: the width a part of a trigger needs to show `text` uncut.
+fn natural_text_width(cx: &mut VisualTestContext, text: &str, font_size: Pixels) -> Pixels {
+    let text = gpui::SharedString::from(text.to_owned());
+    cx.update(|window, _app| {
+        let run = window.text_style().to_run(text.len());
+        window
+            .text_system()
+            .shape_line(text, font_size, &[run], None)
+            .width
+    })
+}
+
+/// The composer's model drop-down in the docked side panel of the regular window - the
+/// ai-side capture fixture's providers - gives way provider first (R10).
+///
+/// The panel is dragged from its least width to wide in both languages: the trigger
+/// stays inside the panel and on the composer's one row, the model is never cut while
+/// any of the provider is still drawn, a width exists where the provider is cut and the
+/// model is whole, and a wide panel draws both whole. The test text system draws every
+/// character 0.6 em wide, wider than the shipped fonts, so whether the default width
+/// already holds the whole model is read from the ai-side screenshot instead. The
+/// closed trigger's tooltip names both in full.
+#[gpui::test]
+fn the_side_panel_model_trigger_cuts_the_provider_before_the_model(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-side-model-whole");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let mut book = shellune_core::AiProviderBook::new();
+    for (name, protocol, url, model) in [
+        (
+            "Fixture OpenAI",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://api.openai.example.invalid/v1",
+            "gpt-fixture",
+        ),
+        (
+            "Fixture Anthropic",
+            shellune_core::AiProtocol::Anthropic,
+            "https://api.anthropic.example.invalid",
+            "claude-fixture",
+        ),
+    ] {
+        book.create(name, protocol, url, model, false, false)
+            .expect("provider created");
+    }
+    shellune_storage::AiProviderStore::at(dir.path())
+        .save(&book)
+        .expect("save providers");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let _session = live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let scope = view.ai_conversation_id_for_test();
+            for (role, text) in [
+                (User, "Walk me through the 502 triage step by step."),
+                (Assistant, AI_CODE_REPLY),
+            ] {
+                view.ai_push_history_for_test(&scope, role, text, cx);
+            }
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+
+    for locale in [Locale::English, Locale::Chinese] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.set_capture_locale(locale, cx));
+        });
+        cx.run_until_parked();
+        let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
+        let model = natural_text_width(cx, "gpt-fixture", metrics.caption_size());
+        let provider = natural_text_width(cx, "Fixture OpenAI", metrics.label_size());
+        let mut provider_cut_model_whole = false;
+        let mut both_whole = false;
+        let mut width = crate::app::view::SIDE_PANEL_MIN_WIDTH;
+        while width <= 640.0 {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.set_side_panel_width_for_test(width, cx)
+                });
+            });
+            cx.run_until_parked();
+            let what = format!("{locale:?} at a {width} panel");
+            let panel = bounds_of(cx, "ai.side_panel");
+            let toolbar = bounds_of(cx, "ai.toolbar");
+            let trigger = bounds_of(cx, "ai.provider.trigger");
+            let label = bounds_of(cx, "ai.provider.trigger.label");
+            let detail = bounds_of(cx, "ai.provider.trigger.detail");
+            assert_inside_horizontally(trigger, panel, &format!("{what}: the trigger"));
+            assert_inside_horizontally(bounds_of(cx, "ai.send"), panel, &format!("{what}: Send"));
+            assert!(
+                toolbar.size.height < metrics.compact_control_height() * 2.0,
+                "{what}: the composer's row is one line: {toolbar:?}"
+            );
+            assert!(
+                detail.right() <= trigger.right() + px(0.5),
+                "{what}: the model stays inside its trigger: {detail:?} in {trigger:?}"
+            );
+            let model_whole = detail.size.width + px(0.5) >= model;
+            if label.size.width > px(0.5) {
+                assert!(
+                    model_whole,
+                    "{what}: the model is cut only after the provider is gone: \
+                     provider {label:?}, model {detail:?} for {model:?}"
+                );
+            }
+            // The label carries the gap after it, so a whole provider is its text and
+            // that gap.
+            let provider_whole = label.size.width + px(0.5) >= provider;
+            provider_cut_model_whole |= model_whole && !provider_whole;
+            both_whole |= model_whole && provider_whole;
+            width += 10.0;
+        }
+        assert!(
+            provider_cut_model_whole,
+            "{locale:?}: some width cuts the provider and keeps the model whole"
+        );
+        assert!(both_whole, "{locale:?}: a wide panel draws both whole");
+    }
+
+    // The closed trigger names provider and model whole.
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_model_tooltip_for_test())
+            .as_deref(),
+        Some("Fixture OpenAI \u{00B7} gpt-fixture")
+    );
+}

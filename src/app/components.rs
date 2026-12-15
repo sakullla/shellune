@@ -1714,7 +1714,9 @@ pub fn menu_card(selector: &'static str, metrics: Metrics) -> Div {
 ///
 /// An unavailable command stays in its place, muted and without a pointer, so the menu
 /// does not change shape with the selection; a destructive one is drawn in the danger
-/// tone before it is pressed.
+/// tone before it is pressed. A command without an icon keeps the icon's room empty,
+/// so every label of a menu starts at the same edge whichever of them carry an icon.
+/// The label is named `<selector>.label` for the tests that read where it starts.
 pub fn menu_entry(
     label: impl Into<SharedString>,
     selector: &'static str,
@@ -1786,10 +1788,23 @@ pub fn menu_entry_selected(
                 )
                 .hover(move |style| style.bg(selected_fill))
         })
-        .children(icon.map(|icon| icons::icon(icon, metrics.small_icon_size(), color)))
+        .child(match icon {
+            Some(icon) => icons::icon(icon, metrics.small_icon_size(), color).into_any_element(),
+            None => div()
+                .flex_none()
+                .size(metrics.small_icon_size())
+                .into_any_element(),
+        })
         // The label takes the room, so a shortcut appended after it sits at the far end
         // without pushing on the gap between the icon and the word.
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .debug_selector(move || format!("{selector}.label"))
+                .child(label.into()),
+        )
 }
 
 /// The shortcut at the far end of a [`menu_entry`]: the binding in force, quiet, so
@@ -2962,6 +2977,33 @@ pub fn search_field(
     .children(shortcut.map(|shortcut| kbd(shortcut, metrics)))
 }
 
+/// Which part of a [`select_trigger`] gives way first when its row is short of room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TriggerShrink {
+    /// The value and its detail give way together, each in proportion to its width.
+    #[default]
+    Together,
+    /// The value gives way first, down to nothing, and the detail keeps its whole width
+    /// until the value is gone: for a detail that is the part a reader needs whole (the
+    /// composer's model under its provider).
+    LabelFirst,
+}
+
+/// How a [`select_trigger`] is drawn beyond its value and state.
+///
+/// The default is the plain trigger: not quiet, both parts giving way together, no
+/// part names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TriggerShape {
+    /// Flat until pointed at or open.
+    pub quiet: bool,
+    /// Which part gives way first when the row is short.
+    pub shrink: TriggerShrink,
+    /// Names the value and the detail `<parts>.label` and `<parts>.detail`, for the
+    /// tests that read whether either was cut.
+    pub parts: Option<&'static str>,
+}
+
 /// The face of a drop-down: the chosen value, an optional quieter detail after it
 /// (a provider's model, a group's path) and a chevron at the end that turns up while
 /// the list is open (ADR-2).
@@ -2971,17 +3013,23 @@ pub fn search_field(
 /// is drawn in the disabled face and takes no pointer; the caller names it, opens the
 /// list on a press and draws the list (see the view's picker).
 ///
-/// A `quiet` trigger lies flat like a ghost button - no fill and no edge - until the
-/// pointer is on it or its list is open, for a value that sits inside a card of its own
-/// (the composer's model).
+/// Its [`TriggerShape`] says the rest. A `quiet` trigger lies flat like a ghost button - no fill and no edge - until the pointer is on it
+/// or its list is open, for a value that sits inside a card of its own (the composer's
+/// model). The value and the detail give way together unless the shape asks the value
+/// to give way first ([`TriggerShrink::LabelFirst`]).
 pub fn select_trigger(
     label: impl Into<SharedString>,
     sublabel: Option<SharedString>,
     open: bool,
     enabled: bool,
-    quiet: bool,
+    shape: TriggerShape,
     metrics: Metrics,
 ) -> Div {
+    let TriggerShape {
+        quiet,
+        shrink,
+        parts,
+    } = shape;
     let state = if !enabled {
         ControlState::Disabled
     } else if open {
@@ -3003,6 +3051,33 @@ pub fn select_trigger(
     } else {
         palette::DISABLED_TEXT
     });
+    let gap = metrics.scale(spacing::NARROW);
+    let label_first = shrink == TriggerShrink::LabelFirst;
+    let label = label.into();
+    let label = if label_first {
+        // The value starts from no width and only grows into what the detail leaves, so
+        // a short row takes its room from the value alone. It does not clip, because a
+        // clipping box counts only its basis toward the trigger's width and the value
+        // would never be drawn; the text inside cuts itself. The gap after it is its
+        // margin, which a value that gave way entirely lets overflow unseen, so no hole
+        // is left before the detail.
+        div()
+            .flex()
+            .flex_grow()
+            .flex_shrink()
+            .flex_basis(px(0.0))
+            .min_w_0()
+            .child(
+                div()
+                    .flex_shrink()
+                    .min_w_0()
+                    .mr(gap)
+                    .truncate()
+                    .child(label),
+            )
+    } else {
+        div().flex_shrink().min_w_0().truncate().child(label)
+    };
     painted(
         div()
             .flex()
@@ -3011,7 +3086,7 @@ pub fn select_trigger(
             .min_w_0()
             .max_w_full()
             .h(metrics.compact_control_height())
-            .gap(metrics.scale(spacing::NARROW))
+            .when(!label_first, |trigger| trigger.gap(gap))
             .pl(metrics.scale(spacing::TIGHT))
             .pr(metrics.scale(spacing::NARROW))
             .rounded(px(radius::MEDIUM))
@@ -3026,7 +3101,9 @@ pub fn select_trigger(
             })
         })
     })
-    .child(div().flex_shrink().min_w_0().truncate().child(label.into()))
+    .child(label.when_some(parts, |label, parts| {
+        label.debug_selector(move || format!("{parts}.label"))
+    }))
     .children(sublabel.map(|sublabel| {
         div()
             .flex_shrink()
@@ -3034,6 +3111,10 @@ pub fn select_trigger(
             .truncate()
             .text_size(metrics.caption_size())
             .text_color(muted)
+            .when(label_first, |detail| detail.mr(gap))
+            .when_some(parts, |detail, parts| {
+                detail.debug_selector(move || format!("{parts}.detail"))
+            })
             .child(sublabel)
     }))
     .child(icons::icon(

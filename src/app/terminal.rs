@@ -10793,7 +10793,7 @@ impl TerminalPane {
             components::menu_entry_selected(
                 self.font_reset_label(),
                 "terminal.more.font.reset",
-                None,
+                Some(Icon::Refresh),
                 font_changed,
                 false,
                 selected(6),

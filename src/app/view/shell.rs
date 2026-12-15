@@ -632,7 +632,7 @@ impl ShelluneView {
                     None => ux.focus_mode_enter.to_owned(),
                 };
                 row.child(
-                    self.bar_icon("view.focus", Icon::Maximize, tooltip, self.focus_mode)
+                    self.bar_icon("view.focus", Icon::Focus, tooltip, self.focus_mode)
                         .on_click(cx.listener(|this, _event, window, cx| {
                             this.toggle_focus_mode(window, cx);
                         })),
@@ -5006,12 +5006,23 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         self.select_control_styled(
-            kind, selector, label, sublabel, enabled, false, items, on_pick, cx,
+            kind,
+            selector,
+            label,
+            sublabel,
+            enabled,
+            components::TriggerShape::default(),
+            None,
+            items,
+            on_pick,
+            cx,
         )
     }
 
-    /// [`Self::select_control`] with the trigger drawn `quiet` (see
-    /// [`components::select_trigger`]): flat until pointed at or open.
+    /// [`Self::select_control`] with the trigger drawn in a [`components::TriggerShape`]
+    /// (quiet, or giving way label first) and, when it is closed, an optional tooltip
+    /// that names the whole value a short row may cut. The trigger's parts are named
+    /// `<selector>.label` and `<selector>.detail`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_control_styled(
         &self,
@@ -5020,7 +5031,8 @@ impl ShelluneView {
         label: impl Into<SharedString>,
         sublabel: Option<SharedString>,
         enabled: bool,
-        quiet: bool,
+        shape: components::TriggerShape,
+        tooltip: Option<SharedString>,
         items: Vec<PickerItem>,
         on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -5028,9 +5040,16 @@ impl ShelluneView {
         let metrics = self.metrics();
         let open = self.picker_is_open(kind);
         let count = items.len();
-        let trigger = components::select_trigger(label, sublabel, open, enabled, quiet, metrics)
+        let shape = components::TriggerShape {
+            parts: Some(selector),
+            ..shape
+        };
+        let trigger = components::select_trigger(label, sublabel, open, enabled, shape, metrics)
             .id(selector)
             .debug_selector(move || selector.to_owned())
+            .when_some(tooltip.filter(|_| !open), |trigger, tooltip| {
+                trigger.tooltip(components::tooltip(tooltip))
+            })
             .when(enabled, |trigger| {
                 trigger.on_click(cx.listener(move |this, _event, window, cx| {
                     cx.stop_propagation();

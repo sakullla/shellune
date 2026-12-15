@@ -10303,6 +10303,58 @@ pub fn ai_for(locale: Locale) -> &'static AiStrings {
 }
 
 // ---------------------------------------------------------------------------
+// Terminal, tab and chat refinements, one table per surface
+// ---------------------------------------------------------------------------
+
+/// Declares one string table and its English and Chinese copies from one list, the
+/// way [`AiStrings`] is declared: a phrase cannot exist in one language only.
+///
+/// The tables live in their own files ([`terminal_pane_ux`], [`tabs_panes_ux`],
+/// [`ai_ux`]) so work on one surface never edits another surface's wording.
+macro_rules! locale_table {
+    (
+        $(#[doc = $table_doc:literal])*
+        $name:ident, $english:ident, $chinese:ident {
+            $($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*
+        }
+    ) => {
+        $(#[doc = $table_doc])*
+        pub struct $name {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl $name {
+            /// Every string of the table, in declaration order, for the completeness test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The table in English.
+        pub static $english: $name = $name { $($field: $en,)* };
+        /// The table in Chinese.
+        pub static $chinese: $name = $name { $($field: $zh,)* };
+    };
+}
+
+pub mod ai_ux;
+pub mod tabs_panes_ux;
+pub mod terminal_pane_ux;
+
+/// Checks a [`locale_table`] the way the other tables are checked: both columns hold
+/// the same number of strings, none is blank and each is translated.
+#[cfg(test)]
+fn assert_table_complete(english: &[&str], chinese: &[&str]) {
+    assert_eq!(english.len(), chinese.len());
+    for (en, zh) in english.iter().zip(chinese.iter()) {
+        assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+        assert_ne!(en, zh, "{en} is not translated");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Local MCP Server & Window Approval Banner (R1, R7, R8, R10, R11)
 // ---------------------------------------------------------------------------
 

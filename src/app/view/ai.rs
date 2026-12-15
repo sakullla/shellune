@@ -215,6 +215,14 @@ struct AiResolvedModel {
     fallback_notice: Option<String>,
 }
 
+impl AiResolvedModel {
+    /// "provider · model", whole: what the composer's drop-down names in its tooltip
+    /// when a short row cuts the provider (R10).
+    fn full_name(&self) -> String {
+        format!("{} \u{00B7} {}", self.provider.name(), self.model)
+    }
+}
+
 /// Action backing each row of the conversation menu beside the thread switcher.
 #[derive(Clone, Copy, Debug)]
 enum AiMoreAction {
@@ -6226,6 +6234,9 @@ impl ShelluneView {
                 |r| r.provider.name().to_owned(),
             );
             let model_detail = selected_model.clone().map(SharedString::from);
+            // A short row cuts the provider before the model, so the tooltip names both
+            // whole.
+            let model_tooltip = resolved.as_ref().map(|r| SharedString::from(r.full_name()));
 
             let mut items: Vec<PickerItem> = Vec::new();
             let mut targets: Vec<(AiProviderId, String)> = Vec::new();
@@ -6259,7 +6270,12 @@ impl ShelluneView {
                         label,
                         model_detail,
                         true,
-                        true,
+                        components::TriggerShape {
+                            quiet: true,
+                            shrink: components::TriggerShrink::LabelFirst,
+                            parts: None,
+                        },
+                        model_tooltip,
                         items,
                         move |this, index, _window, cx| {
                             if let Some((pid, model)) = targets.get(index) {
@@ -6313,13 +6329,17 @@ impl ShelluneView {
             }
         });
 
-        bar = bar.child(div().flex_1());
+        // The usage and Send sit at the far end, pushed there by an auto margin rather
+        // than a spacer: a spacer costs the row one more gap, and a short row needs
+        // every point of it for the model's name (R10).
+        let usage_shown = usage_indicator.is_some();
         if let Some((compact, detail)) = usage_indicator {
             bar = bar.child(
                 div()
                     .id("ai.thread.usage")
                     .debug_selector(|| "ai.thread.usage".to_owned())
                     .flex_none()
+                    .ml_auto()
                     .px(metrics.scale(spacing::HAIRLINE))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -6327,7 +6347,14 @@ impl ShelluneView {
                     .child(SharedString::from(compact)),
             );
         }
-        bar.child(action_button)
+        bar.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .when(!usage_shown, |send| send.ml_auto())
+                .child(action_button),
+        )
     }
 
     /// The question before the conversation is cleared.
@@ -12542,6 +12569,14 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_conversation_id_for_test(&self) -> String {
         self.ai_conversation_id()
+    }
+
+    /// The tooltip of the composer's model drop-down for the current conversation, for
+    /// a test.
+    #[cfg(test)]
+    pub(crate) fn ai_model_tooltip_for_test(&self) -> Option<String> {
+        self.ai_resolve_model_for(&self.ai_conversation_id())
+            .map(|resolved| resolved.full_name())
     }
 
     /// The conversation a running reply belongs to and how much of it has arrived,

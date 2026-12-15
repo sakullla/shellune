@@ -2409,7 +2409,7 @@ impl ShelluneView {
                         row.child(self.pane_icon(
                             pane,
                             "detach",
-                            Icon::Maximize,
+                            Icon::PopOut,
                             detach_tip,
                             cx,
                             move |this, window, cx| {
@@ -2453,7 +2453,7 @@ impl ShelluneView {
                 )
                 .when(show_detach_in_head, |row| {
                     row.child(
-                        crate::app::components::icon_only_button(Icon::Maximize, metrics)
+                        crate::app::components::icon_only_button(Icon::PopOut, metrics)
                             .flex_none()
                             .w(metrics.hit_target())
                             .h(metrics.hit_target())
