@@ -33,7 +33,7 @@ const BADGE_ICON: f32 = 12.0;
 /// enough to read the grid text behind it, still there to say the pane broadcasts.
 const CORNER_MARK_HOVER_OPACITY: f32 = 0.2;
 
-/// How much more readily a pane's name and its "Active" chip give way than the
+/// How much more readily a pane's name and its "Zoomed" chip give way than the
 /// broadcast mark beside them, as a flex-shrink factor: in a narrow pane head they
 /// shorten first, so the mark - and the count the pane with the keys shows - stays
 /// whole for as long as the head has room for it (R1).
@@ -824,7 +824,7 @@ impl ShelluneView {
     /// it is skipped.
     ///
     /// The mark is the last thing on a pane head to give way: the pane's name and its
-    /// "Active" chip yield first ([`BROADCAST_YIELD`]). When the mark itself has to
+    /// "Zoomed" chip yield first ([`BROADCAST_YIELD`]). When the mark itself has to
     /// shorten, its leading words go and the count or the state after them stays: only
     /// a head too narrow for the icon, that tail and the pane's own buttons cuts it.
     pub(super) fn broadcast_badge(

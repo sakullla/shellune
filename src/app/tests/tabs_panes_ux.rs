@@ -1,6 +1,20 @@
 //! Tab strip and split pane head tests.
 
 use super::*;
+use crate::app::copy::tabs_panes_ux::tabs_panes_ux_for;
+use crate::app::icons::Icon;
+
+/// Rests the pointer on `selector` until its tooltip is drawn, and returns the words
+/// the tooltip says.
+fn tooltip_of(cx: &mut VisualTestContext, selector: &'static str) -> Option<String> {
+    hover(cx, selector);
+    let _ = crate::app::components::take_shown_tooltip();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+    redraw(cx);
+    crate::app::components::take_shown_tooltip()
+}
 
 #[gpui::test]
 async fn a_bell_in_a_background_tab_marks_it_without_taking_the_screen(cx: &mut TestAppContext) {
@@ -34,9 +48,18 @@ async fn a_bell_in_a_background_tab_marks_it_without_taking_the_screen(cx: &mut 
         unread_of(cx, &view, foreground).is_empty(),
         "the tab on screen is not marked for another tab's bell"
     );
+    // R2: the mark is a small dot after the title, not a word that takes the title's
+    // room, and hovering it says what happened and how the mark clears.
+    let mark = bounds_of(cx, "session.tab.mark.bell.0");
     assert!(
-        cx.debug_bounds("session.tab.mark.bell.0").is_some(),
-        "the strip marks that tab in words, not only in colour"
+        mark.size.width <= px(16.0) && mark.size.height <= px(16.0),
+        "the bell mark is a small dot, not a word: {mark:?}"
+    );
+    assert_stays_inside_box(mark, bounds_of(cx, "session.tab.0"), "the bell dot");
+    assert_eq!(
+        tooltip_of(cx, "session.tab.mark.bell.0").as_deref(),
+        Some(tabs_panes_ux_for(Locale::English).tab_mark_bell_tip),
+        "hovering the dot says a bell rang there and that opening the tab clears it"
     );
     assert!(
         cx.debug_bounds("session.tab.mark.bell.1").is_none(),
@@ -238,7 +261,21 @@ async fn the_tab_list_keeps_the_marks_readable_in_the_smallest_window_at_large_t
     }
     assert_pointer_target(cx, "session.tab.close.0");
 
-    // The same holds in Chinese, where the two words are two full-width characters.
+    // R2: the marks are dots large enough to see and to rest the pointer on at this
+    // size, and each says what it is when hovered.
+    for selector in ["session.tab.mark.bell.0", "session.tab.mark.finished.0"] {
+        let mark = bounds_of(cx, selector);
+        assert!(
+            mark.size.width >= px(10.0) && mark.size.height >= px(10.0),
+            "{selector} stays readable at large text: {mark:?}"
+        );
+    }
+    assert_eq!(
+        tooltip_of(cx, "session.tab.mark.finished.0").as_deref(),
+        Some(tabs_panes_ux_for(Locale::English).tab_mark_finished_tip)
+    );
+
+    // The same holds in Chinese, where the tooltips are in Chinese.
     cx.dispatch_action(ToggleLanguage);
     cx.run_until_parked();
     assert_eq!(
@@ -254,6 +291,10 @@ async fn the_tab_list_keeps_the_marks_readable_in_the_smallest_window_at_large_t
     ] {
         assert_stays_inside_box(bounds_of(cx, selector), tab, selector);
     }
+    assert_eq!(
+        tooltip_of(cx, "session.tab.mark.bell.0").as_deref(),
+        Some(tabs_panes_ux_for(Locale::Chinese).tab_mark_bell_tip)
+    );
 
     // In the smallest window the compact row shows the current tab alone, so the list
     // of every tab is the way to read the marks there: it fits the window and writes
@@ -408,7 +449,7 @@ async fn split_pane_header_bounds_and_start_all_waiting_panes(cx: &mut TestAppCo
         );
 
         // At 720x480 and 115% text a side-by-side pane is narrower than its head: the
-        // name and the "Active" chip give way, and zoom and close stay whole in the pane.
+        // name gives way, and zoom and close stay whole in the pane.
         let pane = bounds_of(cx, "pane.active");
         for control in ["pane.zoom", "pane.close"] {
             let button = bounds_of(cx, control);
@@ -825,4 +866,356 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
             && split_cx.debug_bounds("terminal.failure.next").is_some(),
         "inactive background split pane immediately displays its top disconnect banner and Reconnect button"
     );
+}
+
+/// A background tab the keyboard is on shows its close button as one under the
+/// pointer does, and that button closes that tab alone; a background tab at rest keeps
+/// it hidden until the pointer or the keyboard reaches it (R2).
+#[gpui::test]
+async fn a_background_tab_the_keyboard_is_on_shows_its_close_and_closes_only_itself(
+    cx: &mut TestAppContext,
+) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let tabs = cx.update(|_window, app| view.read(app).open_tabs());
+    let shown = |cx: &mut VisualTestContext, index: usize| {
+        cx.update(|window, app| view.read(app).tab_close_shown_for_test(index, window))
+    };
+    assert!(
+        !shown(cx, 0),
+        "a background tab at rest keeps its close hidden until it is reached"
+    );
+    assert!(shown(cx, 1), "the current tab shows its close");
+
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_tab_for_test(0, window, cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        shown(cx, 0),
+        "the background tab the keyboard is on shows its close"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(tabs[1]),
+        "reaching a tab with the keyboard does not switch to it"
+    );
+
+    // Left and Right move the keyboard along the strip; the close follows it.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert!(!shown(cx, 0), "the keyboard left the background tab");
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert!(shown(cx, 0), "the keyboard is back on the background tab");
+
+    // Its close is a whole pointer target inside the tab and closes only that tab.
+    assert_stays_inside_box(
+        bounds_of(cx, "session.tab.close.0"),
+        bounds_of(cx, "session.tab.0"),
+        "the keyboard tab's close",
+    );
+    assert_pointer_target(cx, "session.tab.close.0");
+    click(cx, "session.tab.close.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).open_tabs()),
+        vec![tabs[1]],
+        "the close of the tab the keyboard was on closed that tab alone"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(tabs[1]),
+        "the tab on screen stayed on screen"
+    );
+}
+
+/// A split tab is named by the pane the keys are in, never with a "+N"; how many
+/// panes it holds is a count beside the name, whose tooltip names every pane (R2).
+#[gpui::test]
+async fn a_split_tab_is_named_by_its_current_pane_beside_a_pane_count(cx: &mut TestAppContext) {
+    let Some((view, cx, left, right)) = split_tab(cx) else {
+        return;
+    };
+    let title_of = |cx: &mut VisualTestContext, id: SessionId| {
+        cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .session(id)
+                .map(|session| session.title().to_owned())
+                .expect("the pane's session is open")
+        })
+    };
+    let (left_title, right_title) = (title_of(cx, left), title_of(cx, right));
+    let label = cx.update(|_window, app| view.read(app).tab_label_for_test(right));
+    assert_eq!(
+        label, right_title,
+        "the split tab is named by the pane the keys are in"
+    );
+    assert!(!label.contains(" +"), "no \"+N\" in the title: {label:?}");
+
+    let tab = bounds_of(cx, "session.tab.0");
+    let count = bounds_of(cx, "session.tab.0.panes");
+    let title = bounds_of(cx, "session.tab.title.0");
+    assert_stays_inside_box(count, tab, "the pane count");
+    assert!(
+        title.right() <= count.left() + px(0.5),
+        "the count stands after the title: {title:?} then {count:?}"
+    );
+    assert_eq!(
+        tooltip_of(cx, "session.tab.0.panes"),
+        Some(format!("2 panes: {left_title}, {right_title}")),
+        "the count's tooltip names every pane in order"
+    );
+
+    // Moving the keys to the other pane renames the tab after it.
+    let idle = bounds_of(cx, "pane.idle");
+    cx.simulate_click(idle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(left)
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).open_tabs()),
+        vec![left],
+        "the tab is now known by the left pane"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(left)),
+        left_title
+    );
+    assert!(cx.debug_bounds("session.tab.0.panes").is_some());
+
+    // At 720x480 and 115% text, in both languages, the count and the close stay inside
+    // the tab and the tab inside the strip.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    for _ in 0..2 {
+        redraw(cx);
+        let tab = bounds_of(cx, "session.tab.0");
+        for selector in ["session.tab.0.panes", "session.tab.close.0"] {
+            assert_stays_inside_box(bounds_of(cx, selector), tab, selector);
+        }
+        assert_tab_in_view(cx, "session.tab.0");
+        cx.dispatch_action(ToggleLanguage);
+        cx.run_until_parked();
+    }
+
+    // A tab of one pane carries no count. (The test window keeps a selector's last
+    // bounds, so absence is read from the rule the strip draws by.)
+    assert!(cx.update(|window, app| view.read(app).tab_pane_count_for_test(0, window)) == Some(2));
+    click(cx, "pane.close");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().layout().tabs()[0].pane_count()),
+        1
+    );
+    assert_eq!(
+        cx.update(|window, app| view.read(app).tab_pane_count_for_test(0, window)),
+        None,
+        "a tab of one pane draws no count"
+    );
+}
+
+/// A restored split tab that is still waiting is named as a live one: its own title,
+/// without a "+N", beside the count of its panes (R2).
+#[gpui::test]
+async fn a_waiting_split_tab_carries_a_pane_count_instead_of_a_suffix(cx: &mut TestAppContext) {
+    let dir = TempDir::new("pending-split-count");
+    seed(
+        &dir.store(),
+        vec![stored_host("prod-ssh", "10.0.0.42", 22, "ops", None)],
+    );
+    let host_id = dir.store().load().expect("hosts").hosts()[0].id();
+    // Two different targets: the shape that used to read "Work +1".
+    let root = PaneNode::split(
+        SplitAxis::LeftRight,
+        5000,
+        PaneNode::leaf(PaneTarget::remote(host_id), TerminalMode::Classic),
+        PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
+    )
+    .expect("split");
+    let tab = WorkspaceTab::new("Work", root).expect("title");
+    let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
+    WorkspaceStore::at(dir.path())
+        .save(&snapshot)
+        .expect("snapshot saves");
+    let (view, cx) = cx.add_window_view(|_window, cx| {
+        ShelluneView::with_store_and_trust(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            TrustStore::at(dir.path()),
+        )
+    });
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).pending_tab_title_for_test(0)),
+        "Work",
+        "the waiting split tab keeps its own title, without a \"+N\""
+    );
+    let count = bounds_of(cx, "session.tab.0.panes");
+    assert_stays_inside_box(count, bounds_of(cx, "session.tab.0"), "the pane count");
+    let tip = tooltip_of(cx, "session.tab.0.panes").expect("the count has a tooltip");
+    assert!(
+        tip.starts_with("2 panes: prod-ssh, "),
+        "the count's tooltip names both waiting panes: {tip:?}"
+    );
+}
+
+/// The pane with the keys is marked by its accent frame, not by an "Active" word; a
+/// zoomed pane says "Zoomed", the one state the frame cannot show (R3).
+#[gpui::test]
+async fn the_active_pane_is_marked_by_its_frame_and_a_zoomed_pane_says_so(cx: &mut TestAppContext) {
+    let Some((view, cx, left, right)) = split_tab(cx) else {
+        return;
+    };
+    let (left_pane, right_pane) = cx.update(|_window, app| {
+        let leaves = view.read(app).workspace().layout().leaves();
+        (leaves[0].id(), leaves[1].id())
+    });
+    let head = |pane: shellune_core::PaneId| -> &'static str {
+        Box::leak(format!("pane.head.{pane}").into_boxed_str())
+    };
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(right)
+    );
+    let frame = bounds_of(cx, "pane.active");
+    assert_stays_inside_box(
+        bounds_of(cx, head(right_pane)),
+        frame,
+        "the active pane's head",
+    );
+    assert_stays_inside_box(
+        bounds_of(cx, "pane.active.mark"),
+        bounds_of(cx, head(right_pane)),
+        "the accent bar",
+    );
+    assert!(
+        cx.debug_bounds("pane.zoomed").is_none(),
+        "an unzoomed pane carries no chip"
+    );
+
+    // The frame follows the keys to the other pane.
+    let idle = bounds_of(cx, "pane.idle");
+    cx.simulate_click(idle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(left)
+    );
+    let frame = bounds_of(cx, "pane.active");
+    assert_stays_inside_box(
+        bounds_of(cx, head(left_pane)),
+        frame,
+        "the newly active pane's head",
+    );
+    assert!(
+        !frame.intersects(&bounds_of(cx, head(right_pane))),
+        "the frame left the pane that lost the keys"
+    );
+
+    // Zoomed, the pane says so in one word: no "Active" before it.
+    click(cx, "pane.zoom");
+    redraw(cx);
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .layout()
+            .active_tab()
+            .and_then(|tab| tab.zoomed())
+            == Some(left_pane)
+    }));
+    let chip = bounds_of(cx, "pane.zoomed");
+    assert_stays_inside_box(chip, bounds_of(cx, head(left_pane)), "the zoomed chip");
+    let both = cx.update(|window, app| {
+        let metrics = view.read(app).workspace().metrics();
+        crate::app::view::tab_title_width(
+            window,
+            &format!("{} · {}", ENGLISH.pane_active, copy::ux().pane_zoomed),
+            metrics,
+        )
+    });
+    assert!(
+        chip.size.width < both,
+        "the chip says \"Zoomed\" alone, not \"Active · Zoomed\": {chip:?} against {both:?}"
+    );
+    // Unzoomed again: the chip is drawn from exactly this state. (The test window keeps
+    // a selector's last bounds, so absence is read from the model the head renders.)
+    click(cx, "pane.zoom");
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .layout()
+            .active_tab()
+            .and_then(|tab| tab.zoomed())
+            .is_none()
+    }));
+}
+
+/// The pane head's "detach to a tab" and the top bar's focus mode are two different
+/// things and look and read differently; every icon button of the top bar says what
+/// it does when hovered (R2, R3).
+#[gpui::test]
+async fn the_detach_and_focus_buttons_differ_and_every_top_bar_icon_has_a_tooltip(
+    cx: &mut TestAppContext,
+) {
+    let Some((_view, cx, _left, _right)) = split_tab(cx) else {
+        return;
+    };
+    for (one, other) in [
+        (Icon::PopOut, Icon::Focus),
+        (Icon::PopOut, Icon::Maximize),
+        (Icon::Focus, Icon::Maximize),
+    ] {
+        assert_ne!(one.path(), other.path(), "{one:?} and {other:?}");
+        assert_ne!(
+            one.svg_source(),
+            other.svg_source(),
+            "{one:?} and {other:?}"
+        );
+    }
+    let detach = tooltip_of(cx, "pane.detach").expect("the detach button has a tooltip");
+    let focus = tooltip_of(cx, "view.focus").expect("the focus mode button has a tooltip");
+    assert!(!detach.trim().is_empty() && !focus.trim().is_empty());
+    assert_ne!(detach, focus, "the two buttons say different things");
+
+    let mut read = Vec::new();
+    for selector in [
+        "nav.hosts",
+        "view.focus",
+        "topbar.vault",
+        "session.reconnect",
+        "session.snippets",
+        "session.ai",
+        "session.notes",
+        "session.more",
+        "palette.open",
+        "nav.settings",
+    ] {
+        if cx.debug_bounds(selector).is_none() {
+            continue;
+        }
+        let tip = tooltip_of(cx, selector);
+        assert!(
+            tip.as_deref().is_some_and(|tip| !tip.trim().is_empty()),
+            "the top bar's {selector} says what it does when hovered: {tip:?}"
+        );
+        read.push(selector);
+    }
+    for selector in ["nav.hosts", "view.focus", "palette.open", "nav.settings"] {
+        assert!(
+            read.contains(&selector),
+            "{selector} is on the terminal's top bar: {read:?}"
+        );
+    }
 }

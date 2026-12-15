@@ -7,8 +7,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point,
-    SharedString, Window, div, px,
+    Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, SharedString, Window, div, px,
 };
 use shellune_core::{
     LocalShell, PaneId, PaneTarget, PanelSection, SessionId, SessionKind, SplitAxis, TabId,
@@ -38,6 +38,12 @@ const PANE_HEAD_HEIGHT: f32 = 26.0;
 
 /// The edge of the emblem on a pane still waiting to start, before zoom.
 const PENDING_EMBLEM_SIZE: f32 = 40.0;
+
+/// The edge of the split icon in a tab's pane count, in logical pixels before zoom.
+const TAB_PANES_ICON: f32 = 10.0;
+
+/// The height of a tab's pane count, in logical pixels before zoom.
+const TAB_PANES_HEIGHT: f32 = 16.0;
 
 /// The widest the explanation on a waiting pane grows before it wraps.
 const PENDING_WORDS_MAX_WIDTH: f32 = 420.0;
@@ -2289,7 +2295,7 @@ impl ShelluneView {
             .and_then(|session| self.broadcast_badge(session, active, cx));
         let show_detach_in_head = broadcast_badge.is_none();
         // A pane narrower than its head - a side-by-side split at 200% text - lets the
-        // name and the "Active" chip give way with an ellipsis, so zoom and close stay
+        // name and the "Zoomed" chip give way with an ellipsis, so zoom and close stay
         // whole inside the pane instead of being cut at its edge.
         div()
             .id(SharedString::from(format!("pane.head.{pane}")))
@@ -2328,7 +2334,7 @@ impl ShelluneView {
                     .debug_selector(move || format!("pane.status.{pane}"))
                     .child(crate::app::components::status_dot(tone, metrics))
             }))
-            // The name and the "Active" chip give way before a broadcast mark, so the
+            // The name and the "Zoomed" chip give way before a broadcast mark, so the
             // count the pane with the keys shows is never the part cut (R1).
             .child(super::broadcast::yields_to_broadcast(
                 div()
@@ -2351,21 +2357,18 @@ impl ShelluneView {
                     )))
                     .child(SharedString::from(heading_label)),
             ))
-            // The word, not only the accent: which pane holds the keys is never said by
-            // colour alone (R8). When zoomed, the chip also states that other panes are
-            // hidden behind this one.
-            .when(active, |row| {
-                let chip_label: SharedString = if zoomed {
-                    SharedString::from(format!(
-                        "{} · {}",
-                        strings.pane_active,
-                        crate::app::copy::ux().pane_zoomed
-                    ))
-                } else {
-                    SharedString::from(strings.pane_active)
-                };
+            // Which pane holds the keys is said by the accent frame round it, the bar at
+            // the head's start and the head's raised fill, not by a word beside its name
+            // (R3). A zoomed pane says so in words: the other panes are hidden behind it,
+            // which no frame shows.
+            .when(zoomed, |row| {
                 row.child(super::broadcast::yields_to_broadcast(
-                    crate::app::components::chip_within(chip_label, Tone::Accent, metrics),
+                    crate::app::components::chip_within(
+                        crate::app::copy::ux().pane_zoomed,
+                        Tone::Accent,
+                        metrics,
+                    )
+                    .debug_selector(|| "pane.zoomed".to_owned()),
                 ))
             })
             // A pane in its tab's broadcast group says so on its head, in words and an
@@ -2685,22 +2688,14 @@ impl ShelluneView {
         let strings = self.strings();
         let tab = self.workspace.layout().tabs().get(index);
         let tab_id = tab.map(|tab| tab.id());
-        let title = tab
-            .map(|tab| {
-                let base = tab.display_title().to_owned();
-                if tab.custom_title().is_none() && tab.has_distinct_targets() {
-                    let extra = tab.pane_count().saturating_sub(1);
-                    if extra > 0 {
-                        return format!("{base} +{extra}");
-                    }
-                }
-                base
-            })
-            .unwrap_or_else(|| strings.pane_pending.to_owned());
+        let title = self.pending_tab_title(index);
         let accent = tab.and_then(|tab| tab.accent());
         let selected = self.tab_is_current(index);
         let tooltip = format!("{title} · {}", strings.pane_pending);
         let title_width = super::tab_title_width(window, &title, metrics);
+        let (panes, panes_room) = self.tab_panes_badge(index, window);
+        let focus = tab_id.map(|tab| self.tab_focus_handle(tab, cx));
+        let keyboard_on = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
         let frame = super::browser_tab(
             ("session.tab", index),
             format!("session.tab.{index}"),
@@ -2711,7 +2706,18 @@ impl ShelluneView {
         // As wide as its title, within the strip's bounds, as a session tab (R2).
         .max_w(metrics.tab_max_width())
         .flex_shrink()
-        .min_w(self.tab_min_width())
+        .min_w(self.tab_min_width() + panes_room)
+        .when_some(focus, |frame, focus| frame.track_focus(&focus))
+        .on_key_down(
+            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                this.tab_key(index, event, window, cx);
+            }),
+        )
+        // As a session tab, the pointer does not put the keyboard on the tab.
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, window, _cx| window.prevent_default()),
+        )
         .tooltip(crate::app::components::tooltip(tooltip))
         .on_click(
             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
@@ -2761,13 +2767,14 @@ impl ShelluneView {
                 selected,
                 format!("session.tab.title.{index}"),
                 metrics,
-            ));
+            ))
+            .children(panes);
         frame.child(body).child(
             super::tab_close_button(
                 ("session.tab.close", index),
                 format!("session.tab.close.{index}"),
                 format!("session.tab.{index}"),
-                selected,
+                selected || keyboard_on,
                 metrics,
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -2775,6 +2782,110 @@ impl ShelluneView {
                 this.close_pending_tab(index, cx);
             })),
         )
+    }
+
+    /// The title of the waiting tab at `index`: the user's name for it, else its
+    /// automatic one. A waiting split tab is named as a live one is, without a "+N":
+    /// how many panes it holds is the count beside its title (R2).
+    fn pending_tab_title(&self, index: usize) -> String {
+        self.workspace
+            .layout()
+            .tabs()
+            .get(index)
+            .map(|tab| tab.display_title().to_owned())
+            .unwrap_or_else(|| self.strings().pane_pending.to_owned())
+    }
+
+    /// The title the waiting tab at `index` shows, for the tests.
+    #[cfg(test)]
+    pub fn pending_tab_title_for_test(&self, index: usize) -> String {
+        self.pending_tab_title(index)
+    }
+
+    /// The count a split tab carries beside its title, and the room it takes there (R2).
+    ///
+    /// The title names the pane the keys are in; the count says how many panes the tab
+    /// holds, beside the split icon, and its tooltip names every one of them in tree
+    /// order. A tab of one pane carries nothing and takes no room.
+    pub(super) fn tab_panes_badge(
+        &self,
+        index: usize,
+        window: &Window,
+    ) -> (Option<gpui::Stateful<gpui::Div>>, Pixels) {
+        let Some(tab) = self.workspace.layout().tabs().get(index) else {
+            return (None, px(0.0));
+        };
+        let mut leaves = Vec::new();
+        collect_leaves(tab.root(), &mut leaves);
+        let count = leaves.len();
+        if count < 2 {
+            return (None, px(0.0));
+        }
+        let metrics = self.metrics();
+        let ux = crate::app::copy::tabs_panes_ux::tabs_panes_ux_for(self.workspace.locale());
+        let names: Vec<String> = leaves
+            .iter()
+            .map(|leaf| {
+                let name = self.leaf_identity(leaf).0;
+                if name.is_empty() {
+                    self.strings().pane_label.to_owned()
+                } else {
+                    name
+                }
+            })
+            .collect();
+        let tooltip = ux
+            .tab_panes_tip
+            .replace("{count}", &count.to_string())
+            .replace("{names}", &names.join(ux.tab_panes_separator));
+        let digits = count.to_string();
+        let digits_width = {
+            let style = window.text_style();
+            let run = style.to_run(digits.len());
+            window
+                .text_system()
+                .layout_line(&digits, metrics.caption_size(), &[run], None)
+                .width
+                .ceil()
+        };
+        let icon = metrics.scale(TAB_PANES_ICON);
+        let pad = metrics.scale(spacing::HALF + 1.0);
+        let gap = metrics.scale(spacing::HALF);
+        let room = icon + gap + digits_width + pad * 2.0 + metrics.scale(super::TAB_BODY_GAP);
+        let badge = div()
+            .id(("session.tab.panes", index))
+            .debug_selector(move || format!("session.tab.{index}.panes"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(gap)
+            .h(metrics.scale(TAB_PANES_HEIGHT))
+            .px(pad)
+            .rounded(px(radius::SMALL))
+            .bg(theme::swatch(palette::SURFACE_SELECTED))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .child(crate::app::icons::icon(
+                Icon::SplitRight,
+                icon,
+                theme::swatch(palette::TEXT_MUTED),
+            ))
+            .child(SharedString::from(digits))
+            .tooltip(crate::app::components::tooltip(tooltip));
+        (Some(badge), room)
+    }
+
+    /// The pane count the strip's tab at `index` draws beside its title, if it draws
+    /// one, for the tests.
+    #[cfg(test)]
+    pub fn tab_pane_count_for_test(&self, index: usize, window: &Window) -> Option<usize> {
+        self.tab_panes_badge(index, window).0.map(|_| {
+            self.workspace
+                .layout()
+                .tabs()
+                .get(index)
+                .map_or(0, |tab| tab.pane_count())
+        })
     }
 
     pub(super) fn close_pending_tab(&mut self, index: usize, cx: &mut Context<Self>) {

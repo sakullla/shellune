@@ -2121,14 +2121,32 @@ impl Render for Tooltip {
         // A tooltip is its own view, drawn outside the window's render pass; the
         // window's text size comes from the theme so a 200% window gets a 200% tip.
         let metrics = theme::metrics();
+        #[cfg(test)]
+        SHOWN_TOOLTIP.with(|shown| *shown.borrow_mut() = Some(self.text.to_string()));
         // The same floating surface as a menu and a toast (ADR-7).
         popover_surface()
+            .debug_selector(|| "tooltip".to_owned())
             .px(metrics.scale(spacing::TIGHT))
             .py(metrics.scale(spacing::HAIRLINE))
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .child(self.text.clone())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The words of the tooltip drawn last, for the tests.
+    static SHOWN_TOOLTIP: std::cell::RefCell<Option<String>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// The words of the tooltip drawn since the last call, if one was drawn, for the tests
+/// that read what hovering a control says.
+#[cfg(test)]
+pub fn take_shown_tooltip() -> Option<String> {
+    SHOWN_TOOLTIP.with(|shown| shown.borrow_mut().take())
 }
 
 /// Builds the tooltip callback a stateful element takes.

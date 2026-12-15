@@ -1378,6 +1378,9 @@ pub struct ShelluneView {
     tab_drag: Option<TabDrag>,
     /// Suppresses the trailing click immediately after completing a tab drag.
     tab_drag_suppress_click: bool,
+    /// The keyboard handle of each tab of the strip, so a tab the keyboard is on shows
+    /// its close button as one under the pointer does (R2).
+    tab_focuses: RefCell<HashMap<TabId, FocusHandle>>,
     /// Pending SFTP temp-file downloads for preview or external edit keyed by `(session, request_id)` (R5, R9).
     pending_remote_edits: HashMap<(SessionId, u64), PendingRemoteEdit>,
     /// Active SFTP preview / external-edit sessions with controlled temp paths (R9).
@@ -4092,6 +4095,7 @@ impl ShelluneView {
             palette_frecency: crate::app::palette::FrecencyStore::load_from_dir(&data_root),
             tab_drag: None,
             tab_drag_suppress_click: false,
+            tab_focuses: RefCell::new(HashMap::new()),
             pending_remote_edits: HashMap::new(),
             active_remote_edits: Vec::new(),
             pending_remote_uploads: HashMap::new(),
@@ -30362,11 +30366,12 @@ impl ShelluneView {
         let unread = self.workspace.session_unread(id);
         let title = self.tab_label(id).0;
         let tooltip = self.tab_tooltip(id, index);
-        // The marks are words that cannot shrink, so the tab's own minimum grows by
+        // The marks and the pane count cannot shrink, so the tab's own minimum grows by
         // their room: a crowded strip then scrolls rather than letting one tab's marks
         // and close button slide over its neighbour (R4, R7).
-        let marks = tab_attention_marks(unread, strings, metrics, index);
+        let marks = tab_attention_marks(unread, self.workspace.locale(), metrics, index);
         let mark_room = attention_mark_room(unread, metrics);
+        let (panes, panes_room) = self.tab_panes_badge(index, window);
         let title_width = tab_title_width(window, &title, metrics);
 
         let accent = self
@@ -30387,6 +30392,8 @@ impl ShelluneView {
         let tearing_off_this = self.tab_drag.is_some_and(|drag| {
             (drag.tear_off_ready || drag.target_window.is_some()) && drag.current_index == index
         });
+        let focus = tab_id_for_drag.map(|tab| self.tab_focus_handle(tab, cx));
+        let keyboard_on = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
         let tab = browser_tab(
             ("session.tab", index),
             format!("session.tab.{index}"),
@@ -30400,7 +30407,11 @@ impl ShelluneView {
         // minimum when the strip is crowded.
         .max_w(metrics.tab_max_width())
         .flex_shrink()
-        .min_w(self.tab_min_width() + mark_room)
+        .min_w(self.tab_min_width() + mark_room + panes_room)
+        .when_some(focus, |tab, focus| tab.track_focus(&focus))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            this.tab_key(index, event, window, cx);
+        }))
         .when(dragging_this, |tab| {
             tab.border_1().border_color(if tearing_off_this {
                 theme::swatch(palette::POSITIVE)
@@ -30415,7 +30426,11 @@ impl ShelluneView {
         }))
         .on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                // The pointer does not put the keyboard on the tab: its click shows
+                // the tab and hands the keys to it, and a press on its close button
+                // leaves the keys where they were.
+                window.prevent_default();
                 let can_drag = this.workspace.layout().tabs().len() > 1
                     || !AppHub::sibling_windows(this.window_id, this.store.root(), cx).is_empty();
                 if event.click_count == 1
@@ -30513,6 +30528,9 @@ impl ShelluneView {
                 format!("session.tab.title.{index}"),
                 metrics,
             ))
+            // A split tab is named by the pane the keys are in; how many panes it
+            // holds is a count beside the name, never part of it (R2).
+            .children(panes)
             // The background marks sit inside the tab's own target, so choosing the
             // mark is choosing the tab: it shows that tab and its pane, which is also
             // what clears the mark (R7).
@@ -30521,12 +30539,13 @@ impl ShelluneView {
         // The one tab of a compact row gives its close button's room to its title: the
         // button shows under the pointer, over the end of the title, on the tab's own
         // fill (T9). Closing is also in the tab's menu, its middle click and its key.
+        // A tab the keyboard is on shows it as one under the pointer does (R2).
         let compact = self.header_compact();
         let close = tab_close_button(
             ("session.tab.close", index),
             format!("session.tab.close.{index}"),
             format!("session.tab.{index}"),
-            selected && !compact,
+            tab_close_shown(selected, compact, keyboard_on),
             metrics,
         )
         .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -30552,6 +30571,97 @@ impl ShelluneView {
         } else {
             tab.child(body).child(close)
         }
+    }
+
+    /// The keyboard handle of one tab of the strip, made the first time the tab is
+    /// drawn. Handles of tabs that have closed are dropped when the strip is drawn.
+    pub(super) fn tab_focus_handle(&self, tab: TabId, cx: &mut Context<Self>) -> FocusHandle {
+        self.tab_focuses
+            .borrow_mut()
+            .entry(tab)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// Forgets the keyboard handles of tabs that are no longer in the strip.
+    fn prune_tab_focuses(&self) {
+        let layout = self.workspace.layout();
+        self.tab_focuses
+            .borrow_mut()
+            .retain(|tab, _| layout.tab(*tab).is_some());
+    }
+
+    /// What a key does on the tab at `index` while the keyboard is on it (R2): Enter
+    /// or Space shows it, Left and Right move to the neighbouring tab, and Delete closes
+    /// it - the close button the tab now shows.
+    pub(super) fn tab_key(
+        &mut self,
+        index: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.number_of_modifiers() != 0 {
+            return;
+        }
+        let count = self.workspace.layout().tabs().len();
+        match keystroke.key.as_str() {
+            "enter" | "space" => {
+                cx.stop_propagation();
+                self.select_tab(index, window, cx);
+            }
+            "left" | "right" => {
+                cx.stop_propagation();
+                let next = if keystroke.key == "left" {
+                    index.checked_sub(1)
+                } else {
+                    Some(index + 1).filter(|next| *next < count)
+                };
+                if let Some(tab) = next.and_then(|next| self.workspace.layout().tabs().get(next)) {
+                    let handle = self.tab_focus_handle(tab.id(), cx);
+                    window.focus(&handle);
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                cx.stop_propagation();
+                // The same path as the tab's close button, so a session that still
+                // has something to confirm asks first.
+                match self.workspace.layout().anchor_of(index) {
+                    Some(id) => self.request_close_tab_anchor(id, cx),
+                    None => self.close_pending_tab(index, cx),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts the keyboard on the strip's tab at `index`, as keyboard navigation does.
+    #[cfg(test)]
+    pub fn focus_tab_for_test(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.workspace.layout().tabs().get(index) {
+            let handle = self.tab_focus_handle(tab.id(), cx);
+            window.focus(&handle);
+        }
+    }
+
+    /// Whether the strip's tab at `index` draws its close button without the pointer
+    /// over it, for the tests.
+    #[cfg(test)]
+    pub fn tab_close_shown_for_test(&self, index: usize, window: &Window) -> bool {
+        let keyboard_on = self
+            .workspace
+            .layout()
+            .tabs()
+            .get(index)
+            .and_then(|tab| self.tab_focuses.borrow().get(&tab.id()).cloned())
+            .is_some_and(|focus| focus.is_focused(window));
+        tab_close_shown(
+            self.tab_is_current(index),
+            self.header_compact(),
+            keyboard_on,
+        )
     }
 
     /// The title of the system window: the trusted label of the tab on screen (the
@@ -30719,6 +30829,10 @@ impl ShelluneView {
     /// program's title would jump whenever another tab's program renamed itself. Two
     /// tabs with one label are still told apart by the target, the kind and the
     /// state, which the tooltip and the tab list both write out (R2).
+    ///
+    /// A split tab is known by its anchor, the pane the keys are in, so its label is
+    /// that pane's name alone; how many panes the tab holds is the count beside the
+    /// title ([`Self::tab_panes_badge`]), not a "+N" in it.
     pub(super) fn tab_label(&self, id: SessionId) -> (String, TitleSource) {
         let tab = self
             .workspace
@@ -30727,25 +30841,10 @@ impl ShelluneView {
         if let Some(custom) = tab.and_then(|t| t.custom_title()) {
             return (custom.to_owned(), TitleSource::Custom);
         }
-        let extra = tab
-            .filter(|t| t.has_distinct_targets())
-            .map(|t| t.pane_count().saturating_sub(1))
-            .unwrap_or(0);
         if let Some(program) = self.workspace.program_title(id) {
-            let label = if extra > 0 {
-                format!("{program} +{extra}")
-            } else {
-                program.to_owned()
-            };
-            return (label, TitleSource::Program);
+            return (program.to_owned(), TitleSource::Program);
         }
-        let auto = self.tab_auto_title(id);
-        let label = if extra > 0 {
-            format!("{auto} +{extra}")
-        } else {
-            auto
-        };
-        (label, TitleSource::Automatic)
+        (self.tab_auto_title(id), TitleSource::Automatic)
     }
 
     /// The label of one tab that never comes from the program running in it: the
@@ -30753,21 +30852,7 @@ impl ShelluneView {
     /// agent reads use this, because a program can title its window anything.
     pub(super) fn tab_trusted_title(&self, id: SessionId) -> String {
         match self.tab_label(id) {
-            (_, TitleSource::Program) => {
-                let extra = self
-                    .workspace
-                    .tab_of_session(id)
-                    .and_then(|tab_id| self.workspace.layout().tab(tab_id))
-                    .filter(|t| t.has_distinct_targets())
-                    .map(|t| t.pane_count().saturating_sub(1))
-                    .unwrap_or(0);
-                let auto = self.tab_auto_title(id);
-                if extra > 0 {
-                    format!("{auto} +{extra}")
-                } else {
-                    auto
-                }
-            }
+            (_, TitleSource::Program) => self.tab_auto_title(id),
             (label, _) => label,
         }
     }
@@ -30834,6 +30919,7 @@ impl ShelluneView {
     /// gathers the others away and shows the current one alone, whole; the list of
     /// every tab beside it is how the others are reached (R2, R9).
     pub(super) fn tab_strip(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        self.prune_tab_focuses();
         let metrics = self.metrics();
         let handle = self.tab_scroll.clone();
         let layout = self.workspace.layout();
@@ -33265,8 +33351,11 @@ fn tab_body(metrics: Metrics) -> Div {
         .items_center()
         .min_w_0()
         .overflow_hidden()
-        .gap(metrics.scale(spacing::TIGHT - 2.0))
+        .gap(metrics.scale(TAB_BODY_GAP))
 }
+
+/// The gap between the parts of a tab's body, in logical pixels before zoom.
+const TAB_BODY_GAP: f32 = spacing::TIGHT - 2.0;
 
 /// The icon of a tab: accent while the tab is current, muted otherwise.
 fn tab_icon(icon: Icon, selected: bool, metrics: Metrics) -> gpui::Svg {
@@ -33354,8 +33443,9 @@ pub(crate) fn tab_title_width(window: &Window, title: &str, metrics: Metrics) ->
     width.ceil() + px(TITLE_WIDTH_SLACK)
 }
 
-/// The close button of a tab: a full pointer target, shown on the current tab and on
-/// any tab under the pointer (R2, R4).
+/// The close button of a tab: a full pointer target, shown on the current tab, on the
+/// tab the keyboard is on and on any tab under the pointer (R2, R4); `shown` is
+/// [`tab_close_shown`].
 ///
 /// A background tab keeps the button's target while it is hidden, so the pointer that
 /// reaches for it shows it before the click lands.
@@ -33363,7 +33453,7 @@ fn tab_close_button(
     id: impl Into<gpui::ElementId>,
     selector: String,
     group: String,
-    selected: bool,
+    shown: bool,
     metrics: Metrics,
 ) -> Stateful<Div> {
     components::icon_only_button(Icon::Close, metrics)
@@ -33371,7 +33461,7 @@ fn tab_close_button(
         // closing a tab never needs a careful aim.
         .w(metrics.hit_target())
         .h(metrics.hit_target())
-        .when(!selected, |button| {
+        .when(!shown, |button| {
             button
                 .opacity(0.0)
                 .group_hover(SharedString::from(group), |style| style.opacity(1.0))
@@ -33690,65 +33780,93 @@ fn tab_accent_mark(accent: TabAccent, metrics: Metrics, selector: String) -> Div
         .debug_selector(move || selector.clone())
 }
 
+/// The box a tab's background mark stands in, in logical pixels before zoom: the dot
+/// and a little air round it, so the mark is something the pointer can rest on to read
+/// its tooltip.
+const TAB_MARK_BOX: f32 = 12.0;
+
+/// The edge of a tab's background mark itself, in logical pixels before zoom: as large
+/// as the state dot at the tab's start, so it reads at the smallest text size.
+const TAB_MARK_DOT: f32 = 7.0;
+
+/// The stroke of the ring a command-end mark is drawn as, in logical pixels before zoom.
+const TAB_MARK_RING: f32 = 1.5;
+
 /// The width a tab's background marks need beside its title (R4, R7).
 ///
-/// A mark is a word, and words do not shrink: a tab whose minimum only accounted for
-/// its title would push the words (and the close button behind them) over the next tab
-/// as soon as the strip is crowded or the text is large. Each kind therefore reserves
-/// one caption-sized word plus its gap. The bound holds for both languages: "Ended" is
-/// five Latin characters at roughly 0.6 em each and "结束" two full-width ones, both
-/// under the three em reserved here.
+/// A mark is a dot that does not shrink: a tab whose minimum only accounted for its
+/// title would push the dots (and the close button behind them) over the next tab as
+/// soon as the strip is crowded or the text is large. Each kind therefore reserves its
+/// box plus the body's gap before it.
 fn attention_mark_room(unread: UnreadNotices, metrics: Metrics) -> gpui::Pixels {
-    let word = metrics.caption_size() * 3.0 + metrics.scale(spacing::TIGHT + spacing::TIGHT - 1.0);
+    let mark = metrics.scale(TAB_MARK_BOX + TAB_BODY_GAP);
     let mut room = px(0.0);
     if unread.bell {
-        room += word;
+        room += mark;
     }
     if unread.finished {
-        room += word;
+        room += mark;
     }
     room
 }
 
-/// The background marks one tab carries until it is looked at (R7).
+/// The background marks one tab carries until it is looked at (R2, R7).
 ///
-/// Each mark is a word: "Bell" and "Ended" say what happened without a colour and
-/// without an icon the reader has to learn. Nothing here animates, so switching reduced
-/// motion has nothing to suppress and a mark never blinks. The mark carries no command
-/// line, output or credential — the terminal only reports that one of the two events
-/// happened.
+/// Each mark is a small dot after the title, so a crowded strip keeps its room for the
+/// names: a bell is a filled dot and a command end a ring, so the two are told apart by
+/// shape as well as by tone, and hovering either says what happened and that opening
+/// the tab clears it. The list of every tab still writes each mark out in words.
+/// Nothing here animates, so switching reduced motion has nothing to suppress and a
+/// mark never blinks. The mark carries no command line, output or credential — the
+/// terminal only reports that one of the two events happened.
 fn tab_attention_marks(
     unread: UnreadNotices,
-    strings: &Strings,
+    locale: Locale,
     metrics: Metrics,
     index: usize,
-) -> Vec<Div> {
+) -> Vec<Stateful<Div>> {
+    let strings = copy::tabs_panes_ux::tabs_panes_ux_for(locale);
     let mut marks = Vec::new();
     let kinds = [
-        (unread.bell, strings.tab_mark_bell, "bell"),
-        (unread.finished, strings.tab_mark_finished, "finished"),
+        (unread.bell, strings.tab_mark_bell_tip, "bell"),
+        (unread.finished, strings.tab_mark_finished_tip, "finished"),
     ];
-    for (present, label, name) in kinds {
+    for (present, tip, name) in kinds {
         if !present {
             continue;
         }
         let selector = format!("session.tab.mark.{name}.{index}");
+        let size = metrics.scale(TAB_MARK_DOT);
+        // The accent says "new" for both: a status hue here would compete with the
+        // connection state at the tab's start, and the shape already says which.
+        let color = Tone::Accent.text();
+        let dot = div().size(size).rounded_full();
+        let dot = if name == "bell" {
+            dot.bg(color)
+        } else {
+            dot.border(metrics.scale(TAB_MARK_RING)).border_color(color)
+        };
         marks.push(
             div()
+                .id(SharedString::from(selector.clone()))
+                .flex()
                 .flex_none()
-                .px(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::SMALL))
-                .bg(Tone::Accent.chip_background())
-                .text_size(metrics.caption_size())
-                .font_weight(FontWeight::MEDIUM)
-                // The accent says "new", never which kind: the word already does, and a
-                // status hue here would compete with the connection state beside it.
-                .text_color(Tone::Accent.text())
+                .items_center()
+                .justify_center()
+                .size(metrics.scale(TAB_MARK_BOX))
                 .debug_selector(move || selector.clone())
-                .child(SharedString::from(label)),
+                .tooltip(components::tooltip(tip))
+                .child(dot),
         );
     }
     marks
+}
+
+/// Whether a tab draws its close button at rest: the current tab of a full row, and
+/// any tab the keyboard is on, which has no pointer over it to show the button (R2).
+/// Every other tab shows it under the pointer.
+fn tab_close_shown(selected: bool, compact: bool, keyboard_on: bool) -> bool {
+    (selected && !compact) || keyboard_on
 }
 
 /// The words a tab's tooltip adds for the marks it is carrying (R7).
