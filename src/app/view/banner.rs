@@ -670,9 +670,22 @@ impl ShelluneView {
                     Some(shortcut) => format!("{} ({shortcut})", strings.session_reconnect),
                     None => strings.session_reconnect.to_owned(),
                 };
+                // Enter in the terminal below does the same (see `banner_offers_reconnect`):
+                // the keycap says so inside the button where there is room for it
+                // (ADR-8). A desktop or serial session reads its keys elsewhere, so it
+                // is not promised there.
+                let enter_reconnects = self.pane_for(id).is_some()
+                    && !self.workspace.session(id).is_some_and(|session| {
+                        matches!(session.kind(), SessionKind::Serial { .. })
+                    });
                 let button = if narrow {
                     components::primary_icon_button(Icon::Refresh, metrics)
                 } else {
+                    let on_accent = theme::swatch(palette::ON_ACCENT);
+                    let edge = gpui::Rgba {
+                        a: on_accent.a * 0.55,
+                        ..on_accent
+                    };
                     components::icon_label_button(
                         Icon::Refresh,
                         strings.session_reconnect,
@@ -680,25 +693,21 @@ impl ShelluneView {
                         metrics,
                     )
                     .h(metrics.compact_control_height())
+                    .when(enter_reconnects, |button| {
+                        button.child(
+                            components::kbd("Enter", metrics)
+                                .bg(gpui::transparent_black())
+                                .border_color(edge)
+                                .text_color(on_accent)
+                                .debug_selector(|| "terminal.failure.enter".to_owned()),
+                        )
+                    })
                 };
                 let button = button
                     .flex_none()
                     .id(SharedString::from(format!("terminal.failure.next.{id:?}")))
                     .debug_selector(|| "terminal.failure.next".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tooltip)));
-                // Enter in the terminal below does the same (see `banner_offers_reconnect`):
-                // the keycap says so where there is room for it. A desktop or serial
-                // session reads its keys elsewhere, so it is not promised there.
-                let enter_reconnects = self.pane_for(id).is_some()
-                    && !self.workspace.session(id).is_some_and(|session| {
-                        matches!(session.kind(), SessionKind::Serial { .. })
-                    });
-                if !narrow && enter_reconnects {
-                    row = row.child(
-                        components::kbd("Enter", metrics)
-                            .debug_selector(|| "terminal.failure.enter".to_owned()),
-                    );
-                }
                 row = row.child(self.banner_control(
                     id,
                     BannerStop::Next,

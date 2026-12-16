@@ -465,6 +465,68 @@ async fn the_launcher_opens_rows_in_splits_from_their_icons_keys_and_modifiers(
     press_key(cx, "escape");
 }
 
+/// With more hosts than the launcher can show at 720x480, the arrows bring the row
+/// they mark into the list's view, so Enter never opens a row out of sight (R8).
+#[gpui::test]
+async fn the_launcher_arrows_keep_the_marked_row_in_view(cx: &mut TestAppContext) {
+    let dir = TempDir::new("launcher-scroll");
+    let hosts: Vec<HostConfig> = (0..40)
+        .map(|index| stored_host(&format!("host-{index:02}"), "10.0.0.5", 22, "deploy", None))
+        .collect();
+    seed(&dir.store(), hosts);
+    let (view, cx) = hosts_view(cx, HostStore::at(dir.path()));
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    click(cx, "header.primary");
+    redraw(cx);
+    let shells = cx.update(|_window, app| view.read(app).workspace().shells().len());
+    let count = shells + 40;
+    let last = "launcher.host.39";
+    let picker = bounds_of(cx, "shell.picker");
+    assert!(
+        bounds_of(cx, last).bottom() > picker.bottom(),
+        "the list holds more hosts than fit"
+    );
+
+    // The menu's entrance rises a few pixels while the frames are drawn, and the
+    // list scrolls by the bounds of the frame before, so a row may sit up to that
+    // rise past the edge; a row out of sight is a whole row or more away.
+    let rise = px(6.5);
+    let in_view = |cx: &mut VisualTestContext, selector: &'static str| {
+        let picker = bounds_of(cx, "shell.picker");
+        let row = bounds_of(cx, selector);
+        assert!(
+            row.top() >= picker.top() - rise && row.bottom() <= picker.bottom() + rise,
+            "{selector} is in the launcher's view: {row:?} in {picker:?}"
+        );
+    };
+    // Up from no row marks the last one, at the list's foot.
+    press_key(cx, "up");
+    redraw(cx);
+    redraw(cx);
+    in_view(cx, last);
+    // Down wraps to the first row, back at the top.
+    press_key(cx, "down");
+    redraw(cx);
+    redraw(cx);
+    let row = |at: usize| -> &'static str {
+        let name = if at < shells {
+            format!("shell.choice.{at}")
+        } else {
+            format!("launcher.host.{}", at - shells)
+        };
+        Box::leak(name.into_boxed_str())
+    };
+    in_view(cx, row(0));
+    // Walking down the list keeps each marked row in view.
+    for at in 1..count {
+        press_key(cx, "down");
+        redraw(cx);
+        in_view(cx, row(at));
+    }
+    press_key(cx, "escape");
+}
+
 /// A dropped session states itself in one line at 1120 and 720 wide - the headline and
 /// the reason in a few words - and its details are a read-only block whose selected
 /// words Cmd/Ctrl+C copies (ADR-8, R4).
@@ -506,6 +568,12 @@ async fn the_disconnect_notice_is_one_short_line_and_its_details_select_and_copy
 
     cx.simulate_resize(design_window());
     cx.run_until_parked();
+    // The Enter keycap is inside the Reconnect button: "[Reconnect Enter]".
+    assert_inside_box(
+        bounds_of(cx, "terminal.failure.enter"),
+        bounds_of(cx, "terminal.failure.next"),
+        "terminal.failure.enter",
+    );
     click(cx, "terminal.failure.details");
     redraw(cx);
     let text = bounds_of(cx, "terminal.failure.diagnostic");

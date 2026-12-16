@@ -894,6 +894,11 @@ pub struct ShelluneView {
     /// The launcher row the arrows are on, an index of its items (ADR-7); `None`
     /// until an arrow is pressed, when Enter opens the first item as it always did.
     launcher_cursor: Option<usize>,
+    /// The launcher's capped list, so the arrows can bring the marked row into view.
+    launcher_scroll: gpui::ScrollHandle,
+    /// For each launcher item, the index of its row among the list's children, as
+    /// last drawn: headings and dividers sit between the rows.
+    launcher_rows: RefCell<Vec<usize>>,
     /// Whether the launcher's "..." shows its less frequent ways to open something.
     launcher_more_open: bool,
     /// Pending split axis carried into the quick-connect form when opened from the launcher (R9).
@@ -3899,6 +3904,8 @@ impl ShelluneView {
             shell_menu_home: false,
             launcher_target: LauncherTarget::NewTab,
             launcher_cursor: None,
+            launcher_scroll: gpui::ScrollHandle::new(),
+            launcher_rows: RefCell::default(),
             launcher_more_open: false,
             quick_split_axis: None,
             custom_shell_split_axis: None,
@@ -21364,7 +21371,12 @@ impl ShelluneView {
                 (viewport.height - metrics.header_height() - metrics.scale(spacing::LOOSE))
                     .max(metrics.scale(components::MENU_MIN_WIDTH)),
             )
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .when(launcher, |menu| menu.track_scroll(&self.launcher_scroll));
+        // Each launcher row's place among the list's children, for the arrows to
+        // scroll to; `children` counts what has been added so far.
+        let mut rows: Vec<usize> = Vec::new();
+        let mut children = 0usize;
         // Where a launched row opens is said by the row itself (ADR-7): its split
         // icons, Cmd/Ctrl or Alt with the click or Enter. A launcher opened for a split
         // says so in a chip beside its search, which clears back to a new tab.
@@ -21385,12 +21397,15 @@ impl ShelluneView {
                     .children(self.launcher_target_chip(cx))
                     .child(div().flex_1().min_w_0().child(field)),
             );
+            children += 1;
             for item in &items {
                 if let LaunchItem::Address(target) = item {
                     let target = target.clone();
                     let marked = self.launcher_cursor == Some(item_index);
                     item_index += 1;
                     let launched = LaunchItem::Address(target.clone());
+                    rows.push(children);
+                    children += 1;
                     menu = menu.child(
                         self.menu_item(
                             Icon::Plug,
@@ -21403,7 +21418,7 @@ impl ShelluneView {
                         .when(can_split, |row| {
                             row.group("launcher.address.group")
                                 .child(self.launcher_split_icons(
-                                    "launcher.address",
+                                    SharedString::new_static("launcher.address"),
                                     launched.clone(),
                                     marked,
                                     cx,
@@ -21439,9 +21454,11 @@ impl ShelluneView {
         };
         if !searching || !shown_shells.is_empty() {
             menu = menu.child(section(ux.home_local_section));
+            children += 1;
         }
 
         if self.workspace.shells().is_empty() {
+            children += 1;
             menu = menu.child(
                 div()
                     .px(metrics.scale(spacing::TIGHT))
@@ -21459,8 +21476,10 @@ impl ShelluneView {
             let marked = launcher && self.launcher_cursor == Some(item_index);
             if launcher {
                 item_index += 1;
+                rows.push(children);
             }
-            let base: &'static str = Box::leak(format!("shell.choice.{index}").into_boxed_str());
+            children += 1;
+            let base = SharedString::from(format!("shell.choice.{index}"));
             menu = menu.child(
                 self.menu_item(
                     Icon::Terminal,
@@ -21506,6 +21525,7 @@ impl ShelluneView {
                 .collect();
             if !hosts.is_empty() {
                 menu = menu.child(divider()).child(section(ux.home_hosts_section));
+                children += 2;
             }
             for (index, id) in hosts.into_iter().enumerate() {
                 let Some(record) = self.book.connection(id) else {
@@ -21524,8 +21544,9 @@ impl ShelluneView {
                 };
                 let marked = self.launcher_cursor == Some(item_index);
                 item_index += 1;
-                let base: &'static str =
-                    Box::leak(format!("launcher.host.{index}").into_boxed_str());
+                rows.push(children);
+                children += 1;
+                let base = SharedString::from(format!("launcher.host.{index}"));
                 menu = menu.child(
                     self.menu_item(icon, false, record.name().to_owned(), Some(detail), false)
                         .when(marked, |row| row.bg(marked_fill))
@@ -21548,6 +21569,7 @@ impl ShelluneView {
                         )),
                 );
             }
+            *self.launcher_rows.borrow_mut() = rows;
             if searching {
                 // A search keeps to what it found; the other ways to open a tab come
                 // back with an empty search.
@@ -21807,6 +21829,8 @@ impl ShelluneView {
         }
         self.launcher_query.clear();
         self.launcher_cursor = None;
+        self.launcher_scroll = gpui::ScrollHandle::new();
+        self.launcher_rows.borrow_mut().clear();
         self.launcher_more_open = false;
         let field = cx.new(|cx| {
             let mut field = TextField::new(copy::ux().launcher_placeholder, cx);
@@ -21885,7 +21909,7 @@ impl ShelluneView {
     /// right or below (ADR-7): shown while the pointer is on the row, or the arrows.
     fn launcher_split_icons(
         &self,
-        base: &'static str,
+        base: SharedString,
         item: LaunchItem,
         marked: bool,
         cx: &mut Context<Self>,
@@ -21901,7 +21925,10 @@ impl ShelluneView {
             components::icon_only_button(glyph, metrics)
                 .size(metrics.compact_control_height() - metrics.scale(spacing::HAIRLINE))
                 .id(SharedString::from(format!("{base}.{suffix}")))
-                .debug_selector(move || format!("{base}.{suffix}"))
+                .debug_selector({
+                    let selector = format!("{base}.{suffix}");
+                    move || selector
+                })
                 .tooltip(components::tooltip(tip))
                 .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
                     window.prevent_default();
@@ -22124,6 +22151,13 @@ impl ShelluneView {
                     Some(at) if down => (at + 1) % count,
                     Some(at) => (at + count - 1) % count,
                 });
+                // Bring the marked row into the capped list's view; the rows' places
+                // are the last drawn ones, which the arrows do not change.
+                if let Some(at) = self.launcher_cursor
+                    && let Some(&child) = self.launcher_rows.borrow().get(at)
+                {
+                    self.launcher_scroll.scroll_to_item(child);
+                }
                 cx.notify();
                 true
             }
