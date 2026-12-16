@@ -1372,3 +1372,21 @@ enum MoreAction {
     CloseOthers,
     CloseRight,
 }
+
+#[cfg(feature = "ui-capture")]
+impl ShelluneView {
+    /// Opens the head's "more" menu of the session on screen where a press on its ⋯
+    /// at `position` would, for a capture (ADR-6). Nothing in it is run.
+    pub fn capture_open_session_more(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let id = self
+            .active
+            .ok_or_else(|| "no session on screen to open its more menu for".to_owned())?;
+        self.open_session_more(id, position, window, cx);
+        Ok(())
+    }
+}

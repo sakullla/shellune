@@ -86,18 +86,29 @@ fn set_fixed_port_keeps_the_listening_port_and_custom_brings_the_port_field_into
             && warning.bottom() > header.bottom(),
         "the warning goes once the port is fixed: {header:?} was {header_before:?}"
     );
+    redraw(cx);
+    let notice = bounds_of(cx, "settings.mcp.port_fixed_notice");
+    assert!(
+        header.contains(&notice.center()),
+        "the header says which port was fixed: {notice:?} in {header:?}"
+    );
     let toasts = cx.update(|_window, app| view.read(app).toast_entries());
     assert!(
-        toasts
-            .iter()
-            .any(|(tone, title)| *tone == Tone::Positive && title.contains(&bound.to_string())),
-        "a toast says which port was fixed: {toasts:?}"
+        toasts.is_empty(),
+        "no toast covers the settings rows: {toasts:?}"
     );
 
     // Back on an automatic port, "Custom…" opens Advanced, gives the port field the
-    // keyboard and scrolls the page so the field is on screen.
+    // keyboard and scrolls the page so the field is on screen. It is pressed at once:
+    // nothing drawn over the page is in its way.
     cx.update(|_window, app| view.update(app, |view, cx| view.mcp_use_auto_port(cx)));
     cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).toast_entries())
+            .is_empty(),
+        "going back to an automatic port shows no toast"
+    );
     scroll_wholly_into_view(cx, "settings.scroll", "settings.mcp.port_ephemeral.custom");
     assert!(!cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
     click(cx, "settings.mcp.port_ephemeral.custom");

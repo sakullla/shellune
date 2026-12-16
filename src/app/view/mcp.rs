@@ -58,6 +58,9 @@ use crate::app::theme::{self, Elevation, Tone, palette, radius, spacing};
 /// Width of the loopback port input field on the MCP Settings page, before zoom.
 const MCP_PORT_FIELD_WIDTH: f32 = 124.0;
 
+/// Key of the transient "fixed to port" line in the MCP header (ADR-3).
+const MCP_PORT_FIXED_FEEDBACK: &str = "settings.mcp.port_fixed";
+
 /// Maximum height of the scrollable full-content preview and inline editor in the approval banner, before zoom.
 pub(super) const MCP_APPROVAL_CONTENT_MAX_HEIGHT: f32 = 160.0;
 
@@ -1729,13 +1732,9 @@ impl ShelluneView {
         if !self.mcp_store_port(port, cx) {
             return;
         }
-        let strings = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
-        self.toast(
-            Tone::Positive,
-            copy::fill(strings.port_fixed_toast, &[("port", &port.to_string())]),
-            None,
-            cx,
-        );
+        // Said in the header beside the address, not in a toast: a toast in the corner
+        // would sit over the settings rows, "Custom…" among them, while it shows.
+        self.mark_copied_feedback(MCP_PORT_FIXED_FEEDBACK, cx);
         if by_key {
             let handle = self.mcp_focus_handle(McpStop::CopyUrl, cx);
             window.focus(&handle);
@@ -5944,6 +5943,37 @@ impl ShelluneView {
         };
         let ephemeral =
             (running && self.mcp.settings().port == 0).then(|| self.mcp_port_ephemeral_callout(cx));
+        let port_fixed = (running
+            && self.mcp.settings().port != 0
+            && self.is_copied_feedback(MCP_PORT_FIXED_FEEDBACK))
+        .then(|| {
+            let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
+            let port = self.mcp.settings().port.to_string();
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::POSITIVE))
+                .debug_selector(|| "settings.mcp.port_fixed_notice".to_owned())
+                .child(icons::icon(
+                    Icon::Check,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::POSITIVE),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(copy::fill(
+                            redesign.port_fixed_notice,
+                            &[("port", &port)],
+                        ))),
+                )
+        });
         div()
             .flex()
             .flex_col()
@@ -5955,6 +5985,7 @@ impl ShelluneView {
             .debug_selector(|| "settings.mcp.header".to_owned())
             .child(state_line)
             .child(endpoint_line)
+            .children(port_fixed)
             .child(
                 div()
                     .w_full()

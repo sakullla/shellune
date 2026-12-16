@@ -25,8 +25,8 @@ locale_table! {
         port_ephemeral_body: "The port changes on every restart, so clients would need a new configuration.", "每次重启都会换端口，客户端需要重新配置。";
         /// Link beside the quick fix that opens Advanced at the port field.
         port_ephemeral_custom: "Custom…", "自定义…";
-        /// Toast after the listening port was made the fixed port.
-        port_fixed_toast: "Fixed to port {port}; client configurations need no change.", "已固定为 {port}，客户端配置无需更改";
+        /// Line beside the address after the listening port was made the fixed port.
+        port_fixed_notice: "Fixed to port {port}; clients keep working", "已固定为端口 {port}，客户端无需改动";
         /// Revokes every session of one connected-client group.
         clients_revoke_all: "Revoke all", "全部撤销";
         /// Tooltip of the toggle that shows the sessions of a group.
