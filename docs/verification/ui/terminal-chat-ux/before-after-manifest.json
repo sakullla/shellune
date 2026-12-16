@@ -1,0 +1,810 @@
+{
+  "schema": 1,
+  "workflow": "2026-12-15-terminal-chat-ux",
+  "task": "C1",
+  "source_commit": "91f70cc387d58ab18f6b8973f038ac0f0bd2ddf8",
+  "crc_note": "pixel_crc32 is the CRC32 of the decoded pixels as written by the capture tool into capture-ui-manifest.json; file_crc32 is the CRC32 of the PNG file bytes",
+  "baseline_dirs": [
+    "baseline/en",
+    "baseline/zh"
+  ],
+  "after_dirs": [
+    "final-en",
+    "final-zh"
+  ],
+  "counts": {
+    "after_shots": 35,
+    "same_variant": 17,
+    "cross_variant_reference": 14,
+    "no_baseline": 4
+  },
+  "pairs": [
+    {
+      "scenario": "terminal-local",
+      "after": {
+        "file": "final-en/terminal-local-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "5cc5b42d",
+        "file_crc32": "845c38ab"
+      },
+      "before": {
+        "file": "baseline/en/terminal-local-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "16300e89",
+        "file_crc32": "2f80aae8"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-blocks",
+      "after": {
+        "file": "final-en/terminal-blocks-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "79a6f9c9",
+        "file_crc32": "27757373"
+      },
+      "before": {
+        "file": "baseline/en/terminal-blocks-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "3353436d",
+        "file_crc32": "3f5dfc8e"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-block-details",
+      "after": {
+        "file": "final-en/terminal-block-details-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "ff6e9830",
+        "file_crc32": "92c7cb16"
+      },
+      "before": {
+        "file": "baseline/en/terminal-block-details-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "e9dbe618",
+        "file_crc32": "c1b4a182"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-scrolled-new-output",
+      "after": {
+        "file": "final-en/terminal-scrolled-new-output-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "fe19b2c4",
+        "file_crc32": "23736280"
+      },
+      "before": {
+        "file": "baseline/en/terminal-scrolled-new-output-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "794b9af1",
+        "file_crc32": "7b357b5c"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-tools-menu",
+      "after": {
+        "file": "final-en/terminal-tools-menu-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "d4062583",
+        "file_crc32": "89418f76"
+      },
+      "before": {
+        "file": "baseline/en/terminal-tools-menu-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "da13fc7a",
+        "file_crc32": "5009707d"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-broadcast",
+      "after": {
+        "file": "final-en/terminal-broadcast-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "c1cf1139",
+        "file_crc32": "517342ee"
+      },
+      "before": {
+        "file": "baseline/en/terminal-broadcast-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "f61a346c",
+        "file_crc32": "fa3eb38f"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-tabs",
+      "after": {
+        "file": "final-en/terminal-tabs-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "98709e32",
+        "file_crc32": "565dc755"
+      },
+      "before": {
+        "file": "baseline/en/terminal-tabs-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "36addfcd",
+        "file_crc32": "b3f3083e"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-split",
+      "after": {
+        "file": "final-en/terminal-split-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "5fdbd669",
+        "file_crc32": "0fd05d37"
+      },
+      "before": {
+        "file": "baseline/en/terminal-split-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "d00a0ec0",
+        "file_crc32": "a4779bd8"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-disconnected",
+      "after": {
+        "file": "final-en/terminal-disconnected-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "8dd20125",
+        "file_crc32": "c165567c"
+      },
+      "before": {
+        "file": "baseline/en/terminal-disconnected-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "c727bb81",
+        "file_crc32": "1a1196a3"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-empty",
+      "after": {
+        "file": "final-en/ai-empty-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "74189e5b",
+        "file_crc32": "0d352a35"
+      },
+      "before": {
+        "file": "baseline/en/ai-empty-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "49d59422",
+        "file_crc32": "437cd4f6"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-empty-terminal",
+      "after": {
+        "file": "final-en/ai-empty-terminal-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "bfdd9fb2",
+        "file_crc32": "d695060e"
+      },
+      "before": null,
+      "pairing": "none",
+      "no_baseline_reason": "new scenario added by A2 (R11); it did not exist when the baseline was captured"
+    },
+    {
+      "scenario": "ai-history",
+      "after": {
+        "file": "final-en/ai-history-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "972dfeae",
+        "file_crc32": "05ee1926"
+      },
+      "before": {
+        "file": "baseline/en/ai-history-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "07078502",
+        "file_crc32": "e94226d9"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-history-grouped",
+      "after": {
+        "file": "final-en/ai-history-grouped-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "83298a57",
+        "file_crc32": "5c70c0d2"
+      },
+      "before": null,
+      "pairing": "none",
+      "no_baseline_reason": "new scenario added by A2 (R12); it did not exist when the baseline was captured"
+    },
+    {
+      "scenario": "ai-long-reply",
+      "after": {
+        "file": "final-en/ai-long-reply-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "b3178c5e",
+        "file_crc32": "ed8382ab"
+      },
+      "before": {
+        "file": "baseline/en/ai-long-reply-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "b37fa466",
+        "file_crc32": "06979562"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-failure",
+      "after": {
+        "file": "final-en/ai-failure-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "2f26afb8",
+        "file_crc32": "1f95c5d3"
+      },
+      "before": {
+        "file": "baseline/en/ai-failure-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "64bf6ba8",
+        "file_crc32": "41c10290"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-side",
+      "after": {
+        "file": "final-en/ai-side-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "7309ab82",
+        "file_crc32": "351265db"
+      },
+      "before": {
+        "file": "baseline/en/ai-side-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "0523a77b",
+        "file_crc32": "2d26afb9"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-overlay-busy-minimum",
+      "after": {
+        "file": "final-zh/terminal-overlay-busy-minimum-720x480-light-z115-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "720x480",
+        "zoom_percent": 115,
+        "pixel_crc32": "58a64d0d",
+        "file_crc32": "f7e3334b"
+      },
+      "before": {
+        "file": "baseline/zh/terminal-overlay-busy-minimum-720x480-light-z115-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "720x480",
+        "zoom_percent": 115,
+        "pixel_crc32": "572118bd",
+        "file_crc32": "36e9d32b"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-long-reply-narrow",
+      "after": {
+        "file": "final-zh/ai-long-reply-narrow-720x480-light-z115-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "720x480",
+        "zoom_percent": 115,
+        "pixel_crc32": "6755c441",
+        "file_crc32": "f30e5220"
+      },
+      "before": {
+        "file": "baseline/zh/ai-long-reply-narrow-720x480-light-z115-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "720x480",
+        "zoom_percent": 115,
+        "pixel_crc32": "01a7884c",
+        "file_crc32": "57e37602"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-side-narrow",
+      "after": {
+        "file": "final-zh/ai-side-narrow-720x480-light-z115-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "720x480",
+        "zoom_percent": 115,
+        "pixel_crc32": "5073b431",
+        "file_crc32": "8efc705b"
+      },
+      "before": {
+        "file": "baseline/zh/ai-side-narrow-720x480-light-z115-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "720x480",
+        "zoom_percent": 115,
+        "pixel_crc32": "7e6bb504",
+        "file_crc32": "cbaf770c"
+      },
+      "pairing": "same_variant",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-local",
+      "after": {
+        "file": "final-zh/terminal-local-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "4e74e5f8",
+        "file_crc32": "24de97b5"
+      },
+      "before": {
+        "file": "baseline/en/terminal-local-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "16300e89",
+        "file_crc32": "2f80aae8"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-blocks",
+      "after": {
+        "file": "final-zh/terminal-blocks-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "c4c02231",
+        "file_crc32": "0d86a202"
+      },
+      "before": {
+        "file": "baseline/en/terminal-blocks-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "3353436d",
+        "file_crc32": "3f5dfc8e"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-block-details",
+      "after": {
+        "file": "final-zh/terminal-block-details-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "b0c23b84",
+        "file_crc32": "ea19395f"
+      },
+      "before": {
+        "file": "baseline/en/terminal-block-details-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "e9dbe618",
+        "file_crc32": "c1b4a182"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-scrolled-new-output",
+      "after": {
+        "file": "final-zh/terminal-scrolled-new-output-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "ef3e6adc",
+        "file_crc32": "8efab424"
+      },
+      "before": {
+        "file": "baseline/en/terminal-scrolled-new-output-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "794b9af1",
+        "file_crc32": "7b357b5c"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-tools-menu",
+      "after": {
+        "file": "final-zh/terminal-tools-menu-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "b6c62388",
+        "file_crc32": "9182da15"
+      },
+      "before": {
+        "file": "baseline/en/terminal-tools-menu-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "da13fc7a",
+        "file_crc32": "5009707d"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-broadcast",
+      "after": {
+        "file": "final-zh/terminal-broadcast-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "6ccdd2b7",
+        "file_crc32": "9aae3f5d"
+      },
+      "before": {
+        "file": "baseline/en/terminal-broadcast-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "f61a346c",
+        "file_crc32": "fa3eb38f"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-tabs",
+      "after": {
+        "file": "final-zh/terminal-tabs-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "2e6e5f22",
+        "file_crc32": "f9219558"
+      },
+      "before": {
+        "file": "baseline/en/terminal-tabs-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "36addfcd",
+        "file_crc32": "b3f3083e"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-split",
+      "after": {
+        "file": "final-zh/terminal-split-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "a070290f",
+        "file_crc32": "e38cb1fa"
+      },
+      "before": {
+        "file": "baseline/en/terminal-split-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "d00a0ec0",
+        "file_crc32": "a4779bd8"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "terminal-disconnected",
+      "after": {
+        "file": "final-zh/terminal-disconnected-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "fcb5e590",
+        "file_crc32": "5d71b862"
+      },
+      "before": {
+        "file": "baseline/en/terminal-disconnected-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "c727bb81",
+        "file_crc32": "1a1196a3"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-empty",
+      "after": {
+        "file": "final-zh/ai-empty-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "47ae9558",
+        "file_crc32": "d6c15b94"
+      },
+      "before": {
+        "file": "baseline/en/ai-empty-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "49d59422",
+        "file_crc32": "437cd4f6"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-empty-terminal",
+      "after": {
+        "file": "final-zh/ai-empty-terminal-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "9dcb7577",
+        "file_crc32": "93093a40"
+      },
+      "before": null,
+      "pairing": "none",
+      "no_baseline_reason": "new scenario added by A2 (R11); it did not exist when the baseline was captured"
+    },
+    {
+      "scenario": "ai-history",
+      "after": {
+        "file": "final-zh/ai-history-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "8dc08b45",
+        "file_crc32": "ab5eb51e"
+      },
+      "before": {
+        "file": "baseline/en/ai-history-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "07078502",
+        "file_crc32": "e94226d9"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-history-grouped",
+      "after": {
+        "file": "final-zh/ai-history-grouped-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "e299b85e",
+        "file_crc32": "b6370a71"
+      },
+      "before": null,
+      "pairing": "none",
+      "no_baseline_reason": "new scenario added by A2 (R12); it did not exist when the baseline was captured"
+    },
+    {
+      "scenario": "ai-long-reply",
+      "after": {
+        "file": "final-zh/ai-long-reply-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "b32d7a15",
+        "file_crc32": "d0da258d"
+      },
+      "before": {
+        "file": "baseline/en/ai-long-reply-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "b37fa466",
+        "file_crc32": "06979562"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-failure",
+      "after": {
+        "file": "final-zh/ai-failure-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "ecdd330e",
+        "file_crc32": "2656ea1a"
+      },
+      "before": {
+        "file": "baseline/en/ai-failure-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "64bf6ba8",
+        "file_crc32": "41c10290"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    },
+    {
+      "scenario": "ai-side",
+      "after": {
+        "file": "final-zh/ai-side-1120x720-light-zh.png",
+        "theme": "light",
+        "language": "zh",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "f2d644f7",
+        "file_crc32": "eae97791"
+      },
+      "before": {
+        "file": "baseline/en/ai-side-1120x720-dark.png",
+        "theme": "dark",
+        "language": "en",
+        "logical_size": "1120x720",
+        "zoom_percent": 100,
+        "pixel_crc32": "0523a77b",
+        "file_crc32": "2d26afb9"
+      },
+      "pairing": "cross_variant_reference",
+      "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
+      "pixels_changed": true
+    }
+  ]
+}
