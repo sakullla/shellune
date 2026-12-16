@@ -1413,3 +1413,106 @@ async fn in_a_compact_row_the_strip_arrows_show_the_tab_they_reach(cx: &mut Test
         "the keyboard stays on the strip"
     );
 }
+
+/// The current tab the keyboard is on wears the focus ring - its close button shows
+/// anyway, so the ring is what says where the keys are - in both palettes, in the
+/// regular, narrow and compact rows, without the tab changing its width; Escape takes
+/// the ring away with the keyboard (R2).
+#[gpui::test]
+async fn the_tab_the_keyboard_is_on_wears_the_focus_ring_without_moving(cx: &mut TestAppContext) {
+    for layer in [palette::SEGMENT_THUMB, palette::CHROME] {
+        let ring = theme::contrast::worst(palette::FOCUS_RING, layer);
+        assert!(
+            ring >= GRAPHIC_CONTRAST_FLOOR,
+            "the tab's focus ring is {ring:.2}:1 against {layer:?}"
+        );
+    }
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let rows = [
+        (design_window(), Zoom::Regular, "regular"),
+        (narrow_window(), Zoom::Comfortable, "narrow 115%"),
+        (compact_header_window(), Zoom::Comfortable, "compact 115%"),
+    ];
+    for (window_size, zoom, row) in rows {
+        for appearance in [theme::Appearance::Dark, theme::Appearance::Light] {
+            let what = format!("{row} {appearance:?}");
+            cx.simulate_resize(window_size);
+            theme::set_appearance(appearance);
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_zoom(zoom);
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            redraw(cx);
+            cx.run_until_parked();
+            // The vendored GPUI keeps a selector's last bounds after the element stops
+            // being drawn, so the ring's absence is read from where the keyboard is: the
+            // ring is drawn exactly when the tab holds the keyboard.
+            assert_eq!(
+                keyboard_tab(cx, &view),
+                None,
+                "{what}: no tab holds the keyboard, so none is ringed"
+            );
+            let tab_before = bounds_of(cx, "session.tab.1");
+            let title_before = bounds_of(cx, "session.tab.title.1");
+
+            cx.simulate_keystrokes(&strip_chord());
+            cx.run_until_parked();
+            redraw(cx);
+            assert_eq!(
+                keyboard_tab(cx, &view),
+                Some(1),
+                "{what}: the chord puts the keyboard on the current tab"
+            );
+            let ring = cx
+                .debug_bounds("session.tab.focus.1")
+                .unwrap_or_else(|| panic!("{what}: the current tab draws no focus ring"));
+            let tab = bounds_of(cx, "session.tab.1");
+            assert_stays_inside_box(ring, tab, &format!("{what}: the focus ring"));
+            assert!(
+                ring.size.width >= tab.size.width - px(2.5)
+                    && ring.size.height >= tab.size.height - px(2.5),
+                "{what}: the ring runs round the whole tab ({ring:?} in {tab:?})"
+            );
+            assert_eq!(
+                tab.size.width, tab_before.size.width,
+                "{what}: the ring does not change the tab's width"
+            );
+            assert_eq!(
+                bounds_of(cx, "session.tab.title.1"),
+                title_before,
+                "{what}: the ring does not move the tab's title"
+            );
+            assert!(
+                cx.debug_bounds("session.tab.focus.0").is_none(),
+                "{what}: only the tab the keyboard is on is ringed"
+            );
+
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            redraw(cx);
+            assert_eq!(
+                keyboard_tab(cx, &view),
+                None,
+                "{what}: Escape takes the keyboard, and with it the ring, off the strip"
+            );
+            assert_eq!(
+                bounds_of(cx, "session.tab.1").size.width,
+                tab_before.size.width,
+                "{what}: the tab keeps its width when the ring goes"
+            );
+        }
+    }
+    theme::set_appearance(theme::Appearance::Dark);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Regular);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+}

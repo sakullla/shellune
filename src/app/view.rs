@@ -30409,6 +30409,10 @@ impl ShelluneView {
         .flex_shrink()
         .min_w(self.tab_min_width() + mark_room + panes_room)
         .when_some(focus, |tab, focus| tab.track_focus(&focus))
+        // The tab the keyboard is on wears the focus ring, the current tab too: the
+        // close button alone does not say where the keys are, since the current tab
+        // shows it anyway (R2).
+        .when(keyboard_on, |tab| tab_focus_ring(tab, index))
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             this.tab_key(index, event, window, cx);
         }))
@@ -33426,6 +33430,27 @@ fn browser_tab(
                 line.debug_selector(|| "tab.current.indicator".to_owned())
             })
             .child(fill),
+    )
+}
+
+/// Rings the strip's tab the keyboard is on in the focus colour, as every control the
+/// keyboard reaches is ringed (R2).
+///
+/// The ring is two pixels wide and costs the tab no room: its outer pixel is the edge
+/// every tab already keeps, recoloured, and its inner one a hairline laid over the
+/// tab's fill, so the tab keeps its width and its words do not move. It is drawn over
+/// the current tab's raised fill and over a coloured tab's wash alike, in either
+/// palette.
+fn tab_focus_ring(tab: Stateful<Div>, index: usize) -> Stateful<Div> {
+    let ring = theme::swatch(palette::FOCUS_RING);
+    tab.border_color(ring).child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(radius::MEDIUM - 1.0))
+            .border_1()
+            .border_color(ring)
+            .debug_selector(move || format!("session.tab.focus.{index}")),
     )
 }
 
