@@ -697,21 +697,35 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
 
     // Switch back to live ssh_one tab and verify session.more aligns on rename, accents, forwards, close_others, close_right.
     click(ssh_cx, "session.tab.0");
+    // The tab's, the tools' and the closing commands are one submenu away (ADR-6).
     click(ssh_cx, "session.more");
-    for selector in [
-        "session.more.duplicate",
-        "session.more.rename",
-        "session.more.accents",
-        "session.more.forwards",
-        "session.more.close",
-        "session.more.close_others",
-        "session.more.close_right",
+    for (submenu, selectors) in [
+        (
+            "session.more.tab",
+            &[
+                "session.more.duplicate",
+                "session.more.rename",
+                "session.more.accents",
+            ][..],
+        ),
+        ("session.more.tools", &["session.more.forwards"][..]),
+        (
+            "session.more.close_more",
+            &["session.more.close_others", "session.more.close_right"][..],
+        ),
     ] {
-        assert!(
-            ssh_cx.debug_bounds(selector).is_some(),
-            "session.more missing aligned item {selector}"
-        );
+        click(ssh_cx, submenu);
+        for selector in selectors {
+            assert!(
+                ssh_cx.debug_bounds(selector).is_some(),
+                "session.more missing aligned item {selector}"
+            );
+        }
     }
+    assert!(
+        ssh_cx.debug_bounds("session.more.close").is_some(),
+        "session.more missing aligned item session.more.close"
+    );
     ssh_cx.simulate_keystrokes("escape");
     ssh_cx.run_until_parked();
 

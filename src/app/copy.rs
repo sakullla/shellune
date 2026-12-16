@@ -2868,16 +2868,6 @@ pub struct UxStrings {
     pub launcher_placeholder: &'static str,
     /// Launcher row that connects to a typed address without saving it
     pub launcher_connect: &'static str,
-    /// Launcher target option: open in a new tab
-    pub launcher_target_tab: &'static str,
-    /// Launcher target option: split right beside the active pane
-    pub launcher_target_split_right: &'static str,
-    /// Launcher target option: split down below the active pane
-    pub launcher_target_split_down: &'static str,
-    /// Session menu: open launcher pre-armed to split right with another host or shell
-    pub pane_split_right_with: &'static str,
-    /// Session menu: open launcher pre-armed to split down with another host or shell
-    pub pane_split_down_with: &'static str,
     /// Session menu and pane header: detach a split pane into an independent tab
     pub pane_detach_to_tab: &'static str,
     /// Tab menu: merge another tab into the active tab as a right split
@@ -3901,8 +3891,6 @@ pub struct UxStrings {
     pub favorite_removed: &'static str,
     /// Tooltip of the terminal bar's menu that holds the tools a narrow bar folded
     pub terminal_more: &'static str,
-    /// The grid size line in that menu
-    pub terminal_grid_size: &'static str,
     /// The line under it: the attempt's own steps are behind the tab
     pub session_connecting_card_hint: &'static str,
     /// The banner over a terminal whose session is coming back: `{target}` (ADR-6)
@@ -4132,11 +4120,6 @@ impl UxStrings {
             self.new_tab_menu,
             self.launcher_placeholder,
             self.launcher_connect,
-            self.launcher_target_tab,
-            self.launcher_target_split_right,
-            self.launcher_target_split_down,
-            self.pane_split_right_with,
-            self.pane_split_down_with,
             self.pane_detach_to_tab,
             self.tab_menu_merge_split_right,
             self.tab_menu_merge_split_down,
@@ -4696,7 +4679,6 @@ impl UxStrings {
             self.favorite_added,
             self.favorite_removed,
             self.terminal_more,
-            self.terminal_grid_size,
             self.session_connecting_card_hint,
             self.banner_reconnecting,
             self.banner_cancel,
@@ -4816,11 +4798,6 @@ pub static ENGLISH_UX: UxStrings = UxStrings {
     new_tab_menu: "New tab: a shell or a host",
     launcher_placeholder: "Search shells and hosts, or type user@host:port",
     launcher_connect: "Connect to {target}",
-    launcher_target_tab: "New tab",
-    launcher_target_split_right: "Split right",
-    launcher_target_split_down: "Split down",
-    pane_split_right_with: "Split right with\u{2026}",
-    pane_split_down_with: "Split down with\u{2026}",
     pane_detach_to_tab: "Detach pane to tab",
     tab_menu_merge_split_right: "Merge into active tab (Split right)",
     tab_menu_merge_split_down: "Merge into active tab (Split down)",
@@ -5384,7 +5361,6 @@ included",
     favorite_added: "Added to favorites",
     favorite_removed: "Removed from favorites",
     terminal_more: "More terminal tools",
-    terminal_grid_size: "Terminal size",
     session_connecting_card_hint: "The terminal opens here as soon as the connection is up.",
     banner_reconnecting: "Reconnecting to {target}\u{2026}",
     banner_cancel: "Cancel",
@@ -5502,11 +5478,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     new_tab_menu: "新建标签：Shell 或主机",
     launcher_placeholder: "搜索 Shell 和主机，或输入 user@host:port",
     launcher_connect: "连接 {target}",
-    launcher_target_tab: "新标签",
-    launcher_target_split_right: "右侧分屏",
-    launcher_target_split_down: "下方分屏",
-    pane_split_right_with: "向右分屏连接\u{2026}",
-    pane_split_down_with: "向下分屏连接\u{2026}",
     pane_detach_to_tab: "拆出为独立标签",
     tab_menu_merge_split_right: "并入当前标签（右侧分屏）",
     tab_menu_merge_split_down: "并入当前标签（下方分屏）",
@@ -6067,7 +6038,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     favorite_added: "已加入收藏",
     favorite_removed: "已取消收藏",
     terminal_more: "更多终端工具",
-    terminal_grid_size: "终端尺寸",
     session_connecting_card_hint: "连接建立后，终端会在这里打开。",
     banner_reconnecting: "正在重新连接 {target}\u{2026}",
     banner_cancel: "取消",
@@ -10347,7 +10317,6 @@ pub mod ai_ux;
 pub mod chrome_redesign_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod mcp_redesign_ux;
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod menus_redesign_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod redesign_ux;

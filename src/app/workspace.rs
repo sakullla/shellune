@@ -365,6 +365,114 @@ impl SessionStatus {
     }
 }
 
+/// The most a short reason keeps of a diagnostic no known pattern matched, in characters.
+const SHORT_REASON_MAX_CHARS: usize = 48;
+
+/// The few words a disconnect notice states its reason in (ADR-8).
+///
+/// A diagnostic is the lower layer's own wording - often a long English error - and
+/// the notice is one line, so the reason is drawn from the known shapes first: a hop of
+/// a jump chain that refused the credentials, the credentials, a timeout, a refusal, an
+/// unreachable host, the remote side closing, the server identity, an exit code. A
+/// diagnostic none of them matches gives its first sentence, cut short. The whole of it
+/// stays in the details.
+#[must_use]
+pub fn short_reason(diagnostic: &str, locale: Locale) -> String {
+    let strings = copy::menus_redesign_ux::menus_redesign_ux_for(locale);
+    let lowered = diagnostic.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| lowered.contains(needle));
+    let auth = has(&[
+        "authentication",
+        "rejected the credentials",
+        "permission denied",
+        "auth failed",
+    ]);
+    if auth && let Some(hop) = hop_number(&lowered) {
+        return copy::fill(strings.reason_auth_hop, &[("hop", &hop.to_string())]);
+    }
+    if auth {
+        return strings.reason_auth.to_owned();
+    }
+    if has(&["timed out", "timeout", "time out"]) {
+        return strings.reason_timeout.to_owned();
+    }
+    if has(&["refused"]) {
+        return strings.reason_refused.to_owned();
+    }
+    if has(&[
+        "unreachable",
+        "no route to host",
+        "could not resolve",
+        "failed to lookup",
+        "name or service not known",
+        "nodename nor servname",
+        "no such host",
+    ]) {
+        return strings.reason_unreachable.to_owned();
+    }
+    if has(&[
+        "connection was lost",
+        "closed by remote",
+        "closed by the remote",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "disconnected by",
+    ]) {
+        return strings.reason_remote_closed.to_owned();
+    }
+    if has(&["server identity", "host key"]) {
+        return strings.reason_identity.to_owned();
+    }
+    if let Some(code) = exit_code(&lowered) {
+        return copy::fill(strings.reason_exit_code, &[("code", &code)]);
+    }
+    first_sentence(diagnostic)
+}
+
+/// The number after "hop" in a lowered diagnostic, when it names one.
+fn hop_number(lowered: &str) -> Option<u32> {
+    let mut rest = lowered;
+    while let Some(at) = rest.find("hop") {
+        let tail = rest[at + 3..].trim_start_matches([' ', '#']);
+        let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(hop) = digits.parse() {
+            return Some(hop);
+        }
+        rest = &rest[at + 3..];
+    }
+    None
+}
+
+/// The code after "exited with code" in a lowered diagnostic.
+fn exit_code(lowered: &str) -> Option<String> {
+    let at = lowered.find("exited with code")?;
+    let code: String = lowered[at + "exited with code".len()..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    (!code.is_empty()).then_some(code)
+}
+
+/// The first sentence of the first line, cut to [`SHORT_REASON_MAX_CHARS`].
+fn first_sentence(diagnostic: &str) -> String {
+    let line = diagnostic
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let sentence = line
+        .find(". ")
+        .map_or(line, |at| &line[..at])
+        .trim_end_matches('.');
+    if sentence.chars().count() <= SHORT_REASON_MAX_CHARS {
+        return sentence.to_owned();
+    }
+    let cut: String = sentence.chars().take(SHORT_REASON_MAX_CHARS - 1).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
 /// Removes what must never be shown from a reason a lower layer produced.
 ///
 /// A transport reason can quote the address it was talking to, and an address can

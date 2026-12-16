@@ -891,6 +891,11 @@ pub struct ShelluneView {
     shell_menu_home: bool,
     /// Where the next item picked in the header's launcher opens (R9).
     launcher_target: LauncherTarget,
+    /// The launcher row the arrows are on, an index of its items (ADR-7); `None`
+    /// until an arrow is pressed, when Enter opens the first item as it always did.
+    launcher_cursor: Option<usize>,
+    /// Whether the launcher's "..." shows its less frequent ways to open something.
+    launcher_more_open: bool,
     /// Pending split axis carried into the quick-connect form when opened from the launcher (R9).
     quick_split_axis: Option<SplitAxis>,
     /// Pending split axis carried into the custom-shell dialog when opened from the launcher (R9).
@@ -1790,6 +1795,13 @@ pub struct ShelluneView {
     /// The actions that are not worth a button of their own live here, so the head keeps
     /// one line instead of growing a row of controls for every low-frequency command.
     session_more: Option<(SessionId, gpui::Point<gpui::Pixels>)>,
+    /// The row of the head's "more" menu the keyboard is on (ADR-6).
+    session_more_cursor: Option<usize>,
+    /// The submenus of the head's "more" menu (ADR-6).
+    session_more_submenu: components::SubmenuState,
+    /// Where the "more" menu's submenu rows were drawn, by row, which a submenu opens
+    /// beside.
+    session_more_rows: Rc<std::cell::RefCell<HashMap<usize, gpui::Bounds<gpui::Pixels>>>>,
     /// The backup export or import dialog, while one is open (R5, R6).
     backup: Option<backup::BackupDialog>,
     /// What X11 forwarding each session last reported (R11).
@@ -3886,6 +3898,8 @@ impl ShelluneView {
             shell_menu_anchor: std::rc::Rc::default(),
             shell_menu_home: false,
             launcher_target: LauncherTarget::NewTab,
+            launcher_cursor: None,
+            launcher_more_open: false,
             quick_split_axis: None,
             custom_shell_split_axis: None,
             home_local_anchor: std::rc::Rc::default(),
@@ -4178,6 +4192,9 @@ impl ShelluneView {
             question_watch: None,
             session_menu: None,
             session_more: None,
+            session_more_cursor: None,
+            session_more_submenu: components::SubmenuState::new(),
+            session_more_rows: Rc::default(),
             backup: None,
             focus_host_dialog: false,
             focus_host_dialog_keep_return: false,
@@ -21146,7 +21163,7 @@ impl ShelluneView {
             return true;
         }
         if self.session_more.is_some() {
-            self.close_session_more(window, cx);
+            self.escape_session_more(window, cx);
             return true;
         }
         if self.shell_menu_open {
@@ -21348,69 +21365,32 @@ impl ShelluneView {
                     .max(metrics.scale(components::MENU_MIN_WIDTH)),
             )
             .overflow_y_scroll();
-        // When an active terminal tab exists, let the user decide whether the next item
-        // opens in a new tab or splits right / down beside the active pane (R9).
-        if launcher && self.workspace.layout().active_pane().is_some() {
-            let target = self.launcher_target;
-            let target_btn = |selector: &'static str,
-                              label: &'static str,
-                              selected: bool,
-                              choice: LauncherTarget| {
-                components::segment(label, selected, metrics)
-                    .flex_1()
-                    .min_w_0()
-                    .justify_center()
-                    .whitespace_nowrap()
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.set_launcher_target(choice, cx);
-                    }))
-            };
-            menu = menu.child(
-                div()
-                    .flex_none()
-                    .px(metrics.scale(spacing::HAIRLINE))
-                    .pt(metrics.scale(spacing::HAIRLINE))
-                    .pb(metrics.scale(spacing::HALF))
-                    .debug_selector(|| "launcher.target".to_owned())
-                    .child(
-                        components::segmented(metrics)
-                            .w_full()
-                            .child(target_btn(
-                                "launcher.target.tab",
-                                ux.launcher_target_tab,
-                                target == LauncherTarget::NewTab,
-                                LauncherTarget::NewTab,
-                            ))
-                            .child(target_btn(
-                                "launcher.target.split_right",
-                                ux.launcher_target_split_right,
-                                target == LauncherTarget::SplitRight,
-                                LauncherTarget::SplitRight,
-                            ))
-                            .child(target_btn(
-                                "launcher.target.split_down",
-                                ux.launcher_target_split_down,
-                                target == LauncherTarget::SplitDown,
-                                LauncherTarget::SplitDown,
-                            )),
-                    ),
-            );
-        }
+        // Where a launched row opens is said by the row itself (ADR-7): its split
+        // icons, Cmd/Ctrl or Alt with the click or Enter. A launcher opened for a split
+        // says so in a chip beside its search, which clears back to a new tab.
+        let can_split = launcher && self.workspace.layout().active_pane().is_some();
+        let mut item_index = 0usize;
+        let marked_fill = theme::swatch_over(palette::SURFACE_SELECTED, palette::RAISED);
         // The launcher's search stands over everything it narrows; an address typed in
         // full is the first thing offered under it.
         if launcher && let Some(field) = self.launcher_field.clone() {
             menu = menu.child(
                 div()
+                    .flex()
                     .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
                     .p(metrics.scale(spacing::HAIRLINE))
                     .debug_selector(|| "launcher.search".to_owned())
-                    .child(field),
+                    .children(self.launcher_target_chip(cx))
+                    .child(div().flex_1().min_w_0().child(field)),
             );
             for item in &items {
                 if let LaunchItem::Address(target) = item {
                     let target = target.clone();
+                    let marked = self.launcher_cursor == Some(item_index);
+                    item_index += 1;
+                    let launched = LaunchItem::Address(target.clone());
                     menu = menu.child(
                         self.menu_item(
                             Icon::Plug,
@@ -21419,11 +21399,27 @@ impl ShelluneView {
                             Some(ux.home_quick_temporary_hint.to_owned()),
                             false,
                         )
+                        .when(marked, |row| row.bg(marked_fill))
+                        .when(can_split, |row| {
+                            row.group("launcher.address.group")
+                                .child(self.launcher_split_icons(
+                                    "launcher.address",
+                                    launched.clone(),
+                                    marked,
+                                    cx,
+                                ))
+                        })
                         .id("launcher.address")
                         .debug_selector(|| "launcher.address".to_owned())
                         .on_click(cx.listener(
-                            move |this, _event, window, cx| {
-                                this.launch_item(LaunchItem::Address(target.clone()), window, cx);
+                            move |this, event: &gpui::ClickEvent, window, cx| {
+                                let split = launch_split_for(event.modifiers());
+                                this.launch_item_split(
+                                    LaunchItem::Address(target.clone()),
+                                    split,
+                                    window,
+                                    cx,
+                                );
                             },
                         )),
                     );
@@ -21460,6 +21456,11 @@ impl ShelluneView {
                 continue;
             }
             let selected = index == self.workspace.shell_choice();
+            let marked = launcher && self.launcher_cursor == Some(item_index);
+            if launcher {
+                item_index += 1;
+            }
+            let base: &'static str = Box::leak(format!("shell.choice.{index}").into_boxed_str());
             menu = menu.child(
                 self.menu_item(
                     Icon::Terminal,
@@ -21468,16 +21469,29 @@ impl ShelluneView {
                     Some(program_label(shell.program())),
                     selected,
                 )
+                .when(marked, |row| row.bg(marked_fill))
+                .when(can_split, |row| {
+                    row.group(SharedString::from(format!("{base}.group")))
+                        .child(self.launcher_split_icons(
+                            base,
+                            LaunchItem::Shell(index),
+                            marked,
+                            cx,
+                        ))
+                })
                 .id(("shell.choice", index))
                 .debug_selector(move || format!("shell.choice.{index}"))
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    if launcher {
-                        this.launch_item(LaunchItem::Shell(index), window, cx);
-                    } else {
-                        this.workspace.disarm();
-                        this.launch_choice(index, window, cx);
-                    }
-                })),
+                .on_click(cx.listener(
+                    move |this, event: &gpui::ClickEvent, window, cx| {
+                        if launcher {
+                            let split = launch_split_for(event.modifiers());
+                            this.launch_item_split(LaunchItem::Shell(index), split, window, cx);
+                        } else {
+                            this.workspace.disarm();
+                            this.launch_choice(index, window, cx);
+                        }
+                    },
+                )),
             );
         }
         // The saved hosts, the ones reached most recently first: a new tab is as often
@@ -21508,13 +21522,30 @@ impl ShelluneView {
                         format!("{} · {}", record.protocol().label(), record.target()),
                     ),
                 };
+                let marked = self.launcher_cursor == Some(item_index);
+                item_index += 1;
+                let base: &'static str =
+                    Box::leak(format!("launcher.host.{index}").into_boxed_str());
                 menu = menu.child(
                     self.menu_item(icon, false, record.name().to_owned(), Some(detail), false)
+                        .when(marked, |row| row.bg(marked_fill))
+                        .when(can_split, |row| {
+                            row.group(SharedString::from(format!("{base}.group")))
+                                .child(self.launcher_split_icons(
+                                    base,
+                                    LaunchItem::Host(id),
+                                    marked,
+                                    cx,
+                                ))
+                        })
                         .id(("launcher.host", index))
                         .debug_selector(move || format!("launcher.host.{index}"))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.launch_item(LaunchItem::Host(id), window, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, window, cx| {
+                                let split = launch_split_for(event.modifiers());
+                                this.launch_item_split(LaunchItem::Host(id), split, window, cx);
+                            },
+                        )),
                 );
             }
             if searching {
@@ -21524,37 +21555,39 @@ impl ShelluneView {
             }
             menu = menu.child(divider());
         }
-        menu = menu
-            .child(
-                self.menu_item(
-                    Icon::FolderOpen,
-                    false,
-                    format!("{}{ELLIPSIS}", strings.shell_custom_button),
-                    None,
-                    false,
+        if launcher {
+            menu = menu.child(self.launcher_footer(can_split, cx));
+        } else {
+            menu = menu
+                .child(
+                    self.menu_item(
+                        Icon::FolderOpen,
+                        false,
+                        format!("{}{ELLIPSIS}", strings.shell_custom_button),
+                        None,
+                        false,
+                    )
+                    .id("shell.custom")
+                    .debug_selector(|| "shell.custom".to_owned())
+                    .tooltip(components::tooltip(strings.shell_custom_hint))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let split = launcher
+                            .then(|| this.launcher_target.split_axis())
+                            .flatten()
+                            .filter(|_| this.workspace.layout().active_pane().is_some());
+                        this.shell_menu_open = false;
+                        this.launcher_field = None;
+                        this.launcher_target = LauncherTarget::NewTab;
+                        this.custom_shell_split_axis = split;
+                        if let Some(axis) = split {
+                            this.workspace.arm_split(axis);
+                        } else {
+                            this.workspace.disarm();
+                        }
+                        this.open_custom_shell(window, cx);
+                    })),
                 )
-                .id("shell.custom")
-                .debug_selector(|| "shell.custom".to_owned())
-                .tooltip(components::tooltip(strings.shell_custom_hint))
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    let split = launcher
-                        .then(|| this.launcher_target.split_axis())
-                        .flatten()
-                        .filter(|_| this.workspace.layout().active_pane().is_some());
-                    this.shell_menu_open = false;
-                    this.launcher_field = None;
-                    this.launcher_target = LauncherTarget::NewTab;
-                    this.custom_shell_split_axis = split;
-                    if let Some(axis) = split {
-                        this.workspace.arm_split(axis);
-                    } else {
-                        this.workspace.disarm();
-                    }
-                    this.open_custom_shell(window, cx);
-                })),
-            )
-            .child(divider());
-        if self.shell_menu_home {
+                .child(divider());
             // The home page's menu is the terminals of this computer: the shells above,
             // then the serial ports it has saved connections for. The servers are the
             // page itself, so they are not repeated here (R1).
@@ -21596,71 +21629,6 @@ impl ShelluneView {
                     this.create_serial_connection(window, cx);
                 })),
             );
-        } else {
-            menu = menu
-                .when(!launcher, |menu| menu.child(section(ux.home_hosts_section)))
-                .child(
-                    self.menu_item(
-                        Icon::Maximize,
-                        false,
-                        strings.new_window.to_owned(),
-                        self.keymap.label("window.new"),
-                        false,
-                    )
-                    .id("menu.new_window")
-                    .debug_selector(|| "menu.new_window".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.dismiss_open_launcher();
-                        this.open_new_window(cx);
-                    })),
-                )
-                .child(
-                    self.menu_item(
-                        Icon::Plug,
-                        false,
-                        strings.quick_connect.to_owned(),
-                        None,
-                        false,
-                    )
-                    .id("menu.quick")
-                    .debug_selector(|| "menu.quick".to_owned())
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        let split = this.launcher_target.split_axis();
-                        this.open_quick_connect_with_split(split, window, cx);
-                    })),
-                )
-                .child(
-                    self.menu_item(
-                        Icon::Plus,
-                        false,
-                        strings.primary_hosts.to_owned(),
-                        None,
-                        false,
-                    )
-                    .id("menu.new_host")
-                    .debug_selector(|| "menu.new_host".to_owned())
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.dismiss_open_launcher();
-                        this.select(Destination::Hosts, window, cx);
-                        this.open_create_host(cx);
-                    })),
-                )
-                .child(
-                    self.menu_item(
-                        Icon::Import,
-                        false,
-                        strings.import_open.to_owned(),
-                        None,
-                        false,
-                    )
-                    .id("menu.import")
-                    .debug_selector(|| "menu.import".to_owned())
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.dismiss_open_launcher();
-                        this.select(Destination::Hosts, window, cx);
-                        this.open_import(cx);
-                    })),
-                );
         }
 
         Some(self.shell_menu_layer(menu, anchor, viewport, cx))
@@ -21838,6 +21806,8 @@ impl ShelluneView {
             }
         }
         self.launcher_query.clear();
+        self.launcher_cursor = None;
+        self.launcher_more_open = false;
         let field = cx.new(|cx| {
             let mut field = TextField::new(copy::ux().launcher_placeholder, cx);
             field.set_clearable(true, cx);
@@ -21847,6 +21817,7 @@ impl ShelluneView {
             let text = field.read(cx).text().to_owned();
             if view.launcher_query != text {
                 view.launcher_query = text;
+                view.launcher_cursor = None;
                 cx.notify();
             }
         })
@@ -21865,6 +21836,324 @@ impl ShelluneView {
         window.focus(field.read(cx).focus_handle());
         self.launcher_field = Some(field);
         cx.notify();
+    }
+
+    /// The chip beside the launcher's search that says it opens in a split, with the
+    /// button that clears it back to a new tab (ADR-7).
+    fn launcher_target_chip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let redesign = copy::menus_redesign_ux::menus_redesign_ux_for(self.workspace.locale());
+        let label = match self.launcher_target {
+            LauncherTarget::NewTab => return None,
+            LauncherTarget::SplitRight => redesign.launcher_chip_right,
+            LauncherTarget::SplitDown => redesign.launcher_chip_down,
+        };
+        let metrics = self.metrics();
+        Some(
+            div()
+                .debug_selector(|| "launcher.target.chip".to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .h(metrics.compact_control_height())
+                .pl(metrics.scale(spacing::TIGHT))
+                .pr(metrics.scale(spacing::HAIRLINE))
+                .rounded(px(radius::SMALL))
+                .bg(theme::swatch(palette::ACCENT_TINT))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::ACCENT))
+                .whitespace_nowrap()
+                .child(label)
+                .child(
+                    components::icon_only_button(Icon::Close, metrics)
+                        .size(metrics.small_icon_size() + metrics.scale(spacing::HALF) * 2.0)
+                        .id("launcher.target.clear")
+                        .debug_selector(|| "launcher.target.clear".to_owned())
+                        .tooltip(components::tooltip(redesign.launcher_chip_clear))
+                        .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
+                            window.prevent_default();
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.set_launcher_target(LauncherTarget::NewTab, cx);
+                        })),
+                ),
+        )
+    }
+
+    /// The two icons at the end of a launcher row that open it in a split on the
+    /// right or below (ADR-7): shown while the pointer is on the row, or the arrows.
+    fn launcher_split_icons(
+        &self,
+        base: &'static str,
+        item: LaunchItem,
+        marked: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let redesign = copy::menus_redesign_ux::menus_redesign_ux_for(self.workspace.locale());
+        let group = SharedString::from(format!("{base}.group"));
+        let icon = |suffix: &'static str,
+                    glyph: Icon,
+                    tip: &'static str,
+                    axis: SplitAxis,
+                    item: LaunchItem| {
+            components::icon_only_button(glyph, metrics)
+                .size(metrics.compact_control_height() - metrics.scale(spacing::HAIRLINE))
+                .id(SharedString::from(format!("{base}.{suffix}")))
+                .debug_selector(move || format!("{base}.{suffix}"))
+                .tooltip(components::tooltip(tip))
+                .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
+                    window.prevent_default();
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.launch_item_split(item.clone(), Some(axis), window, cx);
+                }))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            // Faded out rather than hidden, so the row keeps one width and the icons
+            // are there the moment the pointer comes onto the row.
+            .when(!marked, |icons| {
+                icons
+                    .opacity(0.0)
+                    .group_hover(group, |style| style.opacity(1.0))
+            })
+            .child(icon(
+                "split_right",
+                Icon::SplitRight,
+                redesign.launcher_open_right,
+                SplitAxis::LeftRight,
+                item.clone(),
+            ))
+            .child(icon(
+                "split_down",
+                Icon::SplitDown,
+                redesign.launcher_open_down,
+                SplitAxis::TopBottom,
+                item,
+            ))
+    }
+
+    /// The launcher's foot (ADR-7): the modifier keys' hint while a split can be
+    /// opened, then one line of compact actions - quick connect, a new host, import -
+    /// and "..." with the custom path and a new window.
+    fn launcher_footer(&self, can_split: bool, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = self.strings();
+        let redesign = copy::menus_redesign_ux::menus_redesign_ux_for(self.workspace.locale());
+        let action = |selector: &'static str, glyph: Icon, label: &'static str| {
+            components::icon_label_button(glyph, label, components::Variant::Ghost, metrics)
+                .h(metrics.compact_control_height())
+                .px(metrics.scale(spacing::TIGHT))
+                .text_size(metrics.caption_size())
+                .whitespace_nowrap()
+                .flex_shrink()
+                .min_w_0()
+                .id(selector)
+                .debug_selector(move || selector.to_owned())
+        };
+        let (right, down) = launch_modifier_labels();
+        let mut foot = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .debug_selector(|| "launcher.footer".to_owned())
+            .child(components::menu_divider(metrics));
+        if can_split {
+            foot = foot.child(
+                div()
+                    .debug_selector(|| "launcher.hint".to_owned())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .pb(metrics.scale(spacing::HALF))
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(copy::fill(
+                        redesign.launcher_modifier_hint,
+                        &[("right", &right), ("down", &down)],
+                    )),
+            );
+        }
+        foot = foot.child(
+            div()
+                .debug_selector(|| "launcher.actions".to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .child(
+                    action("menu.quick", Icon::Plug, redesign.launcher_quick).on_click(
+                        cx.listener(|this, _event, window, cx| {
+                            let split = this.launcher_target.split_axis();
+                            this.open_quick_connect_with_split(split, window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    action("menu.new_host", Icon::Plus, redesign.launcher_new_host).on_click(
+                        cx.listener(|this, _event, window, cx| {
+                            this.dismiss_open_launcher();
+                            this.select(Destination::Hosts, window, cx);
+                            this.open_create_host(cx);
+                        }),
+                    ),
+                )
+                .child(
+                    action("menu.import", Icon::Import, redesign.launcher_import).on_click(
+                        cx.listener(|this, _event, window, cx| {
+                            this.dismiss_open_launcher();
+                            this.select(Destination::Hosts, window, cx);
+                            this.open_import(cx);
+                        }),
+                    ),
+                )
+                .child(div().flex_1())
+                .child(
+                    components::toggle_icon_button(Icon::More, self.launcher_more_open, metrics)
+                        .id("launcher.more")
+                        .debug_selector(|| "launcher.more".to_owned())
+                        .tooltip(components::tooltip(redesign.more_submenu))
+                        .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
+                            window.prevent_default();
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.launcher_more_open = !this.launcher_more_open;
+                            cx.notify();
+                        })),
+                ),
+        );
+        if self.launcher_more_open {
+            foot = foot
+                .child(
+                    self.menu_item(
+                        Icon::FolderOpen,
+                        false,
+                        format!("{}{ELLIPSIS}", strings.shell_custom_button),
+                        None,
+                        false,
+                    )
+                    .id("shell.custom")
+                    .debug_selector(|| "shell.custom".to_owned())
+                    .tooltip(components::tooltip(strings.shell_custom_hint))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let split = this
+                            .launcher_target
+                            .split_axis()
+                            .filter(|_| this.workspace.layout().active_pane().is_some());
+                        this.shell_menu_open = false;
+                        this.launcher_field = None;
+                        this.launcher_target = LauncherTarget::NewTab;
+                        this.custom_shell_split_axis = split;
+                        if let Some(axis) = split {
+                            this.workspace.arm_split(axis);
+                        } else {
+                            this.workspace.disarm();
+                        }
+                        this.open_custom_shell(window, cx);
+                    })),
+                )
+                .child(
+                    self.menu_item(
+                        Icon::Maximize,
+                        false,
+                        strings.new_window.to_owned(),
+                        self.keymap.label("window.new"),
+                        false,
+                    )
+                    .id("menu.new_window")
+                    .debug_selector(|| "menu.new_window".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.dismiss_open_launcher();
+                        this.open_new_window(cx);
+                    })),
+                );
+        }
+        foot
+    }
+
+    /// Opens one thing the launcher offered, in a split on `axis` when one is given
+    /// and the window has a pane to split; otherwise where the launcher was set to.
+    fn launch_item_split(
+        &mut self,
+        item: LaunchItem,
+        axis: Option<SplitAxis>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(axis) = axis
+            && self.workspace.layout().active_pane().is_some()
+        {
+            self.launcher_target = match axis {
+                SplitAxis::LeftRight => LauncherTarget::SplitRight,
+                SplitAxis::TopBottom => LauncherTarget::SplitDown,
+            };
+        }
+        self.launch_item(item, window, cx);
+    }
+
+    /// One key while the launcher is open (ADR-7): Up and Down move the row the arrows
+    /// are on, Enter opens it - or the first item while no row is marked, as before -
+    /// and Cmd/Ctrl+Enter or Alt+Enter open it in a split on the right or below. Says
+    /// whether the key was the launcher's.
+    fn launcher_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.shell_menu_open || self.shell_menu_home {
+            return false;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let count = self.launcher_items().len();
+        match keystroke.key.as_str() {
+            "down" | "up" if !modifiers.modified() && !modifiers.shift => {
+                if count == 0 {
+                    return true;
+                }
+                let down = keystroke.key == "down";
+                self.launcher_cursor = Some(match self.launcher_cursor {
+                    None if down => 0,
+                    None => count - 1,
+                    Some(at) if down => (at + 1) % count,
+                    Some(at) => (at + count - 1) % count,
+                });
+                cx.notify();
+                true
+            }
+            "enter" if !modifiers.shift => {
+                let split = launch_split_for(modifiers);
+                let plain = !modifiers.modified();
+                if plain && self.launcher_cursor.is_none() {
+                    // The field's own submit opens the first item.
+                    return false;
+                }
+                if !plain && split.is_none() {
+                    return false;
+                }
+                if event.is_held {
+                    return true;
+                }
+                let item = match self.launcher_cursor {
+                    Some(at) => self.launcher_items().into_iter().nth(at),
+                    None if self.launcher_query.trim().is_empty() => {
+                        Some(LaunchItem::Shell(self.workspace.shell_choice()))
+                    }
+                    None => self.launcher_items().into_iter().next(),
+                };
+                if let Some(item) = item {
+                    self.launch_item_split(item, split, window, cx);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     fn set_launcher_target(&mut self, target: LauncherTarget, cx: &mut Context<Self>) {
@@ -21889,6 +22178,8 @@ impl ShelluneView {
     pub(super) fn dismiss_open_launcher(&mut self) {
         if self.shell_menu_open {
             self.shell_menu_open = false;
+            self.launcher_cursor = None;
+            self.launcher_more_open = false;
             self.launcher_field = None;
             self.launcher_target = LauncherTarget::NewTab;
             self.workspace.disarm();
@@ -21967,6 +22258,8 @@ impl ShelluneView {
             .filter(|_| self.workspace.layout().active_pane().is_some());
         self.launcher_target = LauncherTarget::NewTab;
         self.shell_menu_open = false;
+        self.launcher_cursor = None;
+        self.launcher_more_open = false;
         self.launcher_field = None;
         match item {
             LaunchItem::Shell(index) => {
@@ -32829,6 +33122,18 @@ impl Render for ShelluneView {
                     cx.stop_propagation();
                     return;
                 }
+                // The launcher's rows are walked with the arrows while its search keeps
+                // the keyboard, and the modifiers with Enter open a split (ADR-7).
+                if this.launcher_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                // The head's "more" menu walks its rows and submenus with the arrows
+                // while the terminal under it keeps the keyboard (ADR-6).
+                if this.session_more.is_some() && this.session_more_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.question_open() && !this.paste_prompt_open(cx) && !mcp_banner_focused {
                     if event.keystroke.key == "escape"
                         && event.keystroke.modifiers.number_of_modifiers() == 0
@@ -33927,6 +34232,32 @@ impl LauncherTarget {
             Self::SplitRight => Some(SplitAxis::LeftRight),
             Self::SplitDown => Some(SplitAxis::TopBottom),
         }
+    }
+}
+
+/// The split a launcher row opens in for the modifiers held with its click or Enter
+/// (ADR-7): Cmd (Ctrl off macOS) for the right, Alt for below.
+fn launch_split_for(modifiers: gpui::Modifiers) -> Option<SplitAxis> {
+    let right = if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    };
+    if right && !modifiers.alt {
+        Some(SplitAxis::LeftRight)
+    } else if modifiers.alt && !right {
+        Some(SplitAxis::TopBottom)
+    } else {
+        None
+    }
+}
+
+/// How the launcher's hint names the two modifier keys with Enter.
+fn launch_modifier_labels() -> (String, String) {
+    if cfg!(target_os = "macos") {
+        ("\u{2318}\u{23CE}".to_owned(), "\u{2325}\u{23CE}".to_owned())
+    } else {
+        ("Ctrl+Enter".to_owned(), "Alt+Enter".to_owned())
     }
 }
 

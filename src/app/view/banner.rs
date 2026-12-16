@@ -560,9 +560,11 @@ impl ShelluneView {
         )
     }
 
-    /// A multi-line text in the monospace face, each of its lines wrapped at the width it
-    /// is given, that copies all of it on a click (ADR-6).
-    fn copyable_lines(
+    /// The whole diagnostic in the monospace face on the sunken well, each of its lines
+    /// wrapped at the width it is given (ADR-8). It can be drag-selected into the
+    /// window's shared selection, so Cmd/Ctrl+C copies the part that is selected; the
+    /// header's Copy takes all of it.
+    fn selectable_lines(
         &self,
         id: SessionId,
         selector: &'static str,
@@ -570,13 +572,20 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
-        let copied = text.to_owned();
-        let hover = theme::swatch(palette::TEXT_PRIMARY);
-        let hover_bg = theme::swatch_over(palette::SURFACE_HOVER, palette::CARD);
+        let surface = self.readonly_surface();
+        let options = crate::app::markdown::MarkdownOptions::new(selector, surface.locale)
+            .with_selection(surface.selection.clone());
+        let selectable = crate::app::markdown::selectable_plain_text(
+            components::readonly_block_id(selector),
+            text,
+            &options,
+        );
+        let drawn = surface.drawn.clone();
         div()
             .id(SharedString::from(format!("{selector}.{id:?}")))
             .debug_selector(move || selector.to_owned())
             // Its whole height inside the box that scrolls it.
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
@@ -585,26 +594,33 @@ impl ShelluneView {
             .px(metrics.scale(spacing::TIGHT + 2.0))
             .py(metrics.scale(spacing::TIGHT))
             .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::CARD))
+            .bg(theme::swatch(palette::SURFACE_SUNKEN))
             .border_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.75))
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .font_family(terminal::monospace_family())
             .text_size(metrics.caption_size())
             .line_height(gpui::relative(1.45))
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .cursor_pointer()
-            .hover(move |style| style.text_color(hover).bg(hover_bg))
-            .tooltip(components::tooltip(copy::ux().copy_click_hint))
-            .on_click(cx.listener(move |view, _event, _window, cx| {
-                cx.stop_propagation();
-                view.copy_text(copied.clone(), cx);
-            }))
-            .children(text.lines().map(|line| {
-                div()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .child(SharedString::from(line.to_owned()))
-            }))
+            .cursor_text()
+            // A press here is the start of a selection: the keyboard leaves the terminal
+            // under the banner, so Cmd/Ctrl+C copies the selected words rather than the
+            // terminal's own selection.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _event, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&view.root_focus);
+                }),
+            )
+            .child(
+                gpui::canvas(
+                    move |_bounds, _window, _cx| drawn.set(true),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
+            .child(div().w_full().min_w_0().child(selectable))
     }
 
     /// The banner of a session that is over (ADR-6): its line, and the details when
@@ -623,14 +639,19 @@ impl ShelluneView {
         // stated, but a normal exit is not an error.
         let tone = status.tone();
         let headline = status.headline(locale);
-        // "Disconnected · keepalive timed out": the headline and the first line of the
-        // reason; the whole reason is in the details.
-        let reason = status
-            .diagnostic()
-            .and_then(|reason| reason.lines().map(str::trim).find(|line| !line.is_empty()))
-            .map(str::to_owned);
-        let sentence = match reason {
-            Some(reason) => format!("{headline} \u{00B7} {reason}"),
+        // "Disconnected: connection timed out": the headline and the reason in a few
+        // words; the whole diagnostic is in the details (ADR-8).
+        let sentence = match status.diagnostic() {
+            Some(diagnostic) => copy::fill(
+                copy::menus_redesign_ux::menus_redesign_ux_for(locale).banner_sentence,
+                &[
+                    ("headline", &headline),
+                    (
+                        "reason",
+                        &crate::app::workspace::short_reason(diagnostic, locale),
+                    ),
+                ],
+            ),
             None => headline,
         };
         let icon = if tone == Tone::Danger {
@@ -640,12 +661,9 @@ impl ShelluneView {
         };
         let open = self.diagnostics_open(id);
         let narrow = self.banner_is_narrow(id, cx);
-        let mut row = Self::banner_line(
-            components::inline_banner_frame(tone, icon, metrics),
-            metrics,
-        )
-        .debug_selector(|| "terminal.failure".to_owned())
-        .child(self.banner_sentence(id, "terminal.failure.headline", sentence));
+        let mut row = Self::banner_line(notice_frame(tone, icon, metrics), metrics)
+            .debug_selector(|| "terminal.failure".to_owned())
+            .child(self.banner_sentence(id, "terminal.failure.headline", sentence));
         match self.banner_next_step(id, status) {
             Some(SessionStep::Reconnect) => {
                 let tooltip = match self.keymap.label("session.reconnect") {
@@ -825,13 +843,9 @@ impl ShelluneView {
                         )
                         .child(copy_button),
                 )
-                // The raw reason, copied by one click and never carrying a secret: it is
-                // the layer's own wording, which is what a bug report needs.
-                .child(
-                    // One block per line of the reason, each wrapped at the box's width;
-                    // a click anywhere on it copies the whole reason.
-                    self.copyable_lines(id, "terminal.failure.diagnostic", reason, cx),
-                );
+                // The raw reason, selectable and never carrying a secret: it is the
+                // layer's own wording, which is what a bug report needs.
+                .child(self.selectable_lines(id, "terminal.failure.diagnostic", reason, cx));
             // The box keeps to a share of the pane as well as to its own most: in a
             // short pane the details give way before the last screen does.
             let room = div()
@@ -880,20 +894,17 @@ impl ShelluneView {
         )))
         .debug_selector(|| "terminal.reconnecting.cancel".to_owned())
         .tooltip(components::tooltip(ux.banner_cancel));
-        let row = Self::banner_line(
-            components::inline_banner_frame(Tone::Warning, Icon::Refresh, metrics),
-            metrics,
-        )
-        .debug_selector(|| "terminal.banner".to_owned())
-        .child(self.banner_sentence(id, "terminal.reconnecting.headline", sentence))
-        .child(self.banner_control(
-            id,
-            BannerStop::Next,
-            cancel,
-            Rc::new(move |view, _window, cx| view.cancel_reconnect(id, cx)),
-            cx,
-        ))
-        .child(self.banner_dismiss(id, "terminal.reconnecting.dismiss", cx));
+        let row = Self::banner_line(notice_frame(Tone::Warning, Icon::Refresh, metrics), metrics)
+            .debug_selector(|| "terminal.banner".to_owned())
+            .child(self.banner_sentence(id, "terminal.reconnecting.headline", sentence))
+            .child(self.banner_control(
+                id,
+                BannerStop::Next,
+                cancel,
+                Rc::new(move |view, _window, cx| view.cancel_reconnect(id, cx)),
+                cx,
+            ))
+            .child(self.banner_dismiss(id, "terminal.reconnecting.dismiss", cx));
         div()
             .flex()
             .flex_col()
@@ -942,27 +953,24 @@ impl ShelluneView {
                 "terminal.auto_reconnect.cancel.{id:?}"
             )))
             .debug_selector(|| "terminal.auto_reconnect.cancel".to_owned());
-        let row = Self::banner_line(
-            components::inline_banner_frame(Tone::Warning, Icon::Refresh, metrics),
-            metrics,
-        )
-        .debug_selector(|| "terminal.banner".to_owned())
-        .child(self.banner_sentence(id, "terminal.auto_reconnect.headline", sentence))
-        .child(self.banner_control(
-            id,
-            BannerStop::Next,
-            retry_btn,
-            Rc::new(move |view, _window, cx| view.auto_reconnect_retry_now(id, cx)),
-            cx,
-        ))
-        .child(self.banner_control(
-            id,
-            BannerStop::Details,
-            cancel_btn,
-            Rc::new(move |view, _window, cx| view.cancel_auto_reconnect(id, cx)),
-            cx,
-        ))
-        .child(self.banner_dismiss(id, "terminal.auto_reconnect.dismiss", cx));
+        let row = Self::banner_line(notice_frame(Tone::Warning, Icon::Refresh, metrics), metrics)
+            .debug_selector(|| "terminal.banner".to_owned())
+            .child(self.banner_sentence(id, "terminal.auto_reconnect.headline", sentence))
+            .child(self.banner_control(
+                id,
+                BannerStop::Next,
+                retry_btn,
+                Rc::new(move |view, _window, cx| view.auto_reconnect_retry_now(id, cx)),
+                cx,
+            ))
+            .child(self.banner_control(
+                id,
+                BannerStop::Details,
+                cancel_btn,
+                Rc::new(move |view, _window, cx| view.cancel_auto_reconnect(id, cx)),
+                cx,
+            ))
+            .child(self.banner_dismiss(id, "terminal.auto_reconnect.dismiss", cx));
         div()
             .flex()
             .flex_col()
@@ -1019,4 +1027,36 @@ impl ShelluneView {
     pub fn forget_reconnect_screen_for_test(&mut self, id: SessionId) {
         self.forget_reconnect_screen(id);
     }
+}
+
+/// The frame of a banner over a terminal (ADR-8): a calm strip on the raised surface
+/// with the tone as a bar at its leading edge and the tone's icon, instead of a tint
+/// flooding the whole line. The caller adds the sentence and the commands.
+fn notice_frame(tone: Tone, icon: Icon, metrics: theme::Metrics) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.scale(spacing::TIGHT))
+        .w_full()
+        .min_w_0()
+        .min_h(metrics.large_control_height())
+        .pl(metrics.scale(spacing::SNUG) + px(components::CALLOUT_BAR_WIDTH))
+        .pr(metrics.scale(spacing::NARROW))
+        .py(metrics.scale(spacing::HALF))
+        .bg(theme::swatch(palette::RAISED))
+        .border_b_1()
+        .border_color(theme::swatch(palette::BORDER))
+        .text_size(metrics.label_size())
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(components::CALLOUT_BAR_WIDTH))
+                .bg(tone.text()),
+        )
+        .child(icons::icon(icon, metrics.small_icon_size(), tone.text()))
 }

@@ -17925,6 +17925,8 @@ async fn a_local_terminal_logs_through_its_menu_and_shows_that_it_does(cx: &mut 
     cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
     cx.run_until_parked();
+    // The log commands wait under the menu's "More" (ADR-6).
+    click(cx, "terminal.menu.more");
     assert!(cx.debug_bounds("terminal.menu.log_plain").is_some());
     click(cx, "terminal.menu.log_raw");
     assert!(
@@ -17957,6 +17959,7 @@ async fn a_local_terminal_logs_through_its_menu_and_shows_that_it_does(cx: &mut 
     cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
     cx.run_until_parked();
+    click(cx, "terminal.menu.more");
     click(cx, "terminal.menu.log_stop");
     assert!(cx.update(|_window, app| pane.read(app).logging().is_none()));
     let written = std::fs::read(&target).expect("the log was written");
@@ -28668,7 +28671,7 @@ fn assert_bar_controls_inside(cx: &mut VisualTestContext, selectors: &[&'static 
 
 /// The tools a menu of the pane offers, wherever that menu is (ADR-7).
 const TOOL_ENTRIES: [&str; 6] = [
-    "terminal.more.size",
+    "terminal.more.font",
     "terminal.more.mode",
     "terminal.more.copy",
     "terminal.more.font.decrease",
@@ -37575,8 +37578,13 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    // Global tool entry points: 2) Terminal session.more menu
+    // Global tool entry points: 2) Terminal session.more menu. The toast of the run above
+    // stands over the bottom of the menu until it times out.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(30));
+    cx.run_until_parked();
     click(cx, "session.more");
+    click(cx, "session.more.tools");
     for selector in [
         "session.more.snippets",
         "session.more.transfers",
@@ -38789,6 +38797,7 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
     //    keystrokes from leaking into the hidden PTY and restores terminal focus on Escape.
     let sent_before = snippet_sent(cx, &view, session).len();
     click(cx, "session.more");
+    click(cx, "session.more.tools");
     click(cx, "session.more.transfers");
     cx.run_until_parked();
     assert_eq!(
@@ -38811,6 +38820,7 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
     );
 
     click(cx, "session.more");
+    click(cx, "session.more.tools");
     click(cx, "session.more.global_forwards");
     cx.run_until_parked();
     click(cx, "forwards.new");
@@ -38834,6 +38844,7 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
         ..Default::default()
     });
     cx.run_until_parked();
+    click(cx, "session.more.tools");
     click(cx, "session.more.batch");
     cx.run_until_parked();
     assert!(cx.debug_bounds("batch.dialog").is_some());
@@ -39012,6 +39023,7 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
     let sent_before = snippet_sent(cx, &view, session).len();
 
     click(cx, "session.more");
+    click(cx, "session.more.tools");
     click(cx, "session.more.transfers");
     cx.run_until_parked();
     go(cx, crate::app::actions::OpenPalette);
@@ -39045,6 +39057,7 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
     );
 
     click(cx, "session.more");
+    click(cx, "session.more.tools");
     click(cx, "session.more.global_forwards");
     cx.run_until_parked();
     click(cx, "forwards.new");
@@ -39085,6 +39098,7 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
         ..Default::default()
     });
     cx.run_until_parked();
+    click(cx, "session.more.tools");
     click(cx, "session.more.batch");
     cx.run_until_parked();
     assert!(cx.debug_bounds("batch.dialog").is_some());
@@ -39375,6 +39389,7 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     //    None of these `on_focus_lost` -> `reclaim_focus` transitions may leak focus to the terminal,
     //    and pressing `Escape` afterwards restores terminal focus.
     click(cx, "session.more");
+    click(cx, "session.more.tools");
     click(cx, "session.more.global_forwards");
     cx.run_until_parked();
     click(cx, "forwards.new");
@@ -39496,6 +39511,7 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
         ..Default::default()
     });
     cx.run_until_parked();
+    click(cx, "session.more.tools");
     click(cx, "session.more.batch");
     cx.run_until_parked();
     type_into(cx, "batch.step.field.0", "uptime");
@@ -39648,6 +39664,7 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     //    `Tool::Transfers` stays open: neither may leak focus to the underlying terminal PTY,
     //    and closing `Tool::Transfers` afterwards focuses the remaining active terminal.
     click(cx, "session.more");
+    click(cx, "session.more.tools");
     click(cx, "session.more.transfers");
     cx.run_until_parked();
     assert_eq!(
@@ -65750,8 +65767,8 @@ fn r8_notes_editor_compact_single_row_toolbar_and_grouped_format_popover(cx: &mu
     );
 }
 
-/// R9: Multi-host terminal splitting provides launcher target switching (New tab / Split right /
-/// Split down), pre-armed `session.more.split_right_with` / `split_down_with`, cancel disarm,
+/// R9: Multi-host terminal splitting opens a row in a split from the launcher (its split icons /
+/// and modifiers), pre-armed `session.more.split_right_with` / `split_down_with`, cancel disarm,
 /// host context-menu split-connect entries, live zero-disconnect tab merge into active split,
 /// and pane detachment back to an independent tab.
 #[gpui::test]
@@ -65765,39 +65782,18 @@ fn r9_multi_host_split_launcher_live_tab_merge_detach_and_cancel_disarm(cx: &mut
         2
     );
 
-    // 1. Launcher split-target switcher arms/switches/disarms cleanly on cancel.
+    // 1. The launcher has no target switcher any more (ADR-7): each row carries its own
+    //    split icons, and Cmd/Alt with the click or Enter open a split. Opened from the
+    //    header it opens a new tab and arms nothing.
     click(cx, "header.primary");
     redraw(cx);
-    assert!(cx.debug_bounds("launcher.target").is_some());
-    assert!(cx.debug_bounds("launcher.target.tab").is_some());
-    assert!(cx.debug_bounds("launcher.target.split_right").is_some());
-    assert!(cx.debug_bounds("launcher.target.split_down").is_some());
+    assert!(cx.debug_bounds("launcher.target").is_none());
+    assert!(cx.debug_bounds("launcher.target.chip").is_none());
+    assert!(cx.debug_bounds("launcher.host.0.split_right").is_some());
+    assert!(cx.debug_bounds("launcher.host.0.split_down").is_some());
     assert!(
         cx.update(|_window, app| view.read(app).workspace().layout().armed_split().is_none()),
         "launcher defaults to NewTab with no armed split"
-    );
-
-    click(cx, "launcher.target.split_right");
-    assert_eq!(
-        cx.update(|_window, app| view
-            .read(app)
-            .workspace()
-            .layout()
-            .armed_split()
-            .map(|(_, a)| a)),
-        Some(SplitAxis::LeftRight),
-        "choosing Split right arms LeftRight split on active pane"
-    );
-    click(cx, "launcher.target.split_down");
-    assert_eq!(
-        cx.update(|_window, app| view
-            .read(app)
-            .workspace()
-            .layout()
-            .armed_split()
-            .map(|(_, a)| a)),
-        Some(SplitAxis::TopBottom),
-        "switching to Split down updates armed axis to TopBottom"
     );
     // Dismissing launcher with Escape disarms the pending split.
     cx.simulate_keystrokes("escape");
@@ -65807,9 +65803,11 @@ fn r9_multi_host_split_launcher_live_tab_merge_detach_and_cancel_disarm(cx: &mut
         "cancelling launcher with Escape must disarm pending split"
     );
 
-    // 2. session.more 'Split right with…' opens launcher pre-armed and Escape disarms.
+    // 2. session.more 'Split and connect ▸ On the right…' opens launcher pre-armed and
+    //    Escape disarms.
     click(cx, "session.more");
     redraw(cx);
+    click(cx, "session.more.split_with");
     assert!(cx.debug_bounds("session.more.split_right_with").is_some());
     assert!(cx.debug_bounds("session.more.split_down_with").is_some());
     assert!(
@@ -65818,7 +65816,10 @@ fn r9_multi_host_split_launcher_live_tab_merge_detach_and_cancel_disarm(cx: &mut
     );
     click(cx, "session.more.split_right_with");
     redraw(cx);
-    assert!(cx.debug_bounds("launcher.target").is_some());
+    assert!(
+        cx.debug_bounds("launcher.target.chip").is_some(),
+        "a launcher opened for a split says so in its chip"
+    );
     assert_eq!(
         cx.update(|_window, app| view
             .read(app)
@@ -65890,9 +65891,10 @@ fn r9_multi_host_split_launcher_live_tab_merge_detach_and_cancel_disarm(cx: &mut
         );
     });
 
-    // 5. Detach pane back to an independent tab via session.more.detach_pane.
+    // 5. Detach pane back to an independent tab via session.more ▸ Tab ▸ detach_pane.
     click(cx, "session.more");
     redraw(cx);
+    click(cx, "session.more.tab");
     assert!(
         cx.debug_bounds("session.more.detach_pane").is_some(),
         "multi-pane tab exposes Detach pane to tab in session.more"
@@ -67598,6 +67600,7 @@ async fn r12_inband_transfer_lost_session_cancelled_dialog_serial_drop_and_ssh_m
         cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
         cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
         cx.run_until_parked();
+        click(cx, "terminal.menu.more");
         assert!(cx.debug_bounds("terminal.menu.trzsz_upload").is_some());
         click(cx, "terminal.menu.trzsz_upload");
         assert_eq!(

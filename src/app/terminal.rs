@@ -673,6 +673,42 @@ pub struct SessionSlot {
     pub pinned: Vec<gpui::AnyElement>,
 }
 
+/// The width a submenu is assumed to need when it decides which side of its row it
+/// opens on, before zoom.
+const SUBMENU_ROOM: f32 = 220.0;
+
+/// A submenu's card placed beside the row that opens it (ADR-6): just past the parent
+/// card's right edge, or before its left edge where the window has no room on the
+/// right. `row` is where the row was drawn, in window coordinates.
+///
+/// The card is laid as a sibling of its parent card rather than inside it, so a parent
+/// that scrolls does not clip it.
+pub(crate) fn submenu_beside(
+    row: gpui::Bounds<Pixels>,
+    viewport: gpui::Size<Pixels>,
+    panel: gpui::AnyElement,
+    metrics: Metrics,
+) -> gpui::AnyElement {
+    // The parent card's padding and hairline lie between the row and its edge.
+    let edge = metrics.scale(spacing::HAIRLINE) + px(components::HAIRLINE_WIDTH);
+    let right = row.right() + edge * 2.0;
+    let (corner, x) = if right + metrics.scale(SUBMENU_ROOM) <= viewport.width {
+        (gpui::Corner::TopLeft, right)
+    } else {
+        (gpui::Corner::TopRight, row.left() - edge * 2.0)
+    };
+    gpui::anchored()
+        .anchor(corner)
+        .position(point(x, row.top() - edge))
+        .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
+        .child(panel)
+        .into_any_element()
+}
+
+/// The child index of the font row in a tools menu: copy, the command blocks, the
+/// hairline, then the font row that holds the last three tools rows.
+const TOOL_FONT_CHILD: usize = 3;
+
 /// Width of the caret in logical pixels.
 const CARET_WIDTH: f32 = 2.0;
 
@@ -2005,6 +2041,12 @@ pub struct TerminalPane {
     /// Scroll position of the right-click menu's card, so the cursor row can be
     /// scrolled into view in a menu taller than its cap.
     menu_scroll: gpui::ScrollHandle,
+    /// The right-click menu's "More" submenu: open or not, and where its keys are
+    /// (ADR-6).
+    menu_submenu: components::SubmenuState,
+    /// Where the right-click menu's "More" row was drawn, which its submenu opens
+    /// beside.
+    menu_more_row: std::rc::Rc<std::cell::Cell<gpui::Bounds<Pixels>>>,
     /// Scroll position of the "more" menu's card.
     more_scroll: gpui::ScrollHandle,
     /// Whether the command blocks panel holds the keyboard (ADR-6). Entered through
@@ -2482,12 +2524,13 @@ struct ListedIds {
 enum MenuRow {
     /// The hairline between groups.
     Divider,
-    /// The grid size row of the tools menu: stated, never pressed.
-    Info,
     /// A command row of the right-click menu, with whether it can be activated.
     Context(ContextCommand, bool),
     /// A command row of the tools menu, with whether it can be activated.
     Tool(ToolCommand, bool),
+    /// The "More" row of the right-click menu, which opens the submenu of its less
+    /// frequent commands (ADR-6).
+    Submenu,
 }
 
 /// A command of the right-click menu. The click and the keyboard activate the same
@@ -2665,6 +2708,8 @@ impl TerminalPane {
             menu_link: None,
             menu_cursor: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            menu_submenu: components::SubmenuState::new(),
+            menu_more_row: std::rc::Rc::default(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
@@ -2820,6 +2865,8 @@ impl TerminalPane {
             menu_link: None,
             menu_cursor: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            menu_submenu: components::SubmenuState::new(),
+            menu_more_row: std::rc::Rc::default(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
@@ -2975,6 +3022,8 @@ impl TerminalPane {
             menu_link: None,
             menu_cursor: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            menu_submenu: components::SubmenuState::new(),
+            menu_more_row: std::rc::Rc::default(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
@@ -3127,6 +3176,8 @@ impl TerminalPane {
             menu_link: None,
             menu_cursor: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            menu_submenu: components::SubmenuState::new(),
+            menu_more_row: std::rc::Rc::default(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
@@ -3314,6 +3365,8 @@ impl TerminalPane {
             menu_link: None,
             menu_cursor: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            menu_submenu: components::SubmenuState::new(),
+            menu_more_row: std::rc::Rc::default(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
@@ -3561,6 +3614,8 @@ impl TerminalPane {
             menu_link: None,
             menu_cursor: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            menu_submenu: components::SubmenuState::new(),
+            menu_more_row: std::rc::Rc::default(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
@@ -4114,6 +4169,8 @@ impl TerminalPane {
             menu_link: None,
             menu_cursor: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            menu_submenu: components::SubmenuState::new(),
+            menu_more_row: std::rc::Rc::default(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
             blocks_part: BlocksPart::default(),
@@ -4420,6 +4477,7 @@ impl TerminalPane {
     #[cfg(feature = "ui-capture")]
     pub fn capture_open_menu(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         self.menu_link = self.hit_test_link(position).map(|link| link.url);
+        self.menu_submenu.close();
         self.menu = Some(position);
         cx.notify();
     }
@@ -7265,43 +7323,134 @@ impl TerminalPane {
         if self.ai_enabled {
             rows.push(MenuRow::Context(ContextCommand::AskAi, can_copy));
         }
-        if self.notes_enabled {
-            rows.push(MenuRow::Context(ContextCommand::SaveToNote, can_copy));
-        }
         rows.push(MenuRow::Context(ContextCommand::SplitRight, true));
         rows.push(MenuRow::Context(ContextCommand::SplitDown, true));
         rows.push(MenuRow::Divider);
+        // The less frequent commands wait one step further, under "More" (ADR-6).
+        rows.push(MenuRow::Submenu);
+        rows
+    }
+
+    /// The commands of the right-click menu's "More" submenu, each with whether it
+    /// can be activated (ADR-6): saving the selection as a note, the trzsz upload and
+    /// the session log.
+    fn context_more_rows(&self) -> Vec<(ContextCommand, bool)> {
+        let can_copy = self.core.has_selection();
+        let mut rows = Vec::new();
+        if self.notes_enabled {
+            rows.push((ContextCommand::SaveToNote, can_copy));
+        }
         // The keyboard's way to what a drop does, and on SSH the way to trzsz beside
         // the file channel a drop uses (R8).
-        rows.push(MenuRow::Context(
+        rows.push((
             ContextCommand::TrzszUpload,
             self.state.accepts_input() && !self.inband.is_engaged(),
         ));
         if self.log.is_some() {
-            rows.push(MenuRow::Context(ContextCommand::LogStop, true));
+            rows.push((ContextCommand::LogStop, true));
         } else {
-            rows.push(MenuRow::Context(ContextCommand::LogPlain, true));
-            rows.push(MenuRow::Context(ContextCommand::LogRaw, true));
+            rows.push((ContextCommand::LogPlain, true));
+            rows.push((ContextCommand::LogRaw, true));
         }
         rows
     }
 
-    /// The rows of the pane's own "more" menu: the grid size statement, the
-    /// commands and the divider, in the order they are drawn (ADR-5).
+    /// Waits the submenu's hover delay, then lets the right-click menu's submenu act
+    /// on `token` (ADR-6).
+    fn after_submenu_delay(&mut self, token: Option<u64>, cx: &mut Context<Self>) {
+        let Some(token) = token else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(components::SUBMENU_HOVER_DELAY)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.menu_submenu.fire(token) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The rows of the pane's own "more" menu - the commands and the divider - in
+    /// the order the keyboard walks them (ADR-5, ADR-6): copy, the command blocks,
+    /// and the font row's smaller step, its size (which resets it) and its larger
+    /// step. The grid size is no row of its own any more: the font size's tooltip
+    /// states it.
     fn more_menu_rows(&self) -> Vec<MenuRow> {
         let can_copy = self.core.has_selection();
         let (can_shrink, can_grow) = self.font_steps();
         let font_changed = (self.font_size - self.base_font_size).abs() >= f32::EPSILON;
         vec![
-            MenuRow::Info,
-            MenuRow::Divider,
-            MenuRow::Tool(ToolCommand::Mode, true),
             MenuRow::Tool(ToolCommand::Copy, can_copy),
+            MenuRow::Tool(ToolCommand::Mode, true),
             MenuRow::Divider,
             MenuRow::Tool(ToolCommand::FontDecrease, can_shrink),
-            MenuRow::Tool(ToolCommand::FontIncrease, can_grow),
             MenuRow::Tool(ToolCommand::FontReset, font_changed),
+            MenuRow::Tool(ToolCommand::FontIncrease, can_grow),
         ]
+    }
+
+    /// Which of the tools rows (indexes of [`Self::more_menu_rows`]) can be activated,
+    /// for a menu the window draws them in (ADR-6).
+    #[must_use]
+    pub fn tool_rows_enabled(&self) -> Vec<bool> {
+        self.more_menu_rows()
+            .iter()
+            .map(|row| matches!(row, MenuRow::Tool(_, true)))
+            .collect()
+    }
+
+    /// Runs tools row `index` (an index of [`Self::more_menu_rows`]) for a menu the
+    /// window draws them in, from its keyboard (ADR-6): the same command its click
+    /// runs, closed through `closer` like the click closes it.
+    pub fn activate_tool_row(
+        &mut self,
+        index: usize,
+        closer: MenuCloser,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(MenuRow::Tool(command, true)) = self.more_menu_rows().get(index).copied() else {
+            return;
+        };
+        self.run_tool_from(command, &closer, window, cx);
+    }
+
+    /// Runs a tools command from a menu: the pane's own runs it as its keys do, and
+    /// the window's closes through `closer` for the commands that close a menu.
+    fn run_tool_from(
+        &mut self,
+        command: ToolCommand,
+        closer: &MenuCloser,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (closer, command) {
+            (MenuCloser::Own, _)
+            | (_, ToolCommand::FontDecrease | ToolCommand::FontIncrease | ToolCommand::FontReset) => {
+                self.run_tool_command(command, window, cx)
+            }
+            (MenuCloser::Window(_), ToolCommand::Mode) => {
+                closer.close(self, window, cx);
+                self.set_presentation(
+                    if self.core.presentation() == TerminalMode::Integrated {
+                        TerminalMode::Classic
+                    } else {
+                        TerminalMode::Integrated
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            (MenuCloser::Window(_), ToolCommand::Copy) => {
+                closer.close(self, window, cx);
+                self.copy_selection(cx);
+                cx.notify();
+            }
+        }
     }
 
     /// Whether a row of the open menu can be activated, per row index.
@@ -7314,7 +7463,8 @@ impl TerminalPane {
         rows.iter()
             .map(|row| match row {
                 MenuRow::Context(_, enabled) | MenuRow::Tool(_, enabled) => *enabled,
-                MenuRow::Divider | MenuRow::Info => false,
+                MenuRow::Submenu => true,
+                MenuRow::Divider => false,
             })
             .collect()
     }
@@ -7330,6 +7480,24 @@ impl TerminalPane {
             return;
         }
         if modified {
+            return;
+        }
+        // Inside the right-click menu's "More" submenu the keys are the submenu's:
+        // Up and Down walk it, Enter runs its row, Left or Escape go back (ADR-6).
+        if self.menu.is_some() && self.menu_submenu.keyboard_inside() {
+            if event.is_held && matches!(keystroke.key.as_str(), "enter" | "space") {
+                return;
+            }
+            let rows = self.context_more_rows();
+            match self.menu_submenu.key(keystroke.key.as_str(), rows.len()) {
+                components::SubmenuKey::Activate(row) => {
+                    if let Some((command, true)) = rows.get(row).copied() {
+                        self.run_context_command(command, window, cx);
+                    }
+                }
+                components::SubmenuKey::Moved | components::SubmenuKey::Back => cx.notify(),
+                components::SubmenuKey::Ignored => {}
+            }
             return;
         }
         let selectable = self.open_menu_selectable(cx);
@@ -7351,6 +7519,19 @@ impl TerminalPane {
             "end" => {
                 self.menu_cursor = selectable.iter().rposition(|row| *row);
             }
+            "right" if self.menu.is_some() => {
+                let Some(index) = self.menu_cursor else {
+                    return;
+                };
+                let on_submenu = matches!(
+                    self.context_menu_rows(cx).get(index),
+                    Some(MenuRow::Submenu)
+                );
+                if self.menu_submenu.parent_key("right", index, on_submenu) {
+                    cx.notify();
+                }
+                return;
+            }
             "enter" | "space" => {
                 if event.is_held {
                     return;
@@ -7364,6 +7545,10 @@ impl TerminalPane {
                     self.more_menu_rows()
                 };
                 match rows.get(index) {
+                    Some(MenuRow::Submenu) => {
+                        self.menu_submenu.open_now(index, true);
+                        cx.notify();
+                    }
                     Some(MenuRow::Context(command, true)) => {
                         let command = *command;
                         self.run_context_command(command, window, cx);
@@ -7379,7 +7564,13 @@ impl TerminalPane {
             _ => return,
         }
         if let Some(index) = self.menu_cursor {
-            scroll.scroll_to_item(index);
+            // The tools menu draws its three font rows as one line, its last child.
+            let child = if self.menu.is_some() {
+                index
+            } else {
+                index.min(TOOL_FONT_CHILD)
+            };
+            scroll.scroll_to_item(child);
         }
         cx.notify();
     }
@@ -7391,6 +7582,7 @@ impl TerminalPane {
         self.menu_link = None;
         self.more_menu = None;
         self.menu_cursor = None;
+        self.menu_submenu.close();
         cx.notify();
     }
 
@@ -7541,6 +7733,7 @@ impl TerminalPane {
         );
         self.more_menu = None;
         self.menu_link = None;
+        self.menu_submenu.close();
         self.menu = Some(position);
         let rows = self.context_menu_rows(cx);
         self.menu_cursor = rows
@@ -7577,6 +7770,12 @@ impl TerminalPane {
     /// anything was closed, so the window's Escape handling knows the key is spent
     /// before it would close a banner or a toast underneath.
     pub fn close_topmost_overlay(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // An open submenu closes first and leaves its parent menu up (ADR-6).
+        if self.menu.is_some() && self.menu_submenu.open_row().is_some() {
+            self.menu_submenu.close();
+            cx.notify();
+            return true;
+        }
         if self.menu.is_some() || self.more_menu.is_some() {
             self.close_menus(cx);
             return true;
@@ -9323,6 +9522,7 @@ impl TerminalPane {
             return;
         }
         self.menu_link = self.hit_test_link(event.position).map(|link| link.url);
+        self.menu_submenu.close();
         self.menu = Some(event.position);
         self.menu_cursor = None;
         self.more_menu = None;
@@ -9824,6 +10024,13 @@ impl TerminalPane {
                                 .debug_selector(move || format!("{id}.shortcut")),
                         )
                     });
+                    let entry =
+                        entry.on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            if *hovered {
+                                let token = this.menu_submenu.hover_row(index, false);
+                                this.after_submenu_delay(token, cx);
+                            }
+                        }));
                     menu = menu.child(if enabled {
                         entry
                             .on_click(cx.listener(move |this, _event, window, cx| {
@@ -9834,9 +10041,54 @@ impl TerminalPane {
                         entry.into_any_element()
                     });
                 }
-                MenuRow::Info | MenuRow::Tool(..) => {}
+                MenuRow::Submenu => {
+                    let selected =
+                        self.menu_cursor == Some(index) && !self.menu_submenu.keyboard_inside();
+                    let place = self.menu_more_row.clone();
+                    menu = menu.child(
+                        components::menu_submenu_entry(
+                            crate::app::copy::menus_redesign_ux::menus_redesign_ux_for(self.locale)
+                                .more_submenu,
+                            "terminal.menu.more",
+                            Some(Icon::More),
+                            true,
+                            selected,
+                            index,
+                            &self.menu_submenu,
+                            None,
+                            true,
+                            metrics,
+                        )
+                        .child(
+                            gpui::canvas(
+                                move |bounds, _window, _cx| place.set(bounds),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            if *hovered {
+                                let token = this.menu_submenu.hover_row(index, true);
+                                this.after_submenu_delay(token, cx);
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.menu_submenu.open_now(index, false);
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                MenuRow::Tool(..) => {}
             }
         }
+        let submenu = self
+            .menu_submenu
+            .open_row()
+            .map(|_| self.context_more_panel(viewport, cx));
         Some(
             gpui::deferred(
                 gpui::anchored().position(gpui::Point::default()).child(
@@ -9851,10 +10103,7 @@ impl TerminalPane {
                                 .inset_0()
                                 .occlude()
                                 .on_any_mouse_down(cx.listener(|this, _event, _window, cx| {
-                                    this.menu = None;
-                                    this.menu_link = None;
-                                    this.menu_cursor = None;
-                                    cx.notify();
+                                    this.close_menus(cx);
                                 })),
                         )
                         .child(
@@ -9866,10 +10115,62 @@ impl TerminalPane {
                                         .occlude()
                                         .child(components::menu_enter(menu, "terminal.menu.enter")),
                                 ),
-                        ),
+                        )
+                        .children(submenu),
                 ),
             )
             .with_priority(3),
+        )
+    }
+
+    /// The right-click menu's "More" submenu, beside its row (ADR-6).
+    fn context_more_panel(
+        &self,
+        viewport: gpui::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let metrics = theme::metrics();
+        let mut panel = components::submenu_card("terminal.menu.more.menu", metrics)
+            .id("terminal.menu.more.menu")
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if *hovered {
+                    this.menu_submenu.hover_submenu();
+                    cx.notify();
+                }
+            }));
+        for (row, (command, enabled)) in self.context_more_rows().into_iter().enumerate() {
+            let (label, icon, shortcut, id) = self.context_command_visual(command);
+            let selected = self.menu_submenu.highlight() == Some(row);
+            let entry = components::menu_entry_selected(
+                label,
+                id,
+                Some(icon),
+                enabled,
+                false,
+                selected,
+                metrics,
+            )
+            .when_some(shortcut, |item, shortcut| {
+                item.child(components::menu_shortcut(
+                    SharedString::from(shortcut),
+                    metrics,
+                ))
+            });
+            panel = panel.child(if enabled {
+                entry
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.run_context_command(command, window, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                entry.into_any_element()
+            });
+        }
+        submenu_beside(
+            self.menu_more_row.get(),
+            viewport,
+            panel.into_any_element(),
+            metrics,
         )
     }
 
@@ -10979,7 +11280,8 @@ impl TerminalPane {
             .iter()
             .map(|row| match row {
                 MenuRow::Context(_, enabled) | MenuRow::Tool(_, enabled) => *enabled,
-                MenuRow::Divider | MenuRow::Info => false,
+                MenuRow::Submenu => true,
+                MenuRow::Divider => false,
             })
             .collect()
     }
@@ -10988,6 +11290,16 @@ impl TerminalPane {
     #[cfg(test)]
     pub fn set_base_font_size_for_test(&mut self, size: f32, cx: &mut Context<Self>) {
         self.set_base_font_size(size, cx);
+    }
+
+    /// The right-click menu's open submenu row and whether its keys are in it, for a
+    /// test.
+    #[cfg(test)]
+    pub fn context_submenu_for_test(&self) -> (Option<usize>, bool) {
+        (
+            self.menu_submenu.open_row(),
+            self.menu_submenu.keyboard_inside(),
+        )
     }
 
     /// Opens the bar's "more" menu the way the keyboard shortcut does, for a test
@@ -11014,32 +11326,36 @@ impl TerminalPane {
         )
     }
 
-    /// The entries of this pane's own tools for a menu (R3, ADR-7): the grid size,
-    /// the presentation switch, copy and the font size, in that order.
+    /// The entries of this pane's own tools for a menu (R3, ADR-6, ADR-7): copy, the
+    /// command blocks switch, a hairline and the one font row - smaller, the size,
+    /// larger - in that order.
     ///
     /// The bar keeps only search and "more" on its line, so every other tool is here:
     /// in the pane's own "more" menu, or in the session's menu when the pane carries the
     /// session's half of the bar. Each keeps its own action and wording: the font steps
-    /// leave the menu open so a size can be stepped more than once, the grid size is
-    /// stated rather than pressed, and copy and the presentation switch close the menu
-    /// like any other command, through `closer`.
+    /// leave the menu open so a size can be stepped more than once, a press on the size
+    /// puts the default back, and copy and the presentation switch close the menu like
+    /// any other command, through `closer`. The grid size is stated in the size's
+    /// tooltip rather than on a row of its own.
+    ///
+    /// `highlight` is the row the keyboard is on, an index of the tools rows; the
+    /// pane's own menu passes its cursor, and a window menu its own.
     pub fn tool_entries(
         &self,
         metrics: Metrics,
         closer: MenuCloser,
+        highlight: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let strings = self.locale.strings();
-        let ux = crate::app::copy::ux_for(self.locale);
+        let redesign = crate::app::copy::menus_redesign_ux::menus_redesign_ux_for(self.locale);
         let can_copy = self.core.has_selection();
         let integrated = self.core.presentation() == TerminalMode::Integrated;
         let font_changed = (self.font_size - self.base_font_size).abs() >= f32::EPSILON;
         let (can_shrink, can_grow) = self.font_steps();
-        // The keyboard cursor only exists in the pane's own "more" menu: the entries
-        // the session's menu borrows draw no selection, because that menu's keys are
-        // not the pane's (ADR-5). Row indexes are the rows of `more_menu_rows`.
         let own = matches!(closer, MenuCloser::Own);
-        let selected = |index: usize| own && self.menu_cursor == Some(index);
+        let highlight = if own { self.menu_cursor } else { highlight };
+        let selected = |index: usize| highlight == Some(index);
         // What an entry carries at its end: the value or the key it stands for.
         let hint = |entry: gpui::Stateful<gpui::Div>, text: String| {
             // The entry's label is already the flexible part; adding another flexible
@@ -11055,37 +11371,27 @@ impl TerminalPane {
             )
         };
         let mut entries: Vec<gpui::AnyElement> = Vec::new();
-        // The grid size is a statement, not a command: no icon, the quieter ink, no
-        // pointer fill and nothing to press, and a hairline under it before the
-        // commands begin (R6).
-        entries.push(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::TIGHT))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                .debug_selector(|| "terminal.more.size".to_owned())
-                .child(ux.terminal_grid_size)
-                .child(div().flex_1().min_w(metrics.scale(spacing::TIGHT)))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(monospace_family())
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
-                        .child(SharedString::from(format!(
-                            "{} \u{00B7} {:.0}px",
-                            self.grid_label(),
-                            self.font_size
-                        ))),
-                )
-                .into_any_element(),
+        let copy = hint(
+            components::menu_entry_selected(
+                strings.terminal_copy,
+                "terminal.more.copy",
+                Some(Icon::Copy),
+                can_copy,
+                false,
+                selected(0),
+                metrics,
+            ),
+            self.shortcuts.copy.clone().unwrap_or_default(),
         );
-        entries.push(components::menu_divider(metrics).into_any_element());
+        let close = closer.clone();
+        entries.push(if can_copy {
+            copy.on_click(cx.listener(move |this, _event, window, cx| {
+                this.run_tool_from(ToolCommand::Copy, &close, window, cx);
+            }))
+            .into_any_element()
+        } else {
+            copy.into_any_element()
+        });
         let close = closer.clone();
         entries.push(
             hint(
@@ -11095,7 +11401,7 @@ impl TerminalPane {
                     Some(Icon::Layers),
                     true,
                     false,
-                    selected(2),
+                    selected(1),
                     metrics,
                 ),
                 if integrated {
@@ -11105,108 +11411,142 @@ impl TerminalPane {
                 },
             )
             .on_click(cx.listener(move |this, _event, window, cx| {
-                if own {
-                    this.run_tool_command(ToolCommand::Mode, window, cx);
-                } else {
-                    close.close(this, window, cx);
-                    this.set_presentation(
-                        if integrated {
-                            TerminalMode::Classic
-                        } else {
-                            TerminalMode::Integrated
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                }
+                this.run_tool_from(ToolCommand::Mode, &close, window, cx);
             }))
             .into_any_element(),
-        );
-        let copy = hint(
-            components::menu_entry_selected(
-                strings.terminal_copy,
-                "terminal.more.copy",
-                Some(Icon::Copy),
-                can_copy,
-                false,
-                selected(3),
-                metrics,
-            ),
-            self.shortcuts.copy.clone().unwrap_or_default(),
-        );
-        let close = closer;
-        entries.push(if can_copy {
-            copy.on_click(cx.listener(move |this, _event, window, cx| {
-                if own {
-                    this.run_tool_command(ToolCommand::Copy, window, cx);
-                } else {
-                    close.close(this, window, cx);
-                    this.copy_selection(cx);
-                    cx.notify();
-                }
-            }))
-            .into_any_element()
-        } else {
-            copy.into_any_element()
-        });
-        let reset = hint(
-            components::menu_entry_selected(
-                self.font_reset_label(),
-                "terminal.more.font.reset",
-                Some(Icon::Refresh),
-                font_changed,
-                false,
-                selected(7),
-                metrics,
-            ),
-            self.shortcuts.font_reset.clone().unwrap_or_default(),
         );
         entries.push(components::menu_divider(metrics).into_any_element());
-        entries.push(
-            hint(
-                components::menu_entry_selected(
-                    strings.terminal_smaller,
-                    "terminal.more.font.decrease",
-                    Some(Icon::TextSize),
-                    can_shrink,
-                    false,
-                    selected(5),
-                    metrics,
-                ),
-                self.shortcuts.font_decrease.clone().unwrap_or_default(),
-            )
-            .on_click(cx.listener(|this, _event, window, cx| {
+
+        // The font row: its name, then [A- | 14px | A+]. The size in the middle resets
+        // it, and its tooltip states what the reset goes back to and the grid size.
+        let hover = theme::swatch(shell_palette::SURFACE_HOVER);
+        let marked = theme::swatch_over(shell_palette::SURFACE_SELECTED, shell_palette::RAISED);
+        let step = |selector: &'static str,
+                    face: gpui::AnyElement,
+                    enabled: bool,
+                    is_marked: bool,
+                    tip: String,
+                    wide: bool| {
+            div()
+                .id(selector)
+                .debug_selector(move || selector.to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(metrics.compact_control_height())
+                .when(wide, |cell| cell.px(metrics.scale(spacing::TIGHT)))
+                .when(!wide, |cell| cell.w(metrics.compact_control_height()))
+                .rounded(px(radius::SMALL))
+                .text_size(metrics.caption_size())
+                .font_family(monospace_family())
+                .text_color(theme::swatch(if enabled {
+                    shell_palette::TEXT_PRIMARY
+                } else {
+                    shell_palette::DISABLED_TEXT
+                }))
+                .when(is_marked, |cell| cell.bg(marked))
+                .when(enabled && !is_marked, |cell| {
+                    cell.cursor_pointer().hover(move |style| style.bg(hover))
+                })
+                .tooltip(components::tooltip(SharedString::from(tip)))
+                .child(face)
+        };
+        let with_key = |label: &str, key: &Option<String>| match key {
+            Some(key) if !key.is_empty() => format!("{label} ({key})"),
+            _ => label.to_owned(),
+        };
+        let decrease = step(
+            "terminal.more.font.decrease",
+            div().child("A\u{2212}").into_any_element(),
+            can_shrink,
+            selected(3),
+            with_key(redesign.font_smaller_tip, &self.shortcuts.font_decrease),
+            false,
+        );
+        let value_tip = crate::app::copy::fill(
+            redesign.font_value_tip,
+            &[
+                ("reset", &self.font_reset_label()),
+                ("grid", &self.grid_label()),
+            ],
+        );
+        let reset = step(
+            "terminal.more.font.reset",
+            div()
+                .child(SharedString::from(format!("{:.0}px", self.font_size)))
+                .into_any_element(),
+            true,
+            selected(4),
+            with_key(&value_tip, &self.shortcuts.font_reset),
+            true,
+        );
+        let increase = step(
+            "terminal.more.font.increase",
+            div().child("A+").into_any_element(),
+            can_grow,
+            selected(5),
+            with_key(redesign.font_larger_tip, &self.shortcuts.font_increase),
+            false,
+        );
+        let decrease = if can_shrink {
+            decrease.on_click(cx.listener(|this, _event, window, cx| {
                 this.run_tool_command(ToolCommand::FontDecrease, window, cx);
             }))
-            .into_any_element(),
-        );
-        entries.push(
-            hint(
-                components::menu_entry_selected(
-                    strings.terminal_larger,
-                    "terminal.more.font.increase",
-                    Some(Icon::TextSize),
-                    can_grow,
-                    false,
-                    selected(6),
-                    metrics,
-                ),
-                self.shortcuts.font_increase.clone().unwrap_or_default(),
-            )
-            .on_click(cx.listener(|this, _event, window, cx| {
+        } else {
+            decrease
+        };
+        // The size is always pressable: back at the default it changes nothing.
+        let reset = reset.on_click(cx.listener(move |this, _event, window, cx| {
+            if font_changed {
+                this.run_tool_command(ToolCommand::FontReset, window, cx);
+            }
+        }));
+        let increase = if can_grow {
+            increase.on_click(cx.listener(|this, _event, window, cx| {
                 this.run_tool_command(ToolCommand::FontIncrease, window, cx);
             }))
-            .into_any_element(),
-        );
-        entries.push(if font_changed {
-            reset
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.run_tool_command(ToolCommand::FontReset, window, cx);
-                }))
-                .into_any_element()
         } else {
-            reset.into_any_element()
-        });
+            increase
+        };
+        entries.push(
+            div()
+                .debug_selector(|| "terminal.more.font".to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .h(metrics.compact_control_height())
+                .pl(metrics.scale(spacing::TIGHT))
+                .text_size(metrics.label_size())
+                .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                .child(div().flex_none().size(metrics.small_icon_size()).child(
+                    crate::app::icons::icon(
+                        Icon::TextSize,
+                        metrics.small_icon_size(),
+                        theme::swatch(shell_palette::TEXT_MUTED),
+                    ),
+                ))
+                .child(
+                    div()
+                        .debug_selector(|| "terminal.more.font.label".to_owned())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(redesign.font_row),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .child(decrease)
+                        .child(reset)
+                        .child(increase),
+                )
+                .into_any_element(),
+        );
         entries
     }
 
@@ -11229,7 +11569,7 @@ impl TerminalPane {
                     .max(metrics.scale(components::MENU_MIN_WIDTH)),
             )
             .overflow_y_scroll()
-            .children(self.tool_entries(metrics, MenuCloser::Own, cx));
+            .children(self.tool_entries(metrics, MenuCloser::Own, None, cx));
         Some(
             gpui::deferred(
                 gpui::anchored().position(gpui::Point::default()).child(

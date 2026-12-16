@@ -851,7 +851,7 @@ async fn terminal_font_keys_step_clamp_and_reset_to_settings(cx: &mut TestAppCon
         cx.run_until_parked();
         let rows = cx.update(|_window, app| pane.read(app).more_menu_selectable_for_test());
         assert_eq!(
-            (rows[5], rows[6]),
+            (rows[3], rows[5]),
             (false, true),
             "at the smallest size only the larger step is offered"
         );
@@ -862,7 +862,7 @@ async fn terminal_font_keys_step_clamp_and_reset_to_settings(cx: &mut TestAppCon
         });
         let rows = cx.update(|_window, app| pane.read(app).more_menu_selectable_for_test());
         assert_eq!(
-            (rows[5], rows[6]),
+            (rows[3], rows[5]),
             (true, false),
             "at the largest size only the smaller step is offered"
         );
@@ -870,26 +870,18 @@ async fn terminal_font_keys_step_clamp_and_reset_to_settings(cx: &mut TestAppCon
 }
 
 /// Every command of the pane's own tools menu starts its words at one edge: a command
-/// without an icon keeps the icon's room empty, and reset carries the circular arrow,
-/// so the words line up whichever of them carry an icon (R6). The grid size row is a
-/// statement, not a command, and is not measured.
+/// without an icon keeps the icon's room empty, so the words line up whichever of them
+/// carry an icon (R6). The font row's name starts there too; its steps and its size sit
+/// at the row's far end (ADR-6).
 #[gpui::test]
 async fn every_command_of_the_tools_menu_starts_its_words_at_one_edge(cx: &mut TestAppContext) {
     let (pane, cx) = pane_with("x", cx);
     cx.update(|_window, app| pane.update(app, |pane, cx| pane.open_tools_menu_for_test(cx)));
     cx.run_until_parked();
-    let first = bounds_of(cx, "terminal.more.mode.label");
+    let first = bounds_of(cx, "terminal.more.copy.label");
     for (label, entry) in [
-        ("terminal.more.copy.label", "terminal.more.copy"),
-        (
-            "terminal.more.font.decrease.label",
-            "terminal.more.font.decrease",
-        ),
-        (
-            "terminal.more.font.increase.label",
-            "terminal.more.font.increase",
-        ),
-        ("terminal.more.font.reset.label", "terminal.more.font.reset"),
+        ("terminal.more.mode.label", "terminal.more.mode"),
+        ("terminal.more.font.label", "terminal.more.font"),
     ] {
         let words = bounds_of(cx, label);
         assert!(
@@ -1705,32 +1697,58 @@ fn the_disconnected_capture_ends_its_pane_so_the_grid_dims(cx: &mut TestAppConte
     );
 }
 
-/// The tools menu's grid size row is a statement: it cannot be walked to, a hairline
-/// separates it from the commands, and pressing it changes nothing (R6).
+/// The tools menu states the grid size in the font size's tooltip rather than on a row
+/// of its own (ADR-6): the keyboard starts on the commands, the font row holds its
+/// smaller step, its size and its larger step on one line, and a press on the size at
+/// the default changes nothing.
 #[gpui::test]
-async fn the_grid_size_row_states_and_does_nothing_when_pressed(cx: &mut TestAppContext) {
+async fn the_grid_size_is_stated_by_the_font_size_and_its_press_does_nothing_at_the_default(
+    cx: &mut TestAppContext,
+) {
     let (pane, cx) = pane_with("x", cx);
     click(cx, "terminal.more");
     redraw(cx);
     let rows = cx.update(|_window, app| pane.read(app).more_menu_selectable_for_test());
     assert_eq!(
-        (rows[0], rows[1], rows[2]),
-        (false, false, true),
-        "the size row and the hairline under it are skipped; the first command is next"
+        (rows[1], rows[2]),
+        (true, false),
+        "the command blocks switch is a command and the hairline under it is skipped"
     );
-    let size_row = bounds_of(cx, "terminal.more.size");
-    let mode = bounds_of(cx, "terminal.more.mode");
+    assert!(cx.debug_bounds("terminal.more.size").is_none());
+    let font = bounds_of(cx, "terminal.more.font");
+    for part in [
+        "terminal.more.font.decrease",
+        "terminal.more.font.reset",
+        "terminal.more.font.increase",
+    ] {
+        assert_inside_box(bounds_of(cx, part), font, part);
+    }
+    let decrease = bounds_of(cx, "terminal.more.font.decrease");
+    let reset = bounds_of(cx, "terminal.more.font.reset");
+    let increase = bounds_of(cx, "terminal.more.font.increase");
     assert!(
-        size_row.bottom() < mode.top(),
-        "the hairline's gap separates the statement from the commands: {size_row:?} {mode:?}"
+        decrease.right() <= reset.left() + px(0.5) && reset.right() <= increase.left() + px(0.5),
+        "the row reads smaller, the size, larger: {decrease:?} {reset:?} {increase:?}"
+    );
+    hover(cx, "terminal.more.font.reset");
+    let _ = crate::app::components::take_shown_tooltip();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+    redraw(cx);
+    let tip = crate::app::components::take_shown_tooltip().unwrap_or_default();
+    let grid = cx.update(|_window, app| pane.read(app).grid_label());
+    assert!(
+        tip.contains(&grid),
+        "the size's tooltip states the grid size {grid}: {tip:?}"
     );
     let font = cx.update(|_window, app| pane.read(app).font_size());
     let presentation = cx.update(|_window, app| pane.read(app).presentation());
     let before = sent_bytes(&pane, cx);
-    click(cx, "terminal.more.size");
+    click(cx, "terminal.more.font.reset");
     assert!(
         cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
-        "pressing the statement leaves the menu open"
+        "pressing the size leaves the menu open"
     );
     assert_eq!(cx.update(|_window, app| pane.read(app).font_size()), font);
     assert_eq!(
