@@ -7,6 +7,8 @@ locale_table! {
     ChromeRedesignUxStrings, ENGLISH_CHROME_REDESIGN_UX, CHINESE_CHROME_REDESIGN_UX {
         /// Tooltip of a ⋯ button that holds a surface's less frequent actions.
         more_actions: "More actions", "更多操作";
+        /// Tooltip of the terminal's grid size, columns by rows, on the bar under it.
+        terminal_grid_tip: "Terminal size (columns × rows)", "终端尺寸（列 × 行）";
     }
 }
 

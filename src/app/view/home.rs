@@ -1018,7 +1018,7 @@ impl ShelluneView {
                 .w_full()
                 .my(metrics.scale(spacing::HAIRLINE))
                 .border_t_1()
-                .border_color(theme::swatch(palette::BORDER)),
+                .border_color(theme::swatch(palette::BORDER_SUBTLE)),
         );
 
         if folded {
@@ -1077,7 +1077,7 @@ impl ShelluneView {
                     .pt(metrics.scale(spacing::TIGHT))
                     .mt(metrics.scale(spacing::HALF))
                     .border_t_1()
-                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
                     .when(folded, |slot| slot.justify_center())
                     .child(
                         local
@@ -1765,26 +1765,34 @@ impl ShelluneView {
         if let Some(message) = self.hosts.message().filter(|message| {
             !(message.failed() && (self.host_fields.is_some() || self.protocol_fields.is_some()))
         }) {
+            // A calm card with the tone on its edge rather than a block flooded with it
+            // (ADR-2, ADR-9).
+            let tone = if message.failed() {
+                Tone::Danger
+            } else {
+                Tone::Positive
+            };
             body = body.child(
-                components::banner(
-                    if message.failed() {
-                        Tone::Danger
-                    } else {
-                        Tone::Positive
-                    },
-                    metrics,
-                )
-                .debug_selector(|| "hosts.message".to_owned())
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .child(SharedString::from(message.text().to_owned())),
+                components::callout_frame(tone, "hosts.message", metrics).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(SharedString::from(message.text().to_owned())),
+                ),
             );
         }
         if let Some(problem) = &self.group_problem {
             body = body.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "hosts.group.problem".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(problem.clone())),
+                components::callout_frame(Tone::Danger, "hosts.group.problem", metrics).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(SharedString::from(problem.clone())),
+                ),
             );
         }
         // A file that could not be read holds saving back; the list says so and
@@ -1897,7 +1905,7 @@ impl ShelluneView {
                     .items_center()
                     .w_full()
                     .border_b_1()
-                    .border_color(theme::swatch(palette::BORDER))
+                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
                     .child(
                         self.home_toolbar(window, cx)
                             .max_w(metrics.scale(self.content_max_width())),
@@ -3146,7 +3154,7 @@ impl ShelluneView {
                 .mt(metrics.scale(spacing::SNUG))
                 .pt(metrics.scale(spacing::BASE))
                 .border_t_1()
-                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.55))
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .debug_selector(|| "home.more".to_owned())
                 .child(
                     div()

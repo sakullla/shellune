@@ -37579,10 +37579,11 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
     cx.run_until_parked();
 
     // Global tool entry points: 2) Terminal session.more menu. The toast of the run above
-    // stands over the bottom of the menu until it times out.
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(30));
-    cx.run_until_parked();
+    // is still up; the menu and its submenus are drawn over it (ADR-6).
+    assert!(
+        cx.debug_bounds("toasts").is_some(),
+        "a toast is still on screen while the menu opens"
+    );
     click(cx, "session.more");
     click(cx, "session.more.tools");
     for selector in [

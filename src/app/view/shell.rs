@@ -783,6 +783,8 @@ impl ShelluneView {
         // state here: a fresh variant must not turn into a silently different page.
         let ended = status.phase().is_over();
         let can_reconnect = can_reconnect && !card && !banner_shown;
+        // The grid of the terminal the session draws in, when it has one.
+        let grid = self.pane_for(id).map(|pane| pane.read(cx).grid_label());
 
         let left = div()
             .flex()
@@ -860,7 +862,30 @@ impl ShelluneView {
                         .text_color(theme::swatch(palette::TEXT_MUTED))
                         .child(strings.quick_unsaved_note),
                 )
-            });
+            })
+            // The terminal's grid, columns by rows, as an editor's status line states
+            // its cursor: the menu no longer has a row of its own for it (ADR-6, ADR-9).
+            .children(grid.map(|grid| {
+                let chrome =
+                    copy::chrome_redesign_ux::chrome_redesign_ux_for(self.workspace.locale());
+                div()
+                    .id("session.grid")
+                    .debug_selector(|| "session.grid".to_owned())
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .font_family(terminal::monospace_family())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .tooltip(components::tooltip(SharedString::from(
+                        chrome.terminal_grid_tip,
+                    )))
+                    .child({
+                        let selector = format!("session.grid.{grid}");
+                        div()
+                            .debug_selector(move || selector.clone())
+                            .child(SharedString::from(grid))
+                    })
+            }));
 
         // Terminal and files are two views of one connection: a small switch, icons
         // named by their tooltips.

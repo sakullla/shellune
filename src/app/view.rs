@@ -20921,6 +20921,19 @@ impl ShelluneView {
         // draws above it - a sync or update question, a vault or backup dialog, a
         // menu or a picker - closes first, top down in the order it is drawn; then
         // Escape is "cancel", and nothing is dialled (R6).
+        // The head's "more" menu is drawn over the question; with nothing above it
+        // open, Escape closes its open submenu alone, as it does without the question
+        // (ADR-6), and the next Escape the menu itself.
+        if self.telnet_question_open()
+            && self.session_more.is_some()
+            && self.session_more_submenu.open_row().is_some()
+            && self.key_capture.is_none()
+            && !(self.mcp.status_popover_open && self.mcp_topbar_visible())
+            && !self.security_popover_open
+        {
+            self.escape_session_more(window, cx);
+            return true;
+        }
         if self.telnet_question_open() {
             self.dismiss_telnet_question_layer(window, cx);
             return true;
@@ -33646,7 +33659,10 @@ impl Render for ShelluneView {
         push_layer(self.tab_list_overlay(window, cx));
         push_layer(self.broadcast_picker_overlay(window, cx));
         push_layer(self.session_menu_overlay(window, cx));
-        push_layer(self.session_more_overlay(window, cx));
+        // The session's "more" menu and its submenus are drawn above the toasts, so a
+        // toast never covers a row of the menu or takes its press (ADR-6). It is built
+        // here and laid down after the toast stack below.
+        let session_more = self.session_more_overlay(window, cx);
         push_layer(self.session_security_popover_overlay(window, cx));
         push_layer(self.mcp_status_popover_overlay(window, cx));
         push_layer(self.palette_overlay(window, cx));
@@ -33654,8 +33670,19 @@ impl Render for ShelluneView {
         push_layer(self.paste_overlay(window, cx));
         // A question asked before work is stopped is answered before anything
         // else: it is drawn over every other layer.
-        push_layer(self.close_transfer_question(window, cx));
-        push_layer(self.close_app_question(window, cx));
+        let close_transfer = self.close_transfer_question(window, cx);
+        let close_app = self.close_app_question(window, cx);
+        // A question asked before work stops stays over the menu as well; only without
+        // one is the menu lifted over the toasts.
+        let questions = close_transfer.is_some() || close_app.is_some();
+        let (session_more_below, session_more_above) = if questions {
+            (session_more, None)
+        } else {
+            (None, session_more)
+        };
+        push_layer(session_more_below);
+        push_layer(close_transfer);
+        push_layer(close_app);
         #[cfg(test)]
         self.record_frame(forms_drawn);
         let modal_drawn = self.modal_drawn.replace(false);
@@ -33722,6 +33749,7 @@ impl Render for ShelluneView {
                 // and dialogs whenever a modal is open, directly below toasts (R8).
                 .children(floating_approval)
                 .children(self.toast_stack(cx))
+                .children(session_more_above)
                 .children(self.picker_probe(cx))
                 .children(self.markdown_probe(cx))
                 .children(self.readonly_probe())
