@@ -20834,7 +20834,14 @@ impl ShelluneView {
     /// underneath a pane menu the key was meant for (ADR-5, ADR-6).
     fn dismiss_escape_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.mcp_focused_banner_stop_with_cx(window, cx).is_some() {
-            self.mcp_leave_banner(window, cx);
+            // The menu under the approval card's Reject closes first and keeps the
+            // keyboard on its "▾"; the next Escape leaves the card (ADR-4).
+            if self.mcp.deny_menu.is_open() {
+                self.mcp.deny_menu.close();
+                cx.notify();
+            } else {
+                self.mcp_leave_banner(window, cx);
+            }
             return true;
         }
         self.dismiss_window_overlay(window, cx)
@@ -23464,7 +23471,6 @@ impl ShelluneView {
 
     /// What the window's read-only blocks draw into: the shared selection, the
     /// language and the drawn flag (UI/UX redesign R4).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn readonly_surface(&self) -> components::ReadonlySurface {
         components::ReadonlySurface::new(
             self.markdown_selection.clone(),
@@ -32799,11 +32805,18 @@ impl Render for ShelluneView {
                 // returns focus to the underlying modal or terminal without closing
                 // the modal underneath (R2, R8).
                 let mcp_banner_focused = this.mcp_focused_banner_stop_with_cx(window, cx).is_some();
+                // An open menu under the card's Reject closes first and keeps the keyboard
+                // on its "▾" (ADR-4).
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers.number_of_modifiers() == 0
                     && mcp_banner_focused
                 {
-                    this.mcp_leave_banner(window, cx);
+                    if this.mcp.deny_menu.is_open() {
+                        this.mcp.deny_menu.close();
+                        cx.notify();
+                    } else {
+                        this.mcp_leave_banner(window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -33344,6 +33357,9 @@ impl Render for ShelluneView {
             .size_full()
             .capture_any_mouse_down(cx.listener(|this, _event, window, cx| {
                 this.pointer_input = true;
+                // A press anywhere first takes the selection from the approval card;
+                // a press in its content gives it back on the way down (R4).
+                this.mcp.approval_selection_owned.set(false);
                 this.remember_ai_provider_editor_focus(window, cx);
                 this.note_content_focus(window, cx);
             }))

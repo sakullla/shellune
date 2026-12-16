@@ -18,7 +18,7 @@
 //!   port is released and pending approvals are cancelled immediately.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -45,6 +45,7 @@ use shellune_storage::{
 use shellune_terminal::BoundedTerminalText;
 use uuid::Uuid;
 
+use crate::app::components::DropdownState;
 use crate::app::hub::SharedMcpState;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
@@ -1206,24 +1207,10 @@ pub enum McpStop {
     CopyUrl,
     /// Quick-fix button inside the ephemeral port 0 warning.
     PortEphemeralFix,
-    /// Client preset tab: Claude Code.
-    PresetClaudeCode,
-    /// Client preset tab: Cursor.
-    PresetCursor,
-    /// Client preset tab: VS Code.
-    PresetVsCode,
-    /// Client preset tab: Windsurf.
-    PresetWindsurf,
-    /// Client preset tab: Zed.
-    PresetZed,
-    /// Client preset tab: Gemini CLI.
-    PresetGeminiCli,
-    /// Client preset tab: Claude Desktop.
-    PresetClaudeDesktop,
-    /// Client preset tab: Codex.
-    PresetCodex,
-    /// Client preset tab: Generic.
-    PresetGeneric,
+    /// "Custom…" beside the quick fix: opens Advanced at the port field.
+    PortEphemeralCustom,
+    /// The client drop-down of the connect-a-client card (ADR-3).
+    ClientPicker,
     /// Generic preset transport toggle: Streamable HTTP.
     PresetGenericHttp,
     /// Generic preset transport toggle: stdio bridge.
@@ -1260,6 +1247,10 @@ pub enum McpStop {
     RotateConfirm,
     /// Keep the token.
     RotateCancel,
+    /// Unfold or fold the exposed tools list.
+    Tools,
+    /// Unfold or fold the recent activity log.
+    Audit,
     /// Audit search/filter text field; its focus handle belongs to the text field itself.
     AuditFilter,
     /// Export filtered audit log to JSON.
@@ -1284,8 +1275,9 @@ pub enum McpStop {
     ApprovalEditInput,
     /// Optional rejection reason text field in the approval banner.
     ApprovalDenyReason,
-    /// Reject every queued approval at once (only shown when > 1 pending).
-    ApprovalRejectAll,
+    /// The "▾" beside Reject: its menu holds "Reject with a reason…" and, with more
+    /// than one waiting, "Reject all" (ADR-4).
+    ApprovalDenyMenu,
     /// Reject the displayed approval.
     ApprovalDeny,
     /// Approve the displayed approval.
@@ -1315,7 +1307,7 @@ impl McpStop {
                 | Self::ApprovalExpand
                 | Self::ApprovalEditInput
                 | Self::ApprovalDenyReason
-                | Self::ApprovalRejectAll
+                | Self::ApprovalDenyMenu
                 | Self::ApprovalDeny
                 | Self::ApprovalApprove
         )
@@ -1331,7 +1323,7 @@ impl McpStop {
         Self::ApprovalExpand,
         Self::ApprovalEditInput,
         Self::ApprovalDenyReason,
-        Self::ApprovalRejectAll,
+        Self::ApprovalDenyMenu,
         Self::ApprovalDeny,
         Self::ApprovalApprove,
     ];
@@ -1342,15 +1334,8 @@ impl McpStop {
         Self::Enabled,
         Self::CopyUrl,
         Self::PortEphemeralFix,
-        Self::PresetClaudeCode,
-        Self::PresetCursor,
-        Self::PresetVsCode,
-        Self::PresetWindsurf,
-        Self::PresetZed,
-        Self::PresetGeminiCli,
-        Self::PresetClaudeDesktop,
-        Self::PresetCodex,
-        Self::PresetGeneric,
+        Self::PortEphemeralCustom,
+        Self::ClientPicker,
         Self::PresetGenericHttp,
         Self::PresetGenericStdio,
         Self::PresetTokenModeEnv,
@@ -1369,6 +1354,8 @@ impl McpStop {
         Self::TokenRotate,
         Self::RotateConfirm,
         Self::RotateCancel,
+        Self::Tools,
+        Self::Audit,
         Self::AuditFilter,
         Self::AuditExportJson,
         Self::AuditExportCsv,
@@ -1381,7 +1368,7 @@ impl McpStop {
         Self::ApprovalExpand,
         Self::ApprovalEditInput,
         Self::ApprovalDenyReason,
-        Self::ApprovalRejectAll,
+        Self::ApprovalDenyMenu,
         Self::ApprovalDeny,
         Self::ApprovalApprove,
     ];
@@ -1483,9 +1470,34 @@ pub struct McpController {
     /// Where the keyboard was when it was brought into the banner (F6 or a press on
     /// its surface), so leaving the banner hands it back there.
     pub banner_return: Option<FocusHandle>,
+    /// The connect-a-client card's client drop-down (ADR-3).
+    pub client_picker: DropdownState,
+    /// The menu under Reject's "▾" in the approval card (ADR-4).
+    pub deny_menu: DropdownState,
+    /// The request whose rejection reason field is shown; it stays hidden until asked
+    /// for from Reject's menu (ADR-4).
+    pub approval_deny_reason_open: Option<Uuid>,
+    /// The connected-client groups (by name and version) that are unfolded (ADR-3).
+    pub clients_expanded: BTreeSet<String>,
+    /// Whether the exposed tools list is unfolded (window-local, not saved).
+    pub tools_open: bool,
+    /// Whether the recent activity log is unfolded (window-local, not saved).
+    pub audit_open: bool,
+    /// Whether the last left press in the window was in the approval card's content,
+    /// so the shared selection, if any, is that content's: only then does drawing the
+    /// content keep the selection alive (R4).
+    pub approval_selection_owned: Rc<Cell<bool>>,
+    /// Set by "Custom…": the next frame that lays out the port field scrolls the
+    /// settings page so it is in view (ADR-3).
+    pub reveal_port_pending: Rc<Cell<bool>>,
     /// Test seam: what the clipboard reads back after a copy, instead of the real read.
     #[cfg(test)]
     pub clipboard_readback: Option<Option<String>>,
+    /// Test seam: the fill of the last approval card drawn and the variant of its
+    /// Approve button.
+    #[cfg(test)]
+    pub approval_style_drawn:
+        Cell<Option<(crate::app::theme::Token, crate::app::components::Variant)>>,
 }
 
 impl McpController {
@@ -1566,8 +1578,18 @@ impl McpController {
             approval_key_front: None,
             banner_button_down: false,
             banner_return: None,
+            client_picker: DropdownState::new(),
+            deny_menu: DropdownState::new(),
+            approval_deny_reason_open: None,
+            clients_expanded: BTreeSet::new(),
+            tools_open: false,
+            audit_open: false,
+            reveal_port_pending: Rc::new(Cell::new(false)),
+            approval_selection_owned: Rc::new(Cell::new(false)),
             #[cfg(test)]
             clipboard_readback: None,
+            #[cfg(test)]
+            approval_style_drawn: Cell::new(None),
         }
     }
 
@@ -1665,6 +1687,16 @@ impl McpController {
     #[must_use]
     pub fn bound_port(&self) -> Option<u16> {
         self.shared.borrow().bound_port()
+    }
+
+    /// The port the loopback listener is bound to right now, when running.
+    #[must_use]
+    pub fn listening_port(&self) -> Option<u16> {
+        self.shared
+            .borrow()
+            .handle
+            .as_ref()
+            .map(shellune_mcp::McpServerHandle::port)
     }
 
     /// Appends one bounded, secret-free audit record into the device-local ring buffer.

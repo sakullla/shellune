@@ -790,13 +790,13 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
                     &[
                         "settings.mcp.enabled",
                         "settings.mcp.status",
-                        "settings.mcp.preset.tabs",
+                        "settings.mcp.client_picker",
                         "settings.mcp.preset.copy",
                         "settings.mcp.test_endpoint",
                         "settings.mcp.copy.reason",
                         "settings.mcp.advanced",
-                        "settings.mcp.tools.list",
-                        "settings.mcp.audit.empty",
+                        "settings.mcp.tools.toggle",
+                        "settings.mcp.audit.toggle",
                     ][..],
                 ),
             ],
@@ -45305,6 +45305,15 @@ fn wait_for_mcp_approval(
     panic!("timed out waiting for MCP approval banner control '{selector}'");
 }
 
+/// Picks entry `index` of the MCP settings page's client drop-down (0 Claude Code,
+/// 1 Cursor, 6 Claude Desktop, 7 Codex, 8 Generic).
+fn pick_mcp_client(cx: &mut VisualTestContext, index: usize) {
+    click(cx, "settings.mcp.client_picker");
+    let option: &'static str =
+        Box::leak(format!("settings.mcp.client_picker.option.{index}").into_boxed_str());
+    click(cx, option);
+}
+
 fn mcp_initialize_session(cx: &mut VisualTestContext, port: u16, token: &str) -> String {
     let init_body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -45505,7 +45514,7 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         "copying HTTP config must NOT echo Bearer Token into toast detail"
     );
 
-    click(cx, "settings.mcp.preset.claude_desktop");
+    pick_mcp_client(cx, 6);
     click(cx, "settings.mcp.preset.copy");
     cx.run_until_parked();
     let stdio_clip = cx
@@ -45523,6 +45532,10 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
 
     // 6. Live token rotation invalidates old token immediately and persists new token.
     //    Rotation is confirmed inline first; the token sits in the folded advanced section.
+    //    The copy toasts fade first: in this tall window they sit over the token row.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
     scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.advanced");
     click(cx, "settings.mcp.advanced");
     scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.token.rotate");
@@ -46734,7 +46747,10 @@ fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
         );
     }
 
-    // The tool list names every exposed tool and marks the approval-gated ones.
+    // The tool list, folded under its heading (ADR-3), names every exposed tool and
+    // marks the approval-gated ones.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.tools.toggle");
+    click(cx, "settings.mcp.tools.toggle");
     for name in shellune_mcp::EXPOSED_TOOL_NAMES {
         let selector: &'static str =
             Box::leak(format!("settings.mcp.tool.{name}").into_boxed_str());
@@ -47022,7 +47038,7 @@ fn mcp_copy_reads_the_clipboard_back_before_saying_it_copied(cx: &mut TestAppCon
             view.mcp_force_clipboard_readback_for_test(None)
         });
     });
-    click(cx, "settings.mcp.preset.claude_desktop");
+    pick_mcp_client(cx, 6);
     click(cx, "settings.mcp.preset.copy");
     assert!(
         cx.update(|_window, app| view.read(app).toast_entries())
@@ -47096,6 +47112,12 @@ fn mcp_approval_banner_answers_from_the_keyboard_once_per_request(cx: &mut TestA
     click(cx, "mcp.approval.caller");
     assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
     cx.simulate_keystrokes("tab");
+    assert_eq!(
+        focused(cx),
+        Some(McpStop::ApprovalDenyMenu),
+        "Reject's menu sits between Reject and Approve (ADR-4)"
+    );
+    cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
     cx.simulate_keystrokes("tab");
     assert!(
@@ -47103,7 +47125,7 @@ fn mcp_approval_banner_answers_from_the_keyboard_once_per_request(cx: &mut TestA
         "past the last stop the keyboard goes back to the terminal"
     );
     click(cx, "mcp.approval.caller");
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab tab");
     assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
 
     // Enter approves exactly the first request, once, and lands on the next Reject.
@@ -47137,7 +47159,7 @@ fn mcp_approval_banner_answers_from_the_keyboard_once_per_request(cx: &mut TestA
 
     // The second request ends on its own while the keyboard is on Approve: the end is
     // reported once, and the press that follows only shows the third request.
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab tab");
     assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
     drop(second_call);
     let before = toasts(cx);
@@ -51631,20 +51653,22 @@ fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_t
             .is_some(),
         "ephemeral port 0 warning must appear while running on automatic port 0"
     );
-    click(cx, "settings.mcp.port_ephemeral.fix");
+    // "Custom…" beside the quick fix opens Advanced at the port field (ADR-3); the
+    // one-press fix itself is covered in tests/mcp_redesign_ux.rs.
+    click(cx, "settings.mcp.port_ephemeral.custom");
     assert!(cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
     assert_eq!(
         cx.update(|window, app| {
             view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
         }),
         Some(McpStop::Port),
-        "Set fixed port action opens Advanced and focuses the port input"
+        "Custom… opens Advanced and focuses the port input"
     );
 
     // 4. Client preset tabs: project-local Cursor defaults to EnvVar (${SHELLUNE_MCP_TOKEN}, R9)
     //    and also supports explicit Inline mode; Codex/Generic follow configured mode.
     let endpoint = cx.update(|_window, app| view.read(app).mcp_endpoint_url().expect("endpoint"));
-    click(cx, "settings.mcp.preset.cursor");
+    pick_mcp_client(cx, 1);
     click(cx, "settings.mcp.preset.copy");
     let cursor_env_clip = cx
         .read_from_clipboard()
@@ -51666,7 +51690,7 @@ fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_t
     assert!(cursor_clip.contains(seeded_token), "{cursor_clip}");
     assert!(cx.update(|_window, app| view.read(app).mcp_last_toast_detail_for_test().is_none()));
 
-    click(cx, "settings.mcp.preset.codex");
+    pick_mcp_client(cx, 7);
     click(cx, "settings.mcp.preset.copy");
     let codex_clip = cx
         .read_from_clipboard()
@@ -51679,7 +51703,7 @@ fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_t
     assert!(codex_clip.contains(&endpoint), "{codex_clip}");
     assert!(codex_clip.contains(seeded_token), "{codex_clip}");
 
-    click(cx, "settings.mcp.preset.generic");
+    pick_mcp_client(cx, 8);
     assert!(
         cx.debug_bounds("settings.mcp.preset.generic.http")
             .is_some()
@@ -51757,6 +51781,10 @@ fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut T
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
+    // Recent activity is folded under its heading (ADR-3).
+    assert!(cx.debug_bounds("settings.mcp.audit.empty").is_none());
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.audit.toggle");
+    click(cx, "settings.mcp.audit.toggle");
     assert!(cx.debug_bounds("settings.mcp.audit.empty").is_some());
 
     click(cx, "settings.mcp.enabled");
@@ -52061,10 +52089,12 @@ fn t7_mcp_approval_anti_occlusion_queue_nav_reject_all_target_jump_note_preview_
         Some(id_1)
     );
 
-    // 7. Reject all denies EVERY queued approval (strictly no Approve all — R10).
-    assert!(cx.debug_bounds("mcp.approval.reject_all").is_some());
+    // 7. Reject all, in Reject's menu, denies EVERY queued approval (strictly no
+    //    Approve all — R10).
     assert!(cx.debug_bounds("mcp.approval.approve_all").is_none());
-    click(cx, "mcp.approval.reject_all");
+    click(cx, "mcp.approval.deny_menu");
+    assert!(cx.debug_bounds("mcp.approval.deny_menu.option.1").is_some());
+    click(cx, "mcp.approval.deny_menu.option.1");
     assert_eq!(
         cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
         0
@@ -52143,6 +52173,11 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
+    // The tools and the recent activity are folded under their headings (ADR-3).
+    for toggle in ["settings.mcp.tools.toggle", "settings.mcp.audit.toggle"] {
+        scroll_fully_into_view(cx, "settings.scroll", toggle);
+        click(cx, toggle);
+    }
     let card = bounds_of(cx, "settings.card.mcp-server");
     assert!(
         card.right() <= viewport.width + px(0.5),
@@ -52151,7 +52186,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
     for selector in [
         "settings.mcp.status.label",
         "settings.mcp.port_ephemeral_warning",
-        "settings.mcp.preset.tabs",
+        "settings.mcp.client_picker.row",
         "settings.mcp.preset.copy",
         "settings.mcp.test_endpoint",
         "settings.mcp.test_endpoint.result",
@@ -52201,7 +52236,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
         "mcp.approval.banner",
         "mcp.approval.high_risk",
         "mcp.approval.footer",
-        "mcp.approval.reject_all",
+        "mcp.approval.deny_menu",
         "mcp.approval.deny",
         "mcp.approval.approve",
     ] {
@@ -52224,7 +52259,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
             "mcp.approval.banner",
             "mcp.approval.high_risk",
             "mcp.approval.footer",
-            "mcp.approval.reject_all",
+            "mcp.approval.deny_menu",
             "mcp.approval.deny",
             "mcp.approval.approve",
         ],
