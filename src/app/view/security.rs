@@ -2152,21 +2152,11 @@ impl ShelluneView {
             );
         }
         if self.security.lock.locked {
+            // A neutral callout with the tone on its bar, not a block flooded with the
+            // warning tint (ADR-2, ADR-9).
             page = page.child(
-                div()
-                    .flex()
+                components::callout_frame(Tone::Warning, "security.trust.locked", metrics)
                     .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .p(metrics.scale(spacing::BASE))
-                    .rounded(px(radius::LARGE))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(Tone::Warning.chip_background())
-                    .debug_selector(|| "security.trust.locked".to_owned())
                     .child(
                         div()
                             .flex_1()
@@ -2699,16 +2689,13 @@ impl ShelluneView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(metrics.scale(spacing::BASE))
-                    .py(metrics.scale(spacing::SNUG))
                     .debug_selector(|| "settings.row.lock-problem".to_owned())
-                    .child(
-                        components::banner(Tone::Danger, metrics)
-                            .whitespace_normal()
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "security.lock.problem".to_owned())
-                            .child(strings.lock_settings_problem),
-                    ),
+                    .child(self.settings_tone_row(
+                        Tone::Danger,
+                        "security.lock.problem",
+                        strings.lock_settings_problem,
+                        None,
+                    )),
             );
         }
         self.settings_card("lock", rows)

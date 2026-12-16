@@ -2317,23 +2317,12 @@ impl ShelluneView {
         };
         let mut rows = Vec::new();
         if let Some(host) = active_insecure_host {
-            rows.push(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::BASE))
-                    .py(metrics.scale(spacing::SNUG))
-                    .child(
-                        components::banner(Tone::Warning, metrics)
-                            .whitespace_normal()
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "settings.sync.insecure-http.warning".to_owned())
-                            .child(copy::fill(
-                                strings.insecure_http_warning,
-                                &[("host", &host)],
-                            )),
-                    ),
-            );
+            rows.push(self.settings_tone_row(
+                Tone::Warning,
+                "settings.sync.insecure-http.warning",
+                copy::fill(strings.insecure_http_warning, &[("host", &host)]),
+                None,
+            ));
         }
         rows.push(self.sync_field_row("sync-url", strings.url, strings.url_hint, &self.sync.url));
         if draft_insecure_host.is_some() || self.sync.draft_allow_insecure_http {

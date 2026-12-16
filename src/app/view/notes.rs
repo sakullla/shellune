@@ -4276,46 +4276,11 @@ impl ShelluneView {
         let mut has_banners = false;
         if let Some(problem) = self.notes.read_problem() {
             has_banners = true;
-            banners = banners.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "notes.read_error".to_owned())
-                    .flex_col()
-                    .items_start()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(metrics.label_size())
-                            .child(strings.read_error_title),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(SharedString::from(problem.to_owned())),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(strings.read_error_hint),
-                    ),
-            );
+            banners = banners.child(self.notes_read_error_callout(problem));
         }
         if let Some(problem) = self.notes.write_problem() {
             has_banners = true;
-            banners = banners.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "notes.write_error".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(SharedString::from(problem.to_owned())),
-                    ),
-            );
+            banners = banners.child(self.notes_write_error_callout(problem));
         }
 
         let visible = self.filtered_notes();
@@ -5370,47 +5335,12 @@ impl ShelluneView {
 
         // Read error banner (corrupt / higher version / secret-key file preserved untouched, R4).
         if let Some(problem) = self.notes.read_problem() {
-            root = root.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "notes.read_error".to_owned())
-                    .flex_col()
-                    .items_start()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(metrics.label_size())
-                            .child(strings.read_error_title),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(SharedString::from(problem.to_owned())),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(strings.read_error_hint),
-                    ),
-            );
+            root = root.child(self.notes_read_error_callout(problem));
         }
 
         // Write error banner if the most recent save failed.
         if let Some(problem) = self.notes.write_problem() {
-            root = root.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "notes.write_error".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(SharedString::from(problem.to_owned())),
-                    ),
-            );
+            root = root.child(self.notes_write_error_callout(problem));
         }
 
         // If editor is open, draw editor view.
@@ -6318,6 +6248,55 @@ impl ShelluneView {
             );
         }
         bar
+    }
+
+    /// Why the notes could not be read, as a neutral callout: the tone is on its bar and
+    /// icon, and the words keep their full contrast on the card (ADR-2, ADR-9).
+    fn notes_read_error_callout(&self, problem: &str) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
+        components::callout_frame(Tone::Danger, "notes.read_error", metrics).child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(metrics.label_size())
+                        .child(strings.read_error_title),
+                )
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .whitespace_normal()
+                        .child(SharedString::from(problem.to_owned())),
+                )
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .whitespace_normal()
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(strings.read_error_hint),
+                ),
+        )
+    }
+
+    /// Why the last save failed, as a neutral callout (ADR-2, ADR-9).
+    fn notes_write_error_callout(&self, problem: &str) -> Div {
+        let metrics = self.metrics();
+        components::callout_frame(Tone::Danger, "notes.write_error", metrics).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(metrics.caption_size())
+                .whitespace_normal()
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .child(SharedString::from(problem.to_owned())),
+        )
     }
 
     /// What an empty list says: how to start when there are no notes (with guided template

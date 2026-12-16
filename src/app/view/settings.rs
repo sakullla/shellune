@@ -1277,14 +1277,10 @@ impl ShelluneView {
                             .debug_selector(|| "header.title".to_owned())
                             .child(category.label(locale)),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(category.subtitle(locale)),
-                    ),
+                    .child(self.settings_hint_line(
+                        "settings.subtitle".to_owned(),
+                        category.subtitle(locale),
+                    )),
             )
     }
 
@@ -1348,7 +1344,7 @@ impl ShelluneView {
             .when(highlighted, |row| row.bg(highlight_wash))
             .when(has_divider, |row| {
                 row.border_b_1()
-                    .border_color(theme::swatch(palette::BORDER))
+                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
             })
             .child(self.settings_item_anchor(item, cx))
             .child(
@@ -1535,28 +1531,17 @@ impl ShelluneView {
                                                 .child(item.label(locale)),
                                         )
                                         .when(!hint.is_empty(), |col| {
-                                            col.child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .text_size(metrics.caption_size())
-                                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                                    .debug_selector(|| "settings.intro".to_owned())
-                                                    .child(hint),
-                                            )
+                                            col.child(self.settings_hint_line(
+                                                format!("settings.intro.{}", item.id()),
+                                                hint,
+                                            ))
                                         }),
                                 ),
                         )
                     })
                     .when(!named && !hint.is_empty(), |block| {
                         block.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .debug_selector(|| "settings.intro".to_owned())
-                                .child(hint),
+                            self.settings_hint_line(format!("settings.intro.{}", item.id()), hint),
                         )
                     })
                     .child(self.settings_item_body(item, cx)),
@@ -2098,17 +2083,12 @@ impl ShelluneView {
 
     /// R1 independent module switches (Runbook Notes, Built-in AI Assistant, and Local MCP Server).
     fn settings_modules_page(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let mcp_strings = copy::mcp_for(self.workspace.locale());
-        let mut card = components::card(metrics)
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
-            .debug_selector(|| "settings.card.modules".to_owned())
-            .child(self.settings_row(
+        // One flat group of three switches: the rows are the card's own, never boxed a
+        // second time inside it (ADR-9).
+        let mut rows = vec![
+            self.settings_row(
                 "module-notes",
                 strings.module_notes_label,
                 strings.module_notes_hint,
@@ -2118,8 +2098,8 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_notes_enabled(on, cx),
                 )),
-            ))
-            .child(self.settings_row(
+            ),
+            self.settings_row(
                 "module-ai",
                 strings.module_ai_label,
                 strings.module_ai_hint,
@@ -2129,8 +2109,8 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_ai_enabled(on, cx),
                 )),
-            ))
-            .child(self.settings_row(
+            ),
+            self.settings_row(
                 "module-mcp",
                 mcp_strings.module_label,
                 mcp_strings.module_hint,
@@ -2140,23 +2120,17 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_mcp_enabled(on, cx),
                 )),
-            ));
+            ),
+        ];
         if let Some(error) = self.mcp_visible_error() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .rounded(metrics.scale(radius::SMALL))
-                    .bg(theme::Tone::Danger.chip_background())
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .p(metrics.scale(spacing::TIGHT))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::Tone::Danger.text())
-                    .debug_selector(|| "settings.module.mcp.error".to_owned())
-                    .child(SharedString::from(error)),
-            );
+            rows.push(self.settings_tone_row(
+                Tone::Danger,
+                "settings.module.mcp.error",
+                error,
+                None,
+            ));
         }
-        card
+        self.settings_card("modules", rows)
     }
 
     /// The theme choice.
@@ -4061,12 +4035,12 @@ impl ShelluneView {
                 ux.settings_terminal_font_missing,
                 &[("font", requested), ("fallback", &resolved.primary)],
             );
-            primary_col = primary_col.child(
-                components::banner(theme::Tone::Warning, metrics)
-                    .debug_selector(|| "settings.terminal.font.missing".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(msg)),
-            );
+            primary_col = primary_col.child(self.settings_tone_line(
+                Tone::Warning,
+                "settings.terminal.font.missing",
+                msg,
+                None,
+            ));
         }
 
         let mut cjk_col = div()
@@ -4123,12 +4097,12 @@ impl ShelluneView {
             && let Some(requested) = self.terminal_cjk_font_family.as_deref()
         {
             let msg = copy::fill(ux.settings_terminal_cjk_missing, &[("font", requested)]);
-            cjk_col = cjk_col.child(
-                components::banner(theme::Tone::Warning, metrics)
-                    .debug_selector(|| "settings.terminal.cjk_font.missing".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(msg)),
-            );
+            cjk_col = cjk_col.child(self.settings_tone_line(
+                Tone::Warning,
+                "settings.terminal.cjk_font.missing",
+                msg,
+                None,
+            ));
         }
 
         div()
@@ -5041,12 +5015,112 @@ impl ShelluneView {
                     .min_w_0()
                     .when(index + 1 < count, |slot| {
                         slot.border_b_1()
-                            .border_color(theme::swatch(palette::BORDER))
+                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
                     })
                     .child(row),
             );
         }
         card
+    }
+
+    /// The one-line sentence under a settings label (ADR-9).
+    ///
+    /// A page says what a setting is in one line; a longer sentence is cut with an
+    /// ellipsis and is read whole in the line's tooltip, so no row grows a paragraph.
+    pub(super) fn settings_hint_line(
+        &self,
+        selector: String,
+        text: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let text = text.into();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .tooltip(components::tooltip(text.clone()))
+            .child(text)
+    }
+
+    /// A notice said in a tone inside a settings group (ADR-9): the tone's icon and the
+    /// words, with no box of its own, so a group never holds a card inside its card.
+    ///
+    /// `next`, when given, is the smaller line that says what to do about it.
+    pub(super) fn settings_tone_line(
+        &self,
+        tone: Tone,
+        selector: &'static str,
+        text: impl Into<SharedString>,
+        next: Option<&'static str>,
+    ) -> Div {
+        let metrics = self.metrics();
+        div()
+            .debug_selector(move || selector.to_owned())
+            .flex()
+            .items_start()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .flex_none()
+                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .child(icons::icon(
+                        components::tone_icon(tone),
+                        metrics.small_icon_size(),
+                        tone.text(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(text.into()),
+                    )
+                    .when_some(next, |column, next| {
+                        column.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(next),
+                        )
+                    }),
+            )
+    }
+
+    /// A [`Self::settings_tone_line`] as one row of a settings group, inset like the
+    /// group's other rows.
+    pub(super) fn settings_tone_row(
+        &self,
+        tone: Tone,
+        selector: &'static str,
+        text: impl Into<SharedString>,
+        next: Option<&'static str>,
+    ) -> Div {
+        let metrics = self.metrics();
+        div()
+            .w_full()
+            .min_w_0()
+            .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::SNUG))
+            .child(self.settings_tone_line(tone, selector, text, next))
     }
 
     /// A full-width stacked settings row: title and description on top, full-width control
@@ -5087,14 +5161,8 @@ impl ShelluneView {
                         )
                     })
                     .when(!hint.is_empty(), |column| {
-                        column.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(hint),
-                        )
+                        column
+                            .child(self.settings_hint_line(format!("settings.row.{id}.hint"), hint))
                     }),
             )
             .child(div().flex().flex_col().w_full().min_w_0().child(control))
@@ -5146,14 +5214,8 @@ impl ShelluneView {
                         )
                     })
                     .when(!hint.is_empty(), |column| {
-                        column.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(hint),
-                        )
+                        column
+                            .child(self.settings_hint_line(format!("settings.row.{id}.hint"), hint))
                     }),
             )
             .child(
@@ -5508,21 +5570,7 @@ impl ShelluneView {
         reason: String,
         next: &'static str,
     ) -> Div {
-        let metrics = self.metrics();
-        div()
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::TIGHT))
-            .debug_selector(move || selector.to_owned())
-            .child(
-                components::banner(tone, metrics)
-                    .child(SharedString::from(reason))
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(next),
-                    ),
-            )
+        self.settings_tone_row(tone, selector, reason, Some(next))
     }
 
     /// One action: its name, where the shortcut applies, the keys in force and the three
@@ -6173,6 +6221,17 @@ impl ShelluneView {
             category.id(),
             category.items()[self.settings_nav.item_of(category)].id(),
         )
+    }
+
+    /// Shows the category named `id` the way a press on its sidebar entry does, for tests
+    /// that walk every page whatever the window's sidebar shows.
+    #[cfg(test)]
+    pub fn settings_select_category_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        let category = Category::ALL
+            .into_iter()
+            .find(|category| category.id() == id)
+            .unwrap_or_else(|| panic!("no settings category {id}"));
+        self.settings_select_category(category, cx);
     }
 
     /// Opens one settings page, for a capture (R2).

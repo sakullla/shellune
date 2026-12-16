@@ -610,6 +610,27 @@ fn seed_ai_long(root: &Path) -> Result<(), String> {
     )
 }
 
+/// A static Markdown answer with a three-column and a four-column table whose cells are
+/// Chinese sentences of 10 to 30 characters: the shape that used to collapse to one or
+/// two characters a column in a narrow panel (ADR-5). No model produced it.
+const AI_TABLE_REPLY: &str = "## 磁盘占用排查\n\n以下为夹具中的静态文本，不是模型回复。\n\n| 排名 | 占用目录 | 清理建议 |\n| --- | --- | --- |\n| 第一名 | /var/log/journal 中积累的系统日志 | 使用 journalctl 设置保留天数后再清理旧的归档文件 |\n| 第二名 | /var/lib/docker 下的悬空镜像与停止的容器 | 先确认没有服务依赖这些镜像，再执行 prune 命令 |\n| 第三名 | 用户主目录里的下载缓存和临时压缩包 | 与使用者确认后移动到对象存储或直接删除 |\n\n| 主机 | 分区 | 已用比例 | 下一步 |\n| --- | --- | --- | --- |\n| build-01 构建服务器 | 根分区挂载在 /dev/nvme0n1p2 | 百分之九十二，接近告警阈值 | 今晚维护窗口内清理构建缓存并扩容 |\n| api-02 接口服务器 | 数据分区挂载在 /data | 百分之七十八，仍有余量 | 下周复查日志轮转策略是否生效 |";
+
+/// Adds a turn whose answer is [`AI_TABLE_REPLY`] after the fixed first turn.
+fn seed_ai_table(root: &Path) -> Result<(), String> {
+    seed_ai_history(root)?;
+    push_ai_turns(
+        root,
+        &[
+            (
+                AiMessageRole::User,
+                "按占用排一下磁盘目录，并给出清理建议。",
+                1_794_816_060,
+            ),
+            (AiMessageRole::Assistant, AI_TABLE_REPLY, 1_794_816_065),
+        ],
+    )
+}
+
 /// Adds a question whose answer failed after the fixed first turn; the failure itself
 /// is installed in memory by the scenario.
 fn seed_ai_failure(root: &Path) -> Result<(), String> {
@@ -4412,6 +4433,45 @@ fn shell_menu_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     menu_is(view, "shell.picker")
 }
 
+/// Where the session more-menu scenario presses: on the ⋯ at the right end of the
+/// session's head in the default window.
+const SESSION_MORE_AT: (f32, f32) = (1080.0, 84.0);
+
+/// The local terminal with its head's "more" menu open (ADR-6).
+fn show_session_more(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_open_session_more(
+        gpui::point(gpui::px(SESSION_MORE_AT.0), gpui::px(SESSION_MORE_AT.1)),
+        window,
+        cx,
+    )
+}
+
+fn session_more_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_ready(view, cx)?;
+    if !view.session_more_open() {
+        return Err("the session's more menu is not open".to_owned());
+    }
+    Ok(())
+}
+
+/// The Workspace settings: the module switches, the AI providers and the MCP server.
+fn show_settings_workspace(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_settings_item(view, window, cx, Item::Modules)
+}
+
+fn settings_workspace_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    settings_page_is_on(view, ("workspace", "modules"))
+}
+
 fn menu_is(view: &ShelluneView, wanted: &str) -> Result<(), String> {
     match view.capture_menu() {
         Some(open) if open == wanted => Ok(()),
@@ -5847,6 +5907,30 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: settings_connection_ready,
     },
     Scenario {
+        id: "settings-workspace",
+        title: "设置 · 工作区模块、AI 提供方与 MCP",
+        category: Category::Settings,
+        fixture: "default preferences; nothing is saved and no MCP listener runs",
+        evidence: "shows the module switches as one flat group under one-line subtitles, \
+                   then the AI providers and the MCP server sections",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_settings_workspace,
+        ready: settings_workspace_ready,
+    },
+    Scenario {
+        id: "settings-workspace-narrow",
+        title: "设置 · 工作区（720×480 @ 115%）",
+        category: Category::Settings,
+        fixture: "the settings-workspace fixture at 720×480 and 115% text",
+        evidence: "shows the one-line subtitles and flat groups staying inside the narrow \
+                   window at the largest text",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_settings_workspace,
+        ready: settings_workspace_ready,
+    },
+    Scenario {
         id: "settings-connection-custom",
         title: "设置 · 保存过的保活默认值",
         category: Category::Settings,
@@ -6313,6 +6397,52 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_shell_menu,
         ready: shell_menu_ready,
+    },
+    Scenario {
+        id: "menu-session-more",
+        title: "菜单 · 会话更多菜单（分层）",
+        category: Category::Overlay,
+        fixture: "the local terminal fed with the transcript fixture, with its head's more \
+                  menu opened by the build at a fixed point",
+        evidence: "shows the layered top level: the split row, copy, command blocks, the font \
+                   size row and the Tab, Tools and Close-more submenu rows; no submenu is \
+                   open and nothing in the menu was run",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_session_more,
+        ready: session_more_ready,
+    },
+    Scenario {
+        id: "ai-table",
+        title: "AI · 中文表格回复（3 列与 4 列）",
+        category: Category::Overlay,
+        fixture: "the fixed first turn plus a static answer holding a three-column and a \
+                  four-column table of 10-30 character Chinese cells, from isolated \
+                  ai_history.json",
+        evidence: "shows each column kept at its content's least width and the table \
+                   scrolling sideways instead of stacking characters; static text, not a \
+                   model response",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_table,
+        install: show_ai_conversation,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, false, 4)
+        },
+    },
+    Scenario {
+        id: "ai-table-side",
+        title: "AI · 侧栏中的中文表格",
+        category: Category::Terminal,
+        fixture: "one display-only terminal session with the docked AI side panel holding the \
+                  ai-table conversation at the regular window size",
+        evidence: "shows the same tables at the docked panel's width, where they scroll \
+                   sideways; no PTY, model or request ran",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_table,
+        install: show_ai_side,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, true, 4)
+        },
     },
     Scenario {
         id: "startup-settings",
@@ -7259,6 +7389,68 @@ mod ai_mcp_notes_registry_tests {
             assert!(!scenario.fixture.is_empty(), "{id}");
             assert!(!scenario.evidence.is_empty(), "{id}");
         }
+    }
+
+    /// The redesigned surfaces each have a shot, so a run on Windows can photograph them
+    /// before and after (ADR-9): the MCP settings and approval card, a table, the session
+    /// more menu, the launcher, the disconnect banner and a settings page.
+    #[test]
+    fn the_redesigned_surfaces_are_registered_for_capture() {
+        for (id, category, narrow) in [
+            ("mcp-configuration", Category::Settings, false),
+            ("mcp-configuration-narrow", Category::Settings, true),
+            ("mcp-approval", Category::Overlay, false),
+            ("mcp-approval-long", Category::Overlay, false),
+            ("ai-table", Category::Overlay, false),
+            ("ai-table-side", Category::Terminal, false),
+            ("menu-session-more", Category::Overlay, false),
+            ("menu-terminal", Category::Overlay, false),
+            ("menu-shell", Category::Overlay, false),
+            ("terminal-disconnected", Category::Terminal, false),
+            ("terminal-banner-details", Category::Terminal, false),
+            ("settings-workspace", Category::Settings, false),
+            ("settings-workspace-narrow", Category::Settings, true),
+        ] {
+            let scenario = SCENARIOS
+                .iter()
+                .find(|scenario| scenario.id == id)
+                .unwrap_or_else(|| panic!("missing capture scenario {id}"));
+            assert_eq!(scenario.category, category, "{id}");
+            let variant = scenario.variant(Variant::dark());
+            if narrow {
+                assert_eq!((variant.width, variant.height), (720.0, 480.0), "{id}");
+                assert_eq!(variant.zoom, Zoom::Comfortable, "{id}");
+            } else {
+                assert_eq!(
+                    (variant.width, variant.height),
+                    crate::app::DEFAULT_WINDOW_SIZE,
+                    "{id}"
+                );
+            }
+            assert!(!scenario.fixture.is_empty(), "{id}");
+            assert!(!scenario.evidence.is_empty(), "{id}");
+        }
+    }
+
+    /// The table reply holds a three- and a four-column table of Chinese cells, the
+    /// shape the table shot exists to show (ADR-5).
+    #[test]
+    fn the_table_fixture_holds_a_three_and_a_four_column_chinese_table() {
+        let rows: Vec<&str> = AI_TABLE_REPLY
+            .lines()
+            .filter(|line| line.starts_with('|') && !line.contains("---"))
+            .collect();
+        let columns: Vec<usize> = rows
+            .iter()
+            .map(|line| line.trim_matches('|').split('|').count())
+            .collect();
+        assert!(columns.contains(&3) && columns.contains(&4), "{columns:?}");
+        assert!(
+            rows.iter().any(|line| line
+                .split('|')
+                .any(|cell| cell.trim().chars().count() >= 10)),
+            "the cells are sentences, not words"
+        );
     }
 
     #[test]

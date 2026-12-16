@@ -5094,16 +5094,14 @@ impl ShelluneView {
             .and_then(|r| r.fallback_notice.clone())
         {
             banners.push(
-                components::banner(Tone::Info, metrics)
-                    .debug_selector(|| "ai.model_fallback".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(SharedString::from(notice)),
-                    ),
+                components::callout_frame(Tone::Info, "ai.model_fallback", metrics).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(metrics.caption_size())
+                        .whitespace_normal()
+                        .child(SharedString::from(notice)),
+                ),
             );
         }
 
@@ -5116,11 +5114,7 @@ impl ShelluneView {
             );
             let revoke_conv = conv_id.clone();
             banners.push(
-                components::banner(Tone::Info, metrics)
-                    .flex_row()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .debug_selector(|| "ai.session_allow.banner".to_owned())
+                components::callout_frame(Tone::Info, "ai.session_allow.banner", metrics)
                     .child(
                         div()
                             .flex_1()
@@ -5151,7 +5145,7 @@ impl ShelluneView {
         // Read error banners for providers or local history.
         if let Some(problem) = self.ai_providers.read_problem() {
             banners.push(
-                components::banner(Tone::Danger, metrics).child(
+                components::callout_frame(Tone::Danger, "ai.providers_read_error", metrics).child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -5163,7 +5157,7 @@ impl ShelluneView {
         }
         if let Some(problem) = self.ai_history.read_problem() {
             banners.push(
-                components::banner(Tone::Warning, metrics).child(
+                components::callout_frame(Tone::Warning, "ai.history_read_error", metrics).child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -5176,7 +5170,7 @@ impl ShelluneView {
 
         if let Some(problem) = self.ai_history.write_problem() {
             banners.push(
-                components::banner(Tone::Warning, metrics).child(
+                components::callout_frame(Tone::Warning, "ai.history_write_error", metrics).child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -5193,11 +5187,8 @@ impl ShelluneView {
             && self.vault_locked()
         {
             banners.push(
-                components::banner(Tone::Warning, metrics)
-                    .debug_selector(|| "ai.vault_locked".to_owned())
+                components::callout_frame(Tone::Warning, "ai.vault_locked", metrics)
                     .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
                     .child(
                         div()
                             .flex_1()
@@ -6214,12 +6205,8 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let target = conv_id.to_owned();
-        components::banner(Tone::Danger, metrics)
-            .debug_selector(|| "ai.thread.delete_confirm_bar".to_owned())
-            .flex_row()
+        components::callout_frame(Tone::Danger, "ai.thread.delete_confirm_bar", metrics)
             .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
             .child(
                 div()
                     .flex_1()
@@ -6546,11 +6533,8 @@ impl ShelluneView {
     fn ai_clear_confirm_bar(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
-        components::banner(Tone::Danger, metrics)
-            .debug_selector(|| "ai.clear_confirm_bar".to_owned())
+        components::callout_frame(Tone::Danger, "ai.clear_confirm_bar", metrics)
             .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
             .child(
                 div()
                     .flex_1()
@@ -6608,7 +6592,9 @@ impl ShelluneView {
                 strings.diagnose_failed_title,
                 &[("code", &exit_code.to_string())],
             );
-            let hover_bg = theme::swatch(palette::DANGER_TINT);
+            // A neutral card that says its tone with the icon, the title and the edge -
+            // not a block flooded with the danger tint (ADR-9).
+            let hover_bg = theme::swatch(palette::SURFACE_HOVER);
             prompts = prompts.child(
                 div()
                     .id("ai.empty.diagnose_failed")
@@ -6623,7 +6609,7 @@ impl ShelluneView {
                     .rounded(px(radius::LARGE))
                     .border_1()
                     .border_color(theme::faded(theme::swatch(palette::DANGER), 0.45))
-                    .bg(theme::swatch(palette::DANGER_TINT))
+                    .bg(theme::swatch(palette::CARD))
                     .cursor_pointer()
                     .hover(move |style| {
                         style
