@@ -163,6 +163,7 @@ pub struct FakePort {
     written: Mutex<Vec<u8>>,
     interrupts: AtomicUsize,
     breaks: AtomicUsize,
+    reads: AtomicUsize,
     writes: AtomicUsize,
     dtr: AtomicBool,
     rts: AtomicBool,
@@ -186,6 +187,7 @@ impl FakePort {
             written: Mutex::new(Vec::new()),
             interrupts: AtomicUsize::new(0),
             breaks: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             dtr: AtomicBool::new(true),
             rts: AtomicBool::new(true),
@@ -222,6 +224,12 @@ impl FakePort {
     #[must_use]
     pub fn breaks(&self) -> usize {
         self.breaks.load(Ordering::SeqCst)
+    }
+
+    /// How many reads the session has started on this port, finished or not.
+    #[must_use]
+    pub fn reads_started(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
 
     /// Current asserted level of the DTR line on this fake port.
@@ -281,6 +289,7 @@ impl PortIo for FakePort {
     }
 
     fn read(&self, buf: &mut [u8]) -> Result<usize, PortFault> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if let Some(error) = &self.spec.read_failure {
             return Err(PortFault::Failed(error.clone()));
         }

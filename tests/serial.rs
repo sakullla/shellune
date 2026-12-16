@@ -298,9 +298,17 @@ fn a_driver_that_never_answers_keeps_the_port_in_closing() {
     };
     let port = fake("fake-a", FakeSpec::new().ignoring_interrupt());
     let mut session = session_over_with(port.clone(), SerialConfig::default(), limits);
-    // The read has to be in flight for this test to be about a stuck driver, so the
-    // reader thread is given the moment it needs to reach its first read.
-    std::thread::sleep(Duration::from_millis(30));
+    // The read has to be in flight for this test to be about a stuck driver. A fixed
+    // pause is not enough on a loaded machine: the close would then find no read to
+    // cancel and rightly report the port released. Wait until the read has started.
+    let started = Instant::now() + Duration::from_secs(5);
+    while port.reads_started() == 0 {
+        assert!(
+            Instant::now() < started,
+            "the reader never reached its first read"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     let outcome = session.close();
     assert!(
