@@ -1516,3 +1516,95 @@ async fn the_tab_the_keyboard_is_on_wears_the_focus_ring_without_moving(cx: &mut
     });
     cx.run_until_parked();
 }
+
+/// A restored tab that is still waiting is a keyboard stop like a live one, so the
+/// current waiting tab the strip chord lands on wears the same focus ring - its close
+/// button shows anyway - and Escape takes the keyboard back off it (R2).
+#[gpui::test]
+async fn the_current_waiting_tab_the_chord_reaches_wears_the_focus_ring(cx: &mut TestAppContext) {
+    let dir = TempDir::new("pending-tab-focus-ring");
+    seed(
+        &dir.store(),
+        vec![stored_host("prod-ssh", "10.0.0.42", 22, "ops", None)],
+    );
+    let host_id = dir.store().load().expect("hosts").hosts()[0].id();
+    let pending_tabs = vec![
+        WorkspaceTab::new(
+            "waiting-one",
+            PaneNode::leaf(PaneTarget::remote(host_id), TerminalMode::Classic),
+        )
+        .expect("tab 1"),
+        WorkspaceTab::new(
+            "waiting-two",
+            PaneNode::leaf(PaneTarget::remote(host_id), TerminalMode::Classic),
+        )
+        .expect("tab 2"),
+    ];
+    let snapshot = WorkspaceSnapshot::new(pending_tabs, PanelConfig::default()).expect("snapshot");
+    WorkspaceStore::at(dir.path())
+        .save(&snapshot)
+        .expect("save workspace");
+    let (view, cx) = cx.add_window_view(|_window, cx| {
+        ShelluneView::with_store_and_trust(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            TrustStore::at(dir.path()),
+        )
+    });
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).pending_pane_count_for_test()) > 0,
+        "the restored tabs are still waiting"
+    );
+    let current = cx.update(|_window, app| {
+        let layout = view.read(app).workspace().layout();
+        let active = layout.active_tab_id();
+        layout
+            .tabs()
+            .iter()
+            .position(|tab| Some(tab.id()) == active)
+            .expect("a restored tab is current")
+    });
+    let tab_selector = format!("session.tab.{current}");
+    let tab_before = cx
+        .debug_bounds(Box::leak(tab_selector.clone().into_boxed_str()))
+        .expect("the current waiting tab is drawn");
+    assert_eq!(
+        keyboard_tab(cx, &view),
+        None,
+        "no tab holds the keyboard yet"
+    );
+
+    cx.simulate_keystrokes(&strip_chord());
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        keyboard_tab(cx, &view),
+        Some(current),
+        "the chord puts the keyboard on the current waiting tab"
+    );
+    let ring_selector: &'static str =
+        Box::leak(format!("session.tab.focus.{current}").into_boxed_str());
+    let ring = cx
+        .debug_bounds(ring_selector)
+        .expect("the current waiting tab draws the focus ring");
+    let tab = cx
+        .debug_bounds(Box::leak(tab_selector.into_boxed_str()))
+        .expect("the current waiting tab is drawn");
+    assert_stays_inside_box(ring, tab, "the waiting tab's focus ring");
+    assert_eq!(
+        tab.size.width, tab_before.size.width,
+        "the ring does not change the waiting tab's width"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        keyboard_tab(cx, &view),
+        None,
+        "Escape takes the keyboard, and with it the ring, off the waiting tab"
+    );
+}

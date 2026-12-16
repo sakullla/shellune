@@ -2708,6 +2708,9 @@ impl ShelluneView {
         .flex_shrink()
         .min_w(self.tab_min_width() + panes_room)
         .when_some(focus, |frame, focus| frame.track_focus(&focus))
+        // A waiting tab the keyboard is on wears the same focus ring as a live one:
+        // the current tab shows its close button anyway (R2).
+        .when(keyboard_on, |frame| super::tab_focus_ring(frame, index))
         .on_key_down(
             cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                 this.tab_key(index, event, window, cx);
