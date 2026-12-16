@@ -27,14 +27,14 @@ use gpui::{
 use indexmap::{Equivalent, IndexMap};
 use shellune_core::{
     CalloutKind, MdBlock, MdInline, NoteCodeBlock, SyntaxKind, TableAlign, highlight_code,
-    is_risky_shell_command, parse_markdown,
+    inline_plain_text, is_risky_shell_command, parse_markdown,
 };
 
 use crate::app::components::{self, ControlState};
 use crate::app::copy::{self, Locale};
 use crate::app::icons::{self, Icon};
 use crate::app::terminal::monospace_family;
-use crate::app::theme::{self, Metrics, palette, radius, spacing};
+use crate::app::theme::{self, Metrics, palette, radius, spacing, type_scale};
 
 /// The tallest a code block's text is drawn before it scrolls, before zoom.
 pub const CODE_MAX_HEIGHT: f32 = 240.0;
@@ -59,13 +59,30 @@ const TASK_CHECKBOX_TOP_OFFSET: f32 = 2.0;
 /// Size of the check icon inside a checked task checkbox, before zoom.
 const TASK_CHECK_ICON_SIZE: f32 = 10.0;
 
-/// Minimum width of a table cell when a wide table (4+ columns) scrolls horizontally,
-/// before zoom.
-const TABLE_WIDE_CELL_WIDTH: f32 = 120.0;
+/// The narrowest a table column is drawn, before zoom: even a column of one-letter
+/// cells keeps room for a short word.
+const TABLE_COLUMN_MIN_WIDTH: f32 = 72.0;
 
-/// Tables with at most this many columns fit the container width directly so cells
-/// wrap naturally instead of clipping or overflowing horizontally.
-const TABLE_FIT_MAX_COLUMNS: usize = 3;
+/// The most a column's least width asks for, before zoom: a cell holding one long
+/// path or token wraps inside it rather than pushing the table wider still.
+const TABLE_COLUMN_MIN_CAP: f32 = 220.0;
+
+/// The most a column's natural width (all of its longest cell on one line) asks for
+/// as its starting width, before zoom; room beyond it is shared out evenly.
+const TABLE_COLUMN_NATURAL_CAP: f32 = 320.0;
+
+/// How many CJK characters a column keeps on one line at its least width: Chinese
+/// breaks between any two characters, so this stands in for its longest word.
+const TABLE_CJK_RUN: usize = 4;
+
+/// Estimated advance of a CJK or full-width character, as a share of the font size.
+const TABLE_WIDE_CHAR_EM: f32 = 1.0;
+
+/// Estimated advance of any other character, as a share of the font size.
+const TABLE_NARROW_CHAR_EM: f32 = 0.6;
+
+/// How much wider the semibold header text is estimated to run than body text.
+const TABLE_HEADER_WEIGHT: f32 = 1.06;
 
 /// Translucent accent fill opacity for partial Markdown text selections.
 const SELECTION_FILL_ALPHA: f32 = 0.28;
@@ -1152,10 +1169,112 @@ fn task_checkbox(
     }
 }
 
-/// Draws a bordered GFM pipe table. Tables up to 3 columns fit the container width
-/// directly so cell text wraps cleanly inside each column without colliding into the
-/// next column; wider tables (4+ columns) use a definite minimum width inside an
-/// `overflow_x_scroll()` container so cells still wrap cleanly within their own column.
+/// Whether `c` is drawn about one em wide: CJK ideographs, kana, Hangul and full-width
+/// forms.
+fn table_char_is_wide(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD
+    )
+}
+
+/// The estimated widths, in ems, of one cell's text: the longest piece it cannot
+/// break (a word, a path, or [`TABLE_CJK_RUN`] CJK characters) and the longest line
+/// it takes when nothing wraps.
+fn table_cell_ems(text: &str) -> (f32, f32) {
+    let mut longest_piece: f32 = 0.0;
+    let mut longest_line: f32 = 0.0;
+    for line in text.lines() {
+        let mut line_ems = 0.0;
+        let mut word_ems = 0.0;
+        let mut cjk_run = 0usize;
+        for c in line.chars() {
+            if c.is_whitespace() {
+                longest_piece = longest_piece.max(word_ems);
+                word_ems = 0.0;
+                cjk_run = 0;
+                line_ems += TABLE_NARROW_CHAR_EM;
+            } else if table_char_is_wide(c) {
+                // A line may break before any CJK character, so a run counts only up
+                // to the share kept together on one line.
+                longest_piece = longest_piece.max(word_ems);
+                word_ems = 0.0;
+                cjk_run += 1;
+                let run = cjk_run.min(TABLE_CJK_RUN) as f32 * TABLE_WIDE_CHAR_EM;
+                longest_piece = longest_piece.max(run);
+                line_ems += TABLE_WIDE_CHAR_EM;
+            } else {
+                cjk_run = 0;
+                word_ems += TABLE_NARROW_CHAR_EM;
+                line_ems += TABLE_NARROW_CHAR_EM;
+            }
+        }
+        longest_piece = longest_piece.max(word_ems);
+        longest_line = longest_line.max(line_ems);
+    }
+    (longest_piece, longest_line)
+}
+
+/// The width each column of a table starts from: its least width, which no cell
+/// shrinks below so a word or four CJK characters stay on one line, and its natural
+/// width, which the column starts at before room is shared out or taken back.
+///
+/// Both are estimated from the text and the caption size alone, with no measuring
+/// pass, so a table lays out in the frame it is built (ADR-5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TableColumnWidth {
+    /// The narrowest the column is drawn.
+    pub(crate) min: Pixels,
+    /// The width the column starts from, never below `min`.
+    pub(crate) natural: Pixels,
+}
+
+/// The least and natural width of each of the `col_count` columns of a table.
+pub(crate) fn table_column_widths(
+    headers: &[Vec<MdInline>],
+    rows: &[Vec<Vec<MdInline>>],
+    col_count: usize,
+    metrics: Metrics,
+) -> Vec<TableColumnWidth> {
+    let em = type_scale::CAPTION;
+    let padding = spacing::TIGHT * 2.0 + 1.0;
+    (0..col_count)
+        .map(|col| {
+            let mut piece: f32 = 0.0;
+            let mut line: f32 = 0.0;
+            let header = headers.get(col).map(|cell| (cell, TABLE_HEADER_WEIGHT));
+            let body = rows.iter().filter_map(|row| row.get(col)).map(|c| (c, 1.0));
+            for (cell, weight) in header.into_iter().chain(body) {
+                let (cell_piece, cell_line) = table_cell_ems(&inline_plain_text(cell));
+                piece = piece.max(cell_piece * weight);
+                line = line.max(cell_line * weight);
+            }
+            let min = (piece * em + padding).clamp(TABLE_COLUMN_MIN_WIDTH, TABLE_COLUMN_MIN_CAP);
+            let natural = (line * em + padding).clamp(min, TABLE_COLUMN_NATURAL_CAP.max(min));
+            TableColumnWidth {
+                min: metrics.scale(min),
+                natural: metrics.scale(natural),
+            }
+        })
+        .collect()
+}
+
+/// Draws a bordered GFM pipe table inside a sideways scroll. Each column is held at
+/// least as wide as its longest word (or four CJK characters), estimated from the
+/// text, and starts from its natural width: a table narrower than its room stretches
+/// to fill it, and one wider scrolls rather than squeezing Chinese down to a
+/// character a line (ADR-5).
 fn table_block(
     headers: &[Vec<MdInline>],
     alignments: &[TableAlign],
@@ -1176,14 +1295,22 @@ fn table_block(
         }
     };
 
+    let widths = table_column_widths(headers, rows, col_count, metrics);
+    let least_width = widths
+        .iter()
+        .fold(px(0.0), |total, width| total + width.min);
+
     let build_cell =
         |col: usize, cell_id: SharedString, inlines: &[MdInline], find_cursor: &mut usize| -> Div {
             let selector = cell_id.clone();
+            let width = widths[col];
             let mut cell = div()
                 .flex()
                 .flex_col()
-                .flex_1()
-                .min_w_0()
+                .flex_grow()
+                .flex_shrink()
+                .flex_basis(width.natural)
+                .min_w(width.min)
                 .overflow_hidden()
                 .px(metrics.scale(spacing::TIGHT))
                 .py(metrics.scale(spacing::NARROW))
@@ -1219,15 +1346,13 @@ fn table_block(
         header_row = header_row.child(build_cell(col, cell_id, inlines, find_cursor));
     }
 
-    let wide = col_count > TABLE_FIT_MAX_COLUMNS;
+    let table_selector = format!("{block_id}.table");
     let mut table_inner = div()
         .flex()
         .flex_col()
         .w_full()
-        .min_w_0()
-        .when(wide, |inner| {
-            inner.min_w(metrics.scale(TABLE_WIDE_CELL_WIDTH) * col_count as f32)
-        })
+        .min_w(least_width)
+        .debug_selector(move || table_selector.clone())
         .child(header_row);
 
     for (row_idx, row) in rows.iter().enumerate() {
@@ -1257,26 +1382,29 @@ fn table_block(
         .bg(theme::swatch(palette::CANVAS))
         .overflow_hidden();
 
-    if wide {
-        let scroll_id = SharedString::from(format!("{block_id}.table_scroll"));
-        let hbar_id = SharedString::from(format!("{block_id}.table_scroll.hbar"));
-        let handle = scroll_handle_for(&scroll_id);
-        frame
-            .relative()
-            .child(
-                div()
-                    .id(scroll_id)
-                    .track_scroll(&handle)
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .pb(crate::app::scrollbar::track_height(metrics) * 0.5)
-                    .child(table_inner),
-            )
-            .child(crate::app::scrollbar::horizontal_bar(hbar_id, handle))
-    } else {
-        frame.child(table_inner)
-    }
+    let scroll_id = SharedString::from(format!("{block_id}.table_scroll"));
+    let hbar_id = SharedString::from(format!("{block_id}.table_scroll.hbar"));
+    let handle = scroll_handle_for(&scroll_id);
+    // Room under the last row for the sideways bar, only once the table has been
+    // seen to overflow: a table that fits keeps its bottom rule against the text.
+    let overflows = handle.max_offset().width > px(FIT_ROUNDING);
+    let scroll_selector = scroll_id.to_string();
+    frame
+        .relative()
+        .child(
+            div()
+                .id(scroll_id)
+                .debug_selector(move || scroll_selector.clone())
+                .track_scroll(&handle)
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .when(overflows, |scroll| {
+                    scroll.pb(crate::app::scrollbar::track_height(metrics) * 0.5)
+                })
+                .child(table_inner),
+        )
+        .child(crate::app::scrollbar::horizontal_bar(hbar_id, handle))
 }
 
 /// Style attributes inherited down nested inline spans.
