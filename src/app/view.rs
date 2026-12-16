@@ -20833,15 +20833,17 @@ impl ShelluneView {
     /// everything else. Walking the window's layers whole would close a banner
     /// underneath a pane menu the key was meant for (ADR-5, ADR-6).
     fn dismiss_escape_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // The menu under the approval card's Reject closes first, wherever the
+        // keyboard is: opened with the mouse it leaves focus where it was (say the
+        // terminal), and Escape must still close it. On the card the keyboard stays
+        // on its "▾"; the next Escape leaves the card (ADR-4).
+        if self.mcp.deny_menu.is_open() {
+            self.mcp.deny_menu.close();
+            cx.notify();
+            return true;
+        }
         if self.mcp_focused_banner_stop_with_cx(window, cx).is_some() {
-            // The menu under the approval card's Reject closes first and keeps the
-            // keyboard on its "▾"; the next Escape leaves the card (ADR-4).
-            if self.mcp.deny_menu.is_open() {
-                self.mcp.deny_menu.close();
-                cx.notify();
-            } else {
-                self.mcp_leave_banner(window, cx);
-            }
+            self.mcp_leave_banner(window, cx);
             return true;
         }
         self.dismiss_window_overlay(window, cx)
@@ -32807,9 +32809,12 @@ impl Render for ShelluneView {
                 let mcp_banner_focused = this.mcp_focused_banner_stop_with_cx(window, cx).is_some();
                 // An open menu under the card's Reject closes first and keeps the keyboard
                 // on its "▾" (ADR-4).
+                // It closes wherever the keyboard is: opened with the mouse, the menu
+                // leaves focus in the terminal or a field, which would otherwise take
+                // the Escape and leave the menu up.
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers.number_of_modifiers() == 0
-                    && mcp_banner_focused
+                    && (mcp_banner_focused || this.mcp.deny_menu.is_open())
                 {
                     if this.mcp.deny_menu.is_open() {
                         this.mcp.deny_menu.close();

@@ -456,3 +456,127 @@ fn a_drag_in_the_approval_content_copies_only_what_is_selected(cx: &mut TestAppC
         Some(selected)
     );
 }
+
+#[gpui::test]
+fn while_off_the_page_is_the_status_card_with_folded_advanced_and_activity(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-redesign-off-state");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    click(cx, "settings.category.workspace");
+    assert!(!cx.update(|_window, app| view.read(app).mcp_enabled()));
+
+    // Off: the status card and its note, then Advanced and Recent activity, folded.
+    assert!(cx.debug_bounds("settings.mcp.header").is_some());
+    assert!(cx.debug_bounds("settings.mcp.advanced").is_some());
+    assert!(cx.debug_bounds("settings.mcp.audit.toggle").is_some());
+    for gone in [
+        "settings.mcp.client_picker.row",
+        "settings.mcp.preset.token_mode",
+        "settings.mcp.preset.copy",
+        "settings.mcp.test_endpoint",
+        "settings.mcp.tools.toggle",
+        "settings.mcp.port",
+        "settings.mcp.audit.empty",
+    ] {
+        assert!(
+            cx.debug_bounds(gone).is_none(),
+            "{gone} is not drawn while MCP is off"
+        );
+    }
+    assert!(!cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
+    let off_stops = cx.update(|_window, app| view.read(app).mcp_settings_stops_for_test(app));
+    assert_eq!(
+        off_stops,
+        vec![McpStop::Enabled, McpStop::Advanced, McpStop::Audit],
+        "the keyboard walks only what is drawn"
+    );
+    let off_card = bounds_of(cx, "settings.mcp.header");
+
+    // Nothing that can be set while off goes out of reach: Advanced unfolds to the
+    // port, timeout and token, and Recent activity to its log.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.advanced");
+    click(cx, "settings.mcp.advanced");
+    assert!(cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
+    assert!(cx.debug_bounds("settings.mcp.port").is_some());
+    assert!(cx.debug_bounds("settings.mcp.timeout").is_some());
+    assert!(cx.debug_bounds("settings.mcp.token.rotate").is_some());
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.audit.toggle");
+    click(cx, "settings.mcp.audit.toggle");
+    assert!(cx.debug_bounds("settings.mcp.audit.empty").is_some());
+    click(cx, "settings.mcp.advanced");
+    click(cx, "settings.mcp.audit.toggle");
+
+    // On: the connect-a-client part and Tools come back.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.enabled");
+    click(cx, "settings.mcp.enabled");
+    assert!(cx.update(|_window, app| view.read(app).mcp_enabled()));
+    assert!(cx.debug_bounds("settings.mcp.client_picker.row").is_some());
+    assert!(cx.debug_bounds("settings.mcp.tools.toggle").is_some());
+    let on_stops = cx.update(|_window, app| view.read(app).mcp_settings_stops_for_test(app));
+    assert!(on_stops.contains(&McpStop::ClientPicker) && on_stops.contains(&McpStop::Tools));
+    let picker_on = bounds_of(cx, "settings.mcp.client_picker.row");
+    let advanced_on = bounds_of(cx, "settings.mcp.advanced");
+    assert!(picker_on.top() < advanced_on.top());
+
+    // Off again: they go. The harness keeps an earlier frame's bounds, so their
+    // going is read from where Advanced sits and from the Tab order.
+    expire_toasts(cx);
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.enabled");
+    click(cx, "settings.mcp.enabled");
+    assert!(!cx.update(|_window, app| view.read(app).mcp_enabled()));
+    let stops = cx.update(|_window, app| view.read(app).mcp_settings_stops_for_test(app));
+    assert_eq!(stops, off_stops);
+    let header = bounds_of(cx, "settings.mcp.header");
+    let advanced = bounds_of(cx, "settings.mcp.advanced");
+    assert!(
+        advanced.top() - header.bottom() < advanced_on.top() - picker_on.top(),
+        "Advanced follows the status card once the client part is gone: \
+         {advanced:?} after {header:?} (on: {advanced_on:?} after picker {picker_on:?}); off card {off_card:?}"
+    );
+}
+
+#[gpui::test]
+fn escape_closes_the_reject_menu_opened_by_the_pointer_with_focus_elsewhere(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let session = live_remote(cx, &view);
+    let exec = |command: &str| shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+        session_id: session.to_string(),
+        session_label: "web".to_owned(),
+        command: command.to_owned(),
+    };
+    let (first, mut first_call) = mcp_injected_approval(exec("echo first"), 120);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_push_approval_for_test(first, cx));
+    });
+    cx.run_until_parked();
+
+    // The pointer opens the menu and leaves the keyboard off the card.
+    click(cx, "mcp.approval.deny_menu");
+    assert!(cx.update(|_window, app| view.read(app).mcp_deny_menu_open_for_test()));
+    assert_eq!(
+        mcp_focus(&view, cx),
+        None,
+        "the press does not take the keyboard to the card"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).mcp_deny_menu_open_for_test()),
+        "Escape closes the menu wherever the keyboard is"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        1,
+        "closing the menu answers nothing"
+    );
+    assert!(mcp_injected_decision(&mut first_call).is_none());
+    assert!(cx.debug_bounds("mcp.approval.banner").is_some());
+}

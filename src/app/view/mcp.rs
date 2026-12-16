@@ -4221,14 +4221,17 @@ impl ShelluneView {
                 stops.extend([McpStop::PortEphemeralFix, McpStop::PortEphemeralCustom]);
             }
         }
-        stops.push(McpStop::ClientPicker);
-        if matches!(
-            self.mcp.client_preset,
-            McpClientPreset::GenericHttp | McpClientPreset::GenericStdio
-        ) {
-            stops.extend([McpStop::PresetGenericHttp, McpStop::PresetGenericStdio]);
+        let enabled = self.mcp_enabled();
+        if enabled {
+            stops.push(McpStop::ClientPicker);
+            if matches!(
+                self.mcp.client_preset,
+                McpClientPreset::GenericHttp | McpClientPreset::GenericStdio
+            ) {
+                stops.extend([McpStop::PresetGenericHttp, McpStop::PresetGenericStdio]);
+            }
+            stops.extend([McpStop::PresetTokenModeEnv, McpStop::PresetTokenModeInline]);
         }
-        stops.extend([McpStop::PresetTokenModeEnv, McpStop::PresetTokenModeInline]);
         if running {
             stops.push(McpStop::CopyPreset);
             if !matches!(self.mcp.probe_state, McpProbeState::Testing) {
@@ -4257,7 +4260,10 @@ impl ShelluneView {
                 stops.extend([McpStop::RotateConfirm, McpStop::RotateCancel]);
             }
         }
-        stops.extend([McpStop::Tools, McpStop::Audit]);
+        if enabled {
+            stops.push(McpStop::Tools);
+        }
+        stops.push(McpStop::Audit);
         if self.mcp.audit_open && !self.mcp.shared.borrow().audit_events.is_empty() {
             stops.push(McpStop::AuditFilter);
             if !self.mcp_filtered_audit_events(cx).is_empty() {
@@ -5803,6 +5809,13 @@ impl ShelluneView {
             );
         }
 
+        // While off, the page is the status card and its note; only the folded
+        // Advanced (port, timeout, token) and Recent activity stay below it, so
+        // nothing that can be set or read while off goes out of reach (R2, R3).
+        if !self.mcp_enabled() {
+            card = card.child(self.mcp_advanced_section(cx));
+            return card.child(self.mcp_audit_section(cx));
+        }
         card = card.child(self.mcp_client_section(running, cx));
         if running {
             card = card.child(self.mcp_clients_section(cx));
@@ -7888,6 +7901,28 @@ impl ShelluneView {
         self.mcp_advanced_shown(cx)
     }
 
+    /// Turns the MCP setting on or off in memory only: nothing is saved, started or
+    /// stopped. Layout tests use it to draw the page of a switched-on server.
+    #[cfg(test)]
+    pub(crate) fn mcp_set_enabled_in_memory_for_test(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.mcp.settings();
+        self.mcp.set_settings(
+            McpSettings::new(enabled, current.port)
+                .with_approval_timeout_secs(current.approval_timeout_secs),
+        );
+        cx.notify();
+    }
+
+    /// The settings page's stops in Tab order, as drawn now.
+    #[cfg(test)]
+    pub(crate) fn mcp_settings_stops_for_test(&self, cx: &gpui::App) -> Vec<McpStop> {
+        self.mcp_settings_stops(cx)
+    }
+
     /// How many toasts this window has shown since it opened, expired ones included.
     #[cfg(test)]
     pub(crate) fn mcp_toasts_shown_for_test(&self) -> u64 {
@@ -8304,8 +8339,11 @@ mod unit_tests {
         assert_fits_width(cx, "settings.ai.editor");
 
         // The tools and the recent activity are folded under their headings (ADR-3).
+        // The connect-a-client part and the tools are drawn only while MCP is on
+        // (R3), so the setting is turned on in memory: nothing is saved or started.
         cx.update(|_, app| {
             view.update(app, |v, cx| {
+                v.mcp_set_enabled_in_memory_for_test(true, cx);
                 v.mcp.tools_open = true;
                 v.mcp.audit_open = true;
                 cx.notify();

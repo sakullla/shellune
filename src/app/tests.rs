@@ -817,6 +817,14 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
             ],
         ),
     ];
+    // The MCP page draws its connect-a-client part and its tools only while MCP is
+    // on (R3), so the setting is turned on in memory: nothing is saved or started.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_set_enabled_in_memory_for_test(true, cx)
+        });
+    });
+    cx.run_until_parked();
     for (category, items) in pages {
         click_settings_category_in_bar(cx, category);
         for (item, row, controls) in *items {
@@ -46605,21 +46613,19 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
 
-    // Stopped: the copy and self-test buttons are drawn disabled and copy nothing.
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".to_owned()));
-    let toasts_before = cx.update(|_window, app| view.read(app).toast_titles().len());
+    // Off: the page is the status card, so there is no copy or self-test button to
+    // press, and neither is a keyboard stop (R3, ADR-3).
     for selector in ["settings.mcp.preset.copy", "settings.mcp.test_endpoint"] {
-        click(cx, selector);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("untouched".to_owned()),
-            "{selector} copies nothing while the server is stopped"
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} is not drawn while MCP is off"
         );
     }
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).toast_titles().len()),
-        toasts_before,
-        "a disabled copy/test button says nothing"
+    let stops = cx.update(|_window, app| view.read(app).mcp_settings_stops_for_test(app));
+    assert!(
+        !stops.contains(&crate::app::mcp::McpStop::CopyPreset)
+            && !stops.contains(&crate::app::mcp::McpStop::TestEndpoint),
+        "{stops:?}"
     );
 
     click(cx, "settings.mcp.enabled");
