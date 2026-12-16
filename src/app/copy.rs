@@ -10340,6 +10340,17 @@ macro_rules! locale_table {
 }
 
 pub mod ai_ux;
+// The redesign's tables (UI/UX redesign): the shared primitives' wording, and one table
+// per surface task so the tasks never edit each other's wording. A table no surface
+// reads yet keeps an allowance until its task adopts it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod chrome_redesign_ux;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod mcp_redesign_ux;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod menus_redesign_ux;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod redesign_ux;
 pub mod tabs_panes_ux;
 pub mod terminal_pane_ux;
 

@@ -185,6 +185,10 @@ pub mod dark {
     pub const BORDER: u32 = 0x26282d;
     /// White 12% over the panel.
     pub const BORDER_STRONG: u32 = 0x323438;
+    /// The faintest hairline: white at about 3% over the panel.
+    pub const BORDER_SUBTLE: u32 = 0x1e2025;
+    /// Below the panel, above the floor: code and read-only previews.
+    pub const SURFACE_SUNKEN: u32 = 0x121418;
     pub const SEGMENT_TRACK: u32 = 0x0f1115;
     pub const SEGMENT_THUMB: u32 = 0x2b2e36;
     pub const TEXT_PRIMARY: u32 = 0xeff1f5;
@@ -267,6 +271,8 @@ pub mod light {
     pub const SURFACE_PRESSED: (u32, u8) = (0x000000, 8);
     pub const BORDER: u32 = 0xe0e0e2;
     pub const BORDER_STRONG: u32 = 0xd1d2d4;
+    pub const BORDER_SUBTLE: u32 = 0xebecee;
+    pub const SURFACE_SUNKEN: u32 = 0xf5f6f8;
     pub const SEGMENT_TRACK: u32 = 0xe7e8eb;
     pub const SEGMENT_THUMB: u32 = 0xffffff;
     pub const TEXT_PRIMARY: u32 = 0x14171c;
@@ -287,8 +293,11 @@ pub mod light {
     pub const PLANNED: u32 = 0x555b64;
     /// Each status colour 10% over white.
     pub const POSITIVE_TINT: u32 = 0xe7f0ec;
-    pub const WARNING_TINT: u32 = 0xf2eee6;
-    pub const DANGER_TINT: u32 = 0xf8eaeb;
+    // ADR-1 (UI/UX redesign): the light warning and danger tints are cool, nearly
+    // neutral washes. A whole block in a warm beige or pink read as an alarm; the tone
+    // is carried by its bar, icon and text, and the tint only lifts the block off.
+    pub const WARNING_TINT: u32 = 0xf1f2f5;
+    pub const DANGER_TINT: u32 = 0xf4f2f5;
     pub const INFO_TINT: u32 = 0xe8eff7;
     pub const DANGER_SOLID: u32 = 0xc42b1c;
     pub const ON_DANGER: u32 = 0xffffff;
@@ -389,6 +398,12 @@ pub mod palette {
         BORDER;
         /// The strong edge of controls, floating layers and an element under the pointer.
         BORDER_STRONG;
+        /// The faintest hairline: between the rows of one settings group or the parts of
+        /// one card, where [`BORDER`] would draw a box inside a box.
+        BORDER_SUBTLE;
+        /// The sunken well read-only text sits in: code, a configuration preview, a
+        /// diagnostic. A step below the panel, so it reads as content, not a control.
+        SURFACE_SUNKEN;
         /// The sunken track a segmented control's options sit in.
         SEGMENT_TRACK;
         /// The raised thumb under the chosen option of a segmented control.
@@ -628,19 +643,20 @@ pub mod spacing {
     pub const SPACIOUS: f32 = 32.0;
 }
 
-/// Corner radii in logical pixels: 6, 8, 12 and 16.
+/// Corner radii in logical pixels: 6, 10, 14 and 18.
 ///
 /// The radius grows with the object: the smaller a thing is, the tighter its corner, so
-/// a chip inside a card does not look rounder than the card.
+/// a chip inside a card does not look rounder than the card. The redesign (ADR-1)
+/// raised controls, cards and dialogs one step for a softer, more current edge.
 pub mod radius {
     /// Tags, badges, keycaps and checkboxes.
     pub const SMALL: f32 = 6.0;
     /// Buttons, inputs, rows and menu entries.
-    pub const MEDIUM: f32 = 8.0;
+    pub const MEDIUM: f32 = 10.0;
     /// Cards, menus, toasts, tooltips and the terminal frame.
-    pub const LARGE: f32 = 12.0;
+    pub const LARGE: f32 = 14.0;
     /// Dialogs, the command palette and the splash mark.
-    pub const XLARGE: f32 = 16.0;
+    pub const XLARGE: f32 = 18.0;
 }
 
 /// Type scale in logical pixels: 12, 14, 15, 17, 24 and 32.
@@ -2696,6 +2712,81 @@ mod tests {
     }
 
     #[test]
+    fn the_light_warning_and_danger_tints_are_cool_near_neutral_washes() {
+        // ADR-1: the light tints no longer paint a whole block beige or pink. Each is
+        // a near-neutral wash (little spread between channels) whose blue is not below
+        // its red, so it reads cool; the tone itself keeps its contrast on it.
+        for (name, tint) in [
+            ("warning", palette::WARNING_TINT),
+            ("danger", palette::DANGER_TINT),
+        ] {
+            let [_, r, g, b] = tint.light().to_be_bytes();
+            let spread = u8::max(u8::max(r, g), b) - u8::min(u8::min(r, g), b);
+            assert!(
+                spread <= 6,
+                "light {name} tint {:06x} is not neutral",
+                tint.light()
+            );
+            assert!(b >= r, "light {name} tint {:06x} is warm", tint.light());
+        }
+    }
+
+    #[test]
+    fn the_sunken_well_and_the_subtle_hairline_sit_between_their_neighbours() {
+        // ADR-1: the sunken well read-only text sits in is a step below the panel and
+        // keeps every word legible; the subtle hairline is quieter than the border but
+        // still steps off the card it divides.
+        let text = [
+            ("primary", palette::TEXT_PRIMARY),
+            ("secondary", palette::TEXT_SECONDARY),
+            ("muted", palette::TEXT_MUTED),
+            ("accent", palette::ACCENT),
+            ("danger", palette::DANGER),
+            ("warning", palette::WARNING),
+        ];
+        for (name, token) in text {
+            assert_floor(
+                &format!("{name} on the sunken well"),
+                token,
+                palette::SURFACE_SUNKEN,
+                BODY,
+            );
+        }
+        type Value = fn(Token) -> u32;
+        let values: [(&str, Value); 2] = [("dark", Token::dark), ("light", Token::light)];
+        for (palette_name, value_of) in values {
+            let lum = |token: Token| contrast::relative_luminance(value_of(token));
+            assert_ne!(
+                value_of(palette::SURFACE_SUNKEN),
+                value_of(palette::CARD),
+                "{palette_name} sunken is the card"
+            );
+            // The subtle hairline is between the card and the regular border.
+            let card = lum(palette::CARD);
+            let subtle = lum(palette::BORDER_SUBTLE);
+            let border = lum(palette::BORDER);
+            assert!(
+                (card - subtle).abs() < (card - border).abs(),
+                "{palette_name} subtle hairline is not quieter than the border"
+            );
+            assert!(
+                (card - subtle).abs() > 0.0,
+                "{palette_name} subtle hairline vanishes on the card"
+            );
+        }
+        // In the dark the well is below the panel; in the light it is a grey step
+        // under the white card.
+        assert!(
+            contrast::relative_luminance(palette::SURFACE_SUNKEN.dark())
+                < contrast::relative_luminance(palette::SURFACE.dark())
+        );
+        assert!(
+            contrast::relative_luminance(palette::SURFACE_SUNKEN.light())
+                < contrast::relative_luminance(palette::CARD.light())
+        );
+    }
+
+    #[test]
     fn a_veil_is_drawn_see_through_and_composites_to_an_opaque_colour() {
         super::set_appearance(Appearance::Dark);
         let hover = super::swatch(palette::SURFACE_HOVER);
@@ -2758,6 +2849,8 @@ mod tests {
             [
                 ("border", palette::BORDER),
                 ("border strong", palette::BORDER_STRONG),
+                ("border subtle", palette::BORDER_SUBTLE),
+                ("surface sunken", palette::SURFACE_SUNKEN),
                 ("text primary", palette::TEXT_PRIMARY),
                 ("text secondary", palette::TEXT_SECONDARY),
                 ("text muted", palette::TEXT_MUTED),
@@ -2994,7 +3087,10 @@ mod tests {
     #[test]
     fn radii_and_type_grow_with_the_object() {
         let radii = [radius::SMALL, radius::MEDIUM, radius::LARGE, radius::XLARGE];
-        assert_eq!(radii, [6.0, 8.0, 12.0, 16.0]);
+        // The UI/UX redesign (ADR-1) raised controls 8→10, cards 12→14 and dialogs
+        // 16→18; tags keep 6 so a chip in a card still has the tighter corner.
+        assert_eq!(radii, [6.0, 10.0, 14.0, 18.0]);
+        assert!(radii.windows(2).all(|pair| pair[0] < pair[1]));
         let sizes = [
             type_scale::CAPTION,
             type_scale::BODY,

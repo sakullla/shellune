@@ -4262,6 +4262,927 @@ pub fn labelled_switch(
         .child(switch(on, metrics))
 }
 
+// The redesign primitives live in their own module so the ones no surface uses yet
+// do not each carry an allowance; the surfaces adopt them task by task.
+#[allow(unused_imports)]
+pub use redesign::*;
+
+mod redesign {
+    #![cfg_attr(not(test), allow(dead_code))]
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::app::copy::Locale;
+    use crate::app::markdown::MarkdownSelectionHandle;
+
+    // ---------------------------------------------------------------------------
+    // Redesign primitives (UI/UX redesign, ADR-2)
+    //
+    // The pieces below are drawn the way the rest of this file is: they own appearance,
+    // and the caller owns state and events. The two that remember something between frames
+    // (a submenu and a drop-down) keep it in a small plain state ([`SubmenuState`],
+    // [`DropdownState`]) the owning view holds as a field, so the rules - when a submenu
+    // opens, what a key does - are tested without a window and cannot drift between the
+    // menus that use them.
+    // ---------------------------------------------------------------------------
+
+    /// The width of a [`callout`]'s tone bar, in logical pixels.
+    pub const CALLOUT_BAR_WIDTH: f32 = 3.0;
+
+    /// The icon a [`callout`] carries for its tone.
+    #[must_use]
+    pub fn tone_icon(tone: Tone) -> Icon {
+        match tone {
+            Tone::Danger => Icon::AlertCircle,
+            Tone::Warning => Icon::AlertTriangle,
+            Tone::Positive => Icon::Check,
+            Tone::Neutral | Tone::Accent | Tone::Info | Tone::Planned => Icon::Info,
+        }
+    }
+
+    /// The frame of a [`callout`]: a neutral card with the tone as a 3px bar at its leading
+    /// edge and the tone's icon, and nothing else.
+    ///
+    /// It replaces the tint a [`banner`] floods its whole block with: the block stays a
+    /// calm card and the tone is said by the bar, the icon and the words. The caller adds
+    /// its text and, last, its actions, which then sit at the far end. The frame is named
+    /// `selector`, its bar `<selector>.bar` and its icon `<selector>.icon`.
+    pub fn callout_frame(tone: Tone, selector: &'static str, metrics: Metrics) -> Div {
+        let inset = metrics.scale(spacing::NARROW);
+        div()
+            .debug_selector(move || selector.to_owned())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT + spacing::HALF))
+            .pl(inset + px(CALLOUT_BAR_WIDTH) + metrics.scale(spacing::TIGHT + spacing::HALF))
+            .pr(metrics.scale(spacing::TIGHT + spacing::HALF))
+            .py(metrics.scale(spacing::TIGHT))
+            .min_h(metrics.large_control_height())
+            .rounded(px(radius::LARGE))
+            .bg(theme::swatch(palette::CARD))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .text_size(metrics.label_size())
+            .child(
+                div()
+                    .debug_selector(move || format!("{selector}.bar"))
+                    .absolute()
+                    .left(inset)
+                    .top(metrics.scale(spacing::TIGHT))
+                    .bottom(metrics.scale(spacing::TIGHT))
+                    .w(px(CALLOUT_BAR_WIDTH))
+                    .rounded_full()
+                    .bg(tone.text()),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("{selector}.icon"))
+                    .flex_none()
+                    .child(icons::icon(
+                        tone_icon(tone),
+                        metrics.small_icon_size(),
+                        tone.text(),
+                    )),
+            )
+    }
+
+    /// A notice in one tone: the [`callout_frame`] with a title and an optional body under
+    /// it (ADR-2). The caller appends its actions, which sit at the far end of the row.
+    ///
+    /// The title is `<selector>.title` and the body `<selector>.body`. Without a body the
+    /// callout is one line - the shape a disconnect notice takes.
+    pub fn callout(
+        tone: Tone,
+        selector: &'static str,
+        title: impl Into<SharedString>,
+        body: Option<SharedString>,
+        metrics: Metrics,
+    ) -> Div {
+        let has_body = body.is_some();
+        callout_frame(tone, selector, metrics).child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HALF))
+                .child(
+                    div()
+                        .debug_selector(move || format!("{selector}.title"))
+                        .min_w_0()
+                        .when(has_body, |title| title.whitespace_normal())
+                        .when(!has_body, Styled::truncate)
+                        .font_weight(metrics.medium_weight())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(title.into()),
+                )
+                .children(body.map(|body| {
+                    div()
+                        .debug_selector(move || format!("{selector}.body"))
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(body)
+                })),
+        )
+    }
+
+    /// How long the pointer rests on a row with a submenu before the submenu opens, and
+    /// how long it may cross other rows on its way into an open submenu before that one
+    /// closes.
+    pub const SUBMENU_HOVER_DELAY: Duration = Duration::from_millis(150);
+
+    /// What a pending submenu timer will do when it fires.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SubmenuIntent {
+        Open(usize),
+        Close,
+    }
+
+    /// What a key did inside an open submenu.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SubmenuKey {
+        /// The keyboard row moved.
+        Moved,
+        /// Enter or Space on this submenu row: the caller runs it and closes the menus.
+        Activate(usize),
+        /// Left or Escape closed the submenu; the keyboard is back on its parent row.
+        Back,
+        /// The key is not the submenu's.
+        Ignored,
+    }
+
+    /// The state of a menu's submenus: which one is open, where the keyboard is in it and
+    /// what the pointer is about to do (ADR-2).
+    ///
+    /// The owning view keeps one per menu. A row that holds a submenu calls
+    /// [`Self::hover_row`] when the pointer comes onto it and, when that returns a token,
+    /// waits [`SUBMENU_HOVER_DELAY`] and calls [`Self::fire`] with it. Every other row calls
+    /// [`Self::hover_row`] too, which schedules the open submenu to close after the same
+    /// delay; the submenu's card calls [`Self::hover_submenu`] when the pointer reaches
+    /// it, which cancels that. So a pointer that cuts across a row on its diagonal way into
+    /// the submenu does not close it, and one that rests on another row does.
+    #[derive(Debug, Default)]
+    pub struct SubmenuState {
+        open: Option<usize>,
+        keyboard: bool,
+        highlight: usize,
+        pending: Option<(u64, SubmenuIntent)>,
+        generation: u64,
+        row_width: Rc<Cell<Pixels>>,
+    }
+
+    impl SubmenuState {
+        /// No submenu open.
+        #[must_use]
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// The parent row whose submenu is open.
+        #[must_use]
+        pub fn open_row(&self) -> Option<usize> {
+            self.open
+        }
+
+        /// Whether the submenu of parent row `row` is open.
+        #[must_use]
+        pub fn is_open(&self, row: usize) -> bool {
+            self.open == Some(row)
+        }
+
+        /// The submenu row the keyboard is on, when the keyboard is in the submenu.
+        #[must_use]
+        pub fn highlight(&self) -> Option<usize> {
+            (self.open.is_some() && self.keyboard).then_some(self.highlight)
+        }
+
+        /// Whether the keys go to the open submenu rather than to its parent.
+        #[must_use]
+        pub fn keyboard_inside(&self) -> bool {
+            self.open.is_some() && self.keyboard
+        }
+
+        fn schedule(&mut self, intent: SubmenuIntent) -> u64 {
+            self.generation = self.generation.wrapping_add(1);
+            self.pending = Some((self.generation, intent));
+            self.generation
+        }
+
+        /// The pointer came onto parent row `row`. Returns the token to [`Self::fire`]
+        /// after [`SUBMENU_HOVER_DELAY`], when something is to happen then.
+        pub fn hover_row(&mut self, row: usize, has_submenu: bool) -> Option<u64> {
+            if self.open == Some(row) {
+                self.pending = None;
+                return None;
+            }
+            if has_submenu {
+                return Some(self.schedule(SubmenuIntent::Open(row)));
+            }
+            if self.open.is_some() {
+                return Some(self.schedule(SubmenuIntent::Close));
+            }
+            self.pending = None;
+            None
+        }
+
+        /// The pointer reached the open submenu's card: whatever was about to happen
+        /// because it crossed other rows on its way does not.
+        pub fn hover_submenu(&mut self) {
+            self.pending = None;
+        }
+
+        /// A delay scheduled by [`Self::hover_row`] ran out. Returns whether the menus
+        /// changed; a token that was overtaken by a later move does nothing.
+        pub fn fire(&mut self, token: u64) -> bool {
+            match self.pending {
+                Some((pending, intent)) if pending == token => {
+                    self.pending = None;
+                    match intent {
+                        SubmenuIntent::Open(row) => {
+                            self.open = Some(row);
+                            self.keyboard = false;
+                            self.highlight = 0;
+                        }
+                        SubmenuIntent::Close => self.close(),
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        /// Opens the submenu of `row` at once: a press on the row, or Right on it. With
+        /// `keyboard` the keys go into it and its first row is marked.
+        pub fn open_now(&mut self, row: usize, keyboard: bool) {
+            self.pending = None;
+            self.open = Some(row);
+            self.keyboard = keyboard;
+            self.highlight = 0;
+        }
+
+        /// Closes the open submenu and drops anything pending.
+        pub fn close(&mut self) {
+            self.open = None;
+            self.keyboard = false;
+            self.highlight = 0;
+            self.pending = None;
+        }
+
+        /// A key on the parent menu while its row `row` is the keyboard's: Right opens
+        /// that row's submenu when it has one (`has_submenu`) and moves the keys into it.
+        /// Returns whether the key was taken.
+        pub fn parent_key(&mut self, key: &str, row: usize, has_submenu: bool) -> bool {
+            if key == "right" && has_submenu {
+                self.open_now(row, true);
+                return true;
+            }
+            false
+        }
+
+        /// A key while the keyboard is in the open submenu of `count` rows.
+        pub fn key(&mut self, key: &str, count: usize) -> SubmenuKey {
+            if !self.keyboard_inside() {
+                return SubmenuKey::Ignored;
+            }
+            match key {
+                "down" if count > 0 => {
+                    self.highlight = (self.highlight + 1).min(count - 1);
+                    SubmenuKey::Moved
+                }
+                "up" => {
+                    self.highlight = self.highlight.saturating_sub(1);
+                    SubmenuKey::Moved
+                }
+                "home" => {
+                    self.highlight = 0;
+                    SubmenuKey::Moved
+                }
+                "end" if count > 0 => {
+                    self.highlight = count - 1;
+                    SubmenuKey::Moved
+                }
+                "enter" | "space" if count > 0 => {
+                    SubmenuKey::Activate(self.highlight.min(count - 1))
+                }
+                "left" | "escape" => {
+                    self.close();
+                    SubmenuKey::Back
+                }
+                _ => SubmenuKey::Ignored,
+            }
+        }
+    }
+
+    /// The width of a [`menu_card`]'s inner padding and edge, which a submenu clears so it
+    /// sits just outside its parent card.
+    fn submenu_card_edge(metrics: Metrics) -> Pixels {
+        metrics.scale(spacing::HAIRLINE) + px(HAIRLINE_WIDTH)
+    }
+
+    /// One row of a [`menu_card`] that opens a submenu: [`menu_entry_selected`] with a
+    /// chevron at its far end, drawn as hovered while its submenu is open (ADR-2).
+    ///
+    /// It is parent row `row` of `state`. `panel` is the submenu's card, drawn while the
+    /// submenu is open: beside the row on the right, or on the left where the window has
+    /// no room. `deferred_parent` says whether the parent menu is already drawn in a
+    /// deferred layer; a nested deferral is not allowed, so the submenu then draws in the
+    /// parent's layer, and otherwise it defers itself so it is drawn over the page.
+    ///
+    /// The caller gives the row its pointer: [`SubmenuState::hover_row`] on hover and
+    /// [`SubmenuState::open_now`] on a press. The chevron is `<selector>.chevron`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn menu_submenu_entry(
+        label: impl Into<SharedString>,
+        selector: &'static str,
+        icon: Option<Icon>,
+        enabled: bool,
+        selected: bool,
+        row: usize,
+        state: &SubmenuState,
+        panel: Option<AnyElement>,
+        deferred_parent: bool,
+        metrics: Metrics,
+    ) -> gpui::Stateful<Div> {
+        let open = state.is_open(row);
+        let open_fill = theme::swatch_over(palette::SURFACE_HOVER, palette::RAISED);
+        let ink = theme::swatch(if enabled {
+            palette::TEXT_MUTED
+        } else {
+            palette::DISABLED_TEXT
+        });
+        let width = state.row_width.clone();
+        let edge = submenu_card_edge(metrics);
+        let entry = menu_entry_selected(label, selector, icon, enabled, false, selected, metrics)
+            .relative()
+            .when(open && !selected, |entry| entry.bg(open_fill))
+            .child(
+                div()
+                    .debug_selector(move || format!("{selector}.chevron"))
+                    .flex_none()
+                    .child(icons::icon(
+                        Icon::ChevronRight,
+                        metrics.small_icon_size(),
+                        ink,
+                    )),
+            )
+            // The row's width, measured every frame, places the submenu one card edge past
+            // the row's right end.
+            .child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| width.set(bounds.size.width),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        let Some(panel) = panel.filter(|_| open) else {
+            return entry;
+        };
+        // Anchored at the row's left edge less the card's edge, offset by the row and both
+        // edges to the right. When that overflows the window the anchor switches sides and
+        // the submenu ends at the parent card's left edge instead.
+        let offset = point(
+            state.row_width.get() + edge * 2.0,
+            -metrics.scale(spacing::HAIRLINE) - px(HAIRLINE_WIDTH),
+        );
+        let floating = gpui::anchored()
+            .anchor(gpui::Corner::TopLeft)
+            .offset(offset)
+            .child(panel);
+        let floating = if deferred_parent {
+            floating.into_any_element()
+        } else {
+            gpui::deferred(floating).with_priority(4).into_any_element()
+        };
+        entry.child(
+            div()
+                .absolute()
+                .top_0()
+                .left(-edge)
+                .size_0()
+                .child(floating),
+        )
+    }
+
+    /// The card a submenu is drawn in: a [`menu_card`] that takes the presses on it.
+    /// The caller names it, gives it an id and calls [`SubmenuState::hover_submenu`] when
+    /// the pointer is on it.
+    pub fn submenu_card(selector: &'static str, metrics: Metrics) -> Div {
+        menu_card(selector, metrics).occlude()
+    }
+
+    /// What a key did to a [`DropdownState`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum DropdownKey {
+        /// The list opened.
+        Opened,
+        /// The marked option moved.
+        Moved,
+        /// This option was taken and the list closed.
+        Picked(usize),
+        /// The list closed without a choice.
+        Closed,
+        /// The key is not the drop-down's.
+        Ignored,
+    }
+
+    /// The state of one drop-down: whether its list is open and which option the keyboard
+    /// marks (ADR-2). The owning view keeps it as a field.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct DropdownState {
+        open: bool,
+        highlight: usize,
+    }
+
+    impl DropdownState {
+        /// A closed drop-down.
+        #[must_use]
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Whether the list is open.
+        #[must_use]
+        pub fn is_open(&self) -> bool {
+            self.open
+        }
+
+        /// The option the keyboard marks.
+        #[must_use]
+        pub fn highlight(&self) -> usize {
+            self.highlight
+        }
+
+        /// Opens the list with the option in force (`chosen`) marked.
+        pub fn open(&mut self, chosen: Option<usize>) {
+            self.open = true;
+            self.highlight = chosen.unwrap_or(0);
+        }
+
+        /// Closes the list.
+        pub fn close(&mut self) {
+            self.open = false;
+        }
+
+        /// Opens the list when it is closed and closes it when it is open.
+        pub fn toggle(&mut self, chosen: Option<usize>) {
+            if self.open {
+                self.close();
+            } else {
+                self.open(chosen);
+            }
+        }
+
+        /// A key on the drop-down over `count` options. Closed, Down, Enter or Space opens
+        /// it; open, Up and Down move the mark, Enter or Space takes the marked option and
+        /// Escape closes it. Tab closes it and goes on to the next stop.
+        pub fn key(&mut self, key: &str, count: usize, chosen: Option<usize>) -> DropdownKey {
+            if !self.open {
+                return match key {
+                    "down" | "enter" | "space" if count > 0 => {
+                        self.open(chosen);
+                        DropdownKey::Opened
+                    }
+                    _ => DropdownKey::Ignored,
+                };
+            }
+            match key {
+                "down" if count > 0 => {
+                    self.highlight = (self.highlight + 1).min(count - 1);
+                    DropdownKey::Moved
+                }
+                "up" => {
+                    self.highlight = self.highlight.saturating_sub(1);
+                    DropdownKey::Moved
+                }
+                "enter" | "space" if count > 0 => {
+                    let picked = self.highlight.min(count - 1);
+                    self.close();
+                    DropdownKey::Picked(picked)
+                }
+                "escape" => {
+                    self.close();
+                    DropdownKey::Closed
+                }
+                "tab" => {
+                    self.close();
+                    DropdownKey::Ignored
+                }
+                _ => DropdownKey::Ignored,
+            }
+        }
+    }
+
+    /// One option of a [`dropdown_menu`].
+    #[derive(Clone, Debug)]
+    pub struct DropdownOption {
+        /// The words of the option.
+        pub label: SharedString,
+        /// A quieter second part after it.
+        pub detail: Option<SharedString>,
+    }
+
+    impl DropdownOption {
+        /// An option that reads `label`.
+        pub fn new(label: impl Into<SharedString>) -> Self {
+            Self {
+                label: label.into(),
+                detail: None,
+            }
+        }
+
+        /// The same option with a quieter second part.
+        #[must_use]
+        pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+            self.detail = Some(detail.into());
+            self
+        }
+    }
+
+    /// What a drop-down does with a choice or a dismissal.
+    pub type DropdownHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+    /// What closes a drop-down without a choice.
+    pub type DismissHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+    /// The trigger of a drop-down: a [`select_trigger`] named `selector`, with its value
+    /// and detail named `<selector>.label` and `<selector>.detail`. The caller tracks the
+    /// keyboard on it and toggles the list on a press.
+    pub fn dropdown_trigger(
+        selector: &'static str,
+        label: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        open: bool,
+        enabled: bool,
+        metrics: Metrics,
+    ) -> gpui::Stateful<Div> {
+        let shape = TriggerShape {
+            parts: Some(selector),
+            ..TriggerShape::default()
+        };
+        select_trigger(label, detail, open, enabled, shape, metrics)
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+    }
+
+    /// The open list of a drop-down, to be placed right after its trigger in a `relative`
+    /// container: a [`menu_card`] named `<selector>.list` under the trigger, its options
+    /// `<selector>.option.<i>`, the chosen one ticked and the marked one filled, over a
+    /// backdrop of `viewport` that closes it on a press anywhere else.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dropdown_menu(
+        selector: &'static str,
+        options: &[DropdownOption],
+        state: DropdownState,
+        chosen: Option<usize>,
+        viewport: gpui::Size<Pixels>,
+        on_pick: DropdownHandler,
+        on_dismiss: DismissHandler,
+        metrics: Metrics,
+    ) -> Option<AnyElement> {
+        if !state.is_open() {
+            return None;
+        }
+        let hover = theme::swatch(palette::SURFACE_HOVER);
+        let marked = theme::swatch_over(palette::SURFACE_SELECTED, palette::RAISED);
+        let mut list = menu_card("dropdown.list", metrics)
+            .debug_selector(move || format!("{selector}.list"))
+            .occlude();
+        for (index, option) in options.iter().enumerate() {
+            let on_pick = on_pick.clone();
+            let is_marked = index == state.highlight();
+            let is_chosen = chosen == Some(index);
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("{selector}.option.{index}")))
+                    .debug_selector(move || format!("{selector}.option.{index}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .h(metrics.compact_control_height())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .rounded(px(radius::SMALL))
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .cursor_pointer()
+                    .when(is_marked, |row| row.bg(marked))
+                    .when(!is_marked, |row| row.hover(move |style| style.bg(hover)))
+                    .child(
+                        div()
+                            .flex_shrink()
+                            .min_w_0()
+                            .truncate()
+                            .child(option.label.clone()),
+                    )
+                    .children(option.detail.clone().map(|detail| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(detail)
+                    }))
+                    .child(div().flex_1())
+                    .when(is_chosen, |row| {
+                        row.child(icons::icon(
+                            Icon::Check,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::ACCENT),
+                        ))
+                    })
+                    .on_click(move |_event, window, cx| {
+                        cx.stop_propagation();
+                        on_pick(index, window, cx);
+                    }),
+            );
+        }
+        let backdrop = gpui::deferred(
+            gpui::anchored().position(gpui::Point::default()).child(
+                div()
+                    .id(SharedString::from(format!("{selector}.backdrop")))
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .occlude()
+                    .on_any_mouse_down(move |_event, window, cx| on_dismiss(window, cx)),
+            ),
+        )
+        .with_priority(2);
+        let floating = gpui::deferred(
+            gpui::anchored()
+                .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
+                .child(menu_enter(
+                    list,
+                    SharedString::from(format!("{selector}.enter")),
+                )),
+        )
+        .with_priority(3);
+        Some(
+            div()
+                .absolute()
+                .top_full()
+                .left_0()
+                .mt(metrics.scale(spacing::HALF))
+                .child(backdrop)
+                .child(floating)
+                .into_any_element(),
+        )
+    }
+
+    /// What a read-only block needs from its window: the shared text selection every
+    /// selectable surface draws into, the language its copy button speaks and the flag
+    /// that says a read-only block was drawn in the last frame, so the window keeps the
+    /// selection and answers Cmd/Ctrl+C for it (R4).
+    #[derive(Clone)]
+    pub struct ReadonlySurface {
+        /// The window's one partial-text selection.
+        pub selection: MarkdownSelectionHandle,
+        /// The language of the copy button.
+        pub locale: Locale,
+        /// Set whenever a read-only block is painted; the window clears it each frame.
+        pub drawn: Rc<Cell<bool>>,
+    }
+
+    impl ReadonlySurface {
+        /// The surface of a window with `selection`.
+        #[must_use]
+        pub fn new(
+            selection: MarkdownSelectionHandle,
+            locale: Locale,
+            drawn: Rc<Cell<bool>>,
+        ) -> Self {
+            Self {
+                selection,
+                locale,
+                drawn,
+            }
+        }
+    }
+
+    /// The selection id of the read-only block named `selector`.
+    #[must_use]
+    pub fn readonly_block_id(selector: &str) -> SharedString {
+        SharedString::from(format!("readonly.{selector}"))
+    }
+
+    /// Read-only monospace text in a sunken well: a configuration preview, a command to
+    /// approve, a diagnostic (ADR-2, R4).
+    ///
+    /// The text can be drag-selected (and a word double-clicked) into the window's shared
+    /// selection, so Cmd/Ctrl+C copies the part that is selected; the copy button at the
+    /// top right copies all of it, or does `on_copy` instead when given. With `max_height`
+    /// the text scrolls inside that height.
+    ///
+    /// The well is `selector`, its scroller `<selector>.scroll`, its text
+    /// `<selector>.text` and the copy button `<selector>.copy`.
+    pub fn readonly_code_block(
+        selector: &'static str,
+        text: &str,
+        surface: &ReadonlySurface,
+        max_height: Option<Pixels>,
+        on_copy: Option<DismissHandler>,
+        metrics: Metrics,
+    ) -> Div {
+        let options = crate::app::markdown::MarkdownOptions::new(selector, surface.locale)
+            .with_selection(surface.selection.clone());
+        let selectable = crate::app::markdown::selectable_plain_text(
+            readonly_block_id(selector),
+            text,
+            &options,
+        );
+        let drawn = surface.drawn.clone();
+        let strings = crate::app::copy::redesign_ux::redesign_ux_for(surface.locale);
+        let whole = text.to_owned();
+        let button = icon_only_button(Icon::Copy, metrics)
+            .id(SharedString::from(format!("{selector}.copy")))
+            .debug_selector(move || format!("{selector}.copy"))
+            .tooltip(tooltip(strings.readonly_copy))
+            .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
+                window.prevent_default();
+            })
+            .on_click(move |_event, window, cx| {
+                cx.stop_propagation();
+                match on_copy.as_ref() {
+                    Some(on_copy) => on_copy(window, cx),
+                    None => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(whole.clone()));
+                        window.dispatch_action(Box::new(crate::app::actions::ShowCopied), cx);
+                    }
+                }
+            });
+        let scroller = div()
+            .id(SharedString::from(format!("{selector}.scroll")))
+            .debug_selector(move || format!("{selector}.scroll"))
+            .w_full()
+            .min_w_0()
+            .when_some(max_height, |scroller, height| scroller.max_h(height))
+            .overflow_y_scroll()
+            .py(metrics.scale(spacing::TIGHT))
+            .pl(metrics.scale(spacing::SNUG))
+            .pr(metrics.hit_target() + metrics.scale(spacing::HAIRLINE))
+            .child(
+                div()
+                    .debug_selector(move || format!("{selector}.text"))
+                    .w_full()
+                    .min_w_0()
+                    .font_family(crate::app::terminal::monospace_family())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(selectable),
+            );
+        div()
+            .debug_selector(move || selector.to_owned())
+            .relative()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::SURFACE_SUNKEN))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .child(
+                gpui::canvas(
+                    move |_bounds, _window, _cx| drawn.set(true),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
+            .child(scroller)
+            .child(
+                div()
+                    .absolute()
+                    .top(metrics.scale(spacing::HALF))
+                    .right(metrics.scale(spacing::HALF))
+                    .child(button),
+            )
+    }
+
+    /// A settings section (ADR-2): a quiet title and at most one line of subtitle over
+    /// the [`settings_group`]s the caller adds. Longer explanations belong in a tooltip.
+    pub fn settings_section(
+        selector: &'static str,
+        title: impl Into<SharedString>,
+        subtitle: Option<&str>,
+        metrics: Metrics,
+    ) -> Div {
+        div()
+            .debug_selector(move || selector.to_owned())
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                settings_section_heading(title, subtitle, metrics)
+                    .debug_selector(move || format!("{selector}.heading")),
+            )
+    }
+
+    /// A group of settings rows in one flat card (ADR-2): the rows are divided by the
+    /// subtle hairline, never boxed again inside it. Row `i` is `<selector>.row.<i>`.
+    pub fn settings_group(
+        selector: &'static str,
+        rows: impl IntoIterator<Item = AnyElement>,
+        metrics: Metrics,
+    ) -> Div {
+        let subtle = theme::swatch(palette::BORDER_SUBTLE);
+        let mut group = div()
+            .debug_selector(move || selector.to_owned())
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .rounded(px(radius::LARGE))
+            .bg(theme::swatch(palette::CARD))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER));
+        for (index, row) in rows.into_iter().enumerate() {
+            group = group.child(
+                div()
+                    .debug_selector(move || format!("{selector}.row.{index}"))
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::BASE))
+                    .py(metrics.scale(spacing::SNUG))
+                    .when(index > 0, |row| row.border_t_1().border_color(subtle))
+                    .child(row),
+            );
+        }
+        group
+    }
+
+    /// One row of a [`settings_group`]: a label and an optional one-line hint on the left;
+    /// the caller appends the control, which sits at the far end.
+    pub fn settings_group_row(
+        label: impl Into<SharedString>,
+        hint: Option<SharedString>,
+        metrics: Metrics,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(label.into()),
+                    )
+                    .children(hint.map(|hint| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(hint)
+                    })),
+            )
+    }
+
+    /// The track of a [`segmented`] choice that stays on one line (ADR-2): where its
+    /// options do not fit they scroll sideways inside the track instead of wrapping.
+    pub fn segmented_scroll(selector: &'static str, metrics: Metrics) -> gpui::Stateful<Div> {
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .flex_shrink()
+            .items_center()
+            .min_w_0()
+            .max_w_full()
+            .overflow_x_scroll()
+            .gap(metrics.scale(spacing::HALF))
+            .p(metrics.scale(spacing::HALF))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::SEGMENT_TRACK))
+            .border_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -870,6 +870,10 @@ pub struct ShelluneView {
     focus_note_title_pending: bool,
     /// Shared partial text selection state across rendered Markdown blocks (R3).
     markdown_selection: crate::app::markdown::MarkdownSelectionHandle,
+    /// Set when a read-only block was painted into the shared selection's surface;
+    /// cleared at the start of each frame, so it says whether the last frame drew one
+    /// (UI/UX redesign R4).
+    readonly_drawn: Rc<std::cell::Cell<bool>>,
     /// Short messages in the corner, oldest first.
     toasts: Vec<toasts::Toast>,
     next_toast: u64,
@@ -1206,6 +1210,9 @@ pub struct ShelluneView {
     /// The Markdown the tests draw through the shared renderer, when one is shown.
     #[cfg(test)]
     markdown_probe: Option<String>,
+    /// The read-only block the tests draw over a page that is not Markdown.
+    #[cfg(test)]
+    readonly_probe: Option<String>,
     /// The tunnel form's through-host picker, while it is open (ADR-7).
     forward_host_picker: Option<forwarding::ForwardHostPicker>,
     /// The keyboard stop of the tunnel form's through-host control.
@@ -3870,6 +3877,7 @@ impl ShelluneView {
             focus_ai_prompt_pending: false,
             focus_note_title_pending: false,
             markdown_selection: crate::app::markdown::MarkdownSelectionHandle::new(),
+            readonly_drawn: Rc::new(std::cell::Cell::new(false)),
             toasts: Vec::new(),
             next_toast: 0,
             snippet_note: None,
@@ -4046,6 +4054,8 @@ impl ShelluneView {
             picker_probe: None,
             #[cfg(test)]
             markdown_probe: None,
+            #[cfg(test)]
+            readonly_probe: None,
             forward_host_picker: None,
             forward_host_focus: cx.focus_handle(),
             remote_more: false,
@@ -23452,10 +23462,63 @@ impl ShelluneView {
                 .is_some_and(|pane| pane.read(cx).focus_handle().is_focused(window))
     }
 
-    /// Whether a Markdown-bearing surface is currently visible and unobstructed by
-    /// another modal or overlay (R3).
-    fn markdown_surface_visible(&self, cx: &gpui::App) -> bool {
-        if self.palette.is_some()
+    /// What the window's read-only blocks draw into: the shared selection, the
+    /// language and the drawn flag (UI/UX redesign R4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn readonly_surface(&self) -> components::ReadonlySurface {
+        components::ReadonlySurface::new(
+            self.markdown_selection.clone(),
+            self.workspace.locale(),
+            self.readonly_drawn.clone(),
+        )
+    }
+
+    /// The read-only block the tests draw over a page that is not Markdown.
+    #[cfg(test)]
+    fn readonly_probe(&self) -> Option<gpui::AnyElement> {
+        let text = self.readonly_probe.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .top(px(120.0))
+                .left(px(48.0))
+                .w(px(360.0))
+                .occlude()
+                .child(components::readonly_code_block(
+                    "probe.readonly",
+                    text,
+                    &self.readonly_surface(),
+                    Some(px(120.0)),
+                    None,
+                    self.metrics(),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// The read-only probe is not drawn outside the tests.
+    #[cfg(not(test))]
+    fn readonly_probe(&self) -> Option<gpui::AnyElement> {
+        None
+    }
+
+    /// Draws `text` in a read-only block over the page, for a test.
+    #[cfg(test)]
+    pub(crate) fn show_readonly_probe_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.readonly_probe = Some(text.to_owned());
+        cx.notify();
+    }
+
+    /// Whether a selectable read-only block is on screen and unobstructed, so the
+    /// shared selection may live in it and Cmd/Ctrl+C copies from it (R4).
+    fn readonly_surface_visible(&self, cx: &gpui::App) -> bool {
+        self.readonly_drawn.get() && !self.selectable_surface_obstructed(cx)
+    }
+
+    /// Whether a modal or an overlay covers the page, so no selection on it may be
+    /// kept or copied (R3, R4).
+    fn selectable_surface_obstructed(&self, cx: &gpui::App) -> bool {
+        self.palette.is_some()
             || self.notes_panel.template_fill.is_some()
             || self.notes_panel.template_manager.is_some()
             || self.snippet_picker_open()
@@ -23471,7 +23534,12 @@ impl ShelluneView {
             || self.tab_rename.is_some()
             || self.batch.view().is_open()
             || self.paste_prompt_open(cx)
-        {
+    }
+
+    /// Whether a Markdown-bearing surface is currently visible and unobstructed by
+    /// another modal or overlay (R3).
+    fn markdown_surface_visible(&self, cx: &gpui::App) -> bool {
+        if self.selectable_surface_obstructed(cx) {
             return false;
         }
         #[cfg(test)]
@@ -32495,7 +32563,15 @@ impl Render for ShelluneView {
                 window.focus(&handle);
             }
         }
-        if !self.markdown_surface_visible(cx) && self.markdown_selection.has_selection() {
+        // The shared selection lives on a visible Markdown surface or in a read-only
+        // block the last frame drew (R4); anywhere else it is stale and is dropped, so
+        // Cmd/Ctrl+C cannot copy text the user no longer sees.
+        let readonly_visible = self.readonly_surface_visible(cx);
+        self.readonly_drawn.set(false);
+        if !self.markdown_surface_visible(cx)
+            && !readonly_visible
+            && self.markdown_selection.has_selection()
+        {
             self.markdown_selection.clear();
         }
         self.retired_overlay_focus
@@ -32820,10 +32896,11 @@ impl Render for ShelluneView {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                // Bubble-phase Cmd/Ctrl+C for partial Markdown selection (R3): runs ONLY
-                // when no focused TextField/TextArea consumed the shortcut (e.g. a field with
-                // its own selection or a masked password field), a Markdown surface is
-                // actively visible, and the terminal pane does not hold focus.
+                // Bubble-phase Cmd/Ctrl+C for the shared partial selection (R3, R4): runs
+                // ONLY when no focused TextField/TextArea consumed the shortcut (e.g. a
+                // field with its own selection or a masked password field), the selection
+                // is on a surface that is actively visible - a Markdown surface or a
+                // read-only block on any page - and the terminal pane does not hold focus.
                 let is_copy_shortcut = event.keystroke.key == "c"
                     && !event.keystroke.modifiers.shift
                     && !event.keystroke.modifiers.alt
@@ -32833,7 +32910,7 @@ impl Render for ShelluneView {
                         event.keystroke.modifiers.control && !event.keystroke.modifiers.platform
                     };
                 if is_copy_shortcut
-                    && this.markdown_surface_visible(cx)
+                    && (this.markdown_surface_visible(cx) || this.readonly_surface_visible(cx))
                     && !this.active_pane_owns_focus(window, cx)
                     && let Some(selected) = this.markdown_selection.selected_text()
                 {
@@ -33287,6 +33364,7 @@ impl Render for ShelluneView {
                 .children(self.toast_stack(cx))
                 .children(self.picker_probe(cx))
                 .children(self.markdown_probe(cx))
+                .children(self.readonly_probe())
                 // The start fading out over the page it became, above everything (R3).
                 .children(self.startup_crossfade()),
             )
