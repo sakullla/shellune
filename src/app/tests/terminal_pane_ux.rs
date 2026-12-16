@@ -1354,7 +1354,10 @@ async fn a_narrow_panel_folds_the_filters_into_a_drop_down(cx: &mut TestAppConte
     assert_eq!(filter(cx), shellune_terminal::BlockFilter::All);
     assert_eq!(sent_bytes(&first, cx), before, "the walk writes nothing");
 
-    // Wide enough, the chips are back.
+    // Wide enough, the chips are back, and a list left open on the drop-down is
+    // closed with it: nothing is drawn for it to stand on.
+    click(cx, "terminal.blocks.filter");
+    assert!(cx.update(|_window, app| first.read(app).block_filter_menu_open_for_test()));
     cx.simulate_resize(size(px(1920.0), px(900.0)));
     cx.run_until_parked();
     redraw(cx);
@@ -1362,8 +1365,81 @@ async fn a_narrow_panel_folds_the_filters_into_a_drop_down(cx: &mut TestAppConte
         !cx.update(|_window, app| first.read(app).block_filters_folded_for_test()),
         "half of a 1920 window holds the five filters"
     );
+    assert!(
+        !cx.update(|_window, app| first.read(app).block_filter_menu_open_for_test()),
+        "the folded list closes once the filters are chips again"
+    );
     click(cx, "terminal.blocks.filter.zero");
     assert_eq!(filter(cx), shellune_terminal::BlockFilter::ExitedZero);
+}
+
+/// A menu of the blocks panel that is no longer drawn does not keep the window's
+/// Escape: "More" left open when a full-screen program takes the alternate screen is
+/// closed with the panel it stood in, and the next Escape is the program's (R5).
+#[gpui::test]
+async fn a_more_menu_hidden_by_the_alternate_screen_leaves_escape_to_the_program(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"", Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane().cloned())
+        .expect("the session has a terminal");
+    feed_blocks(&pane, cx, &[("echo hi", "hi", "133;D;0")]);
+    click(cx, "terminal.block.details.1");
+    redraw(cx);
+    click(cx, "terminal.block.detail.more");
+    redraw(cx);
+    assert!(cx.update(|_window, app| pane.read(app).block_more_open_for_test()));
+
+    // A program takes the screen: the panel and its menu are not drawn any more.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049h", cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.update(|_window, app| pane.read(app).alternate_for_test()));
+    assert!(
+        !cx.update(|_window, app| pane.read(app).shows_blocks_for_test()),
+        "the alternate screen hides the blocks panel"
+    );
+    // The test window keeps a selector's last bounds, so the menu's absence is read
+    // from the state it is drawn from.
+    assert!(
+        !cx.update(|_window, app| pane.read(app).block_more_open_for_test()),
+        "a menu that is not drawn is not open"
+    );
+
+    let before = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let mut expected = before;
+    expected.extend_from_slice(b"\x1b");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        expected,
+        "the first Escape after the program took the screen is the program's"
+    );
+
+    // Back on the primary screen the panel returns without the menu.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049l", cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.update(|_window, app| pane.read(app).shows_blocks_for_test()));
+    assert!(
+        !cx.update(|_window, app| pane.read(app).block_more_open_for_test()),
+        "the menu does not come back with the panel"
+    );
 }
 
 /// The blocks panel never takes more than half of the grid's frame, so the terminal

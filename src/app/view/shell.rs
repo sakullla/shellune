@@ -151,6 +151,16 @@ pub(super) struct SessionBarParts {
 /// ([`ShelluneView::header_compact`]).
 const HEADER_FULL_ROW: f32 = 380.0;
 
+/// The logical blank lead of a compact top row before its first control, on platforms
+/// whose window buttons do not sit there (R2, R9).
+///
+/// On Windows at 115% text the compact row's fixed parts - this lead, the hosts tab,
+/// the list of every tab, the new-tab control, a pointer's width of caption, the page
+/// tools and the three window buttons - have to leave a 430-wide window room for one
+/// tab at [`theme::Metrics::tab_compact_min_width`]; the full row's
+/// [`spacing::SNUG`] lead did not.
+const COMPACT_ROW_LEAD: f32 = spacing::HAIRLINE;
+
 /// Subtle right hairline opacity separating the left global activity rail from the
 /// workspace secondary Chrome sidebar or inset sheet.
 const RAIL_BORDER_ALPHA: f32 = 0.55;
@@ -570,9 +580,14 @@ impl ShelluneView {
                 .flex_none()
                 .items_center()
                 .h(height)
-                .pl(metrics.scale(spacing::SNUG))
-                // A compact row keeps the blank lead, which still drags the window, and
-                // gives the mark's room to the current tab (R2, R9).
+                // A compact row keeps a narrow blank lead, which still drags the window,
+                // and gives the mark's room and the rest of the lead to the current tab
+                // (R2, R9): see [`COMPACT_ROW_LEAD`].
+                .pl(metrics.scale(if compact {
+                    COMPACT_ROW_LEAD
+                } else {
+                    spacing::SNUG
+                }))
                 .when(!compact, |row| {
                     row.pr(metrics.scale(spacing::TIGHT))
                         .child(brand_mark(metrics.scale(BRAND_MARK_SIZE), metrics))
@@ -628,12 +643,19 @@ impl ShelluneView {
             .overflow_hidden()
             .when(has_tabs, |row| row.child(self.tab_strip(window, cx)));
 
+        let controls = self.window_controls(window, cx);
+        // The page tools keep a margin from the window's edge; the window buttons that
+        // follow them on Windows are their own margin, and a compact row gives that
+        // room to the current tab instead (R2, R9).
+        let trailing_margin = !(compact && controls.is_some());
         let trailing = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(metrics.scale(spacing::HALF))
-            .pr(metrics.scale(spacing::HAIRLINE))
+            .when(trailing_margin, |row| {
+                row.pr(metrics.scale(spacing::HAIRLINE))
+            })
             .when(!shows_rail && !compact && self.can_focus_mode(), |row| {
                 let tooltip = match self.keymap.label("view.focus") {
                     Some(shortcut) => format!("{} ({shortcut})", ux.focus_mode_enter),
@@ -662,7 +684,6 @@ impl ShelluneView {
             .child(self.palette_control(cx))
             .when(!shows_rail, |row| row.child(self.settings_button(cx)));
 
-        let controls = self.window_controls(window, cx);
         div()
             .flex()
             .flex_none()
@@ -1724,7 +1745,15 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .when(has_tabs, |row| row.ml(metrics.scale(spacing::HAIRLINE)))
+            // Apart from the list of every tab beside it; a compact row keeps the
+            // two pointer targets only just apart, for the current tab's room (R2).
+            .when(has_tabs, |row| {
+                row.ml(metrics.scale(if compact {
+                    spacing::HALF
+                } else {
+                    spacing::HAIRLINE
+                }))
+            })
             .child(button);
         // Records where the control is drawn, for the menu that hangs from it.
         let anchor = self.shell_menu_anchor.clone();

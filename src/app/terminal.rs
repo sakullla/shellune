@@ -2022,6 +2022,11 @@ pub struct TerminalPane {
     block_filter_menu_open: bool,
     /// Whether the open details' "More" menu - the copies and the note - is open (R5).
     block_more_open: bool,
+    /// Which of the two panel menus above the frame being built drew. An open menu
+    /// whose surface was not drawn - the panel hidden by the alternate screen, the
+    /// filters back on one line of chips, the details gone - is closed after the
+    /// frame, so it cannot spend the window's next Escape (R5).
+    block_menus_drawn: std::cell::Cell<BlockMenusDrawn>,
     /// The selected row of the block list, an index into the cached id list.
     block_row: usize,
     /// The block whose details are open, when one is.
@@ -2359,6 +2364,15 @@ pub enum SearchPart {
     Close,
 }
 
+/// Which of the command blocks panel's menus a frame drew (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BlockMenusDrawn {
+    /// The open details' "More" menu.
+    more: bool,
+    /// The folded filters' list.
+    filters: bool,
+}
+
 /// One stop of the command blocks panel's keyboard order (ADR-6).
 ///
 /// The order is the filters, then the row list, then the detail actions of an open
@@ -2658,6 +2672,7 @@ impl TerminalPane {
             block_filters_folded: std::cell::Cell::new(false),
             block_filter_menu_open: false,
             block_more_open: false,
+            block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -2812,6 +2827,7 @@ impl TerminalPane {
             block_filters_folded: std::cell::Cell::new(false),
             block_filter_menu_open: false,
             block_more_open: false,
+            block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -2966,6 +2982,7 @@ impl TerminalPane {
             block_filters_folded: std::cell::Cell::new(false),
             block_filter_menu_open: false,
             block_more_open: false,
+            block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -3117,6 +3134,7 @@ impl TerminalPane {
             block_filters_folded: std::cell::Cell::new(false),
             block_filter_menu_open: false,
             block_more_open: false,
+            block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -3303,6 +3321,7 @@ impl TerminalPane {
             block_filters_folded: std::cell::Cell::new(false),
             block_filter_menu_open: false,
             block_more_open: false,
+            block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -3549,6 +3568,7 @@ impl TerminalPane {
             block_filters_folded: std::cell::Cell::new(false),
             block_filter_menu_open: false,
             block_more_open: false,
+            block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -4101,6 +4121,7 @@ impl TerminalPane {
             block_filters_folded: std::cell::Cell::new(false),
             block_filter_menu_open: false,
             block_more_open: false,
+            block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
             block_row: 0,
             block_details: None,
             listed_ids: None,
@@ -7564,6 +7585,41 @@ impl TerminalPane {
             return true;
         }
         false
+    }
+
+    /// Closes what of the command blocks panel the frame just built did not draw (R5).
+    ///
+    /// The panel's menus are open while their flags say so, and the window's Escape
+    /// reads those flags ([`Self::close_topmost_overlay`]). A surface can stop being
+    /// drawn without anyone closing it - the alternate screen hides the panel, a wider
+    /// panel unfolds the filters into chips, the details' block is gone - and a flag
+    /// left set would spend the next Escape on a menu nobody sees instead of handing
+    /// it to the program.
+    fn forget_undrawn_block_layers(&mut self) {
+        let drawn = self.block_menus_drawn.get();
+        if self.block_more_open && !drawn.more {
+            self.block_more_open = false;
+            if matches!(self.blocks_part, BlocksPart::DetailMenu(_)) {
+                let details = self
+                    .block_details
+                    .is_some_and(|id| self.core.command_block_meta(id).is_some());
+                self.blocks_part = if details {
+                    BlocksPart::Detail(self.detail_actions().len() - 1)
+                } else {
+                    BlocksPart::Rows
+                };
+            }
+        }
+        if self.block_filter_menu_open && !drawn.filters {
+            self.block_filter_menu_open = false;
+        }
+    }
+
+    /// Whether the folded filters' list is open, for a test.
+    #[cfg(test)]
+    #[must_use]
+    pub fn block_filter_menu_open_for_test(&self) -> bool {
+        self.block_filter_menu_open
     }
 
     /// The menu cursor's row, for tests that walk a menu by key.
@@ -12484,6 +12540,10 @@ impl TerminalPane {
             }));
         let mut wrapper = div().relative().flex_none().child(button);
         if self.block_more_open {
+            self.block_menus_drawn.set(BlockMenusDrawn {
+                more: true,
+                ..self.block_menus_drawn.get()
+            });
             let menu = self.block_more_menu(block, metrics, cx);
             wrapper = wrapper.child(block_popover(
                 "terminal.block.detail.more.backdrop",
@@ -13281,6 +13341,10 @@ impl TerminalPane {
         }));
         let mut wrapper = div().relative().flex_none().min_w_0().child(trigger);
         if open {
+            self.block_menus_drawn.set(BlockMenusDrawn {
+                filters: true,
+                ..self.block_menus_drawn.get()
+            });
             let mut menu = components::menu_card("terminal.blocks.filter.menu", metrics);
             for (index, filter) in BLOCK_FILTERS.iter().copied().enumerate() {
                 let selector = match filter {
@@ -15122,6 +15186,7 @@ impl Render for TerminalPane {
         let scroll_bottom = self.scroll_bottom_pill(metrics, overlay_layout, pill.as_ref(), cx);
         let link_target = self.link_target_hint(metrics, overlay_layout);
         let viewport_size = window.viewport_size();
+        self.block_menus_drawn.set(BlockMenusDrawn::default());
         let block_panel = if show_blocks {
             Some(theme::enter(
                 self.block_overlay(metrics, overlay_layout, viewport_size, cx),
@@ -15131,6 +15196,7 @@ impl Render for TerminalPane {
         } else {
             None
         };
+        self.forget_undrawn_block_layers();
         // The pane's own chrome - the status line, the find bar, the menu - is drawn in
         // the terminal's palette, so a dark terminal in a light window is dark to its
         // edges. The window's palette comes back after. The paste confirmation is not

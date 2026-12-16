@@ -89,6 +89,14 @@ const KEYS_ROW_OVERSCAN: f32 = 260.0;
 /// Estimated unscaled height of one standard Keyboard Shortcuts row before first measurement.
 const KEYS_ROW_DEFAULT_HEIGHT: f32 = 60.0;
 
+/// Estimated unscaled offset of the first Keyboard Shortcuts row inside the settings
+/// scroll area, used until the rows' real origin has been measured.
+const KEYS_ROWS_DEFAULT_ORIGIN: f32 = 100.0;
+
+/// A Keyboard Shortcuts row height change smaller than this, in pixels, is layout
+/// rounding: it neither replaces the measured height nor moves the scroll offset.
+const KEYS_ROW_REMEASURE_SLACK: f32 = 0.5;
+
 /// Overscan around the visible scroll viewport for Installed Font Picker rows, in pixels.
 const FONT_PICKER_ROW_OVERSCAN: f32 = 120.0;
 
@@ -5268,7 +5276,9 @@ impl ShelluneView {
                         let offset_y = self.settings_scroll.offset().y;
                         let vis_top = -offset_y;
                         let vis_bottom = vis_top + area.size.height;
-                        let rows_origin_y = state.origin_y.unwrap_or_else(|| metrics.scale(100.0));
+                        let rows_origin_y = state
+                            .origin_y
+                            .unwrap_or_else(|| metrics.scale(KEYS_ROWS_DEFAULT_ORIGIN));
                         let overscan = px(KEYS_ROW_OVERSCAN);
                         let rel_top = vis_top - rows_origin_y - overscan;
                         let rel_bottom = vis_bottom - rows_origin_y + overscan;
@@ -5401,13 +5411,13 @@ impl ShelluneView {
                                     *slot = Some(measured);
                                 }
                                 if bounds.bottom() < scroll_bounds.origin.y
-                                    && (measured - prev).abs() > px(0.5)
+                                    && (measured - prev).abs() > px(KEYS_ROW_REMEASURE_SLACK)
                                 {
                                     above_delta += measured - prev;
                                 }
                             }
                         }
-                        if !pending_reveal && above_delta.abs() > px(0.5) {
+                        if !pending_reveal && above_delta.abs() > px(KEYS_ROW_REMEASURE_SLACK) {
                             let max_y = scroll.max_offset().height;
                             let next_y = if max_y > px(0.0) {
                                 (offset.y - above_delta).clamp(-max_y, px(0.0))

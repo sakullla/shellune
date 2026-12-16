@@ -3,8 +3,13 @@
 //! extra environment variables. They are kept in this device's preferences and never
 //! synced, and the default shell is remembered by its name.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::prelude::*;
-use gpui::{Context, Div, Entity, KeyDownEvent, SharedString, Window, div, px};
+use gpui::{
+    Bounds, Context, Div, Entity, KeyDownEvent, Pixels, ScrollHandle, SharedString, Window, div, px,
+};
 
 use super::ShelluneView;
 use super::proxy_form::StopKey;
@@ -36,6 +41,10 @@ pub(crate) struct ShellProfileEditor {
     env: Entity<TextField>,
     /// Why the last save was refused.
     error: Option<String>,
+    /// Whether the form still has to be brought into the settings' view: it opens
+    /// under the list, which can sit at the bottom of the page, and its fields and
+    /// Save button must not open below the fold (R6).
+    reveal: Rc<Cell<bool>>,
 }
 
 impl ShellProfileEditor {
@@ -117,6 +126,7 @@ impl ShelluneView {
             cwd,
             env,
             error: None,
+            reveal: Rc::new(Cell::new(true)),
         });
         cx.notify();
     }
@@ -571,11 +581,34 @@ impl ShelluneView {
                                 .child(entity.clone()),
                         )
                 };
+            // The form opens where the list ends, which can be the bottom of the page:
+            // once it is laid out, the page scrolls just far enough to show it whole.
+            let reveal = editor.reveal.clone();
+            let scroll = self.settings_scroll.clone();
+            let margin = metrics.scale(spacing::TIGHT);
             let mut form = div()
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(metrics.scale(spacing::TIGHT))
                 .debug_selector(|| "settings.shell_profile.form".to_owned())
+                .child(
+                    gpui::canvas(
+                        move |bounds, window, _cx| {
+                            if !reveal.get() || scroll.bounds().size.height <= px(0.0) {
+                                return;
+                            }
+                            reveal.set(false);
+                            if let Some(offset) = revealed_form_offset(&scroll, bounds, margin) {
+                                scroll.set_offset(gpui::point(scroll.offset().x, offset));
+                                window.refresh();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .child(
                     components::form_row(metrics)
                         .child(field(
@@ -682,4 +715,26 @@ impl ShelluneView {
         }
         column
     }
+}
+
+/// The settings scroll offset that shows the whole profile form, moving the page as
+/// little as it can, or `None` when the form is already in view (R6).
+///
+/// The form's bottom - its Save button - is brought up to the bottom of the visible
+/// area with a margin, but never so far that the form's first field leaves the top: a
+/// form taller than the area shows its fields first.
+fn revealed_form_offset(
+    scroll: &ScrollHandle,
+    form: Bounds<Pixels>,
+    margin: Pixels,
+) -> Option<Pixels> {
+    let area = scroll.bounds();
+    let overflow = form.bottom() + margin - area.bottom();
+    let room_above = form.top() - area.top();
+    let shift = overflow.min(room_above);
+    if shift <= px(0.0) {
+        return None;
+    }
+    let offset = scroll.offset().y - shift;
+    Some(offset.max(-scroll.max_offset().height))
 }
