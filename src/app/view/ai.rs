@@ -5262,10 +5262,28 @@ impl ShelluneView {
         // whole width; it scrolls on its own and follows new text down until the reader
         // scrolls away from its end (R1, R2, R8).
         let slack = metrics.scale(AI_FOLLOW_SLACK);
-        let way_down = self.ai_panel.way_down(&conv_id, slack);
         // A reply streaming into another conversation is not drawn here (R2).
         let partial = self.ai_panel.partial_for(&conv_id);
         let is_empty_chat = messages.is_empty() && partial.is_none();
+        // The empty page opens at its top: its heading and the line on what is sent
+        // come first, and a jump to the end that a new or cleared thread asked for
+        // would push them off a short panel (R11). The reader may still scroll it;
+        // only the frame a new empty page first appears in starts it over.
+        if is_empty_chat {
+            if self.ai_panel.empty_page_conversation.as_deref() != Some(conv_id.as_str()) {
+                self.ai_panel.empty_page_conversation = Some(conv_id.clone());
+                self.ai_panel.scroll = gpui::ScrollHandle::new();
+                self.ai_panel.last_scroll_offset = px(0.0);
+            }
+        } else {
+            self.ai_panel.empty_page_conversation = None;
+        }
+        // Nothing on the empty page is newer than the rest, so it offers no way down.
+        let way_down = if is_empty_chat {
+            None
+        } else {
+            self.ai_panel.way_down(&conv_id, slack)
+        };
         // The dialog is centred, so a transcript that grew line by line moved the
         // thread bar, its open menu and the composer under the pointer while a reply
         // streamed. A conversation takes the transcript's full height at once and the
@@ -6836,6 +6854,7 @@ impl ShelluneView {
             )
             .child(
                 div()
+                    .debug_selector(|| "ai.empty.title".to_owned())
                     .w_full()
                     .max_w(copy_max)
                     .min_w_0()
@@ -6848,6 +6867,7 @@ impl ShelluneView {
             )
             .child(
                 div()
+                    .debug_selector(|| "ai.empty.privacy".to_owned())
                     .w_full()
                     .max_w(copy_max)
                     .min_w_0()
@@ -13282,7 +13302,28 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_way_down_for_test(&self) -> Option<bool> {
         let slack = self.metrics().scale(AI_FOLLOW_SLACK);
-        self.ai_panel.way_down(&self.ai_conversation_id(), slack)
+        let conversation = self.ai_conversation_id();
+        // The empty page offers no way down, as the transcript's draw decides (R11).
+        let empty = self
+            .ai_history
+            .get(&conversation)
+            .is_none_or(|conv| conv.messages.is_empty())
+            && self.ai_panel.partial_for(&conversation).is_none();
+        if empty {
+            return None;
+        }
+        self.ai_panel.way_down(&conversation, slack)
+    }
+
+    /// Scrolls the transcript `distance` down from its top, the way its End and Page
+    /// keys do, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_scroll_transcript_for_test(&mut self, distance: f32) {
+        self.ai_panel
+            .scroll
+            .set_offset(gpui::point(px(0.0), px(-distance)));
+        let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+        self.ai_panel.sync_follow(slack);
     }
 
     /// Whether the transcript on screen draws a streaming reply, for a test.

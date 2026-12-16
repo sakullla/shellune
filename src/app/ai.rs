@@ -1264,6 +1264,10 @@ pub struct AiPanelState {
     pub transcript_focus: Option<FocusHandle>,
     /// Last offset observed while deciding whether the reader follows the end.
     pub last_scroll_offset: Pixels,
+    /// The conversation whose empty page the transcript last drew. The empty page opens
+    /// at its top - its heading and what is sent - so a draw of a different empty
+    /// page, or of one that just became empty, starts at offset 0 (R11).
+    pub empty_page_conversation: Option<String>,
     /// Message index - a question or a reply - the keyboard is on while the transcript
     /// has the keys (R7).
     pub keyboard_reply: Option<(String, usize)>,
@@ -1349,6 +1353,7 @@ impl AiPanelState {
             scroll: ScrollHandle::new(),
             transcript_focus: None,
             last_scroll_offset: px(0.0),
+            empty_page_conversation: None,
             keyboard_reply: None,
             transcript_has_keys: false,
             turn_contexts: HashMap::new(),

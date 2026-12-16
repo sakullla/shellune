@@ -3268,6 +3268,104 @@ fn an_empty_conversation_list_offers_a_new_conversation(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("ai.empty_chat").is_some());
 }
 
+/// Asserts that `selector` was drawn wholly inside the transcript's scroll viewport.
+fn assert_in_transcript_viewport(cx: &mut VisualTestContext, selector: &'static str, what: &str) {
+    let viewport = bounds_of(cx, "ai.transcript.lines");
+    let inner = bounds_of(cx, selector);
+    assert!(
+        inner.size.height > px(0.0) && inner.size.width > px(0.0),
+        "{what}: {selector} was measured with an empty box: {inner:?}"
+    );
+    assert!(
+        inner.top() >= viewport.top() - px(0.5) && inner.bottom() <= viewport.bottom() + px(0.5),
+        "{what}: {selector} is not inside the transcript's viewport: {inner:?} in {viewport:?}"
+    );
+}
+
+/// The empty page beside a terminal opens at its top in the docked panel at 1120x720
+/// with the command blocks open: its heading and the line on what is sent are in view
+/// on the first draw, in English and in Chinese, and a page that becomes empty again
+/// opens at its top too (R11).
+#[cfg(feature = "ui-capture")]
+#[gpui::test]
+fn the_empty_page_beside_a_terminal_opens_at_its_heading(cx: &mut TestAppContext) {
+    use crate::app::capture::scenarios::{SCENARIOS, Variant, install};
+    let scenario = SCENARIOS
+        .iter()
+        .find(|scenario| scenario.id == "ai-empty-terminal")
+        .expect("the ai-empty-terminal capture scenario");
+    for (base, locale) in [
+        (Variant::dark(), Locale::English),
+        (Variant::light(), Locale::Chinese),
+    ] {
+        let what = format!("{locale:?}");
+        let dir = TempDir::new(&format!("ai-empty-top-{locale:?}"));
+        (scenario.prepare)(&dir.path()).unwrap_or_else(|error| panic!("{what}: {error}"));
+        let destination = (scenario.start)().destination();
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, vcx) = sync_window(cx, &dir, &secrets, destination);
+        let variant = scenario.variant(Variant { locale, ..base });
+        assert_eq!((variant.width, variant.height), (1120.0, 720.0));
+        vcx.simulate_resize(size(px(variant.width), px(variant.height)));
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            view.update(app, |view, cx| {
+                install(scenario, variant, view, window, cx)
+                    .unwrap_or_else(|error| panic!("{what}: {error}"));
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).workspace().locale()),
+            locale
+        );
+        assert!(
+            vcx.debug_bounds("ai.side_panel").is_some(),
+            "{what}: docked"
+        );
+        let (offset, max, _, _) =
+            vcx.update(|_window, app| view.read(app).ai_transcript_for_test());
+        assert!(
+            max > 0.0,
+            "{what}: the fixture's empty page overflows the docked panel, so where it \
+             opens matters ({max})"
+        );
+        assert_eq!(offset, 0.0, "{what}: the empty page opens at its top");
+        assert_in_transcript_viewport(vcx, "ai.empty.title", &what);
+        assert_in_transcript_viewport(vcx, "ai.empty.privacy", &what);
+        assert!(
+            vcx.update(|_window, app| view.read(app).ai_way_down_for_test())
+                .is_none(),
+            "{what}: the empty page offers no way down to newer text"
+        );
+
+        // The reader may still scroll it: a later draw keeps where the reader went.
+        vcx.update(|_window, app| {
+            view.update(app, |view, _cx| view.ai_scroll_transcript_for_test(max));
+        });
+        for _ in 0..2 {
+            vcx.update(|window, _app| window.refresh());
+            vcx.run_until_parked();
+        }
+        let (offset, _, _, _) = vcx.update(|_window, app| view.read(app).ai_transcript_for_test());
+        assert_eq!(offset, -max, "{what}: a scrolled empty page stays scrolled");
+
+        // A new conversation is a new empty page: it opens at its top as well, although
+        // starting it asked the transcript to jump to its end.
+        vcx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.ai_new_thread(cx);
+            });
+        });
+        vcx.run_until_parked();
+        let (offset, _, _, _) = vcx.update(|_window, app| view.read(app).ai_transcript_for_test());
+        assert_eq!(offset, 0.0, "{what}: a new empty page opens at its top");
+        assert_in_transcript_viewport(vcx, "ai.empty.title", &what);
+        assert_in_transcript_viewport(vcx, "ai.empty.privacy", &what);
+        close_test_windows(cx);
+    }
+}
+
 /// The two capture scenes of the empty page beside a terminal and the sectioned list
 /// install their fixtures and reach the state they claim (R11, R12).
 #[cfg(feature = "ui-capture")]

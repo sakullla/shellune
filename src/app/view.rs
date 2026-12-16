@@ -2525,13 +2525,24 @@ impl ShelluneView {
         let id = self.attach_capture_session(shell, content, Some(window), cx);
         self.pane_of(id).map(|_| id)
     }
-    /// Records why a capture session ended, the way a lost connection does (R2).
+    /// Records why a capture session ended, the way a lost connection does (R2, R4).
     ///
     /// The transport is synthetic, so this is the only thing that turns a display-only
-    /// session into the disconnected one the shot is about. Nothing is retried and no
-    /// network session exists to be told.
+    /// session into the disconnected one the shot is about. As on the real path the
+    /// pane ends first - so its grid is drawn as ended output - and then the session
+    /// record states the reason. Nothing is retried and no network session exists to
+    /// be told.
     #[cfg(feature = "ui-capture")]
-    pub fn capture_end_session(&mut self, id: SessionId, failure: SessionFailure) {
+    pub fn capture_end_session(
+        &mut self,
+        id: SessionId,
+        failure: SessionFailure,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.pane_for(id).cloned() {
+            let ended = failure.clone();
+            pane.update(cx, |pane, cx| pane.capture_end(ended, cx));
+        }
         self.workspace.session_failed(id, failure);
         self.workspace.clear_session_failure();
     }

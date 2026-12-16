@@ -1649,6 +1649,62 @@ async fn an_ended_session_dims_its_last_screen_and_its_output_still_copies(
     );
 }
 
+/// The disconnected capture ends its pane the way a lost source does, not only the
+/// session record: the pane is Lost with the fixture's reason, so its grid is drawn in
+/// the dimmed ink the shot is evidence of, and the banner states the same reason (R4).
+#[cfg(feature = "ui-capture")]
+#[gpui::test]
+fn the_disconnected_capture_ends_its_pane_so_the_grid_dims(cx: &mut TestAppContext) {
+    use crate::app::capture::scenarios::{SCENARIOS, Variant, install};
+    let scenario = SCENARIOS
+        .iter()
+        .find(|scenario| scenario.id == "terminal-disconnected")
+        .expect("the terminal-disconnected capture scenario");
+    let dir = TempDir::new("capture-disconnected-dims");
+    (scenario.prepare)(&dir.path()).unwrap_or_else(|error| panic!("{error}"));
+    let destination = (scenario.start)().destination();
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, vcx) = sync_window(cx, &dir, &secrets, destination);
+    let variant = scenario.variant(Variant::dark());
+    vcx.simulate_resize(size(px(variant.width), px(variant.height)));
+    vcx.run_until_parked();
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            install(scenario, variant, view, window, cx).unwrap_or_else(|error| panic!("{error}"));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_window, app| {
+        (scenario.ready)(view.read(app), app).unwrap_or_else(|error| panic!("{error}"));
+    });
+    let pane = vcx
+        .update(|_window, app| view.read(app).pane().cloned())
+        .expect("the disconnected terminal is on screen");
+    assert!(
+        matches!(
+            vcx.update(|_window, app| pane.read(app).state().clone()),
+            PaneState::Lost(SessionFailure::ConnectionLost)
+        ),
+        "the pane itself ended with the fixture's reason"
+    );
+    let id = vcx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("the session is active");
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).workspace().status(id))
+            .map(|status| status.phase()),
+        Some(SessionPhase::Ended),
+        "and the session record says it ended"
+    );
+    // The grid's dimming follows the pane's state alone (the ink is covered by
+    // an_ended_session_dims_its_last_screen_and_its_output_still_copies); a pane that
+    // takes no input draws its output dimmed.
+    assert!(
+        !vcx.update(|_window, app| pane.read(app).state().accepts_input()),
+        "the pane takes no input, so its grid is drawn dimmed"
+    );
+}
+
 /// The tools menu's grid size row is a statement: it cannot be walked to, a hairline
 /// separates it from the commands, and pressing it changes nothing (R6).
 #[gpui::test]

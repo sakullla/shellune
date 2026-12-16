@@ -961,7 +961,7 @@ fn show_disconnected(
         .next()
         .ok_or_else(|| "the host fixture is empty".to_owned())?;
     let id = view.attach_capture_remote_session(&host, TRANSCRIPT.as_bytes(), Some(window), cx);
-    view.capture_end_session(id, SessionFailure::ConnectionLost);
+    view.capture_end_session(id, SessionFailure::ConnectionLost, cx);
     Ok(())
 }
 
@@ -988,7 +988,7 @@ fn show_banner_failed(
         .ok_or_else(|| "the host fixture is empty".to_owned())?;
     let id = view.attach_capture_remote_session(&host, TRANSCRIPT.as_bytes(), Some(window), cx);
     view.capture_reconnecting(id);
-    view.capture_end_session(id, SessionFailure::TimedOut);
+    view.capture_end_session(id, SessionFailure::TimedOut, cx);
     Ok(())
 }
 
@@ -1025,6 +1025,7 @@ fn show_banner_long(
             host: host.target(),
             reason: LONG_DIAGNOSTIC.to_owned(),
         },
+        cx,
     );
     view.capture_open_diagnostic(id);
     Ok(())

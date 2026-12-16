@@ -5107,15 +5107,11 @@ impl TerminalPane {
                 false
             }
             SourceEvent::Lost(reason) => {
-                self.discard_protocol_writes();
                 // The session did start; what failed is reading it. Saying it "could
                 // not be started" would send the user to fix a launch that worked, so
-                // the pane states the loss as a loss (R17). The waiting paste ends
-                // with it for the same reason as at the exit above.
-                self.set_pending_paste(None);
-                self.state = PaneState::Lost(self.origin.lost_failure(reason));
-                self.automation_session_ended();
-                self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
+                // the pane states the loss as a loss (R17).
+                let failure = self.origin.lost_failure(reason);
+                self.end_as_lost(failure, cx);
                 false
             }
             SourceEvent::X11(status) => {
@@ -5135,6 +5131,26 @@ impl TerminalPane {
                 self.state.accepts_input()
             }
         }
+    }
+
+    /// Ends a session that was live, the way a lost source does: what was waiting to be
+    /// written is dropped, the waiting paste ends with it for the same reason as at an
+    /// exit, and the pane states the loss.
+    fn end_as_lost(&mut self, failure: SessionFailure, cx: &mut Context<Self>) {
+        self.discard_protocol_writes();
+        self.set_pending_paste(None);
+        self.state = PaneState::Lost(failure);
+        self.automation_session_ended();
+        self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
+    }
+
+    /// Ends a capture session through the same step a lost source takes (R4), with the
+    /// reason the fixture states, so the pane draws what a disconnected terminal draws.
+    /// No transport exists behind it to be told.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_end(&mut self, failure: SessionFailure, cx: &mut Context<Self>) {
+        self.end_as_lost(failure, cx);
+        cx.notify();
     }
 
     /// Shows output the transfer detection let through: the log, the grid, the
