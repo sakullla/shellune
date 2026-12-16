@@ -19,6 +19,9 @@ locale_table! {
         tab_panes_tip: "{count} panes: {names}", "{count} 个窗格：{names}";
         /// What goes between two pane names in [`Self::tab_panes_tip`].
         tab_panes_separator: ", ", "、";
+        /// How many panes a split tab holds, beside its name in the list of every tab:
+        /// `{count}` is the number of panes.
+        tab_list_panes: "{count} panes", "{count} 个窗格";
     }
 }
 

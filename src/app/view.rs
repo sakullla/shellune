@@ -30591,9 +30591,64 @@ impl ShelluneView {
             .retain(|tab, _| layout.tab(*tab).is_some());
     }
 
+    /// Puts the keyboard on the current tab of the strip, which is how a keyboard user
+    /// reaches the strip at all: Tab stays with the terminal, so this is its own action
+    /// (`tabs.focus_strip`, R2). Nothing happens while the strip is not drawn - focus
+    /// mode, a desktop in full screen, no tabs - or while a dialog holds the keyboard.
+    pub(super) fn focus_tab_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop_fullscreen.is_some()
+            || self.focus_mode
+            || self.palette.is_some()
+            || self.has_blocking_modal(cx)
+        {
+            return;
+        }
+        let layout = self.workspace.layout();
+        let Some((index, tab)) = layout
+            .active_tab_id()
+            .and_then(|id| layout.tabs().iter().position(|tab| tab.id() == id))
+            .or_else(|| (!layout.tabs().is_empty()).then_some(0))
+            .and_then(|index| layout.tabs().get(index).map(|tab| (index, tab.id())))
+        else {
+            return;
+        };
+        self.focus_strip_tab(index, tab, window, cx);
+    }
+
+    /// Moves the keyboard onto the strip's tab at `index` and scrolls it into view.
+    fn focus_strip_tab(
+        &mut self,
+        index: usize,
+        tab: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A close or a tab switch on the way may have asked for the pane's keyboard on
+        // the next frame; the strip keeps it instead, and Escape gives it back.
+        self.pane_focus_pending = None;
+        self.restore_focus_pending = false;
+        let handle = self.tab_focus_handle(tab, cx);
+        window.focus(&handle);
+        if !self.header_compact() {
+            self.tab_scroll.scroll_to_item(index);
+        }
+        cx.notify();
+    }
+
+    /// Whether one of the strip's tabs holds the keyboard.
+    pub(super) fn keyboard_on_tab_strip(&self, window: &Window) -> bool {
+        self.tab_focuses
+            .borrow()
+            .values()
+            .any(|focus| focus.is_focused(window))
+    }
+
     /// What a key does on the tab at `index` while the keyboard is on it (R2): Enter
-    /// or Space shows it, Left and Right move to the neighbouring tab, and Delete closes
-    /// it - the close button the tab now shows.
+    /// or Space shows it, Left and Right move to the neighbouring tab, Delete closes
+    /// it - the close button the tab now shows - and Escape goes back to the pane.
+    ///
+    /// A compact row draws the current tab alone, so there Left and Right show the
+    /// neighbouring tab as they reach it; the keyboard stays on the strip.
     pub(super) fn tab_key(
         &mut self,
         index: usize,
@@ -30618,11 +30673,19 @@ impl ShelluneView {
                 } else {
                     Some(index + 1).filter(|next| *next < count)
                 };
-                if let Some(tab) = next.and_then(|next| self.workspace.layout().tabs().get(next)) {
-                    let handle = self.tab_focus_handle(tab.id(), cx);
-                    window.focus(&handle);
-                    cx.notify();
+                let Some((next, tab)) = next.and_then(|next| {
+                    self.workspace
+                        .layout()
+                        .tabs()
+                        .get(next)
+                        .map(|tab| (next, tab.id()))
+                }) else {
+                    return;
+                };
+                if self.header_compact() {
+                    self.select_tab(next, window, cx);
                 }
+                self.focus_strip_tab(next, tab, window, cx);
             }
             "delete" => {
                 cx.stop_propagation();
@@ -30632,18 +30695,42 @@ impl ShelluneView {
                     Some(id) => self.request_close_tab_anchor(id, cx),
                     None => self.close_pending_tab(index, cx),
                 }
+                // A tab that closed at once leaves the keyboard on its neighbour, so
+                // the strip can be walked on; with no tab left it goes back to the page.
+                if self.workspace.layout().tabs().len() < count {
+                    let left = self.workspace.layout().tabs().len();
+                    let neighbour = index.min(left.saturating_sub(1));
+                    match self
+                        .workspace
+                        .layout()
+                        .tabs()
+                        .get(neighbour)
+                        .map(|tab| tab.id())
+                    {
+                        Some(tab) => self.focus_strip_tab(neighbour, tab, window, cx),
+                        None => self.restore_focus(window, cx),
+                    }
+                }
+            }
+            "escape" => {
+                // Reached only when Escape is not bound to the window's own dismiss.
+                cx.stop_propagation();
+                self.restore_focus(window, cx);
+                cx.notify();
             }
             _ => {}
         }
     }
 
-    /// Puts the keyboard on the strip's tab at `index`, as keyboard navigation does.
+    /// The strip's tab the keyboard is on, if any, for the tests.
     #[cfg(test)]
-    pub fn focus_tab_for_test(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.workspace.layout().tabs().get(index) {
-            let handle = self.tab_focus_handle(tab.id(), cx);
-            window.focus(&handle);
-        }
+    pub fn tab_keyboard_index_for_test(&self, window: &Window) -> Option<usize> {
+        let focuses = self.tab_focuses.borrow();
+        self.workspace
+            .layout()
+            .tabs()
+            .iter()
+            .position(|tab| focuses.get(&tab.id()).is_some_and(|f| f.is_focused(window)))
     }
 
     /// Whether the strip's tab at `index` draws its close button without the pointer
@@ -32825,6 +32912,15 @@ impl Render for ShelluneView {
                 // the banner and the toasts. Skipping the panes here would close a
                 // banner underneath a menu the key was meant for, or spend the key
                 // on nothing while the menu stays open (ADR-5, ADR-6).
+                // On the tab strip Escape closes a dialog first and otherwise hands the
+                // keyboard back to the pane it came from (R2).
+                if this.keyboard_on_tab_strip(window) {
+                    if !this.dismiss_window_overlay(window, cx) {
+                        this.restore_focus(window, cx);
+                        cx.notify();
+                    }
+                    return;
+                }
                 if !this.dismiss_escape_layers(window, cx) {
                     this.workspace.dismiss_notice();
                     cx.notify();
@@ -32865,6 +32961,9 @@ impl Render for ShelluneView {
                     this.toggle_tab_list(window, cx);
                 }),
             )
+            .on_action(cx.listener(|this, _: &keymap::FocusTabStrip, window, cx| {
+                this.focus_tab_strip(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
                 this.select_tab(0, window, cx);
             }))

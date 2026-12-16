@@ -1862,7 +1862,7 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
         Destination::PAGES.len()
             + 1
             + 7
-            + 8
+            + 9
             + crate::app::TAB_JUMP_COUNT
             + 2
             + 1
@@ -1878,7 +1878,7 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 1,
         "three primary pages (Hosts, LocalShells, Settings) and the settings comma, next and previous, zoom, new shell, new window, \
          language and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
-         tabs overview; one jump per tab digit; split right and split down, zoom pane, broadcast \
+         tabs overview, move to the tab strip; one jump per tab digit; split right and split down, zoom pane, broadcast \
          input, focus mode, focus, resize and move in four directions, move tab left and right; \
          the keyboard's upload \
          and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \

@@ -868,6 +868,142 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
     );
 }
 
+/// The default keystroke of the action that puts the keyboard on the tab strip.
+fn strip_chord() -> String {
+    crate::app::keymap::Keymap::defaults(Platform::current())
+        .keystroke("tabs.focus_strip")
+        .expect("the tab strip action has a default chord")
+        .to_owned()
+}
+
+/// Which tab of the strip holds the keyboard.
+fn keyboard_tab(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Option<usize> {
+    cx.update(|window, app| view.read(app).tab_keyboard_index_for_test(window))
+}
+
+/// A keyboard user reaches the strip with its own chord - Tab stays with the
+/// terminal - walks it with the arrows, sees a background tab's close button there,
+/// closes that tab alone with Delete and goes back to the pane with Escape (R2).
+#[gpui::test]
+async fn the_strip_chord_and_arrows_reach_a_background_tab_and_delete_closes_only_it(
+    cx: &mut TestAppContext,
+) {
+    let Some((view, cx)) = three_shells(cx) else {
+        return;
+    };
+    let tabs = cx.update(|_window, app| view.read(app).open_tabs());
+    let terminal_focused = |cx: &mut VisualTestContext, id: SessionId| {
+        cx.update(|window, app| {
+            view.read(app)
+                .pane_of(id)
+                .is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
+        })
+    };
+    assert!(
+        terminal_focused(cx, tabs[2]),
+        "the newest terminal starts with the keyboard"
+    );
+    assert_eq!(keyboard_tab(cx, &view), None);
+
+    // Tab is the terminal's: it does not move the keyboard onto the strip.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(keyboard_tab(cx, &view), None, "Tab stays in the terminal");
+
+    cx.simulate_keystrokes(&strip_chord());
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        keyboard_tab(cx, &view),
+        Some(2),
+        "the chord puts the keyboard on the current tab"
+    );
+    assert!(
+        !terminal_focused(cx, tabs[2]),
+        "the terminal let the keyboard go"
+    );
+
+    cx.simulate_keystrokes("left left");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        keyboard_tab(cx, &view),
+        Some(0),
+        "the arrows walk the strip"
+    );
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(keyboard_tab(cx, &view), Some(0), "the first tab is the end");
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(keyboard_tab(cx, &view), Some(1));
+    assert!(
+        cx.update(|window, app| view.read(app).tab_close_shown_for_test(1, window)),
+        "the background tab the keyboard is on shows its close"
+    );
+    assert!(
+        !cx.update(|window, app| view.read(app).tab_close_shown_for_test(0, window)),
+        "a background tab at rest keeps its close hidden"
+    );
+    assert_stays_inside_box(
+        bounds_of(cx, "session.tab.close.1"),
+        bounds_of(cx, "session.tab.1"),
+        "the keyboard tab's close",
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(tabs[2]),
+        "walking the strip does not switch the tab on screen"
+    );
+
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).open_tabs()),
+        vec![tabs[0], tabs[2]],
+        "Delete closed the tab the keyboard was on and nothing else"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(tabs[2]),
+        "the tab on screen stayed on screen"
+    );
+    assert_eq!(
+        keyboard_tab(cx, &view),
+        Some(1),
+        "the keyboard stays on the strip, on the closed tab's neighbour"
+    );
+
+    // Escape hands the keyboard back to the pane on screen.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(keyboard_tab(cx, &view), None, "Escape left the strip");
+    assert!(
+        terminal_focused(cx, tabs[2]),
+        "Escape gave the keyboard back to the active pane"
+    );
+
+    // Enter shows the tab the keyboard is on.
+    cx.simulate_keystrokes(&strip_chord());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("left enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(tabs[0]),
+        "Enter shows the tab the keyboard is on"
+    );
+}
+
+/// Three local shells in three tabs, the last one on screen.
+fn three_shells(cx: &mut TestAppContext) -> Option<(Entity<ShelluneView>, &mut VisualTestContext)> {
+    let (view, cx) = two_shells(cx)?;
+    new_default_shell(cx);
+    (cx.update(|_window, app| view.read(app).open_tabs().len()) == 3).then_some((view, cx))
+}
+
 /// A background tab the keyboard is on shows its close button as one under the
 /// pointer does, and that button closes that tab alone; a background tab at rest keeps
 /// it hidden until the pointer or the keyboard reaches it (R2).
@@ -888,9 +1024,10 @@ async fn a_background_tab_the_keyboard_is_on_shows_its_close_and_closes_only_its
     );
     assert!(shown(cx, 1), "the current tab shows its close");
 
-    cx.update(|window, app| {
-        view.update(app, |view, cx| view.focus_tab_for_test(0, window, cx));
-    });
+    // Only real keys: the strip's chord, then the arrow to the background tab.
+    cx.simulate_keystrokes(&strip_chord());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("left");
     cx.run_until_parked();
     redraw(cx);
     assert!(
@@ -1218,4 +1355,61 @@ async fn the_detach_and_focus_buttons_differ_and_every_top_bar_icon_has_a_toolti
             "{selector} is on the terminal's top bar: {read:?}"
         );
     }
+}
+
+/// The list of every tab names a split tab as the strip does - by its pane - and says
+/// how many panes it holds beside the name, since the title no longer carries "+N"
+/// (R2, review P3).
+#[gpui::test]
+async fn the_tab_list_says_how_many_panes_a_split_tab_holds(cx: &mut TestAppContext) {
+    let Some((_view, cx, _left, _right)) = split_tab(cx) else {
+        return;
+    };
+    assert!(
+        cx.debug_bounds("tabs.list.panes.0").is_none(),
+        "nothing is listed before the list opens"
+    );
+    go(cx, crate::app::keymap::OpenTabsOverview);
+    redraw(cx);
+    let count = bounds_of(cx, "tabs.list.panes.0");
+    assert_stays_inside_box(count, bounds_of(cx, "tabs.list.row.0"), "the pane count");
+    for locale in [Locale::English, Locale::Chinese] {
+        let words = tabs_panes_ux_for(locale)
+            .tab_list_panes
+            .replace("{count}", "2");
+        assert!(words.contains('2') && !words.contains('+'), "{words}");
+    }
+}
+
+/// A compact row draws the current tab alone, so the arrows on the strip show the
+/// neighbouring tab as they reach it; the keyboard stays on the strip (R2).
+#[gpui::test]
+async fn in_a_compact_row_the_strip_arrows_show_the_tab_they_reach(cx: &mut TestAppContext) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    cx.simulate_resize(compact_header_window());
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).header_compact_for_test()),
+        "the small window draws the compact row"
+    );
+    let tabs = cx.update(|_window, app| view.read(app).open_tabs());
+    cx.simulate_keystrokes(&strip_chord());
+    cx.run_until_parked();
+    assert_eq!(keyboard_tab(cx, &view), Some(1));
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(tabs[0]),
+        "the one drawn tab follows the keyboard"
+    );
+    assert_eq!(
+        keyboard_tab(cx, &view),
+        Some(0),
+        "the keyboard stays on the strip"
+    );
 }

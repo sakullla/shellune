@@ -3664,6 +3664,13 @@ impl ShelluneView {
                 }
             };
             let accent = tab.accent();
+            // The strip shows a split tab's pane count as a badge beside its name; the
+            // list names the tab the same way, so the count is said here as well (R2).
+            let panes = (tab.pane_count() > 1).then(|| {
+                crate::app::copy::tabs_panes_ux::tabs_panes_ux_for(locale)
+                    .tab_list_panes
+                    .replace("{count}", &tab.pane_count().to_string())
+            });
             let selector = format!("tabs.list.row.{index}");
             let current = active == Some(tab_id);
             // The row the keyboard is on, drawn the same way the palette draws its own
@@ -3762,6 +3769,14 @@ impl ShelluneView {
                         .text_color(theme::swatch(colors::TEXT_PRIMARY))
                         .child(SharedString::from(name)),
                 )
+                .children(panes.map(|panes| {
+                    div()
+                        .flex_none()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(colors::TEXT_MUTED))
+                        .debug_selector(move || format!("tabs.list.panes.{index}"))
+                        .child(panes)
+                }))
                 .children(accent.map(|accent| {
                     div()
                         .flex_none()

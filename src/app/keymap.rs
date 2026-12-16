@@ -51,6 +51,7 @@ gpui::actions!(
         McpApprovalFocus,
         McpApprovalFocusPrev,
         OpenTabsOverview,
+        FocusTabStrip,
         ToggleBroadcast,
         HostsPageNew
     ]
@@ -428,6 +429,16 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "All tabs overview",
         name_zh: "全部标签页总览",
         defaults: &[DefaultKey::Modifier("shift-a")],
+    },
+    // The keyboard's way onto the tab strip (R2). Tab itself stays with the terminal,
+    // so the strip is reached by a chord of the Alt+Shift family the tab and pane
+    // moves already use; from there the arrows walk the tabs and Escape goes back.
+    ActionSpec {
+        id: "tabs.focus_strip",
+        context: Context::Shell,
+        name_en: "Move the keyboard to the tab strip",
+        name_zh: "键盘移到标签栏",
+        defaults: &[DefaultKey::Literal("alt-shift-t")],
     },
     ActionSpec {
         id: "tab.move-left",
@@ -1464,6 +1475,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "tab.next" => KeyBinding::new(keystroke, NextTab, context),
         "tab.previous" => KeyBinding::new(keystroke, PreviousTab, context),
         "tabs.overview" => KeyBinding::new(keystroke, OpenTabsOverview, context),
+        "tabs.focus_strip" => KeyBinding::new(keystroke, FocusTabStrip, context),
         "tab.move-left" => KeyBinding::new(keystroke, MoveTabLeft, context),
         "tab.move-right" => KeyBinding::new(keystroke, MoveTabRight, context),
         "tab.select.1" => KeyBinding::new(keystroke, SelectTab1, context),
@@ -2053,6 +2065,42 @@ mod tests {
         assert_eq!(
             keystroke_label("alt-shift-f", Platform::MacOs),
             "\u{2325}\u{21e7}F"
+        );
+    }
+
+    #[test]
+    fn the_tab_strip_is_reached_by_a_chord_that_leaves_tab_and_the_shell_keys_alone() {
+        for platform in PLATFORMS {
+            let keymap = Keymap::defaults(platform);
+            let chord = keymap.keystroke("tabs.focus_strip");
+            assert_eq!(chord, Some("alt-shift-t"), "{platform:?}");
+            let chord = chord.unwrap_or_default();
+            assert!(is_bindable(chord), "{platform:?}: {chord}");
+            assert!(!chord.contains("tab"), "Tab stays with the terminal");
+            assert!(!is_shell_navigation_key(chord), "{platform:?}: {chord}");
+            assert_eq!(keymap.terminal_conflict_warning("tabs.focus_strip"), None);
+            assert_eq!(
+                keymap.first_conflict(),
+                None,
+                "tabs.focus_strip must not collide with any action on {platform:?}"
+            );
+        }
+        let spec = action("tabs.focus_strip").expect("the strip action is in the catalogue");
+        assert_eq!(
+            spec.context,
+            Context::Shell,
+            "reachable from inside a terminal"
+        );
+        // It can be rebound like every other action, and the binding is applied.
+        let mut keymap = Keymap::defaults(Platform::Windows);
+        assert_eq!(keymap.set("tabs.focus_strip", "ctrl-alt-shift-y"), Ok(()));
+        assert_eq!(
+            keymap.keystroke("tabs.focus_strip"),
+            Some("ctrl-alt-shift-y")
+        );
+        assert_eq!(
+            keymap.bindings().len(),
+            Keymap::defaults(Platform::Windows).bindings().len()
         );
     }
 
