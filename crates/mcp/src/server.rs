@@ -59,6 +59,10 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Keep-alive idle timeout waiting for the next HTTP/1.1 request on a reused socket.
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a closing connection keeps reading what the client already sent, so
+/// the response written just before the close is not discarded by a reset.
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Interval for SSE heartbeat comments on `GET /mcp`.
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -1027,6 +1031,28 @@ async fn handle_connection(
                 .await;
                 break;
             }
+        }
+    }
+    close_gracefully(&mut reader).await;
+}
+
+/// Ends the connection with a FIN instead of a reset.
+///
+/// A rejection (401, 403, 404, 405, ...) is written before the request body is
+/// read. Closing a socket that still holds unread bytes makes Windows send a
+/// reset, and a reset can discard the response the client has not read yet, so
+/// the client would see "peer disconnected" instead of the status. Shutting the
+/// write side first and draining what the client sent (bounded in time and bytes)
+/// lets the response arrive whole.
+async fn close_gracefully(reader: &mut BufReader<TcpStream>) {
+    let _ = reader.get_mut().shutdown().await;
+    let deadline = tokio::time::Instant::now() + CLOSE_DRAIN_TIMEOUT;
+    let mut scratch = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_HTTP_BODY_BYTES {
+        match tokio::time::timeout_at(deadline, reader.read(&mut scratch)).await {
+            Ok(Ok(read)) if read > 0 => drained += read,
+            _ => break,
         }
     }
 }

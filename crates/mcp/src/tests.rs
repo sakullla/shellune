@@ -1632,7 +1632,7 @@ fn stdio_bridge_forwards_jsonrpc_strictly_and_redacts_token_from_stderr() {
 
         let err_json: Value = serde_json::from_str(bad_out.trim()).expect("jsonrpc err");
         assert_eq!(err_json["id"], 99);
-        assert_eq!(err_json["error"]["code"], -32001);
+        assert_eq!(err_json["error"]["code"], -32001, "{bad_out} | {bad_err}");
         assert!(bad_err.contains("HTTP 401"), "{bad_err}");
         assert!(!bad_err.contains(bad_tok.expose()), "{bad_err}");
         assert!(!bad_out.contains(bad_tok.expose()), "{bad_out}");
