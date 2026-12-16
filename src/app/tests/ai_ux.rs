@@ -632,6 +632,182 @@ fn a_narrow_code_row_draws_its_actions_as_icons_on_one_line(cx: &mut TestAppCont
     assert!(seen_words, "a wide row draws the words");
 }
 
+/// The selectors of a labelled code row's language, actions and ends, by its prefix.
+fn labeled_code_row_selectors(prefix: &str) -> [&'static str; 5] {
+    match prefix {
+        "ai.msg.1" => [
+            "ai.msg.1.code.header.0",
+            "ai.msg.1.code.lang.0",
+            "ai.msg.1.code.copy.0",
+            "ai.msg.1.code.more.0",
+            "ai.msg.1.code.actions.0",
+        ],
+        "probe" => [
+            "probe.code.header.0",
+            "probe.code.lang.0",
+            "probe.code.copy.0",
+            "probe.code.more.0",
+            "probe.code.actions.0",
+        ],
+        other => panic!("no labelled code row is drawn under {other}"),
+    }
+}
+
+/// Asserts the labelled code row under `prefix` holds its language at the row's left
+/// inset and ends its actions, More last, at the row's right inset; returns whether
+/// the row is in words.
+fn assert_labeled_code_row_spans_its_insets(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    prefix: &str,
+    what: &str,
+) -> bool {
+    use crate::app::theme::spacing;
+    let [header, lang, copy, more, actions] = labeled_code_row_selectors(prefix);
+    let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
+    let header = bounds_of(cx, header);
+    let lang = bounds_of(cx, lang);
+    let copy = bounds_of(cx, copy);
+    let more = bounds_of(cx, more);
+    let actions = bounds_of(cx, actions);
+    let words = crate::app::markdown::labeled_code_in_words_for_test(prefix, 0)
+        .expect("the labelled row is drawn");
+    let form = if words { "words" } else { "icons" };
+    let right_edge = header.right() - metrics.scale(spacing::HALF);
+    let left_edge = header.left() + metrics.scale(spacing::TIGHT);
+    assert!(
+        (more.right() - right_edge).abs() < px(0.5),
+        "{what} ({form}): More ends at the row's right inset: more {more:?}, row {header:?}, actions {actions:?}, lang {lang:?}, copy {copy:?}"
+    );
+    assert!(
+        (actions.right() - right_edge).abs() < px(0.5),
+        "{what} ({form}): the actions end at the row's right inset: {actions:?}, row {header:?}"
+    );
+    assert!(
+        (lang.left() - left_edge).abs() < px(0.5),
+        "{what} ({form}): the language stays at the row's left inset: {lang:?}, row {header:?}"
+    );
+    assert!(
+        lang.right() <= copy.left() + px(0.5),
+        "{what} ({form}): the language is left of the actions: {lang:?}, copy {copy:?}"
+    );
+    assert!(
+        copy.left() >= actions.left() - px(0.5),
+        "{what} ({form}): Copy opens the actions"
+    );
+    words
+}
+
+/// A reply's code row on the full page keeps its language on the left and ends Copy,
+/// Insert, Run and More at the row's right inset, in English and Chinese (R8).
+#[gpui::test]
+fn a_reply_code_row_on_the_page_keeps_its_language_left_and_its_actions_right(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-code-row-ends-page");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(cx, &view, &[(User, "how?"), (Assistant, AI_CODE_REPLY)]);
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    for locale in [Locale::English, Locale::Chinese] {
+        for (name, window) in [("narrow", narrow_window()), ("design", design_window())] {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| view.set_capture_locale(locale, cx));
+            });
+            cx.simulate_resize(window);
+            cx.run_until_parked();
+            let what = format!("the page, {locale:?}, {name} window");
+            assert_labeled_code_row_spans_its_insets(cx, &view, "ai.msg.1", &what);
+        }
+    }
+}
+
+/// A reply's code row in the docked panel keeps its language on the left and ends its
+/// actions at the row's right inset at every panel width, in English and Chinese (R8).
+#[gpui::test]
+fn a_reply_code_row_in_the_panel_keeps_its_language_left_and_its_actions_right(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-code-row-ends-panel");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "how?".to_owned()),
+            (Assistant, AI_CODE_REPLY.to_owned()),
+        ],
+    );
+    for (zoom, locale) in [
+        (Zoom::Regular, Locale::English),
+        (Zoom::Regular, Locale::Chinese),
+        (Zoom::Comfortable, Locale::English),
+        (Zoom::Comfortable, Locale::Chinese),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_zoom(zoom);
+                view.set_capture_locale(locale, cx);
+            });
+        });
+        let mut width = crate::app::view::SIDE_PANEL_MIN_WIDTH;
+        while width <= 640.0 {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.set_side_panel_width_for_test(width, cx)
+                });
+            });
+            cx.run_until_parked();
+            assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+            let what = format!("the panel, {zoom:?} {locale:?}, {width} wide");
+            assert_labeled_code_row_spans_its_insets(cx, &view, "ai.msg.1", &what);
+            width += 40.0;
+        }
+    }
+}
+
+/// Both forms of a reply's code row - in words and as icons - keep the language on
+/// the left and end the actions at the row's right inset, in English and Chinese (R8).
+#[gpui::test]
+fn both_forms_of_a_reply_code_row_end_their_actions_at_the_right_inset(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-code-row-ends-probe");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    for locale in [Locale::English, Locale::Chinese] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.set_capture_locale(locale, cx));
+        });
+        let mut seen_icons = false;
+        let mut seen_words = false;
+        for source in [
+            "```sh\nsystemctl reload nginx\n```\n",
+            "```a-long-language-name\nsystemctl reload nginx\n```\n",
+        ] {
+            let mut width = 160.0;
+            while width <= 640.0 {
+                cx.update(|_window, app| {
+                    view.update(app, |view, cx| {
+                        view.show_labeled_markdown_probe_for_test(source, width, cx);
+                    });
+                });
+                cx.run_until_parked();
+                let what = format!("the probe, {locale:?}, a {width} row");
+                if assert_labeled_code_row_spans_its_insets(cx, &view, "probe", &what) {
+                    seen_words = true;
+                } else {
+                    seen_icons = true;
+                }
+                width += 40.0;
+            }
+        }
+        assert!(seen_icons, "{locale:?}: the icon form is checked");
+        assert!(seen_words, "{locale:?}: the worded form is checked");
+    }
+}
+
 #[gpui::test]
 fn no_message_shows_its_actions_until_hovered_focused_or_opened(cx: &mut TestAppContext) {
     use shellune_storage::AiMessageRole::{Assistant, User};

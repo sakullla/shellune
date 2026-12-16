@@ -2320,9 +2320,21 @@ fn labeled_code_row(
     // A long language name is cut short in the worded row rather than costing the
     // buttons their words.
     let lang_max = words.then(|| metrics.scale(CODE_LABELED_LANG_MAX_WIDTH));
-    let mut header = code_header_frame(prefix, index, language, lang_max, metrics);
+    let header = code_header_frame(prefix, index, language, lang_max, metrics);
+    // The language keeps the left of the row and the actions end at its right inset in
+    // both forms: the cluster takes whatever room the capped language leaves and packs
+    // its buttons at its end, so a short name never pulls the buttons to the left.
+    let actions_prefix = prefix.clone();
+    let mut cluster = div()
+        .debug_selector(move || format!("{actions_prefix}.code.actions.{index}"))
+        .flex()
+        .flex_1()
+        .flex_nowrap()
+        .items_center()
+        .justify_end()
+        .gap(metrics.scale(spacing::HALF));
     for (action, label, hint, check, caution, enabled) in buttons {
-        header = header.child(if words {
+        cluster = cluster.child(if words {
             worded_code_button(
                 action,
                 label,
@@ -2353,14 +2365,16 @@ fn labeled_code_row(
     let named_more = more_selector.clone();
     let on_more = labeled.on_more.clone();
     header.child(
-        components::icon_only_button(Icon::More, metrics)
-            .id(SharedString::from(more_selector))
-            .debug_selector(move || named_more.clone())
-            .tooltip(components::tooltip(ux.code_more))
-            .on_click(move |_event, window, cx| {
-                cx.stop_propagation();
-                on_more(index, window, cx);
-            }),
+        cluster.child(
+            components::icon_only_button(Icon::More, metrics)
+                .id(SharedString::from(more_selector))
+                .debug_selector(move || named_more.clone())
+                .tooltip(components::tooltip(ux.code_more))
+                .on_click(move |_event, window, cx| {
+                    cx.stop_propagation();
+                    on_more(index, window, cx);
+                }),
+        ),
     )
 }
 
