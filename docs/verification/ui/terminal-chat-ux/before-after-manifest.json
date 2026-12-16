@@ -2,7 +2,7 @@
   "schema": 1,
   "workflow": "2026-12-15-terminal-chat-ux",
   "task": "C1",
-  "source_commit": "91f70cc387d58ab18f6b8973f038ac0f0bd2ddf8",
+  "source_commit": "372707224355822e3425d4fe63ef35eed4ee01f6",
   "crc_note": "pixel_crc32 is the CRC32 of the decoded pixels as written by the capture tool into capture-ui-manifest.json; file_crc32 is the CRC32 of the PNG file bytes",
   "baseline_dirs": [
     "baseline/en",
@@ -73,8 +73,8 @@
         "language": "en",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "ff6e9830",
-        "file_crc32": "92c7cb16"
+        "pixel_crc32": "2d90bd5c",
+        "file_crc32": "373d0dac"
       },
       "before": {
         "file": "baseline/en/terminal-block-details-1120x720-dark.png",
@@ -211,8 +211,8 @@
         "language": "en",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "8dd20125",
-        "file_crc32": "c165567c"
+        "pixel_crc32": "61da6869",
+        "file_crc32": "093ffec3"
       },
       "before": {
         "file": "baseline/en/terminal-disconnected-1120x720-dark.png",
@@ -257,8 +257,8 @@
         "language": "en",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "bfdd9fb2",
-        "file_crc32": "d695060e"
+        "pixel_crc32": "2c8dafbe",
+        "file_crc32": "1fca7c97"
       },
       "before": null,
       "pairing": "none",
@@ -272,8 +272,8 @@
         "language": "en",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "972dfeae",
-        "file_crc32": "05ee1926"
+        "pixel_crc32": "ce07cc4f",
+        "file_crc32": "016a414f"
       },
       "before": {
         "file": "baseline/en/ai-history-1120x720-dark.png",
@@ -310,8 +310,8 @@
         "language": "en",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "b3178c5e",
-        "file_crc32": "ed8382ab"
+        "pixel_crc32": "0198daec",
+        "file_crc32": "51387eb0"
       },
       "before": {
         "file": "baseline/en/ai-long-reply-1120x720-dark.png",
@@ -333,8 +333,8 @@
         "language": "en",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "2f26afb8",
-        "file_crc32": "1f95c5d3"
+        "pixel_crc32": "cb0dc081",
+        "file_crc32": "ca5a0015"
       },
       "before": {
         "file": "baseline/en/ai-failure-1120x720-dark.png",
@@ -448,8 +448,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "4e74e5f8",
-        "file_crc32": "24de97b5"
+        "pixel_crc32": "6acecdb5",
+        "file_crc32": "f7d4a4de"
       },
       "before": {
         "file": "baseline/en/terminal-local-1120x720-dark.png",
@@ -472,8 +472,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "c4c02231",
-        "file_crc32": "0d86a202"
+        "pixel_crc32": "e07a0a7c",
+        "file_crc32": "221c34fc"
       },
       "before": {
         "file": "baseline/en/terminal-blocks-1120x720-dark.png",
@@ -496,8 +496,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "b0c23b84",
-        "file_crc32": "ea19395f"
+        "pixel_crc32": "947813c9",
+        "file_crc32": "c0ed323b"
       },
       "before": {
         "file": "baseline/en/terminal-block-details-1120x720-dark.png",
@@ -520,8 +520,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "ef3e6adc",
-        "file_crc32": "8efab424"
+        "pixel_crc32": "cb844291",
+        "file_crc32": "7b41f43c"
       },
       "before": {
         "file": "baseline/en/terminal-scrolled-new-output-1120x720-dark.png",
@@ -568,8 +568,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "6ccdd2b7",
-        "file_crc32": "9aae3f5d"
+        "pixel_crc32": "4f11e3d6",
+        "file_crc32": "a1a62f8b"
       },
       "before": {
         "file": "baseline/en/terminal-broadcast-1120x720-dark.png",
@@ -592,8 +592,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "2e6e5f22",
-        "file_crc32": "f9219558"
+        "pixel_crc32": "0ad4776f",
+        "file_crc32": "0086f7c4"
       },
       "before": {
         "file": "baseline/en/terminal-tabs-1120x720-dark.png",
@@ -616,8 +616,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "a070290f",
-        "file_crc32": "e38cb1fa"
+        "pixel_crc32": "83ac186e",
+        "file_crc32": "0478d8b5"
       },
       "before": {
         "file": "baseline/en/terminal-split-1120x720-dark.png",
@@ -640,8 +640,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "fcb5e590",
-        "file_crc32": "5d71b862"
+        "pixel_crc32": "ffe1c26a",
+        "file_crc32": "f3efbb45"
       },
       "before": {
         "file": "baseline/en/terminal-disconnected-1120x720-dark.png",
@@ -688,8 +688,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "9dcb7577",
-        "file_crc32": "93093a40"
+        "pixel_crc32": "78bb844e",
+        "file_crc32": "6897c976"
       },
       "before": null,
       "pairing": "none",
@@ -703,8 +703,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "8dc08b45",
-        "file_crc32": "ab5eb51e"
+        "pixel_crc32": "efa78272",
+        "file_crc32": "13561321"
       },
       "before": {
         "file": "baseline/en/ai-history-1120x720-dark.png",
@@ -742,8 +742,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "b32d7a15",
-        "file_crc32": "d0da258d"
+        "pixel_crc32": "ad12727d",
+        "file_crc32": "32f5cc2e"
       },
       "before": {
         "file": "baseline/en/ai-long-reply-1120x720-dark.png",
@@ -766,8 +766,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "ecdd330e",
-        "file_crc32": "2656ea1a"
+        "pixel_crc32": "ccea95a7",
+        "file_crc32": "642181a3"
       },
       "before": {
         "file": "baseline/en/ai-failure-1120x720-dark.png",
@@ -790,8 +790,8 @@
         "language": "zh",
         "logical_size": "1120x720",
         "zoom_percent": 100,
-        "pixel_crc32": "f2d644f7",
-        "file_crc32": "eae97791"
+        "pixel_crc32": "3aa4db58",
+        "file_crc32": "f46a6824"
       },
       "before": {
         "file": "baseline/en/ai-side-1120x720-dark.png",
@@ -806,5 +806,9 @@
       "note": "the baseline took this scenario only at 1120x720 dark EN; the light ZH after shot is paired with it for layout reference, so pixels are not comparable",
       "pixels_changed": true
     }
-  ]
+  ],
+  "capture_runs": {
+    "final-en": "2026-12-16T03:29:58Z",
+    "final-zh": "2026-12-16T03:30:29Z"
+  }
 }
