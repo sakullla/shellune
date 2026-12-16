@@ -1084,10 +1084,22 @@ async fn a_split_tab_is_named_by_its_current_pane_beside_a_pane_count(cx: &mut T
                 .expect("the pane's session is open")
         })
     };
+    // A shell may name its own window (bash on Linux writes `user@host: dir`), and the
+    // tab then shows the program's title: the pane's name is that title when it has one.
+    let name_of = |cx: &mut VisualTestContext, id: SessionId| {
+        let program = cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .program_title(id)
+                .map(str::to_owned)
+        });
+        program.unwrap_or_else(|| title_of(cx, id))
+    };
     let (left_title, right_title) = (title_of(cx, left), title_of(cx, right));
     let label = cx.update(|_window, app| view.read(app).tab_label_for_test(right));
     assert_eq!(
-        label, right_title,
+        label,
+        name_of(cx, right),
         "the split tab is named by the pane the keys are in"
     );
     assert!(!label.contains(" +"), "no \"+N\" in the title: {label:?}");
@@ -1121,7 +1133,7 @@ async fn a_split_tab_is_named_by_its_current_pane_beside_a_pane_count(cx: &mut T
     );
     assert_eq!(
         cx.update(|_window, app| view.read(app).tab_label_for_test(left)),
-        left_title
+        name_of(cx, left)
     );
     assert!(cx.debug_bounds("session.tab.0.panes").is_some());
 
@@ -1388,6 +1400,14 @@ async fn in_a_compact_row_the_strip_arrows_show_the_tab_they_reach(cx: &mut Test
     let Some((view, cx)) = two_shells(cx) else {
         return;
     };
+    // The compact row is the smallest window at the large text size; at the regular
+    // size a platform without window buttons in the row still fits the full one.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
     cx.simulate_resize(compact_header_window());
     cx.run_until_parked();
     redraw(cx);

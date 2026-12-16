@@ -161,6 +161,24 @@ const HEADER_FULL_ROW: f32 = 380.0;
 /// [`spacing::SNUG`] lead did not.
 const COMPACT_ROW_LEAD: f32 = spacing::HAIRLINE;
 
+/// The room the full top row needs on `platform` beyond [`HEADER_FULL_ROW`] (R2).
+///
+/// [`HEADER_FULL_ROW`] budgets the brand mark with its lead and trailing gap at the
+/// row's left end. Windows adds the window buttons it draws at the right end; macOS
+/// draws no brand mark there but keeps [`super::titlebar::traffic_light_room`] for the
+/// system's buttons, which are wider than the mark and do not scale, so the difference
+/// is added. Without it a macOS window just past the threshold drew the full row with
+/// a strip narrower than one tab.
+pub(super) fn platform_header_room(platform: Platform, metrics: theme::Metrics) -> Pixels {
+    let buttons = super::titlebar::window_controls_width(platform);
+    if platform != Platform::MacOs {
+        return buttons;
+    }
+    let brand = metrics.scale(spacing::SNUG + BRAND_MARK_SIZE + spacing::TIGHT);
+    let lights = super::titlebar::traffic_light_room(metrics);
+    buttons + (lights - brand).max(px(0.0))
+}
+
 /// Subtle right hairline opacity separating the left global activity rail from the
 /// workspace secondary Chrome sidebar or inset sheet.
 const RAIL_BORDER_ALPHA: f32 = 0.55;
@@ -1238,7 +1256,7 @@ impl ShelluneView {
             + usize::from(self.mcp_topbar_visible())) as f32;
         self.viewport_width
             < metrics.scale(HEADER_FULL_ROW + NOTICE_ICON_ROOM * notices)
-                + super::titlebar::window_controls_width(Platform::current())
+                + platform_header_room(Platform::current(), metrics)
     }
 
     /// How many notices the top row has to show: active/pending transfers, a newer release,
@@ -1420,7 +1438,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let notices = self.topbar_notice_count() as f32;
         let words = metrics.scale(HEADER_FULL_ROW + NOTICE_WORDS_ROOM * notices)
-            + super::titlebar::window_controls_width(Platform::current());
+            + platform_header_room(Platform::current(), metrics);
         if self.viewport_width >= words.max(metrics.scale(super::update::TOPBAR_FULL_CHIP_WIDTH)) {
             NoticeForm::Words
         } else {
