@@ -74,6 +74,12 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 }
                 (Item::AiProviders, Locale::Chinese) => "ai 模型 提供方 api key 规则 提示词",
                 (Item::AiProviders, Locale::English) => "ai model provider api key rules prompt",
+                (Item::ToolPermissions, Locale::Chinese) => {
+                    "权限 授权 审批 允许 拒绝 命令 列表 ai mcp 工具"
+                }
+                (Item::ToolPermissions, Locale::English) => {
+                    "permissions authorization approval allow deny list command ai mcp tool policy"
+                }
                 (Item::McpServer, Locale::Chinese) => "mcp 本地服务 令牌 端口 stdio 审计",
                 (Item::McpServer, Locale::English) => "mcp server stdio http token port audit",
                 (Item::Sync, Locale::Chinese) => "同步 webdav 云同步",
@@ -311,6 +317,9 @@ impl ShelluneView {
             Item::ImportBackup => control(self, "settings.backup.import"),
             Item::Modules => control(self, "settings.module.notes"),
             Item::AiProviders => control(self, "settings.ai.add"),
+            Item::ToolPermissions => {
+                control(self, super::super::tool_policy::TOOL_POLICY_FIRST_CONTROL)
+            }
             Item::McpServer => control(self, "settings.mcp.enabled"),
             Item::Version => control(self, "status.version"),
             Item::Update => control(self, "settings.update.auto"),

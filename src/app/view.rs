@@ -130,6 +130,7 @@ mod sync;
 mod telnet;
 mod titlebar;
 mod toasts;
+mod tool_policy;
 mod transfer_details;
 mod update;
 
@@ -1226,6 +1227,8 @@ pub struct ShelluneView {
         std::sync::Arc<std::sync::Mutex<Option<shellune_terminal::ShellIntegration>>>,
     /// The external editor field on the terminal settings page (R6).
     external_editor_field: Entity<TextField>,
+    /// The allow and deny list fields of the AI action permissions page (R4).
+    tool_policy_fields: tool_policy::ToolPolicyFields,
     /// What clicked local paths would have opened, instead of opening them (R6).
     #[cfg(test)]
     opened_paths: Vec<crate::app::path_open::OpenPlan>,
@@ -3778,6 +3781,7 @@ impl ShelluneView {
                 cx,
             )
         });
+        let tool_policy_fields = tool_policy::ToolPolicyFields::new(workspace.locale(), cx);
         let terminal_scrollback_field = cx.new(|cx| {
             TextField::with_text(
                 "",
@@ -4142,6 +4146,7 @@ impl ShelluneView {
             linkage: LinkagePrefs::default(),
             shell_integration: std::sync::Arc::default(),
             external_editor_field,
+            tool_policy_fields,
             #[cfg(test)]
             opened_paths: Vec::new(),
             notes: NoteLibrary::load(note_store),
@@ -4455,6 +4460,7 @@ impl ShelluneView {
         view.bind_host_search(cx);
         view.bind_keys_search(cx);
         view.bind_terminal_fields(cx);
+        view.bind_tool_policy_fields(cx);
         view.bind_connection_fields(cx);
         view.bind_remote_fields(cx);
         view.bind_quick_fields(cx);
@@ -4555,6 +4561,8 @@ impl ShelluneView {
             terminal::TerminalRightClick::from_id(saved.terminal_right_click());
         self.terminal_ligatures = saved.terminal_ligatures();
         self.linkage = LinkagePrefs::from_preferences(&saved);
+        // A policy changed in another window or by a sync reaches the MCP server too (R4).
+        self.sync_mcp_tool_policy();
         self.sync_terminal_fields(cx);
         if let Some(collapsed) = saved.sidebar_collapsed {
             self.home_sidebar_fold = Some(collapsed);

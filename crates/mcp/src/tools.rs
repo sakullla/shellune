@@ -54,10 +54,6 @@ pub const POLICY_DENIED_CODE: &str = "policy_denied";
 /// Prefix of the error message returned when the user's tool policy refuses a call.
 const POLICY_DENIED_PREFIX: &str = "refused by the Shellune tool policy: ";
 
-/// [`McpAuditEvent::error_summary`] of a call that the user's tool policy ran
-/// without an approval prompt; its outcome is [`McpAuditOutcome::Approved`] (R4).
-pub const POLICY_AUTO_APPROVED_SUMMARY: &str = "auto-approved by tool policy";
-
 /// Complete ordered list of tool names exposed by Shellune's MCP server.
 pub const EXPOSED_TOOL_NAMES: &[&str] = &[
     "list_hosts",
@@ -1358,7 +1354,7 @@ pub(crate) async fn dispatch_tool_call(
     if policy.auto_approved.load(Ordering::Relaxed)
         && dispatched.audit_outcome == McpAuditOutcome::Approved
     {
-        dispatched.error_summary = Some(POLICY_AUTO_APPROVED_SUMMARY.to_owned());
+        dispatched.audit_outcome = McpAuditOutcome::PolicyApproved;
     }
 
     if let Some(observer) = audit_observer {

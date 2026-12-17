@@ -43,13 +43,14 @@ use super::notes::AI_MODAL_WIDTH;
 use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::ai::{
     AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState, AiFailureKind, AiLastRequest,
-    AiModelsFetchState, AiPendingToolApproval, AiProviderEditor, AiProviderOriginal,
-    AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState, AiSurfaceMode,
-    AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
+    AiModelsFetchState, AiPendingOperation, AiPendingToolApproval, AiProviderEditor,
+    AiProviderOriginal, AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState,
+    AiSurfaceMode, AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
     ai_error_looks_like_unsupported_tools, ai_tool_is_read_only, default_base_url_for_protocol,
     estimate_tokens, filter_model_candidates, format_compact_tokens, format_conversation_markdown,
     is_protocol_default_base_url, new_draft_thread_id, parse_optional_output_limit,
 };
+use crate::app::ai::{ai_policy_command, ai_read_approval_risk};
 use crate::app::components::{self, ButtonSize, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
@@ -63,6 +64,7 @@ use crate::app::terminal::TerminalPane;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Elevated as _, Elevation, Metrics, Tone, palette, radius, spacing};
+use shellune_core::tool_policy::{Capability, DenyReason, PolicyDecision};
 
 /// Maximum height of the AI prompt input box before scrolling, before zoom.
 const AI_PROMPT_MAX_HEIGHT: f32 = 120.0;
@@ -2866,10 +2868,105 @@ impl ShelluneView {
         };
 
         if ai_tool_is_read_only(&call.name) {
-            self.ai_execute_read_only_tool(conv_id, call, args, cx);
+            // Reads run unless the tool policy refuses them or wants each one
+            // approved (R4); unmapped reads (hosts, notes, SFTP reads) always run.
+            match self.tool_policy().decide(&call.name, None, false) {
+                PolicyDecision::Run => self.ai_execute_read_only_tool(conv_id, call, args, cx),
+                PolicyDecision::Deny(reason) => {
+                    let input_summary = self.ai_redacted_summary(&call.arguments);
+                    self.ai_refuse_by_policy(conv_id, call, None, input_summary, &reason, cx);
+                }
+                PolicyDecision::Ask => self.ai_prepare_read_approval(conv_id, call, args, cx),
+            }
         } else {
             self.ai_prepare_approval_tool(conv_id, call, args, cx);
         }
+    }
+
+    /// Answers a tool call the tool policy refuses: the reason goes back to the model
+    /// as the tool result and shows on the call's card in the transcript (R4).
+    fn ai_refuse_by_policy(
+        &mut self,
+        conv_id: &str,
+        call: AiToolCall,
+        target: Option<String>,
+        input_summary: Option<String>,
+        reason: &DenyReason,
+        cx: &mut Context<Self>,
+    ) {
+        let message = format!(
+            "Refused by the Shellune tool policy: {reason}. The user decides this in Settings; do not retry the same call."
+        );
+        self.ai_finish_tool_call(
+            conv_id,
+            call,
+            target,
+            AI_TOOL_STATUS_POLICY_DENIED,
+            input_summary,
+            message,
+            false,
+            true,
+            0,
+            cx,
+        );
+    }
+
+    /// Pauses a terminal read for approval because the user set reading terminal
+    /// content to ask (R4). A read the user allowed for this chat runs at once.
+    fn ai_prepare_read_approval(
+        &mut self,
+        conv_id: &str,
+        call: AiToolCall,
+        args: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .ai_panel
+            .is_tool_allowed_in_session(conv_id, &call.name)
+        {
+            self.ai_execute_read_only_tool(conv_id, call, args, cx);
+            return;
+        }
+        let input_summary = self.ai_redacted_summary(&call.arguments);
+        let preflight = self.ai_resolve_tool_session_id(&args).and_then(|sid| {
+            self.internal_tool_preflight_terminal(&sid, cx)
+                .map(|preflight| (sid, preflight.label))
+                .map_err(|error| error.to_string())
+        });
+        let (session_id, session_label) = match preflight {
+            Ok(found) => found,
+            Err(err) => {
+                self.ai_finish_tool_call(
+                    conv_id,
+                    call,
+                    None,
+                    "error",
+                    input_summary,
+                    err,
+                    false,
+                    true,
+                    0,
+                    cx,
+                );
+                return;
+            }
+        };
+        let operation = AiPendingOperation::Read {
+            tool_name: call.name.clone(),
+            session_id,
+            session_label,
+            args,
+        };
+        self.ai_present_approval(
+            conv_id,
+            call,
+            operation,
+            ApprovalContext::default(),
+            ai_read_approval_risk(),
+            None,
+            None,
+            cx,
+        );
     }
 
     /// Resolves `session_id` argument or defaults to the active session when omitted.
@@ -3437,6 +3534,32 @@ impl ShelluneView {
         let requires_explicit = ai_approval_requires_explicit_gate(&risk);
         let tool_category = operation.tool_name().to_owned();
 
+        // The tool policy decides first: a refused call never reaches a card, and a
+        // call it allows runs; high risk always comes back as Ask (R4).
+        match self.tool_policy().decide(
+            &tool_category,
+            ai_policy_command(&operation),
+            requires_explicit,
+        ) {
+            PolicyDecision::Deny(reason) => {
+                let target = Some(ai_operation_target_label(&operation));
+                self.ai_refuse_by_policy(conv_id, call, target, input_summary, &reason, cx);
+                return;
+            }
+            PolicyDecision::Run => {
+                self.ai_execute_approved_operation(
+                    conv_id,
+                    call,
+                    operation,
+                    execute_options,
+                    Instant::now(),
+                    cx,
+                );
+                return;
+            }
+            PolicyDecision::Ask => {}
+        }
+
         // Non-high-risk tools allowed in this chat session execute immediately;
         // High-risk and alternate-screen TUI commands ALWAYS require explicit approval (R3, R11).
         if !requires_explicit
@@ -3467,8 +3590,9 @@ impl ShelluneView {
                 let updated_text = area.read(cx).text().to_owned();
                 if let Some(stream) = this.ai_panel.streams.get_mut(&conv_for_obs)
                     && let Some(pending) = stream.current_approval.as_mut()
+                    && let AiPendingOperation::Write(operation) = &pending.operation
                 {
-                    let preview_op = ai_apply_edited_payload(&pending.operation, &updated_text);
+                    let preview_op = ai_apply_edited_payload(operation, &updated_text);
                     pending.risk = assess_approval_risk_with_context(&preview_op, pending.context);
                     cx.notify();
                 }
@@ -3476,6 +3600,31 @@ impl ShelluneView {
             .detach();
             area
         });
+        self.ai_present_approval(
+            conv_id,
+            call,
+            AiPendingOperation::Write(operation),
+            approval_ctx,
+            risk,
+            execute_options,
+            payload_editor,
+            cx,
+        );
+    }
+
+    /// Shows the inline approval card for one tool call (R3, R4).
+    #[allow(clippy::too_many_arguments)]
+    fn ai_present_approval(
+        &mut self,
+        conv_id: &str,
+        call: AiToolCall,
+        operation: AiPendingOperation,
+        context: ApprovalContext,
+        risk: shellune_mcp::ApprovalRiskAssessment,
+        execute_options: Option<ExecuteCommandOptions>,
+        payload_editor: Option<Entity<TextArea>>,
+        cx: &mut Context<Self>,
+    ) {
         let deny_placeholder =
             copy::ai_for(self.workspace.locale()).approval_deny_reason_placeholder;
         let deny_reason = cx.new(|cx| TextField::new(deny_placeholder, cx));
@@ -3484,7 +3633,7 @@ impl ShelluneView {
             stream.current_approval = Some(AiPendingToolApproval {
                 call,
                 operation,
-                context: approval_ctx,
+                context,
                 risk,
                 execute_options,
                 payload_editor,
@@ -3761,12 +3910,36 @@ impl ShelluneView {
         else {
             return;
         };
+        let operation = match pending.operation {
+            AiPendingOperation::Write(operation) => operation,
+            AiPendingOperation::Read {
+                tool_name,
+                session_id,
+                mut args,
+                ..
+            } => {
+                // The read goes to the session the card named, even when the model
+                // left it out and another session became active meanwhile. A read
+                // changes nothing, so it carries no risk to re-check.
+                if let Some(object) = args.as_object_mut() {
+                    object.insert(
+                        "session_id".to_owned(),
+                        serde_json::Value::String(session_id),
+                    );
+                }
+                if allow_for_session {
+                    self.ai_panel.allow_tool_in_session(conv_id, &tool_name);
+                }
+                self.ai_execute_read_only_tool(conv_id, pending.call, args, cx);
+                return;
+            }
+        };
         let final_op = match pending.payload_editor.as_ref() {
             Some(editor) => {
                 let edited = editor.read(cx).text().to_owned();
-                ai_apply_edited_payload(&pending.operation, &edited)
+                ai_apply_edited_payload(&operation, &edited)
             }
-            None => pending.operation,
+            None => operation,
         };
         // Re-evaluate risk on the FINAL payload before honoring session allow (R3, R11).
         let final_risk = assess_approval_risk_with_context(&final_op, pending.context);
@@ -3784,6 +3957,25 @@ impl ShelluneView {
         );
     }
 
+    /// Approves the pending call and sets its capability to always allow, so later
+    /// calls of that kind run without a card unless they are high risk (R4). The
+    /// card offers this only for a call that is not high risk; Settings › AI action
+    /// permissions takes it back.
+    pub fn ai_approve_pending_always(&mut self, conv_id: &str, cx: &mut Context<Self>) {
+        let capability = self
+            .ai_panel
+            .streams
+            .get(conv_id)
+            .and_then(|stream| stream.current_approval.as_ref())
+            .filter(|pending| !ai_approval_requires_explicit_gate(&pending.risk))
+            .and_then(|pending| Capability::for_tool(pending.operation.tool_name()));
+        let Some(capability) = capability else {
+            return;
+        };
+        self.always_allow_capability(capability, cx);
+        self.ai_approve_pending_tool(conv_id, false, cx);
+    }
+
     /// Denies the currently pending inline tool call for `conv_id`, passing the optional
     /// user deny reason back to the model so it can adjust its plan (R3).
     pub fn ai_deny_pending_tool(&mut self, conv_id: &str, cx: &mut Context<Self>) {
@@ -3796,7 +3988,7 @@ impl ShelluneView {
             return;
         };
         let reason = pending.deny_reason.read(cx).text().trim().to_owned();
-        let target = Some(ai_operation_target_label(&pending.operation));
+        let target = Some(ai_pending_target_label(&pending.operation));
         let input_summary = self.ai_redacted_summary(&pending.call.arguments);
         let feedback = if reason.is_empty() {
             "User denied this tool request.".to_owned()
@@ -3854,13 +4046,15 @@ impl ShelluneView {
                 if let Some(pending) = stream.current_approval.as_ref()
                     && matches!(
                         pending.operation,
-                        ApprovalOperation::CreateNote { .. }
-                            | ApprovalOperation::UpdateNote { .. }
-                            | ApprovalOperation::AppendNote { .. }
+                        AiPendingOperation::Write(
+                            ApprovalOperation::CreateNote { .. }
+                                | ApprovalOperation::UpdateNote { .. }
+                                | ApprovalOperation::AppendNote { .. }
+                        )
                     )
                     && let Some(pending) = stream.current_approval.take()
                 {
-                    let target = Some(ai_operation_target_label(&pending.operation));
+                    let target = Some(ai_pending_target_label(&pending.operation));
                     let input_summary = summarize(&pending.call.arguments);
                     let dur = pending.started_at.elapsed().as_millis() as u64;
                     stream.running_tool = None;
@@ -7002,8 +7196,17 @@ impl ShelluneView {
             "ok" => (strings.tool_status_ok, Tone::Positive),
             "denied" => (strings.tool_status_denied, Tone::Warning),
             "cancelled" => (strings.tool_status_cancelled, Tone::Warning),
+            AI_TOOL_STATUS_POLICY_DENIED => (
+                copy::tool_policy_ux::tool_policy_for(self.workspace.locale())
+                    .tool_status_policy_denied,
+                Tone::Danger,
+            ),
             _ => (strings.tool_status_error, Tone::Danger),
         };
+        // A call the tool policy refused says why without being opened (R4).
+        let policy_reason = (record.status == AI_TOOL_STATUS_POLICY_DENIED)
+            .then(|| record.result_summary.clone())
+            .flatten();
         let heading = copy::fill(
             strings.tool_card_title,
             &[("tool", record.tool_name.as_str())],
@@ -7077,6 +7280,20 @@ impl ShelluneView {
                     }),
             );
 
+        if let Some(reason) = policy_reason.as_ref() {
+            let reason_sel = format!("{id_prefix}.policy_reason");
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .whitespace_normal()
+                    .debug_selector(move || reason_sel.clone())
+                    .child(SharedString::from(reason.clone())),
+            );
+        }
+
         if expanded {
             if let Some(input) = record.input_summary.as_ref() {
                 card = card.child(
@@ -7111,7 +7328,11 @@ impl ShelluneView {
                         ),
                 );
             }
-            if let Some(result) = record.result_summary.as_ref() {
+            if let Some(result) = record
+                .result_summary
+                .as_ref()
+                .filter(|_| policy_reason.is_none())
+            {
                 card = card.child(
                     div()
                         .flex()
@@ -7164,8 +7385,14 @@ impl ShelluneView {
         let high_risk = ai_approval_requires_explicit_gate(&pending.risk);
         let target_text = copy::fill(
             strings.approval_target,
-            &[("target", &ai_operation_target_label(&pending.operation))],
+            &[("target", &ai_pending_target_label(&pending.operation))],
         );
+        // "Always allow" sets the call's capability; a high-risk call never offers it,
+        // because high risk asks whatever the grant says (R4).
+        let always_capability = (!high_risk)
+            .then(|| Capability::for_tool(pending.operation.tool_name()))
+            .flatten();
+        let conv_always = conv_id.to_owned();
         let border_col = if high_risk {
             theme::swatch(palette::DANGER)
         } else {
@@ -7212,7 +7439,10 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(strings.approval_title),
             )
-            .child(components::tag(pending.operation.tool_name(), metrics))
+            .child(components::tag(
+                pending.operation.tool_name().to_owned(),
+                metrics,
+            ))
             .when(high_risk, |row| {
                 row.child(
                     components::chip(strings.approval_high_risk, Tone::Danger, metrics)
@@ -7271,8 +7501,20 @@ impl ShelluneView {
                         .debug_selector(|| "ai.approval.payload_editor".to_owned())
                         .child(editor.clone()),
                 );
-        } else {
-            let preview = ai_operation_payload_preview(&pending.operation);
+        } else if let AiPendingOperation::Read { .. } = &pending.operation {
+            body = body.child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .whitespace_normal()
+                    .debug_selector(|| "ai.approval.read_note".to_owned())
+                    .child(
+                        copy::tool_policy_ux::tool_policy_for(self.workspace.locale())
+                            .approval_read_note,
+                    ),
+            );
+        } else if let AiPendingOperation::Write(operation) = &pending.operation {
+            let preview = ai_operation_payload_preview(operation);
             if !preview.is_empty() {
                 body = body.child(
                     div()
@@ -7338,6 +7580,21 @@ impl ShelluneView {
                 .debug_selector(|| "ai.approval.allow_session".to_owned())
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.ai_approve_pending_tool(&conv_allow, true, cx);
+                })),
+            );
+        }
+        if always_capability.is_some() {
+            actions = actions.child(
+                components::compact_button(
+                    copy::tool_policy_ux::tool_policy_for(self.workspace.locale())
+                        .approval_always_allow,
+                    Variant::Ghost,
+                    metrics,
+                )
+                .id("ai.approval.always_allow")
+                .debug_selector(|| "ai.approval.always_allow".to_owned())
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.ai_approve_pending_always(&conv_always, cx);
                 })),
             );
         }
@@ -13687,6 +13944,17 @@ fn ai_apply_edited_payload(op: &ApprovalOperation, edited: &str) -> ApprovalOper
     }
     cloned
 }
+
+/// What a pending approval acts on, as its card and its transcript record name it.
+fn ai_pending_target_label(op: &AiPendingOperation) -> String {
+    match op {
+        AiPendingOperation::Write(operation) => ai_operation_target_label(operation),
+        AiPendingOperation::Read { session_label, .. } => session_label.clone(),
+    }
+}
+
+/// Transcript status of a tool call the tool policy refused (R4).
+pub(super) const AI_TOOL_STATUS_POLICY_DENIED: &str = "policy_denied";
 
 fn ai_operation_target_label(op: &ApprovalOperation) -> String {
     match op {

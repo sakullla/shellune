@@ -293,6 +293,9 @@ pub enum McpAuditRecordOutcome {
     Cancelled,
     /// Tool call failed validation, preflight, or execution.
     Failed,
+    /// Approval-gated tool ran without a prompt because the user's tool policy
+    /// allowed it (capability set to always, or an allow-list hit), and succeeded.
+    PolicyApproved,
 }
 
 /// One redacted, bounded MCP audit event persisted in device-local `mcp_audit.json` (R9).
@@ -809,6 +812,41 @@ mod tests {
         );
         let ids: HashSet<&str> = loaded.events().iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids.len(), threads * per_thread);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn policy_approved_outcome_round_trips_and_older_audit_files_still_load() {
+        let dir = scratch("audit-policy-approved");
+        let store = McpAuditStore::at(&dir);
+
+        // A file written before the policy outcome existed loads unchanged.
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        std::fs::write(
+            store.path(),
+            br#"{"version":1,"events":[{"id":"old","timestamp_unix":1700000000,"caller":"Cursor","tool_name":"execute_terminal_command","outcome":"approved","duration_ms":3,"error_summary":"auto-approved by tool policy"}]}"#,
+        )
+        .expect("write old audit file");
+        let old = store.load().expect("older audit file loads");
+        assert_eq!(old.events()[0].outcome, McpAuditRecordOutcome::Approved);
+
+        let record = McpAuditRecord {
+            id: "policy".to_owned(),
+            timestamp_unix: 1_700_000_001,
+            caller: "Cursor".to_owned(),
+            tool_name: "execute_terminal_command".to_owned(),
+            target_summary: None,
+            outcome: McpAuditRecordOutcome::PolicyApproved,
+            duration_ms: 4,
+            error_summary: None,
+            high_risk: false,
+        };
+        let json = serde_json::to_string(&record).expect("encode");
+        assert!(json.contains(r#""outcome":"policy_approved""#), "{json}");
+        store.append(record.clone()).expect("append");
+        let loaded = store.load().expect("loads");
+        assert_eq!(loaded.events().last(), Some(&record));
 
         let _ = std::fs::remove_dir_all(dir);
     }

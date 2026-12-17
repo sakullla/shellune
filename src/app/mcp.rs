@@ -964,6 +964,7 @@ pub fn audit_event_to_record(event: &McpAuditEvent) -> McpAuditRecord {
         McpAuditOutcome::TimedOut => McpAuditRecordOutcome::TimedOut,
         McpAuditOutcome::Cancelled => McpAuditRecordOutcome::Cancelled,
         McpAuditOutcome::Failed => McpAuditRecordOutcome::Failed,
+        McpAuditOutcome::PolicyApproved => McpAuditRecordOutcome::PolicyApproved,
     };
     McpAuditRecord {
         id: event.id.to_string(),
@@ -988,6 +989,7 @@ pub fn audit_record_to_event(record: &McpAuditRecord) -> McpAuditEvent {
         McpAuditRecordOutcome::TimedOut => McpAuditOutcome::TimedOut,
         McpAuditRecordOutcome::Cancelled => McpAuditOutcome::Cancelled,
         McpAuditRecordOutcome::Failed => McpAuditOutcome::Failed,
+        McpAuditRecordOutcome::PolicyApproved => McpAuditOutcome::PolicyApproved,
     };
     let id = Uuid::parse_str(record.id.trim()).unwrap_or_else(|_| Uuid::new_v4());
     McpAuditEvent {
@@ -1051,6 +1053,7 @@ fn outcome_wire_str(outcome: McpAuditOutcome) -> &'static str {
         McpAuditOutcome::TimedOut => "timed_out",
         McpAuditOutcome::Cancelled => "cancelled",
         McpAuditOutcome::Failed => "failed",
+        McpAuditOutcome::PolicyApproved => "policy_approved",
     }
 }
 

@@ -10323,6 +10323,7 @@ pub mod redesign_ux;
 pub mod tabs_panes_ux;
 pub mod terminal_linkage_ux;
 pub mod terminal_pane_ux;
+pub mod tool_policy_ux;
 
 /// Checks a [`locale_table`] the way the other tables are checked: both columns hold
 /// the same number of strings, none is blank and each is translated.
@@ -10645,6 +10646,8 @@ mcp_strings! {
     audit_outcome_read: "Read", "只读放行";
     /// Audit outcome chip: approved
     audit_outcome_approved: "Approved", "已批准";
+    /// Audit outcome chip: run without a prompt because the tool policy allowed it (R4)
+    audit_outcome_policy_approved: "Auto-approved by policy", "策略自动批准";
     /// Audit outcome chip: denied
     audit_outcome_denied: "Denied", "已拒绝";
     /// Audit outcome chip: cancelled

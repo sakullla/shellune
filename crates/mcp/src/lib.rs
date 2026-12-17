@@ -82,7 +82,6 @@ pub use stdio::{
     run_stdio_bridge_with_io, stdio_client_config_json, streamable_http_client_config_json,
 };
 pub use tools::{
-    APPROVAL_GATED_TOOL_NAMES, DEFAULT_APPROVAL_TIMEOUT, EXPOSED_TOOL_NAMES,
-    POLICY_AUTO_APPROVED_SUMMARY, POLICY_DENIED_CODE, ToolAnnotations, ToolDefinition,
-    tool_catalog, tool_catalog_for,
+    APPROVAL_GATED_TOOL_NAMES, DEFAULT_APPROVAL_TIMEOUT, EXPOSED_TOOL_NAMES, POLICY_DENIED_CODE,
+    ToolAnnotations, ToolDefinition, tool_catalog, tool_catalog_for,
 };

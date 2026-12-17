@@ -51,6 +51,9 @@ pub enum McpAuditOutcome {
     Cancelled,
     /// Tool call failed parameter validation, preflight, or execution.
     Failed,
+    /// Approval-gated tool ran without a prompt because the user's tool policy
+    /// allowed it (capability set to always, or an allow-list hit), and succeeded (R4).
+    PolicyApproved,
 }
 
 /// Bounded, secret-free audit record for one local MCP tool invocation (R7, R9).

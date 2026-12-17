@@ -5321,7 +5321,7 @@ async fn call_tool(
 fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
     use shellune_core::tool_policy::{Capability, Grant, ToolPolicy};
 
-    use crate::{McpToolPolicy, POLICY_AUTO_APPROVED_SUMMARY, POLICY_DENIED_CODE};
+    use crate::{McpToolPolicy, POLICY_DENIED_CODE};
 
     block_on(async {
         let backend = build_fixture_backend();
@@ -5413,11 +5413,13 @@ fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
             vec!["git status --short".to_owned()]
         );
         let event = last_event();
-        assert_eq!(event.outcome, McpAuditOutcome::Approved);
+        assert_eq!(event.outcome, McpAuditOutcome::PolicyApproved);
         assert_eq!(
-            event.error_summary.as_deref(),
-            Some(POLICY_AUTO_APPROVED_SUMMARY)
+            event.error_summary, None,
+            "a policy approval is not an error"
         );
+        let wire = serde_json::to_value(&event).expect("encode audit event");
+        assert_eq!(wire["outcome"], "policy_approved");
 
         // A chained command is not covered by the allow list and still asks.
         let tok = token.expose().to_owned();

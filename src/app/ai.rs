@@ -814,12 +814,61 @@ impl AiProviderEditor {
     }
 }
 
-/// One write/exec/SFTP/connect tool call awaiting inline human approval inside a Chat turn (R3).
+/// What a tool call awaiting approval would do (R3, R4).
+pub enum AiPendingOperation {
+    /// A write, exec, SFTP or connect operation.
+    Write(ApprovalOperation),
+    /// A terminal read the tool policy wants approved call by call (`ReadTerminal`
+    /// set to ask).
+    Read {
+        /// The read tool's name.
+        tool_name: String,
+        /// The session the tool reads.
+        session_id: String,
+        /// The session's label shown on the card.
+        session_label: String,
+        /// The parsed tool arguments, run as they are once approved.
+        args: serde_json::Value,
+    },
+}
+
+impl AiPendingOperation {
+    /// The tool the model called.
+    #[must_use]
+    pub fn tool_name(&self) -> &str {
+        match self {
+            Self::Write(operation) => operation.tool_name(),
+            Self::Read { tool_name, .. } => tool_name,
+        }
+    }
+}
+
+/// The risk of a read waiting for approval: reads change nothing.
+#[must_use]
+pub fn ai_read_approval_risk() -> ApprovalRiskAssessment {
+    ApprovalRiskAssessment {
+        level: ApprovalRiskLevel::Standard,
+        reasons: Vec::new(),
+    }
+}
+
+/// The shell text a write operation would run or type, for the tool policy's
+/// command lists (R4).
+#[must_use]
+pub fn ai_policy_command(operation: &ApprovalOperation) -> Option<&str> {
+    match operation {
+        ApprovalOperation::ExecuteTerminalCommand { command, .. } => Some(command.as_str()),
+        ApprovalOperation::InsertTerminalText { text, .. } => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// One tool call awaiting inline human approval inside a Chat turn (R3, R4).
 pub struct AiPendingToolApproval {
     /// Original tool call requested by the model.
     pub call: AiToolCall,
     /// Structured operation details shown to the user.
-    pub operation: ApprovalOperation,
+    pub operation: AiPendingOperation,
     /// Target-pane context (including `is_alternate_screen` for TUI protection).
     pub context: ApprovalContext,
     /// Live risk assessment (re-evaluated whenever the user edits the payload).

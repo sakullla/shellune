@@ -305,6 +305,7 @@ fn mcp_audit_outcome_style(
         McpAuditOutcome::Cancelled => (strings.audit_outcome_cancelled, Tone::Warning),
         McpAuditOutcome::TimedOut => (strings.audit_outcome_timed_out, Tone::Warning),
         McpAuditOutcome::Failed => (strings.audit_outcome_failed, Tone::Danger),
+        McpAuditOutcome::PolicyApproved => (strings.audit_outcome_policy_approved, Tone::Info),
     }
 }
 
@@ -886,8 +887,11 @@ impl ShelluneView {
             let _ = audit_tx.push(event);
         });
         let port = self.mcp.settings().port;
+        // The server consults the tool policy before every prompt; later changes
+        // reach it through this shared handle (R4).
         let config = McpServerConfig::localhost(port)
             .with_approval_timeout(self.mcp.approval_timeout)
+            .with_tool_policy(shellune_mcp::McpToolPolicy::new(self.tool_policy()))
             .with_audit_observer(audit_observer);
 
         match McpServer::start_owned(config, token, backend, Arc::new(approval_gate)) {
@@ -4495,6 +4499,19 @@ impl ShelluneView {
         }
     }
 
+    /// Approves `request_id` and sets `capability` to always allow (R4). The grant
+    /// changes only when the approval still reached a live request.
+    fn mcp_approve_always(
+        &mut self,
+        request_id: Uuid,
+        capability: shellune_core::tool_policy::Capability,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mcp_decide(request_id, true, cx) {
+            self.always_allow_capability(capability, cx);
+        }
+    }
+
     /// A press on Approve or Reject in the banner.
     ///
     /// From the keyboard, a request that took the front after the keyboard arrived is
@@ -5332,11 +5349,35 @@ impl ShelluneView {
         } else {
             components::compact_button(approve_label, approve_variant, metrics)
         };
+        // "Always allow" approves this request and stops asking for its capability;
+        // a high-risk request never offers it, because high risk always asks (R4).
+        let always_allow = (!risk.is_high())
+            .then(|| {
+                shellune_core::tool_policy::Capability::for_tool(effective_operation.tool_name())
+            })
+            .flatten()
+            .map(|capability| {
+                // An icon keeps the footer on one row in a narrow window; the tooltip
+                // names the action (R4).
+                components::icon_only_button(Icon::Unlock, metrics)
+                    .flex_none()
+                    .id(SharedString::from(format!(
+                        "mcp.approval.always_allow.{request_id}"
+                    )))
+                    .debug_selector(|| "mcp.approval.always_allow".to_owned())
+                    .tooltip(components::tooltip(
+                        copy::tool_policy_ux::tool_policy_for(locale).approval_always_allow,
+                    ))
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.mcp_approve_always(request_id, capability, cx);
+                    }))
+            });
         let action_buttons = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
+            .children(always_allow)
             .child(
                 div()
                     .flex()
@@ -7556,7 +7597,7 @@ impl ShelluneView {
 
         // Filter bar (search by tool/caller/target + outcome chips + high-risk toggle).
         let filter_bar = (total_count > 0).then(|| {
-            let outcomes: [(Option<McpAuditOutcome>, &'static str, &'static str); 7] = [
+            let outcomes: [(Option<McpAuditOutcome>, &'static str, &'static str); 8] = [
                 (None, strings.audit_filter_all, "all"),
                 (
                     Some(McpAuditOutcome::ReadAllowed),
@@ -7567,6 +7608,11 @@ impl ShelluneView {
                     Some(McpAuditOutcome::Approved),
                     strings.audit_outcome_approved,
                     "approved",
+                ),
+                (
+                    Some(McpAuditOutcome::PolicyApproved),
+                    strings.audit_outcome_policy_approved,
+                    "policy_approved",
                 ),
                 (
                     Some(McpAuditOutcome::Denied),
