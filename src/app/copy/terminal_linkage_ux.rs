@@ -1,5 +1,6 @@
 //! Wording of the AI x terminal linkage surfaces wired in the app: the shell
-//! integration switches and empty states (R1) and clickable file paths (R6).
+//! integration switches and empty states (R1), the failed-command hint (R2),
+//! pre-send redaction (R5) and clickable file paths (R6).
 
 use super::Locale;
 
@@ -59,6 +60,48 @@ locale_table! {
         path_remote_unavailable:
             "This session has no file browser to show {path}",
             "此会话没有可用于显示 {path} 的文件浏览器";
+        /// The failure hint over the terminal: which command failed and how.
+        failure_hint_text: "Command failed (exit {code})", "命令失败（退出码 {code}）";
+        /// The failure hint and block details: ask the assistant why it failed.
+        failure_explain: "Explain", "解释";
+        /// The failure hint and block details: ask the assistant for a fix.
+        failure_fix: "Fix", "修复";
+        /// The failure hint's close button.
+        failure_dismiss: "Dismiss", "关闭";
+        /// The question sent with a failed block for "Explain".
+        failure_explain_prompt:
+            "Explain why the attached command failed: the root cause and what the key lines of its output mean.",
+            "请解释附带的命令为什么失败：说明根因，以及输出中关键行的含义。";
+        /// The question sent with a failed block for "Fix".
+        failure_fix_prompt:
+            "The attached command failed. Give the safest fix as a corrected command, and say briefly what it changes.",
+            "附带的命令执行失败了。请给出最安全的修复命令，并简要说明它改动了什么。";
+        /// AI settings: the terminal linkage group's name.
+        settings_linkage_item: "Terminal linkage", "终端联动";
+        /// Under the group's name.
+        settings_linkage_hint:
+            "How the assistant works with your terminals.",
+            "AI 助手与终端的协作方式。";
+        /// AI settings: the failure hint switch.
+        settings_failure_hint: "Failed command hint", "失败命令提示";
+        /// Under the switch.
+        settings_failure_hint_hint:
+            "After a command fails, offers to explain or fix it with the assistant. Nothing is sent until you click.",
+            "命令失败后提供“解释 / 修复”入口，点击前不会发送任何内容。";
+        /// AI settings: the pre-send redaction switch.
+        settings_redact: "Redact secrets before sending", "发送前遮蔽密钥";
+        /// Under the switch.
+        settings_redact_hint:
+            "Replaces keys, tokens and passwords in attached terminal text before it reaches a model. The terminal and copies are unchanged.",
+            "附带的终端文本在发给模型前替换其中的密钥、令牌与密码，终端显示与复制不受影响。";
+        /// Chip preview: how many secrets were replaced.
+        chip_redacted_count: "{count} redacted", "已遮蔽 {count} 处";
+        /// Chip preview: the chip will be sent as it is.
+        chip_unredacted_note: "{count} sent as is", "{count} 处将按原文发送";
+        /// Chip preview: lift redaction for this chip.
+        chip_send_original: "Send original", "显示原文发送";
+        /// Chip preview: redact this chip again.
+        chip_redact_again: "Redact again", "恢复遮蔽";
     }
 }
 

@@ -68125,6 +68125,7 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
 // Tests that belong to one task's surface live in their own file, so parallel
 // work on separate surfaces never edits the same lines. Each one reuses this
 // module's helpers through `use super::*`.
+mod ai_linkage_ux;
 mod ai_ux;
 mod foundation_ux;
 mod markdown_ux;

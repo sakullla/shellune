@@ -531,6 +531,99 @@ impl ShelluneView {
         self.linkage.ai_redact_context()
     }
 
+    /// Turns pre-send redaction of terminal context on or off and saves it (R5).
+    pub(crate) fn set_ai_redact_context(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.linkage.ai_redact_context() == on {
+            return;
+        }
+        self.linkage.ai_redact_context = Some(on);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Whether a failed command offers the explain/fix hint (R2; absent means on).
+    pub(crate) fn ai_failure_hint_enabled(&self) -> bool {
+        self.linkage.ai_failure_hint()
+    }
+
+    /// Turns the failed-command hint on or off for every terminal and saves it (R2).
+    pub(crate) fn set_ai_failure_hint(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.linkage.ai_failure_hint() == on {
+            return;
+        }
+        self.linkage.ai_failure_hint = Some(on);
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            pane.update(cx, |pane, cx| pane.set_failure_hint_enabled(on, cx));
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Lifts (`true`) or restores (`false`) redaction for one attached chip (R5).
+    pub(super) fn ai_set_chip_unredacted(
+        &mut self,
+        index: usize,
+        unredacted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_panel.context.set_unredacted(index, unredacted) {
+            cx.notify();
+        }
+    }
+
+    /// Attaches a failed command block and sends the assistant the question of
+    /// `intent` at once, opening the assistant (R2).
+    ///
+    /// Only the block goes with the question: chips and words waiting in the
+    /// composer stay there for the user's own turn. When the turn cannot start - no
+    /// provider, a locked vault, a reply still streaming - the block and the question
+    /// are left in the composer instead, beside the guidance the panel shows, and
+    /// nothing is sent.
+    pub fn ai_ask_about_block(
+        &mut self,
+        block: CommandBlockContext,
+        intent: crate::app::terminal::BlockAiIntent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_enabled {
+            return;
+        }
+        self.open_ai_panel(cx);
+        let linkage = copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale());
+        let prompt = match intent {
+            crate::app::terminal::BlockAiIntent::Explain => linkage.failure_explain_prompt,
+            crate::app::terminal::BlockAiIntent::Fix => linkage.failure_fix_prompt,
+        };
+        let conv_id = self.ai_conversation_id();
+        if !self.ai_panel.is_streaming_conversation(&conv_id) {
+            let scope = self.ai_scope_for_conversation(&conv_id);
+            let context =
+                ExplicitContext::new().with_chip(ContextChip::CommandBlock(block.clone()));
+            if self
+                .ai_dispatch(
+                    conv_id,
+                    scope,
+                    prompt.to_owned(),
+                    context,
+                    AiDispatchMode::NewTurn,
+                    cx,
+                )
+                .is_ok()
+            {
+                cx.notify();
+                return;
+            }
+        }
+        self.ai_attach_command_block(block, cx);
+        self.ensure_ai_prompt_field(cx);
+        if let Some(area) = self.ai_panel.prompt.clone()
+            && area.read(cx).text().trim().is_empty()
+        {
+            area.update(cx, |area, cx| area.replace_all(prompt, cx));
+        }
+        cx.notify();
+    }
+
     /// Clears transient UI overlays (confirm bars, rename input, slash dismissal,
     /// keyboard reply index) without discarding draft-owned state (`editing_turn`,
     /// `edit_snapshot`, `preview_chip`), which [`Self::ai_sync_composer_draft`] saves
@@ -8027,6 +8120,71 @@ impl ShelluneView {
             ))
     }
 
+    /// The preview card's redaction line for one terminal chip (R5): how many secrets
+    /// are replaced and a switch to send this one chip as it is - or, once lifted,
+    /// that it goes as it is and a way back. `None` while redaction is off, for chips
+    /// that are never redacted, and when the chip holds nothing to replace.
+    fn ai_chip_redaction_row(
+        &self,
+        index: usize,
+        chip: &ContextChip,
+        redact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.ai_enabled || !redact || !chip.is_terminal_text() {
+            return None;
+        }
+        let count = chip.redaction_count();
+        if count == 0 {
+            return None;
+        }
+        let metrics = self.metrics();
+        let linkage = copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale());
+        let lifted = chip.is_unredacted();
+        let words = copy::fill(
+            if lifted {
+                linkage.chip_unredacted_note
+            } else {
+                linkage.chip_redacted_count
+            },
+            &[("count", &count.to_string())],
+        );
+        let (button_label, tone) = if lifted {
+            (linkage.chip_redact_again, palette::WARNING)
+        } else {
+            (linkage.chip_send_original, palette::TEXT_MUTED)
+        };
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::TIGHT))
+                .debug_selector(|| "ai.chip.preview.redaction".to_owned())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(tone))
+                        .debug_selector(|| "ai.chip.preview.redacted".to_owned())
+                        .child(SharedString::from(words)),
+                )
+                .child(
+                    components::compact_button(button_label, Variant::Ghost, metrics)
+                        .flex_none()
+                        .id("ai.chip.preview.unredact")
+                        .debug_selector(|| "ai.chip.preview.unredact".to_owned())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.ai_set_chip_unredacted(index, !lifted, cx);
+                        })),
+                ),
+        )
+    }
+
     /// Clickable attached context chips (with inline content/size preview) and
     /// removable controls, rendered inside the top of the composer card when non-empty.
     fn ai_context_chips_section(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -8123,7 +8281,11 @@ impl ShelluneView {
         if let Some(preview_idx) = self.ai_panel.preview_chip
             && let Some(chip) = self.ai_panel.context.chips().get(preview_idx)
         {
-            let rendered = chip.render_block();
+            // The preview shows what the model will read: with redaction on, the
+            // placeholders stand where the secrets were (R5).
+            let redact = self.ai_redact_context();
+            let rendered = chip.render_block_with(redact);
+            let redaction = self.ai_chip_redaction_row(preview_idx, chip, redact, cx);
             let char_count = rendered.chars().count();
             let line_count = rendered.lines().count().max(1);
             let excerpt = if char_count > AI_CHIP_PREVIEW_MAX_CHARS {
@@ -8190,6 +8352,7 @@ impl ShelluneView {
                                     })),
                             ),
                     )
+                    .children(redaction)
                     .child(
                         div()
                             .id("ai.chip.preview.body")

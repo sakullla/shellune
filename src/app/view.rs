@@ -863,6 +863,11 @@ impl LinkagePrefs {
         self.ai_redact_context.unwrap_or(true)
     }
 
+    /// Whether a failed command offers the assistant's explain/fix hint (R2).
+    pub(super) fn ai_failure_hint(&self) -> bool {
+        self.ai_failure_hint.unwrap_or(true)
+    }
+
     /// The external editor template, when one is set and not blank.
     pub(super) fn external_editor(&self) -> Option<&str> {
         self.external_editor
@@ -4690,8 +4695,10 @@ impl ShelluneView {
         for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
             let ai_enabled = self.ai_enabled;
             let notes_enabled = self.notes_enabled;
+            let failure_hint = self.linkage.ai_failure_hint();
             pane.update(cx, |pane, cx| {
                 pane.set_ai_enabled(ai_enabled, cx);
+                pane.set_failure_hint_enabled(failure_hint, cx);
                 pane.set_notes_enabled(notes_enabled, cx);
             });
         }
@@ -7548,6 +7555,7 @@ impl ShelluneView {
         let highlight = self.highlight_output;
         let focus_mode = self.focus_mode;
         let ai_enabled = self.ai_enabled;
+        let failure_hint = self.linkage.ai_failure_hint();
         let notes_enabled = self.notes_enabled;
         let style_config = self.terminal_style_config();
         let window_appearance = self.window_appearance_now(cx);
@@ -7556,6 +7564,7 @@ impl ShelluneView {
             pane.set_highlight(highlight, cx);
             pane.set_focus_mode(focus_mode);
             pane.set_ai_enabled(ai_enabled, cx);
+            pane.set_failure_hint_enabled(failure_hint, cx);
             pane.set_notes_enabled(notes_enabled, cx);
             pane.apply_style_config(style_config, window_appearance, cx);
         });
@@ -8593,6 +8602,29 @@ impl ShelluneView {
                     );
                     self.open_ai_panel(cx);
                 }
+                return;
+            }
+            terminal::PaneRequest::AskAiAboutBlock {
+                command,
+                output,
+                exit_code,
+                cwd,
+                intent,
+            } => {
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                }
+                self.ai_ask_about_block(
+                    shellune_ai::CommandBlockContext {
+                        command,
+                        output,
+                        exit_code,
+                        cwd,
+                        unredacted: false,
+                    },
+                    intent,
+                    cx,
+                );
                 return;
             }
             terminal::PaneRequest::SaveSelectionToNote(text) => {

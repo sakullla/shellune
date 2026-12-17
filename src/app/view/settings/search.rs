@@ -80,6 +80,12 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 (Item::ToolPermissions, Locale::English) => {
                     "permissions authorization approval allow deny list command ai mcp tool policy"
                 }
+                (Item::TerminalLinkage, Locale::Chinese) => {
+                    "终端 联动 失败 命令 解释 修复 遮蔽 脱敏 密钥 隐私 ai"
+                }
+                (Item::TerminalLinkage, Locale::English) => {
+                    "terminal linkage failed command explain fix redact secrets privacy ai"
+                }
                 (Item::McpServer, Locale::Chinese) => "mcp 本地服务 令牌 端口 stdio 审计",
                 (Item::McpServer, Locale::English) => "mcp server stdio http token port audit",
                 (Item::Sync, Locale::Chinese) => "同步 webdav 云同步",
@@ -320,6 +326,7 @@ impl ShelluneView {
             Item::ToolPermissions => {
                 control(self, super::super::tool_policy::TOOL_POLICY_FIRST_CONTROL)
             }
+            Item::TerminalLinkage => control(self, "settings.ai.failure_hint"),
             Item::McpServer => control(self, "settings.mcp.enabled"),
             Item::Version => control(self, "status.version"),
             Item::Update => control(self, "settings.update.auto"),

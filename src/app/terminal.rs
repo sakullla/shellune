@@ -294,6 +294,9 @@ pub(crate) struct OverlayLayoutInput {
     /// Whether a link target hint is present and how tall it is.
     pub link_hint_visible: bool,
     pub link_hint_height: f32,
+    /// Whether the failed-command hint is present and how tall it is (R2).
+    pub failure_hint_visible: bool,
+    pub failure_hint_height: f32,
     /// Focus mode reserves the top hover strip and the bottom-right exit control.
     pub focus_mode: bool,
     pub focus_exit_height: f32,
@@ -311,6 +314,8 @@ pub(crate) struct OverlayLayout {
     pub panel: Option<OverlayRect>,
     pub pill: Option<OverlayRect>,
     pub link_hint: Option<OverlayRect>,
+    /// The failed-command hint, in the bottom lane above the panel and the pill (R2).
+    pub failure_hint: Option<OverlayRect>,
     /// The reserved focus strip, exposed so the exhaustive unit test measures it too;
     /// the window itself owns and draws that strip in production.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -502,7 +507,35 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
 
     // Pack the bottom lane upward. Horizontal width is not enough on a narrow pane:
     // the link hint can span most of the frame while the pill sits at the right, so
-    // vertical stacking is the rule whenever both are in the lane.
+    // vertical stacking is the rule whenever both are in the lane. The failure hint
+    // stacks first, above a bottom panel and a bottom pill, and the transient link
+    // hint above it; either is omitted rather than overlapped in a pane too short.
+    let mut lane_bottom = input.height - bottom_reserved;
+    if input.panel_visible && panel_side == OverlayPanelSide::Bottom {
+        lane_bottom = lane_bottom.min(panel.map_or(lane_bottom, |panel| panel.y) - inset);
+    }
+    if let Some(pill) = pill
+        && !pill_at_top
+    {
+        lane_bottom = lane_bottom.min(pill.y - inset);
+    }
+    let failure_hint = if input.failure_hint_visible {
+        let height = input.failure_hint_height.max(0.0);
+        let y = lane_bottom - height;
+        let placed =
+            (y >= top_lane_end && y + height <= input.height + 0.5).then_some(OverlayRect {
+                x: inset,
+                y,
+                width: (input.width - inset * 2.0).max(0.0),
+                height,
+            });
+        if let Some(hint) = placed {
+            lane_bottom = hint.y - inset;
+        }
+        placed
+    } else {
+        None
+    };
     let link_hint = if input.link_hint_visible {
         let width = if input.narrow {
             input.width - inset * 2.0
@@ -511,16 +544,7 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
         }
         .max(0.0);
         let height = input.link_hint_height.max(0.0);
-        let mut lower_edge = input.height - bottom_reserved;
-        if input.panel_visible && panel_side == OverlayPanelSide::Bottom {
-            lower_edge = lower_edge.min(panel.map_or(lower_edge, |panel| panel.y) - inset);
-        }
-        if let Some(pill) = pill
-            && !pill_at_top
-        {
-            lower_edge = lower_edge.min(pill.y - inset);
-        }
-        let y = lower_edge - height;
+        let y = lane_bottom - height;
         (y >= top_lane_end && y + height <= input.height + 0.5).then_some(OverlayRect {
             x: inset,
             y,
@@ -535,6 +559,7 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
         panel,
         pill,
         link_hint,
+        failure_hint,
         focus_exit,
         panel_side,
         panel_bottom_inset,
@@ -1746,6 +1771,15 @@ pub enum PaneRequest {
         exit_code: Option<i32>,
         cwd: Option<String>,
     },
+    /// Attach one failed command block and send the assistant the question of
+    /// `intent` at once, from the failure hint or the block details (R2).
+    AskAiAboutBlock {
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        cwd: Option<String>,
+        intent: BlockAiIntent,
+    },
     /// Save the current terminal selection as a new Runbook note draft.
     SaveSelectionToNote(String),
     /// Save one command block (command + output + exit status + cwd) as a new Runbook note draft.
@@ -2206,6 +2240,11 @@ pub struct TerminalPane {
     /// pane never writes into another session itself.
     broadcasting: bool,
     ai_enabled: bool,
+    /// Whether a failed command offers the assistant's explain/fix hint (R2).
+    failure_hint_enabled: bool,
+    /// The failed command the hint is about, until the next command starts, the
+    /// hint is closed or Escape dismisses it (R2).
+    failure_hint: Option<FailureHint>,
     notes_enabled: bool,
     search_open: bool,
     /// When set, typed text edits the search query instead of the shell.
@@ -2515,6 +2554,31 @@ pub enum BlocksPart {
     DetailMenu(usize),
 }
 
+/// What the assistant is asked about a failed command (R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockAiIntent {
+    /// Why it failed.
+    Explain,
+    /// How to fix it.
+    Fix,
+}
+
+/// The failed command the hint over the grid is about (R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FailureHint {
+    pub(crate) id: CommandBlockId,
+    pub(crate) code: i32,
+}
+
+/// Whether an exit status is one the failure hint offers help for (R2): a
+/// non-zero exit that is not the interrupt (130) a person pressed Ctrl+C for.
+pub(crate) const fn hint_worthy_failure(status: BlockStatus) -> Option<i32> {
+    match status {
+        BlockStatus::Exited(code) if code != 0 && code != 130 => Some(code),
+        _ => None,
+    }
+}
+
 /// One action standing in the open details (R5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailAction {
@@ -2522,6 +2586,10 @@ enum DetailAction {
     Rerun,
     /// Send the block to the assistant.
     AskAi,
+    /// Ask the assistant why a failed block failed, at once (R2).
+    Explain,
+    /// Ask the assistant for a fix of a failed block, at once (R2).
+    Fix,
     /// Open the menu of the copies and the note.
     More,
 }
@@ -2832,6 +2900,8 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            failure_hint_enabled: true,
+            failure_hint: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -2993,6 +3063,8 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            failure_hint_enabled: true,
+            failure_hint: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3154,6 +3226,8 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            failure_hint_enabled: true,
+            failure_hint: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3312,6 +3386,8 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            failure_hint_enabled: true,
+            failure_hint: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3505,6 +3581,8 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            failure_hint_enabled: true,
+            failure_hint: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3758,6 +3836,8 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            failure_hint_enabled: true,
+            failure_hint: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -4317,6 +4397,8 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            failure_hint_enabled: true,
+            failure_hint: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -5382,6 +5464,11 @@ impl TerminalPane {
         }
         self.progress
             .note_activity(self.core.block_generation(), effects.commands_finished);
+        let had_hint = self.failure_hint;
+        self.track_failure_hint(effects.commands_finished > 0);
+        if self.failure_hint != had_hint {
+            cx.notify();
+        }
         if let Some(directory) = effects.directory {
             // The shell stated where it is. The report is kept until the window reads
             // it, so one that arrived between two frames is not lost; keeping only the
@@ -6516,6 +6603,14 @@ impl TerminalPane {
                 return;
             }
             self.open_context_menu_at_cursor(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Escape closes the failure hint first, once; the next Escape is the
+        // shell's again (R2).
+        if keystroke.key == "escape" && plain && !modifiers.shift && self.failure_hint_shown() {
+            self.dismiss_failure_hint(cx);
             cx.stop_propagation();
             return;
         }
@@ -8138,6 +8233,15 @@ impl TerminalPane {
         let mut actions = vec![DetailAction::Rerun];
         if self.ai_enabled {
             actions.push(DetailAction::AskAi);
+            // A failed block also offers the two questions that send at once (R2).
+            if self.block_details.is_some_and(|id| {
+                self.core
+                    .command_block_meta(id)
+                    .is_some_and(|meta| hint_worthy_failure(meta.status).is_some())
+            }) {
+                actions.push(DetailAction::Explain);
+                actions.push(DetailAction::Fix);
+            }
         }
         actions.push(DetailAction::More);
         actions
@@ -8177,6 +8281,101 @@ impl TerminalPane {
         });
     }
 
+    /// Emits a request to attach command block `id` and send the assistant the
+    /// question of `intent` at once (R2). The block's own directory goes with it,
+    /// falling back to the pane's.
+    fn ask_ai_about_block(
+        &mut self,
+        id: CommandBlockId,
+        intent: BlockAiIntent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_enabled {
+            return;
+        }
+        let Some(block) = self.core.command_block(id) else {
+            return;
+        };
+        let exit_code = match block.status {
+            BlockStatus::Exited(code) => Some(code),
+            BlockStatus::Running | BlockStatus::Unknown => None,
+        };
+        if self.failure_hint.is_some_and(|hint| hint.id == id) {
+            self.failure_hint = None;
+            cx.notify();
+        }
+        cx.emit(PaneRequest::AskAiAboutBlock {
+            command: block.command,
+            output: block.output,
+            exit_code,
+            cwd: block
+                .cwd
+                .or_else(|| self.core.directory().map(str::to_owned)),
+            intent,
+        });
+    }
+
+    /// Whether the failure hint is drawn: a failed command is waiting, the
+    /// assistant and the hint are on, and no full-screen program owns the grid (R2).
+    fn failure_hint_shown(&self) -> bool {
+        self.failure_hint.is_some()
+            && self.ai_enabled
+            && self.failure_hint_enabled
+            && !self.alternate_screen()
+    }
+
+    /// Follows the newest command block for the failure hint (R2): a command that
+    /// just ended with a hint-worthy failure raises it, and any other newest block -
+    /// the next command starting, or one that succeeded - takes it down.
+    ///
+    /// Only consulted when a command finished in this batch or a hint is up, so the
+    /// running block is not copied on every chunk of ordinary output.
+    fn track_failure_hint(&mut self, finished: bool) {
+        if !(self.ai_enabled && self.failure_hint_enabled) {
+            self.failure_hint = None;
+            return;
+        }
+        if !finished && self.failure_hint.is_none() {
+            return;
+        }
+        let newest = {
+            let (_, mut recent) = self.core.recent_command_blocks(1);
+            recent.next_back().map(|block| (block.id, block.status))
+        };
+        match newest {
+            Some((id, status)) if finished && hint_worthy_failure(status).is_some() => {
+                let code = hint_worthy_failure(status).unwrap_or_default();
+                self.failure_hint = Some(FailureHint { id, code });
+            }
+            Some((id, _)) if self.failure_hint.is_some_and(|hint| hint.id == id) => {}
+            _ => self.failure_hint = None,
+        }
+    }
+
+    /// Closes the failure hint without asking anything (R2).
+    fn dismiss_failure_hint(&mut self, cx: &mut Context<Self>) {
+        if self.failure_hint.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Turns the failed-command hint on or off, from the AI settings (R2).
+    pub fn set_failure_hint_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.failure_hint_enabled != enabled {
+            self.failure_hint_enabled = enabled;
+            if !enabled {
+                self.failure_hint = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// The failed command the hint is about, while the hint is drawn.
+    #[cfg(test)]
+    pub(crate) fn failure_hint_for_test(&self) -> Option<FailureHint> {
+        self.failure_hint.filter(|_| self.failure_hint_shown())
+    }
+
     /// Emits a request to save command block `id` into a new Runbook note draft.
     fn save_block_to_note(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
         if !self.notes_enabled {
@@ -8208,6 +8407,8 @@ impl TerminalPane {
         match action {
             DetailAction::Rerun => self.rerun_block(id, cx),
             DetailAction::AskAi => self.ask_ai_for_block(id, cx),
+            DetailAction::Explain => self.ask_ai_about_block(id, BlockAiIntent::Explain, cx),
+            DetailAction::Fix => self.ask_ai_about_block(id, BlockAiIntent::Fix, cx),
             DetailAction::More => {
                 self.block_more_open = !self.block_more_open;
                 cx.notify();
@@ -12713,6 +12914,10 @@ impl TerminalPane {
                 .as_ref()
                 .is_some_and(|link| link.kind == LinkKind::Osc8),
             link_hint_height: f32::from(metrics.hit_target()),
+            failure_hint_visible: self.failure_hint_shown(),
+            failure_hint_height: f32::from(
+                metrics.hit_target() + metrics.scale(spacing::HALF) * 2.0,
+            ),
             focus_mode: self.focus_mode.get(),
             focus_exit_height: f32::from(metrics.scale(FOCUS_EXIT_BAR_HEIGHT)),
             bottom_exit_height: f32::from(metrics.hit_target()),
@@ -13183,6 +13388,25 @@ impl TerminalPane {
                         this.run_detail_action(id, DetailAction::AskAi, cx);
                     }))
                     .into_any_element()
+                }
+                DetailAction::Explain | DetailAction::Fix => {
+                    let linkage =
+                        crate::app::copy::terminal_linkage_ux::terminal_linkage_for(self.locale);
+                    let (label, selector) = if action == DetailAction::Explain {
+                        (linkage.failure_explain, "terminal.block.detail.explain")
+                    } else {
+                        (linkage.failure_fix, "terminal.block.detail.fix")
+                    };
+                    let button =
+                        components::compact_button("", components::Variant::Ghost, metrics);
+                    detail_action_button(button, label, metrics)
+                        .shadow(ring)
+                        .id(selector)
+                        .debug_selector(move || selector.to_owned())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.run_detail_action(id, action, cx);
+                        }))
+                        .into_any_element()
                 }
                 DetailAction::More => self
                     .block_more_control(block, metrics, ring, upward, viewport, cx)
@@ -14337,6 +14561,109 @@ impl TerminalPane {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .child(link.url.clone()),
+        )
+    }
+
+    /// The failed-command hint at the bottom of the grid (R2): which command failed,
+    /// "Explain" and "Fix" that attach the block and ask at once, and a close button.
+    /// Nothing is sent before one of the two is clicked.
+    fn failure_hint_bar(
+        &self,
+        metrics: Metrics,
+        layout: OverlayLayout,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.failure_hint_shown() {
+            return None;
+        }
+        let hint = self.failure_hint?;
+        let frame = layout.failure_hint?;
+        let linkage = crate::app::copy::terminal_linkage_ux::terminal_linkage_for(self.locale);
+        let text = crate::app::copy::fill(
+            linkage.failure_hint_text,
+            &[("code", &hint.code.to_string())],
+        );
+        let id = hint.id;
+        Some(
+            div()
+                .id("terminal.failure_hint")
+                .debug_selector(|| "terminal.failure_hint".to_owned())
+                .absolute()
+                .left(px(frame.x))
+                .top(px(frame.y))
+                .w(px(frame.width))
+                .h(px(frame.height))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .pl(metrics.scale(spacing::SNUG))
+                .pr(metrics.scale(spacing::HALF))
+                .py(metrics.scale(spacing::HALF))
+                .rounded(px(theme::radius::LARGE))
+                .bg(theme::swatch(shell_palette::RAISED))
+                .border_1()
+                .border_color(theme::swatch(shell_palette::BORDER_STRONG))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                // A click on the bar is the bar's, never a selection in the grid under it.
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .size(metrics.scale(spacing::NARROW))
+                        .rounded_full()
+                        .bg(theme::swatch(shell_palette::DANGER)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "terminal.failure_hint.text".to_owned())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(text)),
+                )
+                .child(
+                    components::compact_button(
+                        linkage.failure_explain,
+                        components::Variant::Secondary,
+                        metrics,
+                    )
+                    .flex_none()
+                    .id("terminal.failure_hint.explain")
+                    .debug_selector(|| "terminal.failure_hint.explain".to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.ask_ai_about_block(id, BlockAiIntent::Explain, cx);
+                    })),
+                )
+                .child(
+                    components::compact_button(
+                        linkage.failure_fix,
+                        components::Variant::Primary,
+                        metrics,
+                    )
+                    .flex_none()
+                    .id("terminal.failure_hint.fix")
+                    .debug_selector(|| "terminal.failure_hint.fix".to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.ask_ai_about_block(id, BlockAiIntent::Fix, cx);
+                    })),
+                )
+                .child(
+                    components::icon_only_button(Icon::Close, metrics)
+                        .flex_none()
+                        .id("terminal.failure_hint.close")
+                        .debug_selector(|| "terminal.failure_hint.close".to_owned())
+                        .tooltip(components::tooltip(SharedString::from(format!(
+                            "{} (Esc)",
+                            linkage.failure_dismiss
+                        ))))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.dismiss_failure_hint(cx);
+                        })),
+                ),
         )
     }
 
@@ -15872,6 +16199,7 @@ impl Render for TerminalPane {
         // decision above, and building them here keeps the render borrow simple.
         let scroll_bottom = self.scroll_bottom_pill(metrics, overlay_layout, pill.as_ref(), cx);
         let link_target = self.link_target_hint(metrics, overlay_layout);
+        let failure_hint = self.failure_hint_bar(metrics, overlay_layout, cx);
         let viewport_size = window.viewport_size();
         self.block_menus_drawn.set(BlockMenusDrawn::default());
         let block_panel = if show_blocks {
@@ -15940,6 +16268,7 @@ impl Render for TerminalPane {
                     .children(self.scrollback_thumb(cx))
                     .children(scroll_bottom)
                     .children(link_target)
+                    .children(failure_hint)
                     .children(block_panel)
                     // Laid over the grid's frame, not the pane: a banner above the grid
                     // pushes the mark down with the grid instead of being covered by it.
@@ -16456,6 +16785,8 @@ mod overlay_layout_tests {
             pill_height: 32.0,
             link_hint_visible: false,
             link_hint_height: 28.0,
+            failure_hint_visible: false,
+            failure_hint_height: 40.0,
             focus_mode: false,
             focus_exit_height: FOCUS_EXIT_BAR_HEIGHT,
             bottom_exit_height: 32.0,
@@ -16469,6 +16800,7 @@ mod overlay_layout_tests {
             ("panel", layout.panel),
             ("pill", layout.pill),
             ("link", layout.link_hint),
+            ("failure hint", layout.failure_hint),
             ("focus exit", layout.focus_exit),
         ]
         .into_iter()
@@ -16553,7 +16885,7 @@ mod overlay_layout_tests {
         for narrow in [false, true] {
             for row in rows {
                 for mapped in [false, true] {
-                    for bits in 0..32 {
+                    for bits in 0..64 {
                         let mut input = input(if narrow { 300.0 } else { 720.0 }, 460.0);
                         input.narrow = narrow;
                         input.panel_visible = bits & 1 != 0;
@@ -16565,6 +16897,7 @@ mod overlay_layout_tests {
                         } else {
                             OverlayPanelSide::Bottom
                         };
+                        input.failure_hint_visible = bits & 32 != 0;
                         input.current_match_row = row;
                         input.current_match_span = if mapped && row.is_some() {
                             Some((input.width * 0.6, input.width * 0.78))
@@ -16573,6 +16906,11 @@ mod overlay_layout_tests {
                         };
                         let layout = overlay_layout(input);
                         assert_no_overlap(layout);
+                        assert_eq!(
+                            layout.failure_hint.is_some(),
+                            input.failure_hint_visible,
+                            "a regular pane always has room for the failure hint (bits={bits})"
+                        );
 
                         if let (Some(panel), Some(match_row)) =
                             (layout.panel, match_rect_of(&input))
@@ -16657,6 +16995,51 @@ mod overlay_layout_tests {
             OverlayPanelSide::Top,
             "the row reaches eight pixels into the bottom panel once the frame padding is counted"
         );
+    }
+
+    #[test]
+    fn the_failure_hint_rests_above_the_bottom_controls_and_under_the_link_hint() {
+        for focus_mode in [false, true] {
+            let mut input = input(720.0, 460.0);
+            input.panel_visible = true;
+            input.pill_visible = true;
+            input.link_hint_visible = true;
+            input.failure_hint_visible = true;
+            input.focus_mode = focus_mode;
+            let layout = overlay_layout(input);
+            assert_no_overlap(layout);
+            let hint = layout.failure_hint.expect("the hint is placed");
+            let panel = layout.panel.expect("the panel is placed");
+            let link = layout.link_hint.expect("the link hint is placed");
+            assert!(hint.bottom() <= panel.y + 0.5, "{hint:?} above {panel:?}");
+            assert!(link.bottom() <= hint.y + 0.5, "{link:?} above {hint:?}");
+            assert!(hint.x >= input.inset - 0.5 && hint.right() <= 720.0 - input.inset + 0.5);
+            if focus_mode {
+                assert!(
+                    hint.bottom() <= 460.0 - input.bottom_exit_height,
+                    "the hint clears the focus exit control: {hint:?}"
+                );
+            }
+        }
+
+        // Without the panel the hint stands on the frame's bottom inset.
+        let mut alone = input(300.0, 200.0);
+        alone.narrow = true;
+        alone.failure_hint_visible = true;
+        let hint = overlay_layout(alone)
+            .failure_hint
+            .expect("the hint is placed");
+        assert_eq!(hint.bottom(), 200.0 - alone.inset);
+        assert_eq!(hint.width, 300.0 - alone.inset * 2.0);
+
+        // A pane too short for it omits it rather than covering another control.
+        let mut short = input(300.0, 120.0);
+        short.panel_visible = true;
+        short.focus_mode = true;
+        short.failure_hint_visible = true;
+        let layout = overlay_layout(short);
+        assert_no_overlap(layout);
+        assert!(layout.failure_hint.is_none(), "{layout:?}");
     }
 
     #[test]

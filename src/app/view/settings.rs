@@ -384,6 +384,8 @@ pub(crate) enum Item {
     Sync,
     Modules,
     AiProviders,
+    /// How the assistant works with terminals: the failure hint and redaction (R2, R5).
+    TerminalLinkage,
     /// What the built-in assistant and MCP clients may do without asking (R4).
     ToolPermissions,
     McpServer,
@@ -414,11 +416,12 @@ const TERMINAL: [Item; 12] = [
     Item::ExternalEditor,
 ];
 const CONNECTION: [Item; 2] = [Item::Policy, Item::Triggers];
-const WORKSPACE: [Item; 4] = [
+const WORKSPACE: [Item; 5] = [
     Item::Modules,
     Item::AiProviders,
     Item::McpServer,
     Item::ToolPermissions,
+    Item::TerminalLinkage,
 ];
 const KEYS: [Item; 1] = [Item::Shortcuts];
 const NOTICES: [Item; 3] = [Item::BellNotice, Item::FinishedNotice, Item::DesktopNotify];
@@ -558,9 +561,11 @@ impl Item {
             | Self::ShellIntegration
             | Self::ExternalEditor => Category::Terminal,
             Self::Policy | Self::Triggers => Category::Connection,
-            Self::Modules | Self::AiProviders | Self::ToolPermissions | Self::McpServer => {
-                Category::Workspace
-            }
+            Self::Modules
+            | Self::AiProviders
+            | Self::ToolPermissions
+            | Self::TerminalLinkage
+            | Self::McpServer => Category::Workspace,
             Self::Shortcuts => Category::Keys,
             Self::BellNotice | Self::FinishedNotice | Self::DesktopNotify => Category::Notices,
             Self::KeysAndPassword | Self::HostTrust | Self::Lock => Category::Security,
@@ -582,6 +587,7 @@ impl Item {
                 | Self::Modules
                 | Self::AiProviders
                 | Self::ToolPermissions
+                | Self::TerminalLinkage
                 | Self::McpServer
                 | Self::Update
                 | Self::KeysAndPassword
@@ -628,6 +634,7 @@ impl Item {
             Self::Modules => "modules",
             Self::AiProviders => "ai-providers",
             Self::ToolPermissions => "tool-permissions",
+            Self::TerminalLinkage => "terminal-linkage",
             Self::McpServer => "mcp-server",
             Self::Version => "version",
             Self::Update => "update",
@@ -676,6 +683,9 @@ impl Item {
             Self::Modules => copy::ai_for(locale).settings_modules,
             Self::AiProviders => copy::ai_for(locale).settings_providers,
             Self::ToolPermissions => copy::tool_policy_ux::tool_policy_for(locale).settings_item,
+            Self::TerminalLinkage => {
+                copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_linkage_item
+            }
             Self::McpServer => copy::mcp_for(locale).settings_item,
             Self::Version => ux.settings_version,
             Self::Update => copy::update_for(locale).page_title,
@@ -726,6 +736,9 @@ impl Item {
             Self::Modules => copy::ai_for(locale).settings_modules_hint,
             Self::AiProviders => copy::ai_for(locale).settings_providers_hint,
             Self::ToolPermissions => copy::tool_policy_ux::tool_policy_for(locale).settings_hint,
+            Self::TerminalLinkage => {
+                copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_linkage_hint
+            }
             Self::McpServer => copy::mcp_for(locale).settings_item_hint,
             Self::Version => "",
             Self::Update => copy::update_for(locale).page_hint,
@@ -1852,6 +1865,7 @@ impl ShelluneView {
             Item::Modules => self.settings_modules_page(cx),
             Item::AiProviders => self.settings_ai_providers_page(cx),
             Item::ToolPermissions => self.settings_tool_permissions_page(cx),
+            Item::TerminalLinkage => self.settings_terminal_linkage_page(cx),
             Item::McpServer => self.settings_mcp_server_page(cx),
             Item::Update => self.update_settings_page(cx),
             _ => self.settings_item_row(item, cx),
@@ -2141,11 +2155,43 @@ impl ShelluneView {
             | Item::Modules
             | Item::AiProviders
             | Item::ToolPermissions
+            | Item::TerminalLinkage
             | Item::McpServer
             | Item::Update
             | Item::HostsFile
             | Item::Version => div().flex().flex_col(),
         }
+    }
+
+    /// The AI settings' terminal linkage group (R2, R5): whether a failed command
+    /// offers explain/fix, and whether attached terminal text is redacted first.
+    fn settings_terminal_linkage_page(&self, cx: &mut Context<Self>) -> Div {
+        let linkage = copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale());
+        let rows = vec![
+            self.settings_row(
+                "ai-failure-hint",
+                linkage.settings_failure_hint,
+                linkage.settings_failure_hint_hint,
+                div().child(self.switch_control(
+                    "settings.ai.failure_hint",
+                    self.ai_failure_hint_enabled(),
+                    cx,
+                    |view, on, cx| view.set_ai_failure_hint(on, cx),
+                )),
+            ),
+            self.settings_row(
+                "ai-redact",
+                linkage.settings_redact,
+                linkage.settings_redact_hint,
+                div().child(self.switch_control(
+                    "settings.ai.redact",
+                    self.ai_redact_context(),
+                    cx,
+                    |view, on, cx| view.set_ai_redact_context(on, cx),
+                )),
+            ),
+        ];
+        self.settings_card("terminal-linkage", rows)
     }
 
     /// R1 independent module switches (Runbook Notes, Built-in AI Assistant, and Local MCP Server).
