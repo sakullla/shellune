@@ -1853,10 +1853,12 @@ mod tests {
         let fish = shell("/usr/bin/fish");
         let (command, _, integrated) = shell_command(&fish, None, true, Some(&integration));
         assert_eq!(integrated, Some(IntegratedShell::Fish));
+        // fish's single quotes need a backslash escaped, and the joined path has
+        // one on Windows.
         let file = std::path::Path::new(&root)
             .join("fish/shellune.fish")
             .to_string_lossy()
-            .into_owned();
+            .replace('\\', "\\\\");
         assert_eq!(
             argv(&command),
             vec![

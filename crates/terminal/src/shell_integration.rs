@@ -668,6 +668,7 @@ mod tests {
                     "source '{}'",
                     dir.join("fish/shellune.fish")
                         .to_string_lossy()
+                        .replace('\\', "\\\\")
                         .replace('\'', "\\'")
                 ),
             ]
