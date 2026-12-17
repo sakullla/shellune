@@ -332,7 +332,7 @@ impl ToolPolicy {
     }
 
     fn allow_hit(&self, command: &str) -> bool {
-        let Some(words) = simple_command_words(command) else {
+        let Some(words) = plain_command_words(command) else {
             return false;
         };
         self.allow
@@ -341,86 +341,29 @@ impl ToolPolicy {
     }
 }
 
-/// The words of `command` with quotes removed, or `None` unless it is one simple
-/// command: no chaining, pipe, background, substitution, redirection, grouping,
-/// history expansion or unbalanced quote outside single quotes.
-fn simple_command_words(command: &str) -> Option<Vec<String>> {
-    #[derive(PartialEq)]
-    enum Quote {
-        None,
-        Single,
-        Double,
-    }
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut quote = Quote::None;
-    let mut chars = command.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Quote::Single => {
-                if ch == '\'' {
-                    quote = Quote::None;
-                } else {
-                    word.push(ch);
-                }
-            }
-            Quote::Double => match ch {
-                '"' => quote = Quote::None,
-                '`' | '!' => return None,
-                '$' if matches!(chars.peek(), Some('(' | '{' | '[')) => return None,
-                '\\' => match chars.next() {
-                    Some(next @ ('$' | '`' | '"' | '\\')) => word.push(next),
-                    // A backslash-newline continues the line; refuse it like a newline.
-                    Some('\n' | '\r') | None => return None,
-                    Some(next) => {
-                        word.push('\\');
-                        word.push(next);
-                    }
-                },
-                _ => word.push(ch),
-            },
-            Quote::None => match ch {
-                ' ' | '\t' => {
-                    if in_word {
-                        words.push(std::mem::take(&mut word));
-                        in_word = false;
-                    }
-                }
-                ';' | '&' | '|' | '`' | '\n' | '\r' | '<' | '>' | '(' | ')' | '{' | '}' | '!'
-                | '\0' => return None,
-                '$' if matches!(chars.peek(), Some('(' | '{' | '[' | '\'' | '"')) => {
-                    return None;
-                }
-                '\'' => {
-                    quote = Quote::Single;
-                    in_word = true;
-                }
-                '"' => {
-                    quote = Quote::Double;
-                    in_word = true;
-                }
-                '\\' => match chars.next() {
-                    Some('\n' | '\r') | None => return None,
-                    Some(next) => {
-                        word.push(next);
-                        in_word = true;
-                    }
-                },
-                _ => {
-                    word.push(ch);
-                    in_word = true;
-                }
-            },
-        }
-    }
-    if quote != Quote::None {
+/// The words of `command`, or `None` unless it is plain text every shell reads the
+/// same way.
+///
+/// The target session may run sh, bash, zsh, fish, PowerShell, cmd or an unknown
+/// remote shell, and each quotes, escapes and chains differently, so no single
+/// tokenizer is safe. The trimmed command must therefore be words separated by one
+/// ASCII space or tab, and every character of every word must be an ASCII letter or
+/// digit or one of `. _ / : = @ + , -`. Quotes, backslashes, `$`, globs, `~`,
+/// operators, line breaks and non-ASCII characters all refuse the allow list.
+fn plain_command_words(command: &str) -> Option<Vec<String>> {
+    let command = command.trim_matches([' ', '\t']);
+    if command.is_empty() {
         return None;
     }
-    if in_word {
-        words.push(word);
-    }
-    Some(words)
+    command
+        .split([' ', '\t'])
+        .map(|word| (!word.is_empty() && word.chars().all(is_plain_char)).then(|| word.to_owned()))
+        .collect()
+}
+
+/// Whether `ch` means the same literal character in every supported shell.
+fn is_plain_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '/' | ':' | '=' | '@' | '+' | ',' | '-')
 }
 
 /// Splits `segment` into words, removing quotes and backslashes; never fails.
@@ -826,12 +769,20 @@ mod tests {
             PolicyDecision::Run
         );
         assert_eq!(
-            policy.decide(EXEC, Some("git   status --short"), false),
+            policy.decide(EXEC, Some("git status --short"), false),
             PolicyDecision::Run
         );
         assert_eq!(
             policy.decide(EXEC, Some("ls -la /tmp"), false),
             PolicyDecision::Run
+        );
+        assert_eq!(
+            policy.decide(EXEC, Some("  ls\t-la  "), false),
+            PolicyDecision::Run
+        );
+        assert_eq!(
+            policy.decide(EXEC, Some("git   status --short"), false),
+            PolicyDecision::Ask
         );
         assert_eq!(
             policy.decide(EXEC, Some("git stash"), false),
@@ -912,17 +863,14 @@ mod tests {
     }
 
     #[test]
-    fn allow_list_accepts_quoted_look_alikes() {
-        let policy = policy(&["git status", "ls", "grep"], &[]);
+    fn allow_list_accepts_plain_words_only() {
+        let policy = policy(&["git status", "ls", "kubectl get", "grep"], &[]);
         for command in [
-            "ls '>(x)' \"<out\" 'a;b' 'c|d' '$(e)' '`f`' '!g'",
-            "grep -E \"a|b\" file.txt",
-            "grep 'foo > bar' notes",
-            "ls \\> \\; \\(",
-            "\"git\" 'status' --short",
-            "ls $HOME ~/src *.rs",
-            "ls \"$HOME/my dir\"",
-            "ls\t-la",
+            "git status --short",
+            "ls -la /tmp",
+            "kubectl get pods -n prod",
+            "kubectl get pods -o=wide --context=user@prod:1,2+3",
+            "ls ./src/main.rs",
         ] {
             assert_eq!(
                 policy.decide(EXEC, Some(command), false),
@@ -930,11 +878,53 @@ mod tests {
                 "{command:?}"
             );
         }
-        // A quoted word is one word, so it cannot fake a prefix.
-        assert_eq!(
-            policy.decide(EXEC, Some("'git status' x"), false),
-            PolicyDecision::Ask
-        );
+    }
+
+    #[test]
+    fn allow_list_refuses_text_other_shells_read_differently() {
+        let policy = policy(&["git status", "ls", "dir", "grep"], &[]);
+        for command in [
+            // PowerShell has no backslash escape, so `;` separates statements.
+            "ls \\; calc",
+            // PowerShell does not treat backslash-quote as an escape in double quotes.
+            "ls \"a\\\"; calc; \\\"\"",
+            // cmd treats single quotes as ordinary characters, so `&` chains.
+            "dir 'a&calc'",
+            // fish allows \' inside single quotes, leaving `; rm y;` unquoted.
+            "ls 'x\\' '; rm y; echo \\'",
+            // Quoted or escaped look-alikes are no longer trusted.
+            "ls '>(x)' \"<out\" 'a;b'",
+            "grep -E \"a|b\" file.txt",
+            "ls \\> \\; \\(",
+            "\"git\" 'status' --short",
+            "'git status' x",
+            // Expansion, globs, home, comments and other shell syntax.
+            "ls $HOME",
+            "ls $env:USERPROFILE",
+            "ls %USERPROFILE%",
+            "ls ~/src",
+            "ls *.rs",
+            "ls file?.txt",
+            "ls [ab]",
+            "ls # comment",
+            "ls a^&calc",
+            "ls !!",
+            // Non-ASCII, including look-alike spaces and semicolons.
+            "ls caf\u{e9}",
+            "ls\u{a0}-la",
+            "ls \u{37e} calc",
+            // Control characters and empty text.
+            "ls\r",
+            "ls\0",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                policy.decide(EXEC, Some(command), false),
+                PolicyDecision::Ask,
+                "{command:?}"
+            );
+        }
     }
 
     #[test]
