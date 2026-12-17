@@ -703,12 +703,14 @@ fn explicit_context_payload_sends_zero_scrollback_when_empty_and_only_attached_c
         .with_chip(ContextChip::SelectedTerminalText {
             label: Some("db-primary".to_owned()),
             text: "FATAL: remaining connection slots are reserved".to_owned(),
+            unredacted: false,
         })
         .with_chip(ContextChip::CommandBlock(CommandBlockContext {
             command: "systemctl status postgresql".to_owned(),
             output: "Active: active (running)".to_owned(),
             exit_code: Some(0),
             cwd: Some("/var/log/postgresql".to_owned()),
+            unredacted: false,
         }))
         .with_chip(ContextChip::HostMetadata(
             HostMetadataContext::from_connection(&ConnectionRecord::Ssh(host)),
@@ -744,6 +746,59 @@ fn explicit_context_payload_sends_zero_scrollback_when_empty_and_only_attached_c
     // Sensitive host fields must never appear.
     assert!(!second_user_content.contains("dba-root"));
     assert!(!second_user_content.contains("id_dba_secret"));
+}
+
+#[test]
+fn request_body_redacts_terminal_chip_secrets_unless_lifted_or_disabled() {
+    const KEY: &str = "sk-live-ZyXwVu9876543210AbCdEfGh";
+    let server = MockAiServer::start();
+    let provider = openai_provider(server.base_url("v1"));
+    let client = AiClient::new();
+    let chip = |unredacted| ContextChip::SelectedTerminalText {
+        label: None,
+        text: format!("OPENAI_API_KEY={KEY}"),
+        unredacted,
+    };
+    let cases = [
+        // (request, secret expected in body)
+        (
+            ChatRequest::new("why").with_context(ExplicitContext::new().with_chip(chip(false))),
+            false,
+        ),
+        (
+            ChatRequest::new("why").with_context(ExplicitContext::new().with_chip(chip(true))),
+            true,
+        ),
+        (
+            ChatRequest::new("why")
+                .with_context(ExplicitContext::new().with_chip(chip(false)))
+                .with_redact_context(false),
+            true,
+        ),
+    ];
+    for (idx, (request, expect_secret)) in cases.iter().enumerate() {
+        server.enqueue(MockResponse::openai_sse("gpt-4.1-mini", &["ok"]));
+        client
+            .stream_chat(
+                &provider,
+                None,
+                request,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect("request");
+        let body = server.recorded_requests()[idx]
+            .json
+            .clone()
+            .expect("json")
+            .to_string();
+        assert_eq!(body.contains(KEY), *expect_secret, "case {idx}: {body}");
+        assert_eq!(
+            body.contains(shellune_core::redact::REDACTED_PLACEHOLDER),
+            !*expect_secret,
+            "case {idx}: {body}"
+        );
+    }
 }
 
 #[test]
@@ -1061,6 +1116,7 @@ fn openai_responses_builds_input_instructions_and_bearer_request() {
     let context = ExplicitContext::new().with_chip(ContextChip::SelectedTerminalText {
         label: Some("selected".to_owned()),
         text: "explicit terminal line".to_owned(),
+        unredacted: false,
     });
     let request = ChatRequest::new("Diagnose this")
         .with_system_prompt("Be exact.")
@@ -1828,6 +1884,7 @@ fn recent_terminal_output_chip_renders_and_summarizes() {
         label: Some("prod-web".to_owned()),
         lines: 42,
         text: "nginx: [emerg] bind() to 0.0.0.0:80 failed".to_owned(),
+        unredacted: false,
     };
     assert_eq!(chip.summary_label(), "prod-web (42 lines)");
     let block = chip.render_block();

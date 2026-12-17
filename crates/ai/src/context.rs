@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shellune_core::redact::redact_sensitive_text;
 use shellune_core::{ConnectionRecord, HostConfig, Note};
 
 /// Maximum Unicode scalar values retained for a single attached text block
@@ -297,6 +298,9 @@ pub struct CommandBlockContext {
     /// Working directory reported by the shell, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// User explicitly chose to send this block without secret redaction (R5).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unredacted: bool,
 }
 
 /// One Runbook note explicitly attached by the user (R3, R6).
@@ -334,6 +338,9 @@ pub enum ContextChip {
         label: Option<String>,
         /// Exact selected terminal text.
         text: String,
+        /// User explicitly chose to send this chip without secret redaction (R5).
+        #[serde(default, skip_serializing_if = "is_false")]
+        unredacted: bool,
     },
     /// Recent terminal scrollback lines explicitly attached by the user.
     RecentTerminalOutput {
@@ -344,6 +351,9 @@ pub enum ContextChip {
         lines: usize,
         /// Captured terminal output text.
         text: String,
+        /// User explicitly chose to send this chip without secret redaction (R5).
+        #[serde(default, skip_serializing_if = "is_false")]
+        unredacted: bool,
     },
     /// One explicitly attached OSC 133/633 command block.
     CommandBlock(CommandBlockContext),
@@ -358,14 +368,16 @@ impl ContextChip {
     #[must_use]
     pub fn summary_label(&self) -> String {
         match self {
-            Self::SelectedTerminalText { label, text } => {
+            Self::SelectedTerminalText { label, text, .. } => {
                 if let Some(label) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     return label.to_owned();
                 }
                 let lines = text.lines().count().max(1);
                 format!("Selection ({lines} lines)")
             }
-            Self::RecentTerminalOutput { label, lines, text } => {
+            Self::RecentTerminalOutput {
+                label, lines, text, ..
+            } => {
                 let count = (*lines).max(text.lines().count().max(1));
                 if let Some(label) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     format!("{label} ({count} lines)")
@@ -386,16 +398,95 @@ impl ContextChip {
         }
     }
 
-    /// Formats this chip as a self-contained Markdown section for the LLM prompt.
+    /// Whether this chip carries terminal-originated text that is subject to
+    /// pre-send secret redaction (selection, recent output, command blocks) (R5).
+    #[must_use]
+    pub const fn is_terminal_text(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectedTerminalText { .. }
+                | Self::RecentTerminalOutput { .. }
+                | Self::CommandBlock(_)
+        )
+    }
+
+    /// Whether the user explicitly lifted redaction for this chip (R5).
+    ///
+    /// Always `false` for chips that are never redacted (host metadata, notes).
+    #[must_use]
+    pub const fn is_unredacted(&self) -> bool {
+        match self {
+            Self::SelectedTerminalText { unredacted, .. }
+            | Self::RecentTerminalOutput { unredacted, .. } => *unredacted,
+            Self::CommandBlock(block) => block.unredacted,
+            Self::HostMetadata(_) | Self::Note(_) => false,
+        }
+    }
+
+    /// Lifts (`true`) or restores (`false`) redaction for a terminal-text chip.
+    ///
+    /// Returns `false` (and changes nothing) for chips that are never redacted.
+    pub fn set_unredacted(&mut self, value: bool) -> bool {
+        match self {
+            Self::SelectedTerminalText { unredacted, .. }
+            | Self::RecentTerminalOutput { unredacted, .. } => {
+                *unredacted = value;
+                true
+            }
+            Self::CommandBlock(block) => {
+                block.unredacted = value;
+                true
+            }
+            Self::HostMetadata(_) | Self::Note(_) => false,
+        }
+    }
+
+    /// Whether rendering with the global `redact` switch scrubs this chip.
+    #[must_use]
+    pub const fn redacts_with(&self, redact: bool) -> bool {
+        redact && self.is_terminal_text() && !self.is_unredacted()
+    }
+
+    /// Number of secret spans that would be replaced when this chip is rendered
+    /// with redaction applied, ignoring [`Self::is_unredacted`] so previews can
+    /// show the count even after the user lifted redaction (R5).
+    #[must_use]
+    pub fn redaction_count(&self) -> usize {
+        match self {
+            Self::SelectedTerminalText { text, .. } | Self::RecentTerminalOutput { text, .. } => {
+                redact_sensitive_text(text, &[]).count
+            }
+            Self::CommandBlock(block) => {
+                redact_sensitive_text(&block.command, &[]).count
+                    + redact_sensitive_text(&block.output, &[]).count
+            }
+            Self::HostMetadata(_) | Self::Note(_) => 0,
+        }
+    }
+
+    /// Formats this chip as a self-contained Markdown section for the LLM prompt
+    /// without any redaction (the raw text the user attached).
     #[must_use]
     pub fn render_block(&self) -> String {
+        self.render_block_with(false)
+    }
+
+    /// Formats this chip as a self-contained Markdown section for the LLM prompt.
+    ///
+    /// When `redact` is `true`, terminal-text chips not marked
+    /// [`unredacted`](Self::is_unredacted) have secrets replaced with
+    /// [`REDACTED_PLACEHOLDER`] before truncation (R5). Host metadata and notes
+    /// are rendered unchanged.
+    #[must_use]
+    pub fn render_block_with(&self, redact: bool) -> String {
+        let scrub = self.redacts_with(redact);
         match self {
-            Self::SelectedTerminalText { label, text } => {
+            Self::SelectedTerminalText { label, text, .. } => {
                 let heading = match label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(label) => format!("### Selected Terminal Text ({label})"),
                     None => "### Selected Terminal Text".to_owned(),
                 };
-                let bounded = truncate_block(text, MAX_CONTEXT_CHIP_CHARS);
+                let bounded = truncate_block(&maybe_redact(text, scrub), MAX_CONTEXT_CHIP_CHARS);
                 format!("{heading}\n```text\n{bounded}\n```")
             }
             Self::RecentTerminalOutput { label, text, .. } => {
@@ -403,7 +494,7 @@ impl ContextChip {
                     Some(label) => format!("### Recent Terminal Output ({label})"),
                     None => "### Recent Terminal Output".to_owned(),
                 };
-                let bounded = truncate_block(text, MAX_CONTEXT_CHIP_CHARS);
+                let bounded = truncate_block(&maybe_redact(text, scrub), MAX_CONTEXT_CHIP_CHARS);
                 format!("{heading}\n```text\n{bounded}\n```")
             }
             Self::CommandBlock(block) => {
@@ -422,13 +513,17 @@ impl ContextChip {
                     out.push_str(&format!("- Exit code: {code}\n"));
                 }
                 if !block.command.trim().is_empty() {
-                    let cmd = truncate_block(&block.command, MAX_CONTEXT_CHIP_CHARS);
+                    let cmd = truncate_block(
+                        &maybe_redact(&block.command, scrub),
+                        MAX_CONTEXT_CHIP_CHARS,
+                    );
                     out.push_str("Command:\n```sh\n");
                     out.push_str(&cmd);
                     out.push_str("\n```\n");
                 }
                 if !block.output.is_empty() {
-                    let output = truncate_block(&block.output, MAX_CONTEXT_CHIP_CHARS);
+                    let output =
+                        truncate_block(&maybe_redact(&block.output, scrub), MAX_CONTEXT_CHIP_CHARS);
                     out.push_str("Output:\n```text\n");
                     out.push_str(&output);
                     out.push_str("\n```");
@@ -530,16 +625,39 @@ impl ExplicitContext {
         self.chips.clear();
     }
 
+    /// Lifts or restores redaction for the chip at `index` (R5).
+    ///
+    /// Returns `false` when `index` is out of bounds or the chip is never redacted.
+    pub fn set_unredacted(&mut self, index: usize, value: bool) -> bool {
+        self.chips
+            .get_mut(index)
+            .is_some_and(|chip| chip.set_unredacted(value))
+    }
+
+    /// Total secret spans replaced when rendering with the global `redact`
+    /// switch, honoring per-chip [`ContextChip::is_unredacted`] (R5).
+    #[must_use]
+    pub fn redaction_count(&self, redact: bool) -> usize {
+        self.chips
+            .iter()
+            .filter(|chip| chip.redacts_with(redact))
+            .map(ContextChip::redaction_count)
+            .sum()
+    }
+
     /// Renders all attached chips into a single Markdown section, or returns
     /// `None` when no chips are attached.
+    ///
+    /// `redact` is the global pre-send redaction switch (R5); see
+    /// [`ContextChip::render_block_with`].
     #[must_use]
-    pub fn render_for_prompt(&self) -> Option<String> {
+    pub fn render_for_prompt(&self, redact: bool) -> Option<String> {
         if self.chips.is_empty() {
             return None;
         }
         let mut sections = Vec::with_capacity(self.chips.len());
         for chip in &self.chips {
-            sections.push(chip.render_block());
+            sections.push(chip.render_block_with(redact));
         }
         Some(format!(
             "Attached context (explicitly selected by the user):\n\n{}",
@@ -552,14 +670,24 @@ impl ExplicitContext {
 /// attached `context`.
 ///
 /// When `context` is empty, `prompt` is returned unchanged with zero injected
-/// terminal scrollback or metadata.
+/// terminal scrollback or metadata. `redact` is the global pre-send redaction
+/// switch (R5); the same function serves fresh turns and history rebuilds so
+/// both produce identical wire text.
 #[must_use]
-pub fn assemble_user_prompt(prompt: &str, context: &ExplicitContext) -> String {
+pub fn assemble_user_prompt(prompt: &str, context: &ExplicitContext, redact: bool) -> String {
     let trimmed = prompt.trim();
-    match context.render_for_prompt() {
+    match context.render_for_prompt(redact) {
         None => trimmed.to_owned(),
         Some(rendered) if trimmed.is_empty() => rendered,
         Some(rendered) => format!("{rendered}\n\nUser request:\n{trimmed}"),
+    }
+}
+
+fn maybe_redact(text: &str, scrub: bool) -> String {
+    if scrub {
+        redact_sensitive_text(text, &[]).text
+    } else {
+        text.to_owned()
     }
 }
 
@@ -586,15 +714,134 @@ fn truncate_block(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shellune_core::redact::REDACTED_PLACEHOLDER;
     use shellune_core::{HostConfig, NoteBook, NoteScope};
+
+    const SK_KEY: &str = "sk-proj-AbCdEf0123456789XyZaBcDeF";
+    const PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\nQyNTUxOQAAACBmZWVkZmFjZWRlYWRiZWVm\n-----END OPENSSH PRIVATE KEY-----";
+    const PEM_BODY: &str = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ";
+
+    fn secret_context(unredacted: bool) -> ExplicitContext {
+        ExplicitContext::new()
+            .with_chip(ContextChip::SelectedTerminalText {
+                label: None,
+                text: format!("export OPENAI_KEY={SK_KEY}"),
+                unredacted,
+            })
+            .with_chip(ContextChip::RecentTerminalOutput {
+                label: None,
+                lines: 4,
+                text: format!("$ cat id_ed25519\n{PEM}\n"),
+                unredacted,
+            })
+            .with_chip(ContextChip::CommandBlock(CommandBlockContext {
+                command: format!("curl -H 'Authorization: Bearer {SK_KEY}' https://api"),
+                output: format!("echoed {SK_KEY}"),
+                exit_code: Some(1),
+                cwd: None,
+                unredacted,
+            }))
+    }
+
+    #[test]
+    fn redaction_scrubs_sk_keys_and_pem_private_keys_from_terminal_chips() {
+        let ctx = secret_context(false);
+        let assembled = assemble_user_prompt("why?", &ctx, true);
+        assert!(!assembled.contains(SK_KEY), "{assembled}");
+        assert!(!assembled.contains(PEM_BODY), "{assembled}");
+        assert!(assembled.contains(REDACTED_PLACEHOLDER), "{assembled}");
+        assert!(assembled.contains("curl -H"), "{assembled}");
+        assert!(assembled.contains("why?"), "{assembled}");
+        assert!(
+            ctx.redaction_count(true) >= 4,
+            "{}",
+            ctx.redaction_count(true)
+        );
+        assert_eq!(ctx.redaction_count(false), 0);
+        for chip in ctx.chips() {
+            assert!(chip.redaction_count() >= 1, "{chip:?}");
+        }
+    }
+
+    #[test]
+    fn unredacted_chips_and_disabled_switch_send_original_text() {
+        let lifted = secret_context(true);
+        let assembled = assemble_user_prompt("why?", &lifted, true);
+        assert!(assembled.contains(SK_KEY), "{assembled}");
+        assert!(assembled.contains(PEM_BODY), "{assembled}");
+        assert_eq!(lifted.redaction_count(true), 0);
+        // Per-chip count still reports what would have been hidden.
+        assert!(lifted.chips()[0].redaction_count() >= 1);
+
+        let off = secret_context(false);
+        let assembled_off = assemble_user_prompt("why?", &off, false);
+        assert!(assembled_off.contains(SK_KEY), "{assembled_off}");
+        assert!(assembled_off.contains(PEM_BODY), "{assembled_off}");
+        assert!(!assembled_off.contains(REDACTED_PLACEHOLDER));
+    }
+
+    #[test]
+    fn set_unredacted_lifts_only_the_targeted_terminal_chip() {
+        let mut ctx =
+            secret_context(false).with_chip(ContextChip::HostMetadata(HostMetadataContext {
+                name: "h".to_owned(),
+                protocol: "ssh".to_owned(),
+                address: None,
+                port: None,
+                group: None,
+            }));
+        assert!(ctx.set_unredacted(0, true));
+        assert!(
+            !ctx.set_unredacted(3, true),
+            "host metadata is never redacted"
+        );
+        assert!(!ctx.set_unredacted(9, true), "out of bounds");
+        let rendered = ctx.render_for_prompt(true).expect("chips");
+        assert!(rendered.contains(&format!("export OPENAI_KEY={SK_KEY}")));
+        assert!(!rendered.contains(PEM_BODY));
+        assert!(!rendered.contains(&format!("echoed {SK_KEY}")));
+        assert!(ctx.set_unredacted(0, false));
+        assert!(!ctx.render_for_prompt(true).expect("chips").contains(SK_KEY));
+    }
+
+    #[test]
+    fn history_rebuild_from_serialized_chips_matches_fresh_assembly() {
+        for unredacted in [false, true] {
+            let ctx = secret_context(unredacted);
+            let json = serde_json::to_string(&ctx).expect("serialize");
+            let restored: ExplicitContext = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(restored, ctx);
+            for redact in [false, true] {
+                assert_eq!(
+                    assemble_user_prompt("again", &restored, redact),
+                    assemble_user_prompt("again", &ctx, redact)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_chip_json_without_unredacted_defaults_to_redacted() {
+        let legacy = r#"{"chips":[
+            {"kind":"selected_terminal_text","text":"a"},
+            {"kind":"recent_terminal_output","lines":1,"text":"b"},
+            {"kind":"command_block","command":"c","output":"d"}
+        ]}"#;
+        let ctx: ExplicitContext = serde_json::from_str(legacy).expect("legacy json");
+        assert_eq!(ctx.len(), 3);
+        assert!(ctx.chips().iter().all(|chip| !chip.is_unredacted()));
+        // Default false is not serialized, so old files round-trip byte-identically.
+        let json = serde_json::to_string(&ctx).expect("serialize");
+        assert!(!json.contains("unredacted"), "{json}");
+    }
 
     #[test]
     fn empty_context_returns_verbatim_prompt_with_no_extra_sections() {
         let context = ExplicitContext::new();
         assert!(context.is_empty());
-        assert_eq!(context.render_for_prompt(), None);
+        assert_eq!(context.render_for_prompt(true), None);
         assert_eq!(
-            assemble_user_prompt("  How do I inspect listening ports?  ", &context),
+            assemble_user_prompt("  How do I inspect listening ports?  ", &context, true),
             "How do I inspect listening ports?"
         );
     }
@@ -648,17 +895,19 @@ mod tests {
             .with_chip(ContextChip::SelectedTerminalText {
                 label: Some("prod-web-01".to_owned()),
                 text: "upstream timed out (110: Connection timed out)".to_owned(),
+                unredacted: false,
             })
             .with_chip(ContextChip::CommandBlock(CommandBlockContext {
                 command: "ss -tlnp".to_owned(),
                 output: "LISTEN 0 128 127.0.0.1:8080".to_owned(),
                 exit_code: Some(0),
                 cwd: Some("/etc/nginx".to_owned()),
+                unredacted: false,
             }))
             .with_chip(ContextChip::Note(NoteContext::from_note(note)));
 
         assert_eq!(ctx.len(), 3);
-        let assembled = assemble_user_prompt("Why is 502 happening?", &ctx);
+        let assembled = assemble_user_prompt("Why is 502 happening?", &ctx, true);
         assert!(assembled.contains("upstream timed out"), "{assembled}");
         assert!(assembled.contains("ss -tlnp"), "{assembled}");
         assert!(assembled.contains("Nginx 502 Checklist"), "{assembled}");
@@ -666,7 +915,7 @@ mod tests {
 
         // Removing the selection chip removes it from future prompts.
         ctx.remove(0).expect("removed");
-        let assembled_after = assemble_user_prompt("Why is 502 happening?", &ctx);
+        let assembled_after = assemble_user_prompt("Why is 502 happening?", &ctx, true);
         assert!(
             !assembled_after.contains("upstream timed out"),
             "{assembled_after}"

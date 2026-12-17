@@ -187,6 +187,10 @@ pub struct ChatRequest {
     pub prompt: String,
     /// User-attached explicit context chips for this turn (default: empty).
     pub context: ExplicitContext,
+    /// Whether terminal-text chips in [`Self::context`] are scrubbed of secrets
+    /// before sending (R5). Defaults to `true`; chips marked unredacted are
+    /// always sent verbatim.
+    pub redact_context: bool,
     /// Optional model identifier overriding `provider.model()` for this turn.
     pub model_override: Option<String>,
     /// Optional output token cap.
@@ -210,6 +214,7 @@ impl ChatRequest {
             history: Vec::new(),
             prompt: prompt.into(),
             context: ExplicitContext::new(),
+            redact_context: true,
             model_override: None,
             max_tokens: None,
             temperature: None,
@@ -236,6 +241,13 @@ impl ChatRequest {
     #[must_use]
     pub fn with_context(mut self, context: ExplicitContext) -> Self {
         self.context = context;
+        self
+    }
+
+    /// Sets the global pre-send redaction switch for attached context (R5).
+    #[must_use]
+    pub fn with_redact_context(mut self, redact: bool) -> Self {
+        self.redact_context = redact;
         self
     }
 
@@ -581,7 +593,8 @@ impl AiClient {
             Some(custom) => custom.trim(),
             None => DEFAULT_SYSTEM_PROMPT,
         };
-        let current_user = assemble_user_prompt(&request.prompt, &request.context);
+        let current_user =
+            assemble_user_prompt(&request.prompt, &request.context, request.redact_context);
 
         match provider.protocol() {
             AiProtocol::OpenAiCompatible => {
