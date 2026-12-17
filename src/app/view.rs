@@ -8604,6 +8604,23 @@ impl ShelluneView {
                 }
                 return;
             }
+            terminal::PaneRequest::InlineAiGenerate {
+                id: request,
+                prompt,
+                cancel,
+            } => {
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                }
+                self.ai_inline_command(id, pane.clone(), request, prompt, cancel, cx);
+                return;
+            }
+            terminal::PaneRequest::OpenAiSettings => {
+                if self.ai_enabled {
+                    self.open_ai_provider_settings(cx);
+                }
+                return;
+            }
             terminal::PaneRequest::AskAiAboutBlock {
                 command,
                 output,

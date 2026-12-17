@@ -59,7 +59,7 @@ use crate::app::glyphs;
 use crate::app::icons::Icon;
 use crate::app::keymap::{
     TerminalContextMenu, TerminalFocusBlocks, TerminalFontDecrease, TerminalFontIncrease,
-    TerminalFontReset, TerminalJumpBottom, TerminalToolsMenu,
+    TerminalFontReset, TerminalInlineAi, TerminalJumpBottom, TerminalToolsMenu,
 };
 use crate::app::serial::{
     CloseReport, NewlineFormat, PortScan, SerialLink, SerialPane, SerialTarget, describe_for,
@@ -69,6 +69,7 @@ use crate::app::theme::{self, Metrics, Tone, palette as shell_palette, radius, s
 /// ZMODEM and trzsz in the pane's stream: the detection hook, the input barrier and
 /// the strip above the grid (R8).
 pub(crate) mod inband;
+pub(crate) mod inline_ai;
 
 /// How often the pane looks for output from the shell.
 ///
@@ -1816,6 +1817,17 @@ pub enum PaneRequest {
     },
     /// Attach one failed command block and send the assistant the question of
     /// `intent` at once, from the failure hint or the block details (R2).
+    /// Ask the model once, outside any conversation, for a command doing what
+    /// `prompt` says (R3). The answer goes back through
+    /// [`TerminalPane::inline_ai_finished`] under `id`; `cancel` is set when the card
+    /// closes or asks again first.
+    InlineAiGenerate {
+        id: u64,
+        prompt: String,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// Open the AI settings, where a provider is added (R3).
+    OpenAiSettings,
     AskAiAboutBlock {
         command: String,
         output: String,
@@ -2288,6 +2300,10 @@ pub struct TerminalPane {
     /// The failed command the hint is about, until the next command starts, the
     /// hint is closed or Escape dismisses it (R2).
     failure_hint: Option<FailureHint>,
+    /// The inline command generator's card, while it is open (R3).
+    inline_ai: Option<inline_ai::InlineAi>,
+    /// The identifier the next inline command request is sent under (R3).
+    inline_ai_next: u64,
     /// The strip the last frame reserved under the grid for the failure hint, in
     /// logical pixels, or `None` when the grid kept its ordinary bottom margin. The
     /// measured viewport was laid out under this padding (R2).
@@ -2949,6 +2965,8 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            inline_ai: None,
+            inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
@@ -3113,6 +3131,8 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            inline_ai: None,
+            inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
@@ -3277,6 +3297,8 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            inline_ai: None,
+            inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
@@ -3438,6 +3460,8 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            inline_ai: None,
+            inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
@@ -3634,6 +3658,8 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            inline_ai: None,
+            inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
@@ -3890,6 +3916,8 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            inline_ai: None,
+            inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
@@ -4452,6 +4480,8 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            inline_ai: None,
+            inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
@@ -4891,6 +4921,9 @@ impl TerminalPane {
             // comes back: only a command that fails from then on raises the hint (R2).
             if !enabled {
                 self.failure_hint = None;
+                // The inline command card goes with the assistant, and a request
+                // still out is cancelled (R3, R7).
+                self.close_inline_ai(None, cx);
             }
             cx.notify();
         }
@@ -6360,6 +6393,14 @@ impl TerminalPane {
             cx.stop_propagation();
             return;
         }
+        // The inline command card owns the keyboard while it is open (R3): a key
+        // that reached the grid anyway goes back to the card's field, and nothing
+        // is written to the shell behind it.
+        if self.inline_ai_open() {
+            self.inline_ai_grid_key(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let keystroke = &event.keystroke;
         // The physical menu key and Shift+F10 open the right-click menu at the cursor
         // row - but only further down, once every floating owner has had its say:
@@ -7424,7 +7465,10 @@ impl TerminalPane {
     /// menu. The find bar is not here on purpose: paste and copy have a defined
     /// meaning in its query, so they are the owner's own keys rather than leaks.
     fn overlay_owns_keyboard(&self) -> bool {
-        self.menu.is_some() || self.more_menu.is_some() || self.blocks_focused
+        self.menu.is_some()
+            || self.more_menu.is_some()
+            || self.blocks_focused
+            || self.inline_ai_open()
     }
 
     /// Whether the search bar can open: a full-screen program owns its screen, so the
@@ -8044,6 +8088,12 @@ impl TerminalPane {
     /// anything was closed, so the window's Escape handling knows the key is spent
     /// before it would close a banner or a toast underneath.
     pub fn close_topmost_overlay(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // The inline command card is over everything else of the pane, and its
+        // field holds the keyboard: Escape closes it and cancels its request (R3).
+        if self.inline_ai_open() {
+            self.close_inline_ai(Some(_window), cx);
+            return true;
+        }
         // An open submenu closes first and leaves its parent menu up (ADR-6).
         if self.menu.is_some() && self.menu_submenu.open_row().is_some() {
             self.menu_submenu.close();
@@ -9880,6 +9930,8 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus);
+        // A click in the grid dismisses the inline command card (R3).
+        self.close_inline_ai(None, cx);
         self.search_focused = false;
         self.search_selection = None;
         self.menu = None;
@@ -15210,6 +15262,22 @@ impl TerminalPane {
                 this.reset_font_size(cx);
                 cx.stop_propagation();
             }))
+            // The inline command generator (R3). Where it cannot open - the assistant
+            // is off, a full-screen program owns the screen, the session is over -
+            // the chord is not the interface's: it falls through to the key path
+            // and reaches the program as the bytes it encodes (Ctrl+I is a Tab).
+            .on_action(cx.listener(|this, _: &TerminalInlineAi, window, cx| {
+                if this.overlay_owns_keyboard() && !this.inline_ai_open() {
+                    cx.stop_propagation();
+                    return;
+                }
+                if !this.inline_ai_available() {
+                    cx.propagate();
+                    return;
+                }
+                this.open_inline_ai(window, cx);
+                cx.stop_propagation();
+            }))
             .on_action(cx.listener(|this, _: &TerminalFocusBlocks, _window, cx| {
                 if this.overlay_owns_keyboard()
                     || this.alternate_screen()
@@ -16300,6 +16368,7 @@ impl Render for TerminalPane {
         let scroll_bottom = self.scroll_bottom_pill(metrics, overlay_layout, pill.as_ref(), cx);
         let link_target = self.link_target_hint(metrics, overlay_layout);
         let failure_hint = self.failure_hint_bar(metrics, overlay_layout, cx);
+        let inline_ai = self.inline_ai_card(metrics, cx);
         let viewport_size = window.viewport_size();
         self.block_menus_drawn.set(BlockMenusDrawn::default());
         let block_panel = if show_blocks {
@@ -16370,6 +16439,7 @@ impl Render for TerminalPane {
                     .children(link_target)
                     .children(failure_hint)
                     .children(block_panel)
+                    .children(inline_ai)
                     // Laid over the grid's frame, not the pane: a banner above the grid
                     // pushes the mark down with the grid instead of being covered by it.
                     .children(corner_mark),

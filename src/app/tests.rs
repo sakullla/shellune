@@ -1882,7 +1882,7 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 2
             + 2
             + 9
-            + 10
+            + 11
             + 1,
         "three primary pages (Hosts, LocalShells, Settings) and the settings comma, next and previous, zoom, new shell, new window, \
          language and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
@@ -1891,8 +1891,9 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
          the keyboard's upload \
          and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \
          new note, focus MCP approval, return from MCP approval); \
-         and the ten terminal actions (search, copy, paste, jump to bottom, context menu, \
-         tools menu, focus blocks, and the font's larger, smaller and reset); \
+         and the eleven terminal actions (search, copy, paste, jump to bottom, context menu, \
+         tools menu, focus blocks, inline command generator, and the font's larger, smaller \
+         and reset); \
          and the hosts page's own new host"
     );
 }
@@ -68128,6 +68129,7 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
 mod ai_linkage_ux;
 mod ai_ux;
 mod foundation_ux;
+mod inline_ai_ux;
 mod markdown_ux;
 mod mcp_redesign_ux;
 mod menus_redesign_ux;

@@ -20,8 +20,9 @@ use gpui::{
 
 use shellune_ai::{
     AiClient, AiError, AiToolCall, AiToolSpec, ChatMessage, ChatRequest, CommandBlockContext,
-    ContextChip, DEFAULT_SYSTEM_PROMPT, ExplicitContext, HostMetadataContext,
+    ContextChip, DEFAULT_SYSTEM_PROMPT, ExplicitContext, HostMetadataContext, InlineCommandContext,
     MAX_CONTEXT_CHIP_CHARS, NoteContext, StreamEvent, StreamResponse, assemble_user_prompt,
+    inline_command_system_prompt, parse_inline_command_response,
 };
 use shellune_core::{
     AiProtocol, AiProviderConfig, AiProviderId, AiReasoningEffort, GroupPath, HostId, MdBlock,
@@ -622,6 +623,163 @@ impl ShelluneView {
             area.update(cx, |area, cx| area.replace_all(prompt, cx));
         }
         cx.notify();
+    }
+
+    /// Answers a terminal's inline command card with one request outside any
+    /// conversation (R3).
+    ///
+    /// The model and key are resolved the way the assistant resolves them, but nothing
+    /// is written to the conversation history and no stream state is taken: the
+    /// answer goes back to `pane` alone, under `request`. The model is told the
+    /// session's shell, operating system, working directory and - for a saved host -
+    /// its desensitized metadata. The risk shown is the higher of the model's verdict
+    /// and the local scanner's.
+    pub(super) fn ai_inline_command(
+        &mut self,
+        session: SessionId,
+        pane: Entity<crate::app::terminal::TerminalPane>,
+        request: u64,
+        prompt: String,
+        cancel: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::app::terminal::inline_ai::{
+            InlineAiFailure, InlineAiSuggestion, inline_command_risk,
+        };
+        let deliver = |outcome: Result<InlineAiSuggestion, InlineAiFailure>, cx: &mut App| {
+            pane.update(cx, |pane, cx| pane.inline_ai_finished(request, outcome, cx));
+        };
+        if !self.ai_enabled {
+            return;
+        }
+        let conv_id = self.ai_conversation_id();
+        let Some(resolved) = self.ai_resolve_model_for(&conv_id) else {
+            deliver(Err(InlineAiFailure::NoProvider), cx);
+            return;
+        };
+        let provider = resolved.provider;
+        let api_key: Option<SecretString> = if provider.has_api_key() {
+            match self.ai_api_key(provider.id()) {
+                Ok(key) => key,
+                Err(AiVaultKeyError::Locked) => {
+                    self.security_begin(Vec::new(), cx);
+                    deliver(Err(InlineAiFailure::VaultLocked), cx);
+                    return;
+                }
+                Err(AiVaultKeyError::Opening) => {
+                    let _ = self.vault_open_for(super::security::SecurityPending::AiSecrets, cx);
+                    deliver(Err(InlineAiFailure::VaultLocked), cx);
+                    return;
+                }
+                Err(AiVaultKeyError::Problem(reason)) => {
+                    deliver(Err(InlineAiFailure::Failed(reason)), cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let context = self.ai_inline_context(session, &pane, cx);
+        let mut chat = ChatRequest::new(prompt)
+            .with_system_prompt(inline_command_system_prompt(&context))
+            .with_model_override(resolved.model);
+        if let Some(max_out) = provider.max_output_limit() {
+            chat = chat.with_max_tokens(max_out);
+        }
+        if let Some(effort) = provider.reasoning_effort() {
+            chat = chat.with_reasoning_effort(effort);
+        }
+
+        let (sender, receiver) = oneshot::channel();
+        std::thread::spawn(move || {
+            let client = AiClient::new();
+            let mut text = String::new();
+            let result = client.stream_chat(&provider, api_key.as_ref(), &chat, cancel, |event| {
+                if let StreamEvent::TextDelta(delta) = event {
+                    text.push_str(&delta);
+                }
+            });
+            let outcome = result.map(|response| {
+                if response.content.is_empty() {
+                    text
+                } else {
+                    response.content
+                }
+            });
+            let _ = sender.send(outcome);
+        });
+        cx.spawn(async move |_view, cx| {
+            let Ok(result) = receiver.await else {
+                return;
+            };
+            let outcome = match result {
+                // A cancelled request belongs to a card that closed or asked again.
+                Err(AiError::Cancelled) => return,
+                Err(error) => Err(InlineAiFailure::Failed(short_inline_reason(
+                    &error.to_string(),
+                ))),
+                Ok(text) => match parse_inline_command_response(&text) {
+                    Ok(answer) => Ok(InlineAiSuggestion {
+                        risk: inline_command_risk(answer.risk, &answer.command),
+                        command: answer.command,
+                        explanation: answer.explanation,
+                    }),
+                    Err(_) => Err(InlineAiFailure::Unusable),
+                },
+            };
+            let _ = cx.update(|cx| {
+                pane.update(cx, |pane, cx| pane.inline_ai_finished(request, outcome, cx));
+            });
+        })
+        .detach();
+    }
+
+    /// What the model is told about the terminal an inline request comes from (R3):
+    /// the shell, the operating system, the working directory and, for a saved host,
+    /// its desensitized metadata - never a user name or a credential.
+    fn ai_inline_context(
+        &self,
+        session: SessionId,
+        pane: &Entity<crate::app::terminal::TerminalPane>,
+        cx: &App,
+    ) -> InlineCommandContext {
+        let cwd = pane.read(cx).directory();
+        let kind = self.workspace.session(session).map(|s| s.kind().clone());
+        match kind {
+            Some(SessionKind::Local { shell }) => {
+                let program = shell.unwrap_or_else(|| {
+                    shellune_terminal::shell::platform_default()
+                        .program()
+                        .to_owned()
+                });
+                InlineCommandContext {
+                    shell: Some(shell_display_name(&program)),
+                    os: Some(local_os_name().to_owned()),
+                    cwd,
+                    host: None,
+                }
+            }
+            Some(
+                SessionKind::Remote { host }
+                | SessionKind::Telnet { host }
+                | SessionKind::Serial { host }
+                | SessionKind::Rdp { host }
+                | SessionKind::Vnc { host },
+            ) => InlineCommandContext {
+                shell: None,
+                os: self.platforms.get(&host).cloned(),
+                cwd,
+                host: self
+                    .book
+                    .connection(host)
+                    .map(|record| HostMetadataContext::from_connection(&record)),
+            },
+            None => InlineCommandContext {
+                cwd,
+                ..InlineCommandContext::default()
+            },
+        }
     }
 
     /// Clears transient UI overlays (confirm bars, rename input, slash dismissal,
@@ -13973,6 +14131,43 @@ impl ShelluneView {
 /// Converts up to `MAX_HISTORY_TURNS_SENT` messages from `conv` (optionally
 /// stopping before `stop_before`) into wire [`ChatMessage`] turns, replaying
 /// in-memory attached context chips keyed by stable `(conversation_id, message_id)` (R4).
+/// The shell's name as the model knows it: the program's file name without a
+/// directory or a Windows extension (`/bin/zsh` → `zsh`, `pwsh.exe` → `pwsh`).
+fn shell_display_name(program: &str) -> String {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program).trim();
+    let name = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name);
+    name.to_owned()
+}
+
+/// The operating system this build runs on, as the model is told it (R3).
+const fn local_os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        "Unix"
+    }
+}
+
+/// A failed inline request's reason, short enough for one line of the card (R3).
+fn short_inline_reason(reason: &str) -> String {
+    const MAX: usize = 160;
+    let line = reason.lines().next().unwrap_or("").trim();
+    let mut chars = line.chars();
+    let short: String = chars.by_ref().take(MAX).collect();
+    if chars.next().is_some() {
+        format!("{short}\u{2026}")
+    } else {
+        short
+    }
+}
+
 fn build_chat_history(
     conv: Option<&shellune_storage::AiConversation>,
     stop_before: Option<usize>,

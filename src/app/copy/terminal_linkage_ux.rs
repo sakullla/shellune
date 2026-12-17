@@ -102,6 +102,50 @@ locale_table! {
         chip_send_original: "Send original", "显示原文发送";
         /// Chip preview: redact this chip again.
         chip_redact_again: "Redact again", "恢复遮蔽";
+        /// Inline command overlay: the request field's placeholder (R3).
+        inline_placeholder:
+            "Describe a command, e.g. list the 5 largest files here",
+            "描述想要的命令，例如：列出当前目录最大的 5 个文件";
+        /// Inline command overlay: the hint beside an empty or edited request.
+        inline_hint: "Enter to generate \u{00b7} Esc to close", "Enter 生成 \u{00b7} Esc 关闭";
+        /// Inline command overlay: while the model is answering.
+        inline_generating: "Generating a command\u{2026}", "正在生成命令\u{2026}";
+        /// Inline command overlay: insert the command at the shell's cursor (default, Enter).
+        inline_insert: "Insert at cursor", "插入到光标处";
+        /// Inline command overlay: what inserting does to a line that already has text.
+        inline_insert_note:
+            "Enter inserts it at the cursor after any text already typed; nothing runs.",
+            "Enter 将命令插入到光标处（追加在已输入的内容之后），不会执行。";
+        /// Inline command overlay: run the command, always after the run confirmation.
+        inline_run: "Run\u{2026}", "运行\u{2026}";
+        /// Inline command overlay: ask again for the same request.
+        inline_regenerate: "Regenerate", "重新生成";
+        /// Inline command overlay: close it without touching the command line.
+        inline_cancel: "Cancel", "取消";
+        /// Inline command overlay: try a failed request again.
+        inline_retry: "Retry", "重试";
+        /// Inline command overlay: no provider is configured yet.
+        inline_no_provider:
+            "No AI provider is set up yet.",
+            "尚未配置 AI 模型提供商。";
+        /// Inline command overlay: open the AI settings to add a provider.
+        inline_setup: "Set up AI", "配置 AI";
+        /// Inline command overlay: the API key is in a locked vault.
+        inline_vault_locked:
+            "Unlock the vault to use this provider's API key.",
+            "请先解锁保险库以使用该提供商的 API Key。";
+        /// Inline command overlay: the request failed; `{reason}` is short.
+        inline_failed: "Couldn't generate a command: {reason}", "无法生成命令：{reason}";
+        /// Inline command overlay: the answer was not the expected JSON.
+        inline_unusable:
+            "The AI answer was not a usable command.",
+            "AI 的回答不是可用的命令。";
+        /// Inline command overlay: risk chip, low.
+        inline_risk_low: "Low risk", "低风险";
+        /// Inline command overlay: risk chip, medium.
+        inline_risk_medium: "Medium risk", "中风险";
+        /// Inline command overlay: risk chip, high.
+        inline_risk_high: "High risk", "高风险";
     }
 }
 

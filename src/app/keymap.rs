@@ -38,6 +38,7 @@ gpui::actions!(
         TerminalContextMenu,
         TerminalToolsMenu,
         TerminalFocusBlocks,
+        TerminalInlineAi,
         TerminalFontIncrease,
         TerminalFontDecrease,
         TerminalFontReset,
@@ -756,6 +757,17 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "Focus the command blocks",
         name_zh: "键盘进入命令块面板",
         defaults: &[DefaultKey::Modifier("shift-b")],
+    },
+    // Generate a command from a sentence at the prompt (R3): Cmd+I on macOS, Ctrl+I
+    // elsewhere. Where it cannot open - the assistant is off, a full-screen program
+    // owns the screen - the chord falls through to the program untouched, so Ctrl+I
+    // still reaches the shell as the Tab it encodes.
+    ActionSpec {
+        id: "terminal.inline_ai",
+        context: Context::Terminal,
+        name_en: "Generate a command with AI",
+        name_zh: "用 AI 生成命令",
+        defaults: &[DefaultKey::Modifier("i")],
     },
     // The terminal's own font size uses Cmd/Ctrl+=, Cmd/Ctrl+- and Cmd/Ctrl+0, matching
     // muscle memory across terminals; whole-app UI zoom lives on Cmd/Ctrl+Shift+= (R6).
@@ -1521,6 +1533,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "terminal.context_menu" => KeyBinding::new(keystroke, TerminalContextMenu, context),
         "terminal.tools_menu" => KeyBinding::new(keystroke, TerminalToolsMenu, context),
         "terminal.focus_blocks" => KeyBinding::new(keystroke, TerminalFocusBlocks, context),
+        "terminal.inline_ai" => KeyBinding::new(keystroke, TerminalInlineAi, context),
         "terminal.font_increase" => KeyBinding::new(keystroke, TerminalFontIncrease, context),
         "terminal.font_decrease" => KeyBinding::new(keystroke, TerminalFontDecrease, context),
         "terminal.font_reset" => KeyBinding::new(keystroke, TerminalFontReset, context),
@@ -2014,7 +2027,7 @@ mod tests {
         assert_eq!(by_key[0].id, "terminal.search");
 
         let in_terminal = keymap.matching("终端内", Locale::Chinese);
-        assert_eq!(in_terminal.len(), 10, "the ten terminal actions");
+        assert_eq!(in_terminal.len(), 11, "the eleven terminal actions");
 
         assert_eq!(
             keymap.matching("  ", Locale::English).len(),
@@ -2102,6 +2115,40 @@ mod tests {
             keymap.bindings().len(),
             Keymap::defaults(Platform::Windows).bindings().len()
         );
+    }
+
+    #[test]
+    fn the_inline_command_generator_is_cmd_i_on_macos_and_ctrl_i_elsewhere() {
+        // R3: a terminal action, rebindable, colliding with nothing.
+        let spec = action("terminal.inline_ai").expect("the generator is in the catalogue");
+        assert_eq!(spec.context, Context::Terminal);
+        for (platform, chord) in [
+            (Platform::MacOs, "cmd-i"),
+            (Platform::Windows, "ctrl-i"),
+            (Platform::Linux, "ctrl-i"),
+        ] {
+            let mut keymap = Keymap::defaults(platform);
+            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
+            assert_eq!(
+                keymap.keystroke("terminal.inline_ai"),
+                Some(chord),
+                "{platform:?}"
+            );
+            // Rebound and unbound like any other action.
+            let other = if platform == Platform::MacOs {
+                "alt-cmd-shift-i"
+            } else {
+                "ctrl-alt-shift-i"
+            };
+            assert_eq!(
+                keymap.set("terminal.inline_ai", other),
+                Ok(()),
+                "{platform:?}"
+            );
+            assert_eq!(keymap.keystroke("terminal.inline_ai"), Some(other));
+            keymap.unbind("terminal.inline_ai");
+            assert!(keymap.is_unbound("terminal.inline_ai"));
+        }
     }
 
     #[test]
