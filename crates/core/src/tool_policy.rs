@@ -14,12 +14,11 @@
 //! 2. a capability granted [`Grant::Never`] denies;
 //! 3. a high-risk call always asks, overriding [`Grant::Always`] and the allow list;
 //! 4. a capability granted [`Grant::Always`] runs;
-//! 5. an allow-list hit runs, but only for a *simple* command: outside single
-//!    quotes it may not contain chaining, pipes or backgrounding (`;`, `&`, `|`,
-//!    newline), command, process or parameter substitution (`` ` ``, `$(`, `${`,
-//!    `$[`, `<(`, `>(`, `=(`), any redirection (`<`, `>`, `>>`, `2>`, `&>`, …),
-//!    subshells or grouping (`(`, `)`, `{`, `}`) or history expansion (`!`), and
-//!    its quotes must be balanced;
+//! 5. an allow-list hit runs, but only for a *plain* command: words of ASCII
+//!    letters, digits and `. _ / : = @ + , -` separated by single spaces or tabs. Any
+//!    other character (quotes, backslashes, `$`, globs, `~`, redirection,
+//!    chaining, grouping, non-ASCII text) means no allow-list hit, because its
+//!    meaning differs between POSIX shells, fish, PowerShell and cmd;
 //! 6. anything else asks.
 //!
 //! An empty policy reproduces the behaviour from before policies existed: read

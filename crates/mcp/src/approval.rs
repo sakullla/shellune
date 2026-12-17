@@ -700,14 +700,15 @@ pub fn approval_channel() -> (ChannelApprovalGate, ApprovalReceiver) {
 
 // ---------------------------------------------------------------------------
 // Deterministic high-risk command & TUI classifier (R3, R8, R10).
-// Purely advisory for UI warning prominence & assistant mandatory gate —
-// never bypasses human approval.
+// Drives UI warning prominence; a high-risk call always asks, even when the
+// tool policy would otherwise run it without approval.
 // ---------------------------------------------------------------------------
 
 /// Advisory risk level shown alongside an interactive approval prompt (R8).
 ///
-/// Even [`Self::Standard`] operations require explicit per-call human approval
-/// in the Shellune window; there is no auto-approve bypass (R10).
+/// Whether a [`Self::Standard`] operation asks first follows the user's tool
+/// policy; a [`Self::High`] operation always asks for explicit per-call human
+/// approval in the Shellune window, whatever the policy says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalRiskLevel {
     /// Standard interactive approval prompt.
