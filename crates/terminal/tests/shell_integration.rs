@@ -613,3 +613,145 @@ fn the_ssh_bootstrap_integrates_a_running_bash() {
 fn the_ssh_bootstrap_integrates_a_running_zsh() {
     check_bootstrap("zsh-bootstrap", "zsh");
 }
+
+/// The OSC 133 A/B/C/D and 633 E markers in a transcript, in order.
+fn markers(transcript: &[u8]) -> String {
+    transcript
+        .windows(7)
+        .filter_map(|window| match (&window[..6], window[6]) {
+            (b"\x1b]133;", letter @ (b'A' | b'B' | b'C' | b'D')) => Some(letter as char),
+            (b"\x1b]633;", b'E') => Some('E'),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A hook in the style of bash-preexec (which atuin, starship and others use on
+/// bash 3.2): at the first prompt it puts an entry in front of PROMPT_COMMAND and
+/// one after everything else, including Shellune's entries, and installs a DEBUG
+/// trap of its own that passes `$_` on. Like bash-preexec, its first entry keeps
+/// the command's exit status for the entries after it.
+const PREEXEC_LIKE_RC: &str = r#"PS1='PROMPT> '
+T_RUNS=0
+T_MODE=
+t_preexec() { if [ -n "$T_MODE" ]; then T_MODE=; T_RUNS=$((T_RUNS+1)); fi; }
+t_precmd() { local s=$?; T_MODE=; return $s; }
+t_interactive_mode() { T_MODE=1; }
+t_install() {
+  PROMPT_COMMAND="t_precmd \"\$_\"
+${PROMPT_COMMAND//t_install/}
+t_interactive_mode"
+  trap 't_preexec "$_"' DEBUG
+}
+PROMPT_COMMAND=t_install
+"#;
+
+/// bash whose PROMPT_COMMAND gets entries after Shellune's, or whose DEBUG trap
+/// reaches into functions (`set -T`): every command still gets its command line
+/// and a C after the prompt's B, never one from a PROMPT_COMMAND entry.
+fn check_bash_prompt_hooks(label: &'static str, bashrc: &str, bootstrap: bool) {
+    if cfg!(windows) || !program_exists("bash") {
+        println!("skipped {label}: bash is not available here");
+        return;
+    }
+    let scratch = Scratch::new(label);
+    let home = scratch.home();
+    let rc = vec![
+        write(&home.join(".bashrc"), bashrc),
+        write(&home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n"),
+    ];
+    let rc_before = snapshot(&rc);
+    let integration = ShellIntegration::prepare(&scratch.0.join("data"));
+    let shell = LocalShell::new(label, "bash")
+        .with_cwd(Some(home.clone()))
+        .with_env(environment(IntegratedShell::Bash, &home));
+    let grid = GridSize::new(100, 40);
+    let mut rig = if bootstrap {
+        let pty = LocalSession::spawn(&shell, grid, None).expect("the shell starts");
+        let mut rig = Rig::new(pty, grid);
+        rig.wait("the plain prompt", |rig| rig.screen().contains("PROMPT>"));
+        std::thread::sleep(Duration::from_millis(200));
+        rig.pump();
+        let column = rig.core.visible_cursor().map_or(0, |cursor| cursor.column);
+        rig.type_line(&ssh_bootstrap_command(column, grid.cols));
+        rig
+    } else {
+        let pty = LocalSession::spawn_integrated(&shell, grid, None, Some(&integration))
+            .expect("the shell starts");
+        Rig::new(pty, grid)
+    };
+    rig.wait("the first integrated prompt", |rig| rig.prompts > 0);
+
+    let commands = [
+        "echo one",
+        "(exit 4)",
+        "mkdir -p dd && cd $_ && pwd",
+        "false",
+        "echo runs-$T_RUNS",
+    ];
+    for (index, command) in commands.iter().enumerate() {
+        if index == 3 {
+            // Enter on an empty line runs nothing but PROMPT_COMMAND.
+            let prompts = rig.prompts;
+            rig.type_line("");
+            rig.wait("the prompt after an empty line", |rig| {
+                rig.prompts > prompts
+            });
+        }
+        rig.run(command);
+    }
+    let blocks = rig.finished();
+    let summary: Vec<(String, BlockStatus)> = blocks
+        .iter()
+        .map(|block| (block.command.clone(), block.status))
+        .collect();
+    let transcript = String::from_utf8_lossy(&rig.transcript).into_owned();
+    assert_eq!(
+        summary,
+        vec![
+            ("echo one".to_owned(), BlockStatus::Exited(0)),
+            ("(exit 4)".to_owned(), BlockStatus::Exited(4)),
+            (
+                "mkdir -p dd && cd $_ && pwd".to_owned(),
+                BlockStatus::Exited(0)
+            ),
+            ("false".to_owned(), BlockStatus::Exited(1)),
+            ("echo runs-$T_RUNS".to_owned(), BlockStatus::Exited(0)),
+        ],
+        "{label}: the transcript was\n{transcript}"
+    );
+    // Every command: the prompt, its input, the command line, its output, its end.
+    // The empty line only shows a new prompt.
+    let seen = markers(&rig.transcript);
+    assert_eq!(
+        seen.get(seen.find('A').unwrap_or(0)..),
+        Some("ABECDABECDABECDABABECDABECDAB"),
+        "{label}: the transcript was\n{transcript}"
+    );
+    assert_eq!(
+        rig.core.directory(),
+        Some(format!("{}/dd", home.to_string_lossy()).as_str()),
+        "{label}: `cd $_` went where the user meant"
+    );
+    rig.pty.close();
+    assert_eq!(snapshot(&rc), rc_before);
+}
+
+#[test]
+fn bash_records_every_command_with_a_preexec_style_hook_after_its_own() {
+    check_bash_prompt_hooks("bash-preexec", PREEXEC_LIKE_RC, false);
+}
+
+#[test]
+fn the_bash_bootstrap_records_every_command_with_a_preexec_style_hook() {
+    check_bash_prompt_hooks("bash-preexec-bootstrap", PREEXEC_LIKE_RC, true);
+}
+
+#[test]
+fn bash_records_every_command_with_functrace_on() {
+    check_bash_prompt_hooks(
+        "bash-functrace",
+        "PS1='PROMPT> '\nT_RUNS=x\nset -T\n",
+        false,
+    );
+}
