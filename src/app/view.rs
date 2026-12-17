@@ -208,6 +208,30 @@ fn default_log_dir() -> std::path::PathBuf {
     if downloads.is_dir() { downloads } else { home }
 }
 
+/// What the block panel says about a local shell's integration (R1).
+///
+/// A shell the integration covers but which started without it because its script
+/// directory could not be written is a failure, not an unsupported shell.
+pub(crate) fn local_integration_status(
+    switched_on: bool,
+    loaded: bool,
+    install_failed: bool,
+    program: &str,
+) -> terminal::IntegrationStatus {
+    if !switched_on {
+        terminal::IntegrationStatus::LocalOff
+    } else if loaded {
+        terminal::IntegrationStatus::Loaded
+    } else if install_failed
+        && shellune_terminal::IntegratedShell::from_program(program)
+            .is_some_and(shellune_terminal::IntegratedShell::needs_scripts)
+    {
+        terminal::IntegrationStatus::InstallFailed
+    } else {
+        terminal::IntegrationStatus::Unsupported
+    }
+}
+
 /// Why a local shell did not start, naming the program as it was configured (R6).
 fn local_launch_reason(error: &shellune_terminal::ShellLaunchError, locale: Locale) -> String {
     let strings = copy::telnet_for(locale);
@@ -1196,8 +1220,10 @@ pub struct ShelluneView {
     /// back what the file said (R1, R2, R4-R7).
     linkage: LinkagePrefs,
     /// The shell integration scripts, written into the data directory the first time
-    /// a local shell starts with the integration on (R1).
-    shell_integration: std::sync::Arc<std::sync::OnceLock<shellune_terminal::ShellIntegration>>,
+    /// a local shell starts with the integration on (R1). Only a successful write is
+    /// kept, so a failed one is retried by the next shell that starts.
+    shell_integration:
+        std::sync::Arc<std::sync::Mutex<Option<shellune_terminal::ShellIntegration>>>,
     /// The external editor field on the terminal settings page (R6).
     external_editor_field: Entity<TextField>,
     /// What clicked local paths would have opened, instead of opening them (R6).
@@ -2404,6 +2430,19 @@ impl ShelluneView {
             .selected_shell()
             .cloned()
             .unwrap_or_else(|| LocalShell::new("sh", "sh"));
+        self.attach_local_shell_for_test(shell, content, window, cx)
+    }
+
+    /// Attaches a display-only terminal pane of `shell` without spawning a PTY, for
+    /// tests that need the shell's own settings, such as its directory.
+    #[cfg(test)]
+    pub fn attach_local_shell_for_test(
+        &mut self,
+        shell: LocalShell,
+        content: &[u8],
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> SessionId {
         let grid = GridSize::initial();
         let font_size = self.workspace.local_font_size();
         let locale = self.workspace.locale();
@@ -17266,24 +17305,40 @@ impl ShelluneView {
         let grid = GridSize::initial();
         // The integration's scripts are written once, off the window's thread, the
         // first time a shell starts with the switch on (R1). A failed write starts
-        // the shell as before and says why in the log.
+        // the shell as before, says why in the log and in the block panel, and is
+        // tried again by the next shell.
         let integrate = self.linkage.shell_integration();
         let integration = self.shell_integration.clone();
         let data_root = self.store.root().to_path_buf();
         let open = cx.background_executor().spawn(async move {
             let integration = integrate.then(|| {
-                integration.get_or_init(|| {
-                    let prepared = shellune_terminal::ShellIntegration::prepare(&data_root);
-                    if let Some(problem) = prepared.install_error() {
-                        eprintln!("shellune: {problem}");
-                    }
-                    prepared
-                })
+                let mut cached = integration
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(ready) = cached.as_ref() {
+                    return ready.clone();
+                }
+                let prepared = shellune_terminal::ShellIntegration::prepare(&data_root);
+                if let Some(problem) = prepared.install_error() {
+                    eprintln!("shellune: {problem}");
+                } else {
+                    *cached = Some(prepared.clone());
+                }
+                prepared
             });
-            shellune_terminal::LocalSession::spawn_integrated(&program, grid, None, integration)
+            let install_failed = integration
+                .as_ref()
+                .is_some_and(|prepared| prepared.install_error().is_some());
+            let opened = shellune_terminal::LocalSession::spawn_integrated(
+                &program,
+                grid,
+                None,
+                integration.as_ref(),
+            );
+            (opened, install_failed)
         });
         cx.spawn(async move |this, cx| {
-            let opened = open.await;
+            let (opened, install_failed) = open.await;
             let _ = this.update(cx, |view, cx| {
                 if !view.workspace.session_accepts_event(tag) {
                     return;
@@ -17331,13 +17386,12 @@ impl ShelluneView {
                 }
                 let mode = view.workspace.layout().session_mode(id);
                 let terminal_appearance = view.terminal_appearance_now(cx);
-                let integration = if !integrate {
-                    terminal::IntegrationStatus::LocalOff
-                } else if session.integrated_shell().is_some() {
-                    terminal::IntegrationStatus::Loaded
-                } else {
-                    terminal::IntegrationStatus::Unsupported
-                };
+                let integration = local_integration_status(
+                    integrate,
+                    session.integrated_shell().is_some(),
+                    install_failed,
+                    shell.program(),
+                );
                 let pane = cx.new(|pane_cx| {
                     let mut pane = TerminalPane::from_local(
                         shell,
@@ -24335,10 +24389,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens or closes the file view of one session (R9).
-    ///
-    /// Opening asks the connection for the login directory and nothing else, so the
-    /// path on screen is only ever one the server resolved.
     /// Opens a local path clicked in a terminal: with the editor command from the
     /// terminal settings when there is one, else with the system default (R6).
     fn open_clicked_local_path(
@@ -24421,6 +24471,10 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Opens or closes the file view of one session (R9).
+    ///
+    /// Opening asks the connection for the login directory and nothing else, so the
+    /// path on screen is only ever one the server resolved.
     fn toggle_files(&mut self, id: SessionId, cx: &mut Context<Self>) {
         if self.files.is_open(id) {
             self.close_files_question(id);

@@ -5,7 +5,7 @@
 use super::*;
 use crate::app::copy::terminal_linkage_ux::terminal_linkage_for;
 use crate::app::path_open::OpenPlan;
-use crate::app::terminal::{IntegrationStatus, REMOTE_BOOTSTRAP_QUIET};
+use crate::app::terminal::{IntegrationStatus, REMOTE_BOOTSTRAP_QUIET, looks_like_shell_prompt};
 
 /// The modifier that opens links on this platform.
 fn link_modifier() -> Modifiers {
@@ -189,8 +189,16 @@ async fn the_block_panel_says_why_a_shell_reports_no_blocks(cx: &mut TestAppCont
                 linkage.blocks_integration_unsupported,
             ),
             (
+                IntegrationStatus::InstallFailed,
+                linkage.blocks_integration_install_failed,
+            ),
+            (
                 IntegrationStatus::RemoteOff,
                 linkage.blocks_remote_integration_off,
+            ),
+            (
+                IntegrationStatus::RemoteSkipped,
+                linkage.blocks_remote_integration_skipped,
             ),
             (
                 IntegrationStatus::Loaded,
@@ -210,11 +218,73 @@ async fn the_block_panel_says_why_a_shell_reports_no_blocks(cx: &mut TestAppCont
                 "{status:?} in {locale:?}"
             );
         }
-        // The not-integrated words differ from the failure words.
+        // The not-integrated words differ from the failure words, and a failed
+        // script write is not reported as an unsupported shell.
         assert_ne!(
             linkage.blocks_integration_off,
             locale.strings().terminal_blocks_failed
         );
+        assert_ne!(
+            linkage.blocks_integration_install_failed,
+            linkage.blocks_integration_unsupported
+        );
+    }
+}
+
+#[test]
+fn a_covered_shell_whose_scripts_could_not_be_written_is_reported_as_a_failure() {
+    use crate::app::view::local_integration_status;
+    assert_eq!(
+        local_integration_status(false, false, true, "/bin/zsh"),
+        IntegrationStatus::LocalOff
+    );
+    assert_eq!(
+        local_integration_status(true, true, false, "/bin/zsh"),
+        IntegrationStatus::Loaded
+    );
+    for program in ["/bin/zsh", "/usr/bin/bash", "fish"] {
+        assert_eq!(
+            local_integration_status(true, false, true, program),
+            IntegrationStatus::InstallFailed,
+            "{program}"
+        );
+    }
+    // A shell the integration does not cover stays unsupported, write or no write.
+    assert_eq!(
+        local_integration_status(true, false, true, "/bin/sh"),
+        IntegrationStatus::Unsupported
+    );
+    assert_eq!(
+        local_integration_status(true, false, false, "/bin/sh"),
+        IntegrationStatus::Unsupported
+    );
+}
+
+#[test]
+fn only_a_shell_prompt_takes_the_ssh_integration_line() {
+    for prompt in [
+        "$ ",
+        "deploy@web:~$ ",
+        "root@web:/# ",
+        "host% ",
+        "PS /> ",
+        "~/src \u{276f} ",
+    ] {
+        assert!(looks_like_shell_prompt(prompt), "{prompt:?}");
+    }
+    for prompt in [
+        "",
+        "Password: ",
+        "[sudo] password for deploy: ",
+        "Enter passphrase for key '/home/deploy/.ssh/id_ed25519': ",
+        "请输入密码",
+        "Press Enter to continue",
+        "Hit any key to continue >",
+        "Opt> ",
+        "Last login: Tue Dec 15 10:00:00 2026",
+        "Login:",
+    ] {
+        assert!(!looks_like_shell_prompt(prompt), "{prompt:?}");
     }
 }
 
@@ -335,14 +405,14 @@ async fn an_ssh_host_with_remote_integration_types_the_bootstrap_at_its_first_pr
 
     let columns = cx.update(|_window, app| pane.read(app).grid().cols);
     let expected = format!(
-        "cd /srv\r{}\r",
+        "cd /srv\r\u{15}{}\r",
         shellune_terminal::ssh_bootstrap_command(2, columns)
     );
     let sent = sent_text(cx, &pane);
     assert_eq!(sent, expected);
     assert!(
-        sent["cd /srv\r".len()..].starts_with(' '),
-        "the line starts with a space"
+        sent["cd /srv\r".len()..].starts_with("\u{15} "),
+        "Ctrl-U clears the line, then the line starts with a space"
     );
     assert_eq!(
         cx.update(|_window, app| pane.read(app).integration_status_for_test()),
@@ -392,6 +462,69 @@ async fn a_full_screen_program_at_the_start_cancels_the_bootstrap(cx: &mut TestA
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 2);
     cx.run_until_parked();
     assert!(cx.update(|_window, app| pane.read(app).sent().is_empty()));
+}
+
+#[gpui::test]
+async fn a_password_prompt_at_the_start_is_never_typed_into(cx: &mut TestAppContext) {
+    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    host.set_shell_integration(true);
+    let (view, cx, _dir) = dialog_view(cx, vec![host]);
+    let pane = connect_scripted(cx, &view, b"[sudo] password for deploy: ");
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().is_empty()),
+        "nothing is typed at a password prompt"
+    );
+    for banner in [
+        &b"\r\nPassword: "[..],
+        b"\r\nPress Enter to continue",
+        b"\r\nOpt> ",
+    ] {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.feed_live_for_test(banner, cx));
+        });
+        cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 2);
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_window, app| pane.read(app).sent().is_empty()),
+            "nothing is typed at {banner:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn a_key_typed_before_the_first_prompt_settles_cancels_the_bootstrap(
+    cx: &mut TestAppContext,
+) {
+    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    host.set_shell_integration(true);
+    let (view, cx, _dir) = dialog_view(cx, vec![host]);
+    let pane = connect_scripted(cx, &view, b"$ ");
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    cx.simulate_keystrokes("l");
+    cx.run_until_parked();
+    assert_eq!(sent_text(cx, &pane), "l", "the key reached the server");
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
+    cx.run_until_parked();
+    // A later quiet prompt does not bring the line back either.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\r\n$ ", cx));
+    });
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
+    cx.run_until_parked();
+    assert_eq!(
+        sent_text(cx, &pane),
+        "l",
+        "nothing but the user's key was sent"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).integration_status_for_test()),
+        IntegrationStatus::RemoteSkipped
+    );
 }
 
 #[gpui::test]
@@ -502,6 +635,70 @@ async fn a_local_path_lights_up_with_the_modifier_and_opens_in_the_editor_or_the
         cx.update(|_window, app| pane.read(app).sent().is_empty()),
         "no path interaction reached the shell"
     );
+}
+
+#[gpui::test]
+async fn without_a_reported_directory_a_relative_local_path_is_not_guessed(
+    cx: &mut TestAppContext,
+) {
+    // The shell starts in `files`, where `notes.rs` exists, but never reports a
+    // directory (no OSC 7): it may have moved since, so the relative name is not a
+    // link. The absolute path of the same file still is.
+    let files = TempDir::new("linkage-no-cwd");
+    std::fs::write(files.path().join("notes.rs"), "fn main() {}\n").expect("file");
+    let dir = TempDir::new("linkage-no-cwd-view");
+    let (view, cx) = sync_window(
+        cx,
+        &dir,
+        &Arc::new(shellune_storage::MemorySecrets::new()),
+        Destination::LocalShells,
+    );
+    use_default_preferences(cx, &view);
+    let absolute = files.path().join("notes.rs");
+    let content = format!(
+        "\x1b[2J\x1b[Hsee notes.rs:2 here\r\nand {}:2\r\n",
+        absolute.to_string_lossy()
+    );
+    let shell = LocalShell::new("sh", "sh").with_cwd(Some(files.path().to_path_buf()));
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_shell_for_test(shell, content.as_bytes(), Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane().cloned())
+        .expect("a terminal");
+    let text = cx.update(|_window, app| pane.read(app).visible_text());
+    let row = text
+        .iter()
+        .position(|line| line.starts_with("see notes.rs"))
+        .expect("the output is on screen");
+
+    let on_relative = cell_point(cx, &pane, row, 6);
+    cx.simulate_mouse_move(on_relative, None, link_modifier());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).hovered_link_for_test().map(str::to_owned)),
+        None
+    );
+    cx.simulate_click(on_relative, link_modifier());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).opened_paths_for_test().is_empty()),
+        "a relative path without a reported directory opens nothing"
+    );
+
+    #[cfg(unix)]
+    {
+        let on_absolute = cell_point(cx, &pane, row + 1, 6);
+        cx.simulate_mouse_move(on_absolute, None, link_modifier());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).hovered_link_for_test().map(str::to_owned)),
+            Some(absolute.to_string_lossy().into_owned())
+        );
+    }
 }
 
 #[gpui::test]

@@ -1816,8 +1816,14 @@ pub enum IntegrationStatus {
     LocalOff,
     /// The shell is not one the integration covers.
     Unsupported,
+    /// The shell is covered, but its integration scripts could not be written, so
+    /// it started without them.
+    InstallFailed,
     /// The host's remote integration switch is off.
     RemoteOff,
+    /// The host's switch is on, but the bootstrap line was not typed: the user typed
+    /// first, or a full-screen program took over the first prompt.
+    RemoteSkipped,
 }
 
 /// The SSH integration line's progress (R1, ADR-2).
@@ -1835,6 +1841,32 @@ enum RemoteBootstrap {
 /// How long the output has to stay quiet before the first prompt is assumed to be
 /// waiting for input, so the SSH integration line can be typed (R1).
 pub const REMOTE_BOOTSTRAP_QUIET: Duration = Duration::from_millis(400);
+
+/// Whether the text before the cursor reads like a shell prompt waiting for a
+/// command, so the SSH integration line may be typed there (R1).
+///
+/// Only a line ending in a usual prompt character (`$`, `#`, `%`, `>`, `❯`, then
+/// optional blanks) counts. A password, passphrase or confirmation prompt, a
+/// "press a key" banner or a jump host menu never does, even when it ends in one
+/// of those characters: typing the line there would hand it to that program, as a
+/// failed password at worst.
+#[must_use]
+pub fn looks_like_shell_prompt(before_cursor: &str) -> bool {
+    let trimmed = before_cursor.trim_end();
+    let lower = trimmed.to_lowercase();
+    const NOT_A_SHELL: [&str; 6] = [
+        "password",
+        "passphrase",
+        "密码",
+        "press",
+        "continue",
+        "opt>",
+    ];
+    if trimmed.ends_with(':') || NOT_A_SHELL.iter().any(|word| lower.contains(word)) {
+        return false;
+    }
+    trimmed.ends_with(['$', '#', '%', '>', '\u{276f}'])
+}
 
 /// One piece of user input a broadcasting pane hands to the window (R1).
 ///
@@ -6155,6 +6187,10 @@ impl TerminalPane {
         if bytes.is_empty() || !self.state.accepts_input() {
             return;
         }
+        // Anything typed while the SSH integration line waits for its prompt means
+        // the user has the line now: typing over it could run half their input
+        // (R1).
+        self.skip_remote_bootstrap(cx);
         self.wake_cursor();
         self.reveal_input(cx);
         self.write_user(bytes, cx);
@@ -9403,8 +9439,8 @@ impl TerminalPane {
     /// underlines it (R6).
     ///
     /// A local path counts only when it exists: relative paths start at the
-    /// directory the shell reported, or the shell's configured directory, or the
-    /// home directory a shell starts in. An SSH session's path is a server path
+    /// directory the shell reported (OSC 7); without one only absolute and `~`
+    /// paths count, since the shell may have moved without saying so. An SSH session's path is a server path
     /// and cannot be checked from here, so it needs to be absolute or to start at a
     /// directory the remote shell reported.
     fn hit_test_path(
@@ -9415,22 +9451,13 @@ impl TerminalPane {
         let (row, column) = self.strict_cell_at(position)?;
         let found = self.core.path_link_at(row, column)?;
         let target = match &self.origin {
-            PaneOrigin::Local(shell) => {
+            PaneOrigin::Local(_) => {
                 let home = shellune_storage::home_directory();
                 let reported = self
                     .core
                     .directory()
                     .and_then(crate::app::files::local_protocol_to_os);
-                let fallback = shell
-                    .cwd()
-                    .map(std::path::Path::to_path_buf)
-                    .or(home.clone());
-                let resolved = resolve_local(
-                    &found.path,
-                    reported.as_deref(),
-                    fallback.as_deref(),
-                    home.as_deref(),
-                )?;
+                let resolved = resolve_local(&found.path, reported.as_deref(), home.as_deref())?;
                 let exists = match &self.path_exists_cache {
                     Some((cached, exists)) if *cached == resolved => *exists,
                     _ => {
@@ -12354,7 +12381,9 @@ impl TerminalPane {
             Some(match self.integration {
                 IntegrationStatus::LocalOff => linkage.blocks_integration_off,
                 IntegrationStatus::Unsupported => linkage.blocks_integration_unsupported,
+                IntegrationStatus::InstallFailed => linkage.blocks_integration_install_failed,
                 IntegrationStatus::RemoteOff => linkage.blocks_remote_integration_off,
+                IntegrationStatus::RemoteSkipped => linkage.blocks_remote_integration_skipped,
                 IntegrationStatus::Unknown | IntegrationStatus::Loaded => {
                     strings.terminal_no_blocks
                 }
@@ -12412,7 +12441,21 @@ impl TerminalPane {
         }));
     }
 
-    /// Types the bootstrap line when the terminal sits at a prompt.
+    /// Gives up on a waiting SSH integration line for good, and says so in the
+    /// block panel.
+    fn skip_remote_bootstrap(&mut self, cx: &mut Context<Self>) {
+        if self.remote_bootstrap != RemoteBootstrap::Armed {
+            return;
+        }
+        self.remote_bootstrap = RemoteBootstrap::Done;
+        self.remote_bootstrap_timer = None;
+        if self.integration == IntegrationStatus::Loaded {
+            self.set_integration_status(IntegrationStatus::RemoteSkipped, cx);
+        }
+    }
+
+    /// Types the bootstrap line when the terminal sits at a shell prompt nobody has
+    /// typed at.
     fn try_remote_bootstrap(&mut self, cx: &mut Context<Self>) {
         if self.remote_bootstrap != RemoteBootstrap::Armed {
             return;
@@ -12420,7 +12463,7 @@ impl TerminalPane {
         if !self.state.accepts_input() || self.alternate_screen() {
             // A full-screen program (tmux, a menu) owns the input: typing a shell line
             // into it would be wrong, so the session stays without the integration.
-            self.remote_bootstrap = RemoteBootstrap::Done;
+            self.skip_remote_bootstrap(cx);
             return;
         }
         let script_busy = self.automation.model.script_armed()
@@ -12429,14 +12472,41 @@ impl TerminalPane {
                 .model
                 .script_status()
                 .is_some_and(|status| status.is_active());
-        let column = self.core.visible_cursor().map_or(0, |cursor| cursor.column);
-        if script_busy || column == 0 {
-            // Not at a prompt yet: the next output restarts the wait.
+        if script_busy {
+            return;
+        }
+        let snapshot = self.core.snapshot();
+        let Some(cursor) = snapshot.cursor else {
+            return;
+        };
+        let column = cursor.column;
+        let before_cursor = snapshot
+            .rows
+            .get(cursor.row)
+            .map(|row| {
+                let mut text = String::new();
+                let mut at = 0;
+                for cell in &row.cells {
+                    if at >= column {
+                        break;
+                    }
+                    text.push_str(&cell.text);
+                    at += cell.width.max(1);
+                }
+                text
+            })
+            .unwrap_or_default();
+        if column == 0 || !looks_like_shell_prompt(&before_cursor) {
+            // Not at a shell prompt (yet): a password or menu prompt is left alone,
+            // and the next output restarts the wait.
             return;
         }
         let line = shellune_terminal::ssh_bootstrap_command(column, self.grid.cols);
         self.remote_bootstrap = RemoteBootstrap::Done;
-        self.type_text(&format!("{line}\r"), cx);
+        self.remote_bootstrap_timer = None;
+        // Ctrl-U first clears anything already on the line, so the bootstrap never
+        // runs glued to partial input.
+        self.type_text(&format!("\u{15}{line}\r"), cx);
     }
 
     /// Rebuilds the cached block id list when anything it is keyed by changed (R5):

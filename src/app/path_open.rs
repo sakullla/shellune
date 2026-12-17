@@ -31,15 +31,11 @@ pub struct PathOpen {
 /// Resolves `text` the way the local shell that printed it would.
 ///
 /// `~` and `~/...` start at `home`; a relative path starts at the directory the
-/// shell reported, or at `fallback_cwd` when it reported none. `None` when a
-/// relative path has nothing to start from.
+/// shell reported (OSC 7). Without a reported directory a relative path is `None`:
+/// the shell may have changed directory without saying so, and guessing could
+/// open a different file with the same name.
 #[must_use]
-pub fn resolve_local(
-    text: &str,
-    cwd: Option<&Path>,
-    fallback_cwd: Option<&Path>,
-    home: Option<&Path>,
-) -> Option<PathBuf> {
+pub fn resolve_local(text: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -54,7 +50,7 @@ pub fn resolve_local(
     if path.is_absolute() {
         return Some(path.to_path_buf());
     }
-    let base = cwd.or(fallback_cwd)?;
+    let base = cwd?;
     let relative = text.strip_prefix("./").unwrap_or(text);
     Some(base.join(relative))
 }
@@ -198,26 +194,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_paths_resolve_against_the_reported_directory_then_the_fallback() {
+    fn local_paths_resolve_against_the_reported_directory_only() {
         let cwd = Path::new("/work/project");
-        let fallback = Path::new("/start");
         let home = Path::new("/home/me");
         assert_eq!(
-            resolve_local("src/main.rs", Some(cwd), Some(fallback), Some(home)),
+            resolve_local("src/main.rs", Some(cwd), Some(home)),
             Some(PathBuf::from("/work/project/src/main.rs"))
         );
         assert_eq!(
-            resolve_local("./a.txt", None, Some(fallback), Some(home)),
-            Some(PathBuf::from("/start/a.txt"))
+            resolve_local("./a.txt", Some(cwd), Some(home)),
+            Some(PathBuf::from("/work/project/a.txt"))
         );
+        // No reported directory: a relative path is not guessed.
+        assert_eq!(resolve_local("./a.txt", None, Some(home)), None);
+        assert_eq!(resolve_local("a.txt", None, Some(home)), None);
         assert_eq!(
-            resolve_local("~/notes.md", Some(cwd), None, Some(home)),
+            resolve_local("~/notes.md", None, Some(home)),
             Some(PathBuf::from("/home/me/notes.md"))
         );
-        assert_eq!(resolve_local("a.txt", None, None, Some(home)), None);
         #[cfg(unix)]
         assert_eq!(
-            resolve_local("/etc/hosts", Some(cwd), None, None),
+            resolve_local("/etc/hosts", None, None),
             Some(PathBuf::from("/etc/hosts"))
         );
     }

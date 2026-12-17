@@ -31,10 +31,18 @@ locale_table! {
         blocks_integration_unsupported:
             "Shell integration can't be loaded into this shell; zsh, bash, fish and PowerShell are supported. The grid is unchanged.",
             "无法为这个 Shell 加载集成，支持 zsh、bash、fish 与 PowerShell。网格保持原样。";
+        /// Block panel, local shell: the integration scripts could not be written.
+        blocks_integration_install_failed:
+            "Shell integration couldn't be loaded: its scripts could not be written to Shellune's data folder. This shell started without command blocks; a new tab tries again.",
+            "无法加载 Shell 集成：集成脚本无法写入 Shellune 的数据目录。此 Shell 已在无命令块的情况下启动，新开标签页会重试。";
         /// Block panel, SSH session: the host's remote integration is off.
         blocks_remote_integration_off:
             "Remote shell integration is off for this host. Turn it on in the host's advanced settings to record command blocks.",
             "此主机未开启远端 Shell 集成。可在主机的高级设置中开启，以记录命令块。";
+        /// Block panel, SSH session: the bootstrap line was not typed.
+        blocks_remote_integration_skipped:
+            "Remote shell integration was not loaded: input arrived or a full-screen program started before the first shell prompt. Reconnect to try again.",
+            "未加载远端 Shell 集成：在首个 Shell 提示符出现前已有输入或全屏程序启动。重新连接即可重试。";
         /// Host editor, advanced: the remote integration group's title.
         host_shell_integration_label: "Remote shell integration", "远端 Shell 集成";
         /// Host editor: the switch's off segment.
