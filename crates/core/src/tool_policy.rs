@@ -6,12 +6,20 @@
 //! the single, pure decision both the built-in assistant and the MCP server call
 //! before running a tool:
 //!
-//! 1. a deny-list hit on any chained segment of the command denies;
+//! 1. a deny-list hit on any chained segment of the command denies; the head of
+//!    each segment is normalised first (path stripped to its basename, quotes and
+//!    backslashes removed, wrappers such as `env`, `command`, `sudo` or `exec`
+//!    skipped) and short flags match as a set, so `rm -rf` also catches
+//!    `/bin/rm -fr x` or `env rm -r -f x`;
 //! 2. a capability granted [`Grant::Never`] denies;
 //! 3. a high-risk call always asks, overriding [`Grant::Always`] and the allow list;
 //! 4. a capability granted [`Grant::Always`] runs;
-//! 5. an allow-list hit runs, but only for a command with no chaining or
-//!    substitution (`;`, `&&`, `||`, `|`, `&`, `` ` ``, `$(`, newline);
+//! 5. an allow-list hit runs, but only for a *simple* command: outside single
+//!    quotes it may not contain chaining, pipes or backgrounding (`;`, `&`, `|`,
+//!    newline), command, process or parameter substitution (`` ` ``, `$(`, `${`,
+//!    `$[`, `<(`, `>(`, `=(`), any redirection (`<`, `>`, `>>`, `2>`, `&>`, …),
+//!    subshells or grouping (`(`, `)`, `{`, `}`) or history expansion (`!`), and
+//!    its quotes must be balanced;
 //! 6. anything else asks.
 //!
 //! An empty policy reproduces the behaviour from before policies existed: read
@@ -315,28 +323,285 @@ impl ToolPolicy {
 
     fn deny_hit(&self, command: &str) -> Option<&str> {
         command_segments(command).find_map(|segment| {
+            let words = normalized_invocation(segment);
             self.deny
                 .iter()
-                .find(|pattern| prefix_matches(pattern, segment))
+                .find(|pattern| deny_pattern_matches(pattern, &words))
                 .map(String::as_str)
         })
     }
 
     fn allow_hit(&self, command: &str) -> bool {
-        !has_chaining(command)
-            && self
-                .allow
-                .iter()
-                .any(|pattern| prefix_matches(pattern, command))
+        let Some(words) = simple_command_words(command) else {
+            return false;
+        };
+        self.allow
+            .iter()
+            .any(|pattern| prefix_matches(pattern, &words))
     }
 }
 
-/// Whether `command` chains, pipes, backgrounds or substitutes another command.
-fn has_chaining(command: &str) -> bool {
-    command.contains("$(")
-        || command
-            .chars()
-            .any(|ch| matches!(ch, ';' | '&' | '|' | '`' | '\n' | '\r'))
+/// The words of `command` with quotes removed, or `None` unless it is one simple
+/// command: no chaining, pipe, background, substitution, redirection, grouping,
+/// history expansion or unbalanced quote outside single quotes.
+fn simple_command_words(command: &str) -> Option<Vec<String>> {
+    #[derive(PartialEq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote = Quote::None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Quote::Single => {
+                if ch == '\'' {
+                    quote = Quote::None;
+                } else {
+                    word.push(ch);
+                }
+            }
+            Quote::Double => match ch {
+                '"' => quote = Quote::None,
+                '`' | '!' => return None,
+                '$' if matches!(chars.peek(), Some('(' | '{' | '[')) => return None,
+                '\\' => match chars.next() {
+                    Some(next @ ('$' | '`' | '"' | '\\')) => word.push(next),
+                    // A backslash-newline continues the line; refuse it like a newline.
+                    Some('\n' | '\r') | None => return None,
+                    Some(next) => {
+                        word.push('\\');
+                        word.push(next);
+                    }
+                },
+                _ => word.push(ch),
+            },
+            Quote::None => match ch {
+                ' ' | '\t' => {
+                    if in_word {
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                }
+                ';' | '&' | '|' | '`' | '\n' | '\r' | '<' | '>' | '(' | ')' | '{' | '}' | '!'
+                | '\0' => return None,
+                '$' if matches!(chars.peek(), Some('(' | '{' | '[' | '\'' | '"')) => {
+                    return None;
+                }
+                '\'' => {
+                    quote = Quote::Single;
+                    in_word = true;
+                }
+                '"' => {
+                    quote = Quote::Double;
+                    in_word = true;
+                }
+                '\\' => match chars.next() {
+                    Some('\n' | '\r') | None => return None,
+                    Some(next) => {
+                        word.push(next);
+                        in_word = true;
+                    }
+                },
+                _ => {
+                    word.push(ch);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if quote != Quote::None {
+        return None;
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// Splits `segment` into words, removing quotes and backslashes; never fails.
+fn lenient_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some('"'), '\\') | (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+                in_word = true;
+            }
+            (Some(_), _) => word.push(ch),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            (None, _) if ch.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            (None, _) => {
+                word.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// The words of the command a segment really runs: leading assignments,
+/// redirections and wrappers such as `env`, `command`, `sudo` or `exec` are
+/// skipped and the command name is reduced to its basename.
+fn normalized_invocation(segment: &str) -> Vec<String> {
+    let words = lenient_words(segment);
+    let mut index = 0;
+    loop {
+        let Some(word) = words.get(index) else {
+            return Vec::new();
+        };
+        if is_assignment(word) {
+            index += 1;
+            continue;
+        }
+        if let Some(operator_only) = redirection(word) {
+            index += if operator_only { 2 } else { 1 };
+            continue;
+        }
+        let name = basename(word);
+        let Some(value_options) = wrapper_value_options(name) else {
+            break;
+        };
+        index += 1;
+        // Skip the wrapper's own options (and their values) and assignments.
+        while let Some(word) = words.get(index) {
+            if word == "--" {
+                index += 1;
+                break;
+            }
+            if let Some(flag) = word.strip_prefix('-').filter(|flag| !flag.is_empty()) {
+                index += 1;
+                if flag.len() == 1 && value_options.contains(flag) {
+                    index += 1;
+                }
+            } else if (name == "env" && is_assignment(word))
+                || (name == "nice" && word.starts_with('+'))
+            {
+                index += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut invocation: Vec<String> = words[index..].to_vec();
+    if let Some(head) = invocation.first_mut() {
+        *head = basename(head).to_owned();
+    }
+    invocation
+}
+
+/// For a command that runs another command, the short options that take a value.
+fn wrapper_value_options(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "command" | "builtin" | "nohup" | "time" | "noglob" | "nocorrect" => "",
+        "exec" => "a",
+        "env" => "uCS",
+        "sudo" | "doas" => "ugpCUDrthR",
+        "nice" => "n",
+        "xargs" => "IinPLsdEa",
+        _ => return None,
+    })
+}
+
+/// Whether `word` is a `NAME=value` assignment.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|ch: char| ch.is_ascii_digit())
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    })
+}
+
+/// For a redirection word, whether the target is the following word.
+fn redirection(word: &str) -> Option<bool> {
+    let rest = word.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let rest = rest.strip_prefix('&').unwrap_or(rest);
+    if !rest.starts_with(['<', '>']) {
+        return None;
+    }
+    let target = rest.trim_start_matches(['<', '>', '&', '|']);
+    Some(target.is_empty())
+}
+
+/// The final path component of a command name.
+fn basename(word: &str) -> &str {
+    word.rsplit(['/', '\\']).next().unwrap_or(word)
+}
+
+/// Whether a deny-list `pattern` matches a normalised invocation.
+///
+/// The command names must agree (after reducing both to a basename), the
+/// pattern's other non-option words must be a prefix of the invocation's, and
+/// every option in the pattern must appear among the invocation's options, with
+/// short options compared letter by letter so `-rf` matches `-fr` or `-r -f`.
+fn deny_pattern_matches(pattern: &str, invocation: &[String]) -> bool {
+    let pattern_words = lenient_words(pattern);
+    let (Some(pattern_head), Some(head)) = (pattern_words.first(), invocation.first()) else {
+        return false;
+    };
+    if basename(pattern_head) != head {
+        return false;
+    }
+    let wanted = split_options(&pattern_words[1..]);
+    let actual = split_options(&invocation[1..]);
+    wanted.positional.len() <= actual.positional.len()
+        && wanted
+            .positional
+            .iter()
+            .zip(&actual.positional)
+            .all(|(want, have)| want == have)
+        && wanted.short.iter().all(|flag| actual.short.contains(flag))
+        && wanted.long.iter().all(|flag| actual.long.contains(flag))
+}
+
+#[derive(Default)]
+struct Options<'a> {
+    positional: Vec<&'a str>,
+    short: Vec<char>,
+    long: Vec<&'a str>,
+}
+
+fn split_options(words: &[String]) -> Options<'_> {
+    let mut options = Options::default();
+    let mut words = words.iter();
+    for word in words.by_ref() {
+        if word == "--" {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            options.long.push(long);
+        } else if let Some(short) = word.strip_prefix('-').filter(|short| !short.is_empty()) {
+            options.short.extend(short.chars());
+        } else {
+            options.positional.push(word);
+        }
+    }
+    options.positional.extend(words.map(String::as_str));
+    options
 }
 
 /// Splits `command` at every chaining, pipe, background or substitution boundary.
@@ -347,14 +612,14 @@ fn command_segments(command: &str) -> impl Iterator<Item = &str> {
         .filter(|segment| !segment.trim().is_empty())
 }
 
-/// Whether the whitespace-separated words of `pattern` are a prefix of `text`'s.
-fn prefix_matches(pattern: &str, text: &str) -> bool {
+/// Whether the whitespace-separated words of `pattern` are a prefix of `words`.
+fn prefix_matches(pattern: &str, words: &[String]) -> bool {
     let mut wanted = pattern.split_whitespace().peekable();
     if wanted.peek().is_none() {
         return false;
     }
-    let mut words = text.split_whitespace();
-    wanted.all(|word| words.next() == Some(word))
+    let mut words = words.iter();
+    wanted.all(|word| words.next().is_some_and(|have| have == word))
 }
 
 #[cfg(test)]
@@ -597,6 +862,135 @@ mod tests {
         // Blank entries never match.
         let blank = self::policy(&["  "], &[" "]);
         assert_eq!(blank.decide(EXEC, Some("ls"), false), PolicyDecision::Ask);
+    }
+
+    #[test]
+    fn allow_list_refuses_substitution_redirection_and_grouping() {
+        let policy = policy(&["git status", "ls", "cat"], &[]);
+        for command in [
+            // The reviewer's cases: process substitution and redirection.
+            "git status <(touch /tmp/pwned)",
+            "git status >(sh -c id)",
+            "ls > ~/.bashrc",
+            "git status 2>~/.ssh/authorized_keys",
+            // Other redirection forms.
+            "ls >> ~/.bashrc",
+            "ls >| ~/.bashrc",
+            "cat < /etc/shadow",
+            "cat <> ~/.profile",
+            "cat << EOF",
+            "cat <<< x",
+            "ls &> ~/.bashrc",
+            "ls 1>&2",
+            "ls>out",
+            // zsh process substitution and grouping.
+            "cat =(sh -c id)",
+            "ls (rm x)",
+            "ls { rm x }",
+            "ls *(e:'rm x':)",
+            // Substitution in double quotes is still live.
+            "ls \"$(rm x)\"",
+            "ls \"`rm x`\"",
+            "ls \"${x:=$(rm y)}\"",
+            "ls ${IFS}",
+            "ls $[1+1]",
+            "ls $'\\x3b'",
+            // History expansion, line continuation and unbalanced quotes.
+            "ls !!",
+            "ls \"!-1\"",
+            "ls \\\nrm x",
+            "ls 'unterminated",
+            "ls \"unterminated",
+            "ls \\",
+        ] {
+            assert_eq!(
+                policy.decide(EXEC, Some(command), false),
+                PolicyDecision::Ask,
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_list_accepts_quoted_look_alikes() {
+        let policy = policy(&["git status", "ls", "grep"], &[]);
+        for command in [
+            "ls '>(x)' \"<out\" 'a;b' 'c|d' '$(e)' '`f`' '!g'",
+            "grep -E \"a|b\" file.txt",
+            "grep 'foo > bar' notes",
+            "ls \\> \\; \\(",
+            "\"git\" 'status' --short",
+            "ls $HOME ~/src *.rs",
+            "ls \"$HOME/my dir\"",
+            "ls\t-la",
+        ] {
+            assert_eq!(
+                policy.decide(EXEC, Some(command), false),
+                PolicyDecision::Run,
+                "{command:?}"
+            );
+        }
+        // A quoted word is one word, so it cannot fake a prefix.
+        assert_eq!(
+            policy.decide(EXEC, Some("'git status' x"), false),
+            PolicyDecision::Ask
+        );
+    }
+
+    #[test]
+    fn deny_list_normalises_the_command_head_and_flags() {
+        let policy = policy(&[], &["rm -rf", "git push --force", "/sbin/shutdown"]);
+        for command in [
+            "rm -fr x",
+            "rm -r -f x",
+            "rm -f x -r",
+            "rm -rfv x",
+            "/bin/rm -rf x",
+            "command rm -rf x",
+            "builtin rm -rf x",
+            "exec rm -rf x",
+            "\"rm\" -rf x",
+            "'rm' -rf x",
+            "\\rm -rf x",
+            "env rm -rf x",
+            "env -i FOO=1 rm -rf x",
+            "FOO=1 BAR=2 rm -rf x",
+            "sudo rm -rf x",
+            "sudo -u root -E rm -rf x",
+            "sudo env /usr/bin/rm -rf x",
+            "nice -n 5 rm -rf x",
+            "nohup rm -rf x",
+            "time rm -rf x",
+            "2>/dev/null rm -rf x",
+            "find . | xargs -I {} rm -rf {}",
+            "git push origin main --force",
+            "/usr/bin/git push --force",
+            "shutdown now",
+            "/usr/sbin/shutdown -h now",
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(EXEC, Some(command), false),
+                    PolicyDecision::Deny(DenyReason::DenyList { .. })
+                ),
+                "{command:?}"
+            );
+        }
+        for command in [
+            "rm -r x",
+            "rm -f x",
+            "echo rm -rf x",
+            "rmdir -rf x",
+            "git push origin main",
+            "git pull --force",
+            "rm -- -rf",
+        ] {
+            assert_eq!(
+                policy.decide(EXEC, Some(command), false),
+                PolicyDecision::Ask,
+                "{command:?}"
+            );
+        }
     }
 
     #[test]
