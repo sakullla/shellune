@@ -381,7 +381,10 @@ impl ShelluneView {
         if modifiers.modified() {
             return;
         }
-        let results = matches(self.workspace.locale(), search.field.read(cx).text());
+        let results = Self::settings_results_shown(
+            self.ai_enabled,
+            matches(self.workspace.locale(), search.field.read(cx).text()),
+        );
         let selected = search.selected.min(results.len().saturating_sub(1));
         match stroke.key.as_str() {
             "escape" => self.dismiss_settings_search(window, cx),
@@ -416,7 +419,10 @@ impl ShelluneView {
         search
             .field
             .update(cx, |field, cx| field.set_placeholder(title(locale), cx));
-        let results = matches(locale, search.field.read(cx).text());
+        let results = Self::settings_results_shown(
+            self.ai_enabled,
+            matches(locale, search.field.read(cx).text()),
+        );
         let marked = search.selected.min(results.len().saturating_sub(1));
         let mut list = div()
             .id("settings.search.results")

@@ -533,3 +533,149 @@ fn the_hint_and_the_preview_fit_the_minimum_window_in_both_languages_and_themes(
         }
     }
 }
+
+#[gpui::test]
+fn the_failure_switch_also_takes_explain_and_fix_out_of_the_details(cx: &mut TestAppContext) {
+    let dir = TempDir::new("failure-details-switch");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, pane) = linkage_window(cx, &dir, Some(&server));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut prefs = view.current_preferences_for_test();
+            prefs.ai_failure_hint = Some(false);
+            view.use_saved_preferences_for_test(&prefs, cx);
+        });
+    });
+    cx.run_until_parked();
+    feed(
+        cx,
+        &pane,
+        &block_bytes("nginx -s reload", "nginx: [error] open() failed", "133;D;1"),
+    );
+    let failed = cx.update(|_window, app| pane.read(app).command_blocks())[0].id;
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.open_block_details_for_test(failed, cx))
+    });
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.block.detail.ask_ai").is_some(),
+        "asking about the block by hand stays"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.detail.explain").is_none()
+            && cx.debug_bounds("terminal.block.detail.fix").is_none(),
+        "the failure entry is off, in the details too"
+    );
+
+    // Switched back on, the open details offer them again.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut prefs = view.current_preferences_for_test();
+            prefs.ai_failure_hint = None;
+            view.use_saved_preferences_for_test(&prefs, cx);
+        });
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("terminal.block.detail.explain").is_some());
+    assert!(cx.debug_bounds("terminal.block.detail.fix").is_some());
+    assert!(server.recorded_requests().is_empty());
+}
+
+#[gpui::test]
+fn the_hint_gives_the_prompt_and_the_last_output_rows_back_to_the_terminal(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("failure-hint-reserve");
+    let (_view, cx, pane) = linkage_window(cx, &dir, None);
+    let full_rows = cx.update(|_window, app| pane.read(app).grid().rows);
+
+    // A screen full of output, then a failed command and a fresh prompt.
+    let mut filler = Vec::new();
+    for line in 0..full_rows * 2 {
+        filler.extend(format!("filler line {line}\r\n").as_bytes());
+    }
+    feed(cx, &pane, &filler);
+    feed(
+        cx,
+        &pane,
+        &block_bytes(
+            "ls /nonexistent",
+            "ls: /nonexistent: No such file",
+            "133;D;1",
+        ),
+    );
+    feed(cx, &pane, b"$ ");
+    redraw(cx);
+    assert_eq!(hint_code(cx, &pane), Some(1));
+
+    // The grid gave up rows for the hint rather than lying under it.
+    let rows = cx.update(|_window, app| pane.read(app).grid().rows);
+    assert!(rows < full_rows, "{rows} rows of {full_rows}");
+    let cell = cx.update(|_window, app| pane.read(app).cell_size());
+    let viewport = bounds_of(cx, "terminal.viewport");
+    let bar = bounds_of(cx, "terminal.failure_hint");
+    assert!(
+        bar.top() >= viewport.bottom() - px(0.5),
+        "the hint {bar:?} stands under the grid {viewport:?}"
+    );
+    let cursor = cx
+        .update(|_window, app| pane.read(app).cursor_row_for_test())
+        .expect("the prompt has a cursor");
+    assert!(cursor < rows, "the cursor row {cursor} is on the grid");
+    let cursor_bottom = viewport.top() + px((cursor + 1) as f32 * cell.height);
+    assert!(
+        cursor_bottom <= bar.top() + px(0.5),
+        "the prompt row ends at {cursor_bottom:?}, above the hint {bar:?}"
+    );
+    let shown = cx.update(|_window, app| pane.read(app).visible_text());
+    let output_row = shown
+        .iter()
+        .rposition(|line| line.contains("No such file"))
+        .expect("the last output line is on screen");
+    assert!(output_row < cursor);
+    assert!(shown[cursor].starts_with('$'), "{shown:?}");
+
+    // Closed, the rows come back.
+    click(cx, "terminal.failure_hint.close");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).grid().rows),
+        full_rows
+    );
+}
+
+#[gpui::test]
+fn a_failure_noted_before_the_assistant_went_off_is_not_offered_again(cx: &mut TestAppContext) {
+    let dir = TempDir::new("failure-hint-ai-cycle");
+    let (view, cx, pane) = linkage_window(cx, &dir, None);
+    feed(cx, &pane, &block_bytes("false", "", "133;D;1"));
+    assert_eq!(hint_code(cx, &pane), Some(1));
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(false, cx)));
+    redraw(cx);
+    assert_eq!(hint_code(cx, &pane), None);
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
+    redraw(cx);
+    assert_eq!(
+        hint_code(cx, &pane),
+        None,
+        "no output came, nothing new failed"
+    );
+}
+
+#[gpui::test]
+async fn the_linkage_settings_go_with_the_assistant(cx: &mut TestAppContext) {
+    let dir = TempDir::new("linkage-settings-ai-off");
+    let (view, cx) = settings_view(cx, &dir);
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(false, cx)));
+    click(cx, "settings.category.workspace");
+    redraw(cx);
+    assert!(cx.debug_bounds("settings.page.terminal-linkage").is_none());
+    assert!(cx.debug_bounds("settings.ai.failure_hint").is_none());
+    assert!(cx.debug_bounds("settings.ai.redact").is_none());
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
+    redraw(cx);
+    scroll_fully_into_view(cx, "settings.scroll", "settings.page.terminal-linkage");
+    assert!(cx.debug_bounds("settings.ai.failure_hint").is_some());
+}

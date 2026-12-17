@@ -1543,7 +1543,7 @@ impl ShelluneView {
         }
 
         for &item in category.items() {
-            if !item.own_page() {
+            if !item.own_page() || self.settings_item_hidden(item) {
                 continue;
             }
             let is_highlighted = highlighted == Some(item);
@@ -2161,6 +2161,23 @@ impl ShelluneView {
             | Item::HostsFile
             | Item::Version => div().flex().flex_col(),
         }
+    }
+
+    /// Whether `item` is left out of the page and the search results: the terminal
+    /// linkage group belongs to the assistant and goes with it when the assistant is
+    /// switched off (R7).
+    pub(super) fn settings_item_hidden(&self, item: Item) -> bool {
+        Self::settings_item_hidden_with(self.ai_enabled, item)
+    }
+
+    fn settings_item_hidden_with(ai_enabled: bool, item: Item) -> bool {
+        item == Item::TerminalLinkage && !ai_enabled
+    }
+
+    /// The search results without the items the current modules hide.
+    pub(super) fn settings_results_shown(ai_enabled: bool, mut results: Vec<Item>) -> Vec<Item> {
+        results.retain(|item| !Self::settings_item_hidden_with(ai_enabled, *item));
+        results
     }
 
     /// The AI settings' terminal linkage group (R2, R5): whether a failed command

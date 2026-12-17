@@ -314,7 +314,8 @@ pub(crate) struct OverlayLayout {
     pub panel: Option<OverlayRect>,
     pub pill: Option<OverlayRect>,
     pub link_hint: Option<OverlayRect>,
-    /// The failed-command hint, in the bottom lane above the panel and the pill (R2).
+    /// The failed-command hint, in the strip reserved under the grid (R2); the panel,
+    /// the pill and the link hint are laid out above it.
     pub failure_hint: Option<OverlayRect>,
     /// The reserved focus strip, exposed so the exhaustive unit test measures it too;
     /// the window itself owns and draws that strip in production.
@@ -330,6 +331,33 @@ pub(crate) struct OverlayLayout {
     pub pill_right_inset: f32,
 }
 
+/// The strip the failed-command hint takes from the bottom of the grid frame, or
+/// `None` when the frame is too short to give it up (R2).
+///
+/// The hint does not float over the terminal: while it is shown the grid is laid out
+/// above this strip, so the last output line and the prompt the next command is
+/// typed on stay readable. The strip holds the hint, the inset under it (with focus
+/// mode's exit control below that) and the gap between the hint and the grid. It is
+/// granted only while at least half of the frame remains for the terminal; a pane
+/// shorter than that keeps its rows and draws no hint.
+pub(crate) fn failure_hint_strip(
+    frame_height: f32,
+    hint_height: f32,
+    inset: f32,
+    focus_mode: bool,
+    bottom_exit_height: f32,
+) -> Option<f32> {
+    let inset = inset.max(0.0);
+    let below = inset
+        + if focus_mode {
+            bottom_exit_height.max(0.0)
+        } else {
+            0.0
+        };
+    let strip = below + hint_height.max(0.0) + inset;
+    (strip * 2.0 <= frame_height).then_some(strip)
+}
+
 /// Lays out the terminal overlays in the grid frame without reference to GPUI.
 ///
 /// The bottom panel is the resting position. It changes sides only when the current
@@ -343,7 +371,40 @@ pub(crate) struct OverlayLayout {
 /// reading is never underneath it. If a very short pane cannot fit the hint without
 /// covering another control, the hint is the optional element and is omitted rather
 /// than overlapped.
+///
+/// The failed-command hint is not one of the floating elements: it takes the strip
+/// `failure_hint_strip` reserves at the bottom of the frame, the grid is laid out
+/// above it, and everything else is laid out in the frame that remains.
 pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
+    if input.failure_hint_visible {
+        let mut above = input;
+        above.failure_hint_visible = false;
+        let hint_height = input.failure_hint_height.max(0.0);
+        let Some(strip) = failure_hint_strip(
+            input.height,
+            hint_height,
+            input.inset,
+            input.focus_mode,
+            input.bottom_exit_height,
+        ) else {
+            return overlay_layout(above);
+        };
+        let inset = input.inset.max(0.0);
+        let hint = OverlayRect {
+            x: inset,
+            y: input.height - strip + inset,
+            width: (input.width - inset * 2.0).max(0.0),
+            height: hint_height,
+        };
+        // Focus mode's exit control stands under the hint, so the frame above it
+        // keeps only the ordinary bottom inset.
+        above.height = input.height - strip;
+        above.bottom_exit_height = 0.0;
+        let mut layout = overlay_layout(above);
+        layout.failure_hint = Some(hint);
+        layout.panel_bottom_inset += strip;
+        return layout;
+    }
     let inset = input.inset.max(0.0);
     let focus_height = if input.focus_mode {
         input.focus_exit_height.max(0.0)
@@ -507,9 +568,8 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
 
     // Pack the bottom lane upward. Horizontal width is not enough on a narrow pane:
     // the link hint can span most of the frame while the pill sits at the right, so
-    // vertical stacking is the rule whenever both are in the lane. The failure hint
-    // stacks first, above a bottom panel and a bottom pill, and the transient link
-    // hint above it; either is omitted rather than overlapped in a pane too short.
+    // vertical stacking is the rule whenever both are in the lane. The transient
+    // link hint is omitted rather than overlapped in a pane too short.
     let mut lane_bottom = input.height - bottom_reserved;
     if input.panel_visible && panel_side == OverlayPanelSide::Bottom {
         lane_bottom = lane_bottom.min(panel.map_or(lane_bottom, |panel| panel.y) - inset);
@@ -519,23 +579,6 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
     {
         lane_bottom = lane_bottom.min(pill.y - inset);
     }
-    let failure_hint = if input.failure_hint_visible {
-        let height = input.failure_hint_height.max(0.0);
-        let y = lane_bottom - height;
-        let placed =
-            (y >= top_lane_end && y + height <= input.height + 0.5).then_some(OverlayRect {
-                x: inset,
-                y,
-                width: (input.width - inset * 2.0).max(0.0),
-                height,
-            });
-        if let Some(hint) = placed {
-            lane_bottom = hint.y - inset;
-        }
-        placed
-    } else {
-        None
-    };
     let link_hint = if input.link_hint_visible {
         let width = if input.narrow {
             input.width - inset * 2.0
@@ -559,7 +602,7 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
         panel,
         pill,
         link_hint,
-        failure_hint,
+        failure_hint: None,
         focus_exit,
         panel_side,
         panel_bottom_inset,
@@ -2245,6 +2288,10 @@ pub struct TerminalPane {
     /// The failed command the hint is about, until the next command starts, the
     /// hint is closed or Escape dismisses it (R2).
     failure_hint: Option<FailureHint>,
+    /// The strip the last frame reserved under the grid for the failure hint, in
+    /// logical pixels, or `None` when the grid kept its ordinary bottom margin. The
+    /// measured viewport was laid out under this padding (R2).
+    failure_hint_strip: Option<f32>,
     notes_enabled: bool,
     search_open: bool,
     /// When set, typed text edits the search query instead of the shell.
@@ -2902,6 +2949,7 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3065,6 +3113,7 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3228,6 +3277,7 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3388,6 +3438,7 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3583,6 +3634,7 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3838,6 +3890,7 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -4399,6 +4452,7 @@ impl TerminalPane {
             ai_enabled: true,
             failure_hint_enabled: true,
             failure_hint: None,
+            failure_hint_strip: None,
             notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -4662,6 +4716,12 @@ impl TerminalPane {
         self.grid
     }
 
+    /// The visible row the cursor stands on, for tests that assert what is covered.
+    #[cfg(test)]
+    pub(crate) fn cursor_row_for_test(&self) -> Option<usize> {
+        self.core.snapshot().cursor.map(|cursor| cursor.row)
+    }
+
     /// Opens the right-click menu at `position`, the way a right click on the grid
     /// does, for a capture (R6). Nothing in it is run.
     #[cfg(feature = "ui-capture")]
@@ -4827,6 +4887,11 @@ impl TerminalPane {
     pub fn set_ai_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.ai_enabled != enabled {
             self.ai_enabled = enabled;
+            // A failure noted before the assistant went off is not offered when it
+            // comes back: only a command that fails from then on raises the hint (R2).
+            if !enabled {
+                self.failure_hint = None;
+            }
             cx.notify();
         }
     }
@@ -8233,12 +8298,15 @@ impl TerminalPane {
         let mut actions = vec![DetailAction::Rerun];
         if self.ai_enabled {
             actions.push(DetailAction::AskAi);
-            // A failed block also offers the two questions that send at once (R2).
-            if self.block_details.is_some_and(|id| {
-                self.core
-                    .command_block_meta(id)
-                    .is_some_and(|meta| hint_worthy_failure(meta.status).is_some())
-            }) {
+            // A failed block also offers the two questions that send at once, unless
+            // the failure entry is switched off in the settings (R2).
+            if self.failure_hint_enabled
+                && self.block_details.is_some_and(|id| {
+                    self.core
+                        .command_block_meta(id)
+                        .is_some_and(|meta| hint_worthy_failure(meta.status).is_some())
+                })
+            {
                 actions.push(DetailAction::Explain);
                 actions.push(DetailAction::Fix);
             }
@@ -8315,13 +8383,25 @@ impl TerminalPane {
         });
     }
 
-    /// Whether the failure hint is drawn: a failed command is waiting, the
+    /// Whether the failure hint asks for its strip: a failed command is waiting, the
     /// assistant and the hint are on, and no full-screen program owns the grid (R2).
-    fn failure_hint_shown(&self) -> bool {
+    fn failure_hint_wanted(&self) -> bool {
         self.failure_hint.is_some()
             && self.ai_enabled
             && self.failure_hint_enabled
             && !self.alternate_screen()
+    }
+
+    /// Whether the failure hint is drawn: it is wanted and the frame gave it the
+    /// strip under the grid. A pane too short for the strip keeps its rows, draws no
+    /// hint, and leaves Escape to the shell.
+    fn failure_hint_shown(&self) -> bool {
+        self.failure_hint_wanted() && self.failure_hint_strip.is_some()
+    }
+
+    /// The failure hint's height: one control row and its padding.
+    fn failure_hint_height(metrics: Metrics) -> f32 {
+        f32::from(metrics.hit_target() + metrics.scale(spacing::HALF) * 2.0)
     }
 
     /// Follows the newest command block for the failure hint (R2): a command that
@@ -12819,6 +12899,11 @@ impl TerminalPane {
         let horizontal = f32::from(metrics.scale(GRID_MARGIN_LEFT + GRID_MARGIN_RIGHT));
         let vertical = f32::from(metrics.scale(GRID_MARGIN_TOP + GRID_MARGIN_BOTTOM));
         if let Some(viewport) = self.viewport {
+            // The viewport was measured under the bottom padding of the frame that
+            // drew it, which is the failure hint's strip while the hint was shown.
+            let vertical = self.failure_hint_strip.map_or(vertical, |strip| {
+                f32::from(metrics.scale(GRID_MARGIN_TOP)) + strip
+            });
             (
                 f32::from(viewport.size.width) + horizontal,
                 f32::from(viewport.size.height) + vertical,
@@ -12914,10 +12999,8 @@ impl TerminalPane {
                 .as_ref()
                 .is_some_and(|link| link.kind == LinkKind::Osc8),
             link_hint_height: f32::from(metrics.hit_target()),
-            failure_hint_visible: self.failure_hint_shown(),
-            failure_hint_height: f32::from(
-                metrics.hit_target() + metrics.scale(spacing::HALF) * 2.0,
-            ),
+            failure_hint_visible: self.failure_hint_wanted(),
+            failure_hint_height: Self::failure_hint_height(metrics),
             focus_mode: self.focus_mode.get(),
             focus_exit_height: f32::from(metrics.scale(FOCUS_EXIT_BAR_HEIGHT)),
             bottom_exit_height: f32::from(metrics.hit_target()),
@@ -16189,7 +16272,24 @@ impl Render for TerminalPane {
         let show_blocks =
             !self.alternate_screen() && (self.search_open || self.core.shows_command_blocks());
         let pill = self.scroll_pill(window, metrics);
+        // The frame's height is read under the padding the viewport was measured
+        // with; only then does this frame decide whether the failure hint takes its
+        // strip under the grid, which the padding below gives up or gives back. The
+        // viewport measured after this frame resizes the grid like any pane resize.
+        let (_, frame_height) = self.overlay_frame_size(metrics);
         let overlay_layout = self.overlay_layout(metrics, show_blocks, pill.as_ref());
+        self.failure_hint_strip = overlay_layout.failure_hint.and_then(|_| {
+            failure_hint_strip(
+                frame_height,
+                Self::failure_hint_height(metrics),
+                f32::from(metrics.scale(spacing::SNUG)),
+                focus_mode,
+                f32::from(metrics.hit_target()),
+            )
+        });
+        let grid_bottom = self
+            .failure_hint_strip
+            .map_or(metrics.scale(GRID_MARGIN_BOTTOM), px);
         self.overlay_panel_side.set(overlay_layout.panel_side);
         if show_blocks {
             self.block_filters_folded
@@ -16262,7 +16362,7 @@ impl Render for TerminalPane {
                     .pl(metrics.scale(GRID_MARGIN_LEFT))
                     .pr(metrics.scale(GRID_MARGIN_RIGHT))
                     .pt(metrics.scale(GRID_MARGIN_TOP))
-                    .pb(metrics.scale(GRID_MARGIN_BOTTOM))
+                    .pb(grid_bottom)
                     .bg(color_of(palette::BACKGROUND))
                     .child(self.viewport(window, cx))
                     .children(self.scrollback_thumb(cx))
@@ -16898,6 +16998,19 @@ mod overlay_layout_tests {
                             OverlayPanelSide::Bottom
                         };
                         input.failure_hint_visible = bits & 32 != 0;
+                        // The hint's strip comes out of the frame, not the grid the
+                        // overlays float over: the frame is taller by the strip, so
+                        // every combination is checked over the same 460 of grid.
+                        if input.failure_hint_visible {
+                            input.height += failure_hint_strip(
+                                f32::MAX,
+                                input.failure_hint_height,
+                                input.inset,
+                                input.focus_mode,
+                                input.bottom_exit_height,
+                            )
+                            .unwrap_or_default();
+                        }
                         input.current_match_row = row;
                         input.current_match_span = if mapped && row.is_some() {
                             Some((input.width * 0.6, input.width * 0.78))
@@ -16911,6 +17024,20 @@ mod overlay_layout_tests {
                             input.failure_hint_visible,
                             "a regular pane always has room for the failure hint (bits={bits})"
                         );
+                        if let Some(hint) = layout.failure_hint {
+                            for (name, rect) in [
+                                ("panel", layout.panel),
+                                ("pill", layout.pill),
+                                ("link", layout.link_hint),
+                            ] {
+                                if let Some(rect) = rect {
+                                    assert!(
+                                        rect.bottom() <= hint.y - input.inset + 0.5,
+                                        "{name} {rect:?} reaches the hint's strip {hint:?}"
+                                    );
+                                }
+                            }
+                        }
 
                         if let (Some(panel), Some(match_row)) =
                             (layout.panel, match_rect_of(&input))
@@ -16998,7 +17125,7 @@ mod overlay_layout_tests {
     }
 
     #[test]
-    fn the_failure_hint_rests_above_the_bottom_controls_and_under_the_link_hint() {
+    fn the_failure_hint_takes_a_strip_under_everything_else() {
         for focus_mode in [false, true] {
             let mut input = input(720.0, 460.0);
             input.panel_visible = true;
@@ -17006,19 +17133,43 @@ mod overlay_layout_tests {
             input.link_hint_visible = true;
             input.failure_hint_visible = true;
             input.focus_mode = focus_mode;
+            let strip = failure_hint_strip(
+                460.0,
+                input.failure_hint_height,
+                input.inset,
+                focus_mode,
+                input.bottom_exit_height,
+            )
+            .expect("a regular pane grants the strip");
             let layout = overlay_layout(input);
             assert_no_overlap(layout);
             let hint = layout.failure_hint.expect("the hint is placed");
             let panel = layout.panel.expect("the panel is placed");
             let link = layout.link_hint.expect("the link hint is placed");
-            assert!(hint.bottom() <= panel.y + 0.5, "{hint:?} above {panel:?}");
-            assert!(link.bottom() <= hint.y + 0.5, "{link:?} above {hint:?}");
+            // The grid ends where the strip begins, and the hint stands below that
+            // with a gap: no row of the terminal is under it.
+            let grid_bottom = 460.0 - strip;
+            assert_eq!(hint.y, grid_bottom + input.inset, "{hint:?}");
+            assert_eq!(hint.height, input.failure_hint_height);
+            assert!(
+                panel.bottom() <= grid_bottom + 0.5,
+                "{panel:?} above the strip"
+            );
+            assert!(
+                link.bottom() <= grid_bottom + 0.5,
+                "{link:?} above the strip"
+            );
             assert!(hint.x >= input.inset - 0.5 && hint.right() <= 720.0 - input.inset + 0.5);
             if focus_mode {
-                assert!(
-                    hint.bottom() <= 460.0 - input.bottom_exit_height,
+                assert_eq!(
+                    hint.bottom(),
+                    460.0 - input.bottom_exit_height - input.inset,
                     "the hint clears the focus exit control: {hint:?}"
                 );
+                assert_eq!(layout.panel_bottom_inset, 460.0 - panel.bottom());
+            } else {
+                assert_eq!(hint.bottom(), 460.0 - input.inset);
+                assert_eq!(layout.panel_bottom_inset, strip);
             }
         }
 
@@ -17032,14 +17183,22 @@ mod overlay_layout_tests {
         assert_eq!(hint.bottom(), 200.0 - alone.inset);
         assert_eq!(hint.width, 300.0 - alone.inset * 2.0);
 
-        // A pane too short for it omits it rather than covering another control.
+        // A pane that would give more than half of itself keeps its rows instead.
         let mut short = input(300.0, 120.0);
         short.panel_visible = true;
         short.focus_mode = true;
         short.failure_hint_visible = true;
+        assert!(failure_hint_strip(120.0, 40.0, 8.0, true, 32.0).is_none());
         let layout = overlay_layout(short);
         assert_no_overlap(layout);
         assert!(layout.failure_hint.is_none(), "{layout:?}");
+        let mut without = short;
+        without.failure_hint_visible = false;
+        assert_eq!(
+            format!("{layout:?}"),
+            format!("{:?}", overlay_layout(without)),
+            "an omitted hint changes nothing else"
+        );
     }
 
     #[test]
