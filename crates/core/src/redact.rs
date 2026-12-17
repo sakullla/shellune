@@ -9,7 +9,9 @@
 //! * known API/token formats (`shl_mcp_*`, `sk-*`, `ghp_*`/`gho_*`/`ghu_*`/`ghs_*`/`ghr_*`/`github_pat_*`,
 //!   `glpat-*`, `AKIA...`/`ASIA...`, `xox[baprs]-*`, `AIza...`);
 //! * inline key/value secret assignments (`password`, `passwd`, `passphrase`,
-//!   `secret`, `token`, `api_key`, `access_key`, `private_key`, etc.).
+//!   `secret`, `token`, `api_key`, `access_key`, `private_key`, etc.);
+//! * URL userinfo passwords (`scheme://user:<password>@host`), keeping the user;
+//! * command-line basic credentials (`-u user:<password>`, `--user user:<password>`).
 
 use crate::SecretString;
 
@@ -138,7 +140,125 @@ fn scrub_line(line: &str) -> (String, usize) {
     let (step1, c1) = scrub_auth_schemes(line);
     let (step2, c2) = scrub_inline_assignments(&step1);
     let (step3, c3) = scrub_known_token_patterns(&step2);
-    (step3, c1 + c2 + c3)
+    let (step4, c4) = scrub_url_userinfo(&step3);
+    let (step5, c5) = scrub_cli_user_credentials(&step4);
+    (step5, c1 + c2 + c3 + c4 + c5)
+}
+
+/// Scrubs the password in URL userinfo (`scheme://user:password@host`), keeping
+/// the scheme, the user name and the host so the context stays readable.
+fn scrub_url_userinfo(line: &str) -> (String, usize) {
+    let mut out = String::with_capacity(line.len());
+    let mut count = 0usize;
+    let mut rest = line;
+
+    while let Some(sep) = rest.find("://") {
+        let head = &rest[..sep];
+        let scheme_len = head
+            .bytes()
+            .rev()
+            .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+            .count();
+        let scheme = &head[head.len() - scheme_len..];
+        let authority_start = sep + 3;
+        let after = &rest[authority_start..];
+        let authority_len = after
+            .char_indices()
+            .find(|&(_, ch)| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '`' | ',' | ';'
+                    )
+            })
+            .map_or(after.len(), |(idx, _)| idx);
+        let authority = &after[..authority_len];
+
+        let valid_scheme = scheme
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic());
+        if valid_scheme && let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
+            if let Some(colon) = userinfo.find(':') {
+                let password = &userinfo[colon + 1..];
+                if !password.is_empty() && password != REDACTED_PLACEHOLDER {
+                    let password_start = authority_start + colon + 1;
+                    out.push_str(&rest[..password_start]);
+                    out.push_str(REDACTED_PLACEHOLDER);
+                    count += 1;
+                    rest = &rest[authority_start + at..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..authority_start]);
+        rest = &rest[authority_start..];
+    }
+    out.push_str(rest);
+    (out, count)
+}
+
+/// Scrubs basic credentials passed as `-u user:password`, `--user user:password`,
+/// `--user=user:password` or `--proxy-user user:password` (curl, wget and friends).
+/// Purely numeric pairs such as `-u 1000:1000` (uid:gid) are left alone.
+fn scrub_cli_user_credentials(line: &str) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut count = 0usize;
+
+    while i < len {
+        let prev_is_space = i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t';
+        if prev_is_space && bytes[i] == b'-' {
+            let flag_end = line[i..]
+                .find(|ch: char| ch.is_whitespace() || ch == '=')
+                .map_or(len, |rel| i + rel);
+            let flag = &line[i..flag_end];
+            if matches!(flag, "-u" | "--user" | "--proxy-user" | "-U") && flag_end < len {
+                let val_start = if bytes[flag_end] == b'=' {
+                    flag_end + 1
+                } else {
+                    skip_hspace(bytes, flag_end)
+                };
+                if val_start < len {
+                    let (inner_start, quote) =
+                        if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
+                            (val_start + 1, Some(bytes[val_start]))
+                        } else {
+                            (val_start, None)
+                        };
+                    let inner_end = match quote {
+                        Some(q) => find_closing_quote(bytes, inner_start, q).unwrap_or(len),
+                        None => scan_unquoted_value_end(line, inner_start),
+                    };
+                    let value = &line[inner_start.min(inner_end)..inner_end];
+                    if let Some(colon) = value.find(':') {
+                        let user = &value[..colon];
+                        let password = &value[colon + 1..];
+                        let numeric_pair = !user.is_empty()
+                            && user.bytes().all(|b| b.is_ascii_digit())
+                            && password.bytes().all(|b| b.is_ascii_digit());
+                        if !password.is_empty() && password != REDACTED_PLACEHOLDER && !numeric_pair
+                        {
+                            let password_start = inner_start + colon + 1;
+                            out.push_str(&line[i..password_start]);
+                            out.push_str(REDACTED_PLACEHOLDER);
+                            count += 1;
+                            i = inner_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, count)
 }
 
 /// Scrubs `Bearer <token>` and `Authorization: Basic <token>` (unquoted or quoted,
@@ -616,6 +736,120 @@ mod tests {
         assert_eq!(result.count, 3, "{}", result.text);
         assert!(!result.text.contains("mysecretvalue"));
         assert!(!result.text.contains("AAAA"));
+    }
+
+    #[test]
+    fn url_passwords_are_redacted_but_user_and_host_stay() {
+        let cases = [
+            (
+                "git clone https://bob:s3cretPass@github.com/x/y.git",
+                "git clone https://bob:<redacted>@github.com/x/y.git",
+            ),
+            (
+                "fetch http://bob:pw@example.com:8080/a",
+                "fetch http://bob:<redacted>@example.com:8080/a",
+            ),
+            (
+                "DATABASE_URL=postgres://admin:hunter2@db:5432/app",
+                "DATABASE_URL=postgres://admin:<redacted>@db:5432/app",
+            ),
+            (
+                "mysql://root:toor@localhost/db",
+                "mysql://root:<redacted>@localhost/db",
+            ),
+            (
+                "redis://:only-pass@cache:6379",
+                "redis://:<redacted>@cache:6379",
+            ),
+            (
+                "psql 'postgresql://u:p@ss@h/db' and amqp://g:guest@mq",
+                "psql 'postgresql://u:<redacted>@h/db' and amqp://g:<redacted>@mq",
+            ),
+        ];
+        for (input, expected) in cases {
+            let result = redact_sensitive_text(input, &[]);
+            assert_eq!(result.text, expected, "input: {input}");
+            assert_eq!(
+                result.count,
+                expected.matches(REDACTED_PLACEHOLDER).count(),
+                "input: {input}"
+            );
+            assert!(result.redacted);
+        }
+    }
+
+    #[test]
+    fn urls_without_a_password_are_left_alone() {
+        for input in [
+            "https://host:8080/path",
+            "user@host",
+            "ssh git@github.com",
+            "ssh://git@github.com:22/repo.git",
+            "https://example.com/a:b@c",
+            "https://example.com/?q=a:b@c",
+            "file:///tmp/a:b@c",
+            "http://user:@host/",
+            "see ://a:b@c",
+        ] {
+            let result = redact_sensitive_text(input, &[]);
+            assert_eq!(result.text, input);
+            assert_eq!(result.count, 0, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn url_password_already_scrubbed_is_not_counted_twice() {
+        let result =
+            redact_sensitive_text("https://x:ghp_ABCDEFGHIJKLMNOPQRSTUV@github.com/r", &[]);
+        assert_eq!(result.text, "https://x:<redacted>@github.com/r");
+        assert_eq!(result.count, 1);
+    }
+
+    #[test]
+    fn cli_user_passwords_are_redacted() {
+        let cases = [
+            (
+                "curl -u bob:s3cret https://x",
+                "curl -u bob:<redacted> https://x",
+            ),
+            (
+                "curl --user 'bob:two words' https://x",
+                "curl --user 'bob:<redacted>' https://x",
+            ),
+            (
+                "curl --user=bob:pw https://x",
+                "curl --user=bob:<redacted> https://x",
+            ),
+            (
+                "curl --proxy-user p:q -U a:b x",
+                "curl --proxy-user p:<redacted> -U a:<redacted> x",
+            ),
+        ];
+        for (input, expected) in cases {
+            let result = redact_sensitive_text(input, &[]);
+            assert_eq!(result.text, expected, "input: {input}");
+            assert_eq!(
+                result.count,
+                expected.matches(REDACTED_PLACEHOLDER).count(),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_user_flags_without_a_password_are_left_alone() {
+        for input in [
+            "curl -u bob https://x",
+            "docker run -u 1000:1000 img",
+            "ps -u root",
+            "sort -u file",
+            "curl -u bob: https://x",
+            "echo a-u b:c",
+        ] {
+            let result = redact_sensitive_text(input, &[]);
+            assert_eq!(result.text, input);
+            assert_eq!(result.count, 0, "input: {input}");
+        }
     }
 
     #[test]
