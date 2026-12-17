@@ -25,6 +25,7 @@ use shellune_core::{LocalShell, SessionFailure};
 
 use crate::metrics::GridSize;
 use crate::shell::{self, ShellEnvironment};
+use crate::shell_integration::{self, HostOs, IntegratedShell, ShellIntegration};
 
 /// Value of the TERM variable handed to the shell.
 ///
@@ -329,6 +330,8 @@ pub struct LocalSession {
     grid: GridSize,
     /// What was added to the shell's own environment, and what could not be.
     environment: ShellEnvironment,
+    /// The shell the integration was loaded into, when it was (R1).
+    integrated: Option<IntegratedShell>,
     closed: bool,
     /// The shell's process id, for the Unix process-tree teardown. Windows covers
     /// the tree through the job below, which needs no pid after it is created.
@@ -389,6 +392,25 @@ impl LocalSession {
         grid: GridSize,
         cwd: Option<&Path>,
     ) -> Result<Self, ShellLaunchError> {
+        Self::spawn_integrated(shell, grid, cwd, None)
+    }
+
+    /// [`LocalSession::spawn`] with the shell integration loaded when `integration`
+    /// is given and the shell is one it covers (R1).
+    ///
+    /// `None`, a shell the integration does not know, or scripts that could not be
+    /// written start the shell exactly as [`LocalSession::spawn`] does;
+    /// [`LocalSession::integrated_shell`] tells which happened.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalSession::spawn`].
+    pub fn spawn_integrated(
+        shell: &LocalShell,
+        grid: GridSize,
+        cwd: Option<&Path>,
+        integration: Option<&ShellIntegration>,
+    ) -> Result<Self, ShellLaunchError> {
         // A working directory the user configured for this shell has to exist: the
         // PTY layer would otherwise start the shell in the home directory without a
         // word, and the user would never learn the setting is wrong (R6). A directory
@@ -405,9 +427,11 @@ impl LocalSession {
                 ),
             });
         }
-        let (command, environment) = shell_command(shell, cwd, cfg!(target_os = "macos"));
+        let (command, environment, integrated) =
+            shell_command(shell, cwd, cfg!(target_os = "macos"), integration);
         let mut session = Self::spawn_command(command, grid, shell.program())?;
         session.environment = environment;
+        session.integrated = integrated;
         Ok(session)
     }
 
@@ -508,6 +532,7 @@ impl LocalSession {
             ready,
             grid,
             environment: ShellEnvironment::default(),
+            integrated: None,
             closed: false,
             #[cfg(unix)]
             pid,
@@ -992,6 +1017,14 @@ impl LocalSession {
     pub fn environment(&self) -> &ShellEnvironment {
         &self.environment
     }
+
+    /// The shell the integration was loaded into, or `None` when the shell was
+    /// started without it - switched off, a shell it does not cover, or scripts
+    /// that could not be written (R1).
+    #[must_use]
+    pub fn integrated_shell(&self) -> Option<IntegratedShell> {
+        self.integrated
+    }
 }
 
 impl Drop for LocalSession {
@@ -1006,11 +1039,16 @@ impl Drop for LocalSession {
 /// this platform produces and the one the other platforms keep can both be asserted
 /// from a single test host. Only macOS starts an application outside a login session,
 /// which is the situation the login flag and the captured environment exist for.
+///
+/// With `integration`, a shell the integration covers is given its arguments and
+/// variables (R1) - after the terminal's own and before the entry's, so a value the
+/// user set on purpose still wins - and the shell it was loaded into is returned.
 fn shell_command(
     shell: &LocalShell,
     cwd: Option<&Path>,
     macos: bool,
-) -> (CommandBuilder, ShellEnvironment) {
+    integration: Option<&ShellIntegration>,
+) -> (CommandBuilder, ShellEnvironment, Option<IntegratedShell>) {
     let mut command = CommandBuilder::new(shell.program());
     command.env("TERM", TERM_VALUE);
     command.env("COLORTERM", "truecolor");
@@ -1023,10 +1061,41 @@ fn shell_command(
     for (key, value) in environment.variables() {
         command.env(key, value);
     }
+    let os = if macos {
+        HostOs::MacOs
+    } else if cfg!(windows) {
+        HostOs::Windows
+    } else {
+        HostOs::Other
+    };
+    let injection = integration.and_then(|integration| {
+        let inherited = |key: &str| {
+            environment
+                .variables()
+                .iter()
+                .rev()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+                .or_else(|| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned()))
+        };
+        shell_integration::injection(shell, integration.scripts(), os, &inherited)
+    });
+    if let Some(injection) = &injection {
+        for (key, value) in &injection.env {
+            command.env(key, value);
+        }
+        for argument in &injection.leading_args {
+            command.arg(argument);
+        }
+    }
     // A login shell reads the user's own profile, which is what makes tools the user
     // installed visible. A shell that is not known to accept the flag is started
     // exactly as configured instead, and no platform other than macOS is given it.
+    // An integrated bash reads its login files from the integration's rc file.
     if let Some(flag) = shell::login_flag_on(shell.program(), macos)
+        && injection
+            .as_ref()
+            .is_none_or(|injection| injection.login_flag)
         && !shell
             .args()
             .iter()
@@ -1038,16 +1107,35 @@ fn shell_command(
     // distribution is `wsl.exe -d <name>`, Git Bash is `bash.exe --login -i`, and a
     // shell the user configured has whatever they typed. The entry's variables come
     // after the terminal's own, so a user who sets one on purpose gets it.
+    let dropped_args = injection
+        .as_ref()
+        .map_or(&[][..], |injection| injection.dropped_args);
+    let dropped_env = injection
+        .as_ref()
+        .map_or(&[][..], |injection| injection.dropped_env);
     for argument in shell.args() {
-        command.arg(argument);
+        if !dropped_args.contains(&argument.as_str()) {
+            command.arg(argument);
+        }
+    }
+    if let Some(injection) = &injection {
+        for argument in &injection.trailing_args {
+            command.arg(argument);
+        }
     }
     for variable in shell.env() {
-        command.env(&variable.name, &variable.value);
+        if !dropped_env.contains(&variable.name.as_str()) {
+            command.env(&variable.name, &variable.value);
+        }
     }
     if let Some(directory) = cwd.or_else(|| shell.cwd()) {
         command.cwd(directory);
     }
-    (command, environment)
+    (
+        command,
+        environment,
+        injection.map(|injection| injection.shell),
+    )
 }
 
 fn pty_size(grid: GridSize) -> PtySize {
@@ -1571,12 +1659,12 @@ mod tests {
     fn only_macos_starts_a_login_shell_and_only_for_a_known_shell() {
         let zsh = shell("/bin/zsh");
         assert_eq!(
-            argv(&shell_command(&zsh, None, true).0),
+            argv(&shell_command(&zsh, None, true, None).0),
             vec!["/bin/zsh".to_owned(), "-l".to_owned()],
             "macOS must read the login files"
         );
         assert_eq!(
-            argv(&shell_command(&zsh, None, false).0),
+            argv(&shell_command(&zsh, None, false, None).0),
             vec!["/bin/zsh".to_owned()],
             "Linux and Windows must start the shell exactly as before"
         );
@@ -1585,11 +1673,11 @@ mod tests {
         // terminal, so it is never given one, on any platform.
         let nu = shell("/opt/tools/nu");
         assert_eq!(
-            argv(&shell_command(&nu, None, true).0),
+            argv(&shell_command(&nu, None, true, None).0),
             vec!["/opt/tools/nu".to_owned()]
         );
         assert_eq!(
-            argv(&shell_command(&nu, None, false).0),
+            argv(&shell_command(&nu, None, false, None).0),
             vec!["/opt/tools/nu".to_owned()]
         );
     }
@@ -1603,7 +1691,7 @@ mod tests {
             vec!["/bin/zsh".to_owned()]
         };
         assert_eq!(
-            argv(&shell_command(&zsh, None, cfg!(target_os = "macos")).0),
+            argv(&shell_command(&zsh, None, cfg!(target_os = "macos"), None).0),
             expected
         );
     }
@@ -1611,7 +1699,7 @@ mod tests {
     #[test]
     fn the_terminal_still_describes_itself_to_the_shell() {
         let zsh = shell("/bin/zsh");
-        let (command, _) = shell_command(&zsh, None, true);
+        let (command, _, _) = shell_command(&zsh, None, true, None);
         let environment: Vec<(&str, &str)> = command.iter_extra_env_as_str().collect();
         assert!(
             environment.contains(&("TERM", TERM_VALUE)),
@@ -1629,7 +1717,7 @@ mod tests {
                 shellune_core::ShellEnvVar::new("EDITOR", "vim"),
                 shellune_core::ShellEnvVar::new("TERM", "xterm"),
             ]);
-        let (command, _) = shell_command(&entry, None, false);
+        let (command, _, _) = shell_command(&entry, None, false, None);
         assert_eq!(
             argv(&command),
             vec!["wsl.exe".to_owned(), "-d".to_owned(), "Ubuntu".to_owned()]
@@ -1652,7 +1740,7 @@ mod tests {
         let configured = std::env::temp_dir().join("configured");
         let asked = std::env::temp_dir().join("asked");
         let entry = shell("/bin/bash").with_cwd(Some(configured));
-        let (command, _) = shell_command(&entry, Some(&asked), false);
+        let (command, _, _) = shell_command(&entry, Some(&asked), false, None);
         assert_eq!(command.get_cwd().map(std::path::PathBuf::from), Some(asked));
     }
 
@@ -1660,13 +1748,203 @@ mod tests {
     fn a_login_flag_the_entry_already_has_is_not_added_twice() {
         let entry = shell("/bin/bash").with_args(["--login", "-i"]);
         assert_eq!(
-            argv(&shell_command(&entry, None, true).0),
+            argv(&shell_command(&entry, None, true, None).0),
             vec![
                 "/bin/bash".to_owned(),
                 "--login".to_owned(),
                 "-i".to_owned()
             ]
         );
+    }
+
+    fn integration() -> (ShellIntegration, String) {
+        let scripts = std::path::PathBuf::from("/data/shell-integration/v");
+        let text = |name: &str| scripts.join(name).to_string_lossy().into_owned();
+        let root = text("");
+        (ShellIntegration::with_scripts(scripts), root)
+    }
+
+    fn extra_env(command: &CommandBuilder) -> Vec<(String, String)> {
+        command
+            .iter_extra_env_as_str()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn an_integrated_zsh_keeps_its_command_line_and_gets_our_zdotdir() {
+        let (integration, _) = integration();
+        let zsh =
+            shell("/bin/zsh").with_env([shellune_core::ShellEnvVar::new("ZDOTDIR", "/u/zsh")]);
+        let (command, _, integrated) = shell_command(&zsh, None, true, Some(&integration));
+        assert_eq!(integrated, Some(IntegratedShell::Zsh));
+        assert_eq!(argv(&command), vec!["/bin/zsh".to_owned(), "-l".to_owned()]);
+        let environment = extra_env(&command);
+        let zdotdir: Vec<_> = environment
+            .iter()
+            .filter(|(key, _)| key == "ZDOTDIR")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            zdotdir,
+            vec![
+                integration
+                    .scripts()
+                    .unwrap()
+                    .join("zsh")
+                    .to_string_lossy()
+                    .as_ref()
+            ],
+            "the entry's ZDOTDIR does not undo the integration: {environment:?}"
+        );
+        assert!(
+            environment.contains(&("SHELLUNE_USER_ZDOTDIR".to_owned(), "/u/zsh".to_owned())),
+            "{environment:?}"
+        );
+    }
+
+    #[test]
+    fn an_integrated_bash_reads_our_rc_file_instead_of_being_a_login_shell() {
+        let (integration, root) = integration();
+        let rc = std::path::Path::new(&root)
+            .join("bash/shellune.bash")
+            .to_string_lossy()
+            .into_owned();
+        let bash = shell("/bin/bash");
+        let (command, _, integrated) = shell_command(&bash, None, true, Some(&integration));
+        assert_eq!(integrated, Some(IntegratedShell::Bash));
+        assert_eq!(
+            argv(&command),
+            vec!["/bin/bash".to_owned(), "--rcfile".to_owned(), rc.clone()],
+            "-l would make bash ignore --rcfile"
+        );
+        assert!(extra_env(&command).contains(&("SHELLUNE_BASH_LOGIN".to_owned(), "1".to_owned())));
+
+        let entry = shell("/bin/bash").with_args(["--login", "-i"]);
+        let (command, _, _) = shell_command(&entry, None, true, Some(&integration));
+        assert_eq!(
+            argv(&command),
+            vec![
+                "/bin/bash".to_owned(),
+                "--rcfile".to_owned(),
+                rc.clone(),
+                "-i".to_owned()
+            ]
+        );
+
+        if !cfg!(windows) {
+            let (command, _, _) = shell_command(&bash, None, false, Some(&integration));
+            assert_eq!(
+                argv(&command),
+                vec!["/bin/bash".to_owned(), "--rcfile".to_owned(), rc]
+            );
+            assert!(
+                !extra_env(&command)
+                    .iter()
+                    .any(|(key, _)| key == "SHELLUNE_BASH_LOGIN"),
+                "a non-login bash stays one"
+            );
+        }
+    }
+
+    #[test]
+    fn an_integrated_fish_sources_the_hooks_after_its_config() {
+        let (integration, root) = integration();
+        let fish = shell("/usr/bin/fish");
+        let (command, _, integrated) = shell_command(&fish, None, true, Some(&integration));
+        assert_eq!(integrated, Some(IntegratedShell::Fish));
+        let file = std::path::Path::new(&root)
+            .join("fish/shellune.fish")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            argv(&command),
+            vec![
+                "/usr/bin/fish".to_owned(),
+                "--init-command".to_owned(),
+                format!("source '{file}'"),
+                "-l".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn an_integrated_powershell_keeps_its_own_arguments_first() {
+        let (integration, _) = integration();
+        let encoded = crate::shell_integration::powershell_encoded_command();
+        for macos in [true, false] {
+            let pwsh = shell("pwsh").with_args(["-NoLogo"]);
+            let (command, _, integrated) = shell_command(&pwsh, None, macos, Some(&integration));
+            assert_eq!(integrated, Some(IntegratedShell::PowerShell));
+            assert_eq!(
+                argv(&command),
+                vec![
+                    "pwsh".to_owned(),
+                    "-NoLogo".to_owned(),
+                    "-NoExit".to_owned(),
+                    "-EncodedCommand".to_owned(),
+                    encoded.clone()
+                ]
+            );
+        }
+        // Without the script directory PowerShell still has everything it needs.
+        let powershell = shell(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let (_, _, integrated) =
+            shell_command(&powershell, None, false, Some(&ShellIntegration::default()));
+        assert_eq!(integrated, Some(IntegratedShell::PowerShell));
+        // A command entry is started as configured.
+        let command_entry = shell("pwsh").with_args(["-Command", "Get-Date"]);
+        let (command, _, integrated) =
+            shell_command(&command_entry, None, false, Some(&integration));
+        assert_eq!(integrated, None);
+        assert_eq!(
+            argv(&command),
+            vec![
+                "pwsh".to_owned(),
+                "-Command".to_owned(),
+                "Get-Date".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn without_the_integration_every_shell_starts_as_it_always_did() {
+        let (integration, _) = integration();
+        let missing_scripts = ShellIntegration::default();
+        for program in [
+            "/bin/zsh",
+            "/bin/bash",
+            "/usr/bin/fish",
+            "pwsh",
+            "/bin/sh",
+            "cmd.exe",
+        ] {
+            let entry = shell(program);
+            for macos in [true, false] {
+                let (before, _, none) = shell_command(&entry, None, macos, None);
+                assert_eq!(none, None, "switched off: {program}");
+                let env_before = extra_env(&before);
+                assert!(
+                    !env_before
+                        .iter()
+                        .any(|(key, _)| key.starts_with("SHELLUNE_") || key == "ZDOTDIR"),
+                    "{program}: {env_before:?}"
+                );
+                if !program.contains("pwsh") {
+                    let (after, _, integrated) =
+                        shell_command(&entry, None, macos, Some(&missing_scripts));
+                    assert_eq!(integrated, None, "no scripts: {program}");
+                    assert_eq!(argv(&after), argv(&before), "{program}");
+                    assert_eq!(extra_env(&after), env_before, "{program}");
+                }
+                if matches!(program, "/bin/sh" | "cmd.exe") {
+                    let (after, _, integrated) =
+                        shell_command(&entry, None, macos, Some(&integration));
+                    assert_eq!(integrated, None, "not covered: {program}");
+                    assert_eq!(argv(&after), argv(&before), "{program}");
+                }
+            }
+        }
     }
 
     #[test]

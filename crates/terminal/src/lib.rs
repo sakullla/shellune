@@ -18,7 +18,9 @@
 //!   exit status;
 //! * [`session_log`] writes a terminal's output to a file while it runs, with the
 //!   session's secrets masked;
-//! * [`shell`] lists the shells that actually exist on this machine.
+//! * [`shell`] lists the shells that actually exist on this machine;
+//! * [`shell_integration`] loads the command-block hooks into a local shell or an
+//!   SSH session without touching the user's own startup files.
 //!
 //! Nothing here depends on GPUI, so a failure in this crate is a terminal problem
 //! and never a rendering problem.
@@ -35,6 +37,7 @@ pub mod palette;
 pub mod pty;
 pub mod session_log;
 pub mod shell;
+pub mod shell_integration;
 pub mod sixel;
 
 pub use alacritty_terminal::index::Side;
@@ -49,11 +52,13 @@ pub use blocks::{
 pub use core::{
     BoundedTerminalText, CellAttributes, DEFAULT_SCROLLBACK, DetectedLink, FinishedCommand,
     HistoryMatch, LinkKind, MAX_FINISHED_COMMAND, MAX_IMAGE_BYTES, MAX_SCROLLBACK, MIN_SCROLLBACK,
-    RenderedCell, RenderedCursor, RenderedRow, RowLink, SIXEL_DA1, ShownPalette, Snapshot,
-    TerminalCore, TerminalEffects, TitleUpdate, VisibleImage, parse_cursor_shape,
+    PathLink, RenderedCell, RenderedCursor, RenderedRow, RowLink, SIXEL_DA1, ShownPalette,
+    Snapshot, TerminalCore, TerminalEffects, TitleUpdate, VisibleImage, parse_cursor_shape,
     sanitize_scrollback,
 };
-pub use highlight::{LinkRefusal, UserHighlight, osc8_target_allowed, trigger_colour};
+pub use highlight::{
+    LinkRefusal, PathMatch, UserHighlight, osc8_target_allowed, path_at, paths, trigger_colour,
+};
 pub use input::{
     Key, KeyModifiers, encode_key, encode_paste, encode_text, paste_needs_confirmation,
     paste_preview,
@@ -81,4 +86,7 @@ pub use session_log::{LogFormat, LogMask, LogReport, MASK, PlainText, SessionLog
 pub use shell::{
     ShellProbe, WslDistribution, discover, discover_from, discover_with, platform_default,
     program_exists, windows_extra_shells,
+};
+pub use shell_integration::{
+    HostOs, IntegratedShell, ShellIntegration, powershell_encoded_command, ssh_bootstrap_command,
 };

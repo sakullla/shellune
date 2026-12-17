@@ -1281,8 +1281,12 @@ impl BlockBook {
     pub(crate) fn prompt_start(&mut self, cwd: Option<&str>) {
         self.seen = true;
         let previous = self.open.take();
+        // A prompt drawn again before anything was typed - a second integration
+        // reporting the same prompt, or a prompt redrawn in place - is the same
+        // prompt, not a command (R1).
         if let Some(previous) = previous
             && previous.phase != Phase::Prompt
+            && !(previous.phase == Phase::Input && previous.command.is_empty())
         {
             // A new prompt without a command-end marker is not a successful command.
             self.record(previous.close(BlockStatus::Unknown, None));
@@ -1367,9 +1371,14 @@ impl BlockBook {
             // An end marker with no command does not invent a successful block.
             return false;
         };
+        // A block that never left the prompt has no command to report as ended, and
+        // nothing to record either: a second integration repeating the end marker
+        // after the new prompt began must leave that prompt open (R1).
+        if open.phase == Phase::Prompt && open.command.is_empty() {
+            self.open = Some(open);
+            return false;
+        }
         self.changed();
-        // A block that never left the prompt has no command to report as ended.
-        let ended_a_command = open.phase != Phase::Prompt || !open.command.is_empty();
         if open.cwd.is_none() {
             open.cwd = cwd.map(str::to_owned);
         }
@@ -1390,7 +1399,7 @@ impl BlockBook {
             ExitCodeField::Known(code) => BlockStatus::Exited(code),
         };
         self.record(open.close(status, duration));
-        ended_a_command
+        true
     }
 
     /// The block that ended most recently, if any is still kept.
@@ -2282,6 +2291,67 @@ mod tests {
             vec![BlockStatus::Exited(0), BlockStatus::Unknown],
             "the reported end kept its code, and the interrupted command stayed unknown"
         );
+    }
+
+    #[test]
+    fn markers_repeated_by_a_second_integration_keep_one_block_per_command() {
+        let now = Instant::now();
+        let anchor = GridAnchor {
+            stable: 0,
+            column: 0,
+        };
+        let finish =
+            |book: &mut BlockBook, code| book.finish(None, ExitCodeField::Known(code), now, None);
+        // Two integrations reporting every marker twice, back to back.
+        let mut book = BlockBook::new();
+        book.prompt_start(None);
+        book.prompt_start(None);
+        book.input_start(anchor, None);
+        book.input_start(anchor, None);
+        for (command, code) in [("false", 1), ("true", 0)] {
+            book.set_explicit_command(command.to_owned(), None);
+            book.set_explicit_command(command.to_owned(), None);
+            book.output_start(None, anchor, now, None);
+            book.output_start(None, anchor, now, None);
+            assert!(
+                finish(&mut book, code),
+                "the first end marker ends the command"
+            );
+            assert!(!finish(&mut book, code), "the repeat ends nothing");
+            book.prompt_start(None);
+            // The second integration's end marker arrives after the new prompt.
+            assert!(!finish(&mut book, code));
+            book.prompt_start(None);
+            book.input_start(anchor, None);
+            book.input_start(anchor, None);
+        }
+        // One integration reports its prompt and input start, then the other.
+        book.prompt_start(None);
+        book.input_start(anchor, None);
+        book.set_explicit_command("ls".to_owned(), None);
+        book.output_start(None, anchor, now, None);
+        assert!(finish(&mut book, 0));
+        book.prompt_start(None);
+        book.input_start(anchor, None);
+        book.prompt_start(None);
+        book.input_start(anchor, None);
+
+        let blocks: Vec<_> = book
+            .recent(usize::MAX)
+            .1
+            .filter(|block| block.status != BlockStatus::Running)
+            .map(|block| (block.command.clone(), block.status))
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![
+                ("false".to_owned(), BlockStatus::Exited(1)),
+                ("true".to_owned(), BlockStatus::Exited(0)),
+                ("ls".to_owned(), BlockStatus::Exited(0)),
+            ],
+            "no empty or unknown block is invented by a repeated marker"
+        );
+        assert!(book.in_input(), "the last prompt is still open for input");
     }
 
     fn notices(segments: &[Segment]) -> Vec<ProgramNotice> {
