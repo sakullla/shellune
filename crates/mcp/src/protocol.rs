@@ -11,7 +11,7 @@ use shellune_core::{SecretString, extract_template_var_specs, substitute_templat
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::approval::{ApprovalGate, McpCallerInfo};
+use crate::approval::{ApprovalGate, McpCallerInfo, McpToolPolicy};
 use crate::audit::McpAuditObserver;
 use crate::backend::{
     DEFAULT_BLOCK_MAX_OUTPUT_BYTES, DEFAULT_COMMAND_BLOCKS_LIMIT, DEFAULT_READ_MAX_BYTES,
@@ -269,6 +269,7 @@ pub(crate) struct DispatchContext {
     pub(crate) approval_gate: Arc<dyn ApprovalGate>,
     pub(crate) approval_timeout: Arc<RwLock<Duration>>,
     pub(crate) audit_observer: Option<McpAuditObserver>,
+    pub(crate) tool_policy: McpToolPolicy,
     pub(crate) active_token: Arc<RwLock<SecretString>>,
     pub(crate) token_epoch_tx: watch::Sender<u64>,
 }
@@ -658,6 +659,7 @@ async fn handle_single_message(
                 ctx.backend.as_ref(),
                 ctx.approval_gate.as_ref(),
                 approval_timeout,
+                &ctx.tool_policy,
                 ctx.audit_observer.as_deref(),
                 &ctx.active_token,
                 shutdown_rx,

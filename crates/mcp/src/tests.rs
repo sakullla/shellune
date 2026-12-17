@@ -5290,3 +5290,263 @@ fn stdio_bridge_slow_old_session_response_does_not_clobber_reinitialized_session
         "bridge must only initialize twice (initial + single recovery), not re-init again"
     );
 }
+
+/// Calls `tool` with `arguments` and parses the JSON-RPC reply body.
+async fn call_tool(
+    addr: SocketAddr,
+    token: &str,
+    session_id: &str,
+    tool: &str,
+    arguments: Value,
+) -> Value {
+    let reply = post_json(
+        addr,
+        token,
+        Some(session_id),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "tool {tool}: {}", reply.body);
+    serde_json::from_str(&reply.body).expect("json")
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
+    use shellune_core::tool_policy::{Capability, Grant, ToolPolicy};
+
+    use crate::{McpToolPolicy, POLICY_AUTO_APPROVED_SUMMARY, POLICY_DENIED_CODE};
+
+    block_on(async {
+        let backend = build_fixture_backend();
+        let (gate, mut rx) = approval_channel();
+        let events: Arc<Mutex<Vec<McpAuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let token = generate_token().expect("token");
+
+        // The window keeps this clone and updates it when settings change.
+        let mut never_exec = ToolPolicy::default();
+        never_exec.set_grant(Capability::ExecuteCommand, Grant::Never);
+        let shared = McpToolPolicy::new(never_exec);
+        let config = McpServerConfig::localhost(0)
+            .with_approval_timeout(Duration::from_secs(2))
+            .with_tool_policy(shared.clone())
+            .with_audit_observer(Arc::new(move |event| {
+                sink.lock().expect("lock").push(event);
+            }));
+        let server = McpServer::start(config, token.clone(), backend.clone(), Arc::new(gate))
+            .await
+            .expect("start");
+        let addr = server.local_addr();
+        let sid = initialize_session(addr, token.expose()).await;
+        let last_event = || {
+            events
+                .lock()
+                .expect("lock")
+                .last()
+                .cloned()
+                .expect("audit event")
+        };
+
+        // 1. Never: refused with the reason, nothing executed, no prompt.
+        let denied = call_tool(
+            addr,
+            token.expose(),
+            &sid,
+            "execute_terminal_command",
+            json!({ "session_id": "sess-live-1", "command": "uptime" }),
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true);
+        let error = &denied["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], POLICY_DENIED_CODE);
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("execute_command") && m.contains("never")),
+            "{error}"
+        );
+        assert!(rx.try_recv().is_none(), "a refused call must not prompt");
+        assert!(
+            backend.state().sessions["sess-live-1"]
+                .executed_commands
+                .is_empty()
+        );
+        let event = last_event();
+        assert_eq!(event.tool_name, "execute_terminal_command");
+        assert_eq!(event.outcome, McpAuditOutcome::Denied);
+        assert!(
+            event
+                .error_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("execute_command")),
+            "{event:?}"
+        );
+
+        // 2. A live update through the shared handle: an allow-listed, plain,
+        // non-high-risk command runs without a prompt and is audited as such.
+        let mut allow_git = ToolPolicy::default();
+        allow_git.allow.push("git status".to_owned());
+        shared.set(allow_git);
+        let ran = call_tool(
+            addr,
+            token.expose(),
+            &sid,
+            "execute_terminal_command",
+            json!({ "session_id": "sess-live-1", "command": "git status --short" }),
+        )
+        .await;
+        assert_eq!(ran["result"]["isError"], false, "{ran}");
+        assert_eq!(ran["result"]["structuredContent"]["submitted"], true);
+        assert!(
+            rx.try_recv().is_none(),
+            "an allow-listed call must not prompt"
+        );
+        assert_eq!(
+            backend.state().sessions["sess-live-1"].executed_commands,
+            vec!["git status --short".to_owned()]
+        );
+        let event = last_event();
+        assert_eq!(event.outcome, McpAuditOutcome::Approved);
+        assert_eq!(
+            event.error_summary.as_deref(),
+            Some(POLICY_AUTO_APPROVED_SUMMARY)
+        );
+
+        // A chained command is not covered by the allow list and still asks.
+        let tok = token.expose().to_owned();
+        let sid_chain = sid.clone();
+        let chained = tokio::spawn(async move {
+            call_tool(
+                addr,
+                &tok,
+                &sid_chain,
+                "execute_terminal_command",
+                json!({ "session_id": "sess-live-1", "command": "git status; reboot" }),
+            )
+            .await
+        });
+        let pending = recv_approval(&mut rx).await;
+        assert!(pending.deny(None));
+        let chained = chained.await.expect("join");
+        assert_eq!(
+            chained["result"]["structuredContent"]["error"]["code"],
+            "approval_denied"
+        );
+
+        // 3. Always, set through the server: a high-risk command still waits for
+        // the user, and the approval is not marked as a policy decision.
+        let mut always = ToolPolicy::default();
+        always.set_grant(Capability::ExecuteCommand, Grant::Always);
+        server.set_tool_policy(always.clone());
+        assert_eq!(
+            shared.snapshot(),
+            always,
+            "server and window share one policy"
+        );
+        let tok = token.expose().to_owned();
+        let sid_risky = sid.clone();
+        let risky = tokio::spawn(async move {
+            call_tool(
+                addr,
+                &tok,
+                &sid_risky,
+                "execute_terminal_command",
+                json!({ "session_id": "sess-live-1", "command": "rm -rf /" }),
+            )
+            .await
+        });
+        let pending = recv_approval(&mut rx).await;
+        assert!(pending.assess_risk().is_high());
+        assert_eq!(pending.request().operation.full_content(), "rm -rf /");
+        assert!(pending.approve());
+        let risky = risky.await.expect("join");
+        assert_eq!(risky["result"]["isError"], false, "{risky}");
+        let event = last_event();
+        assert_eq!(event.outcome, McpAuditOutcome::Approved);
+        assert!(event.high_risk);
+        assert_eq!(event.error_summary, None);
+
+        // The same Always grant runs a standard command without asking.
+        let ran = call_tool(
+            addr,
+            token.expose(),
+            &sid,
+            "execute_terminal_command",
+            json!({ "session_id": "sess-live-1", "command": "make test && make install" }),
+        )
+        .await;
+        assert_eq!(ran["result"]["isError"], false, "{ran}");
+        assert!(rx.try_recv().is_none());
+
+        // 4. The deny list refuses a typed draft and other capabilities' grants.
+        let mut deny_list = ToolPolicy {
+            deny: vec!["rm -rf".to_owned()],
+            ..ToolPolicy::default()
+        };
+        deny_list.set_grant(Capability::ReadTerminal, Grant::Never);
+        deny_list.set_grant(Capability::WriteNotes, Grant::Never);
+        shared.set(deny_list);
+        let draft = call_tool(
+            addr,
+            token.expose(),
+            &sid,
+            "insert_terminal_text",
+            json!({ "session_id": "sess-live-1", "text": "cd /tmp && rm -rf build" }),
+        )
+        .await;
+        let error = &draft["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], POLICY_DENIED_CODE);
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("rm -rf"))
+        );
+        assert!(
+            backend.state().sessions["sess-live-1"]
+                .inserted_texts
+                .is_empty()
+        );
+
+        let read = call_tool(
+            addr,
+            token.expose(),
+            &sid,
+            "read_terminal_output",
+            json!({ "session_id": "sess-live-1" }),
+        )
+        .await;
+        assert_eq!(
+            read["result"]["structuredContent"]["error"]["code"],
+            POLICY_DENIED_CODE
+        );
+        assert_eq!(last_event().outcome, McpAuditOutcome::Denied);
+
+        let note = call_tool(
+            addr,
+            token.expose(),
+            &sid,
+            "create_note",
+            json!({ "title": "t", "body": "b", "tags": [], "scope": "global" }),
+        )
+        .await;
+        assert_eq!(
+            note["result"]["structuredContent"]["error"]["code"],
+            POLICY_DENIED_CODE
+        );
+
+        // Unmapped read tools are never affected.
+        let hosts = call_tool(addr, token.expose(), &sid, "list_hosts", json!({})).await;
+        assert_eq!(hosts["result"]["isError"], false);
+        assert_eq!(last_event().outcome, McpAuditOutcome::ReadAllowed);
+        assert!(rx.try_recv().is_none());
+
+        server.shutdown().await;
+    });
+}

@@ -3,13 +3,18 @@
 //!
 //! Every mutating tool call constructs an [`ApprovalRequest`] carrying the
 //! caller identity, operation kind, target, and full payload, then awaits a
-//! human decision through [`ApprovalGate`]. There is no auto-approve bypass (R10).
+//! human decision through [`ApprovalGate`]. The only way around the prompt is
+//! the user's own [`ToolPolicy`], shared through [`McpToolPolicy`]: it may refuse
+//! a call outright or run a non-high-risk call without asking (R4). A high-risk
+//! call always reaches the prompt.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 use futures_channel::oneshot;
 use serde::{Deserialize, Serialize};
+use shellune_core::tool_policy::ToolPolicy;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -640,6 +645,48 @@ impl ApprovalGate for ChannelApprovalGate {
                 }),
             }
         })
+    }
+}
+
+/// Shared, live-updatable [`ToolPolicy`] consulted before every approval prompt (R4).
+///
+/// Clones share one policy: the window keeps a clone and calls [`Self::set`] when
+/// the user changes a setting, and the next tool call sees the new policy. The
+/// default handle holds [`ToolPolicy::default`], which asks for every write tool
+/// exactly as before policies existed.
+#[derive(Clone, Default)]
+pub struct McpToolPolicy(Arc<RwLock<ToolPolicy>>);
+
+impl McpToolPolicy {
+    /// Creates a handle holding `policy`.
+    #[must_use]
+    pub fn new(policy: ToolPolicy) -> Self {
+        Self(Arc::new(RwLock::new(policy)))
+    }
+
+    /// Replaces the policy for every clone of this handle.
+    pub fn set(&self, policy: ToolPolicy) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// The policy in force right now.
+    #[must_use]
+    pub fn snapshot(&self) -> ToolPolicy {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl std::fmt::Debug for McpToolPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("McpToolPolicy")
+            .field(&self.snapshot())
+            .finish()
     }
 }
 

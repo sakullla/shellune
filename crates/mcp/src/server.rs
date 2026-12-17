@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
-use crate::approval::ApprovalGate;
+use crate::approval::{ApprovalGate, McpToolPolicy};
 use crate::audit::McpAuditObserver;
 use crate::backend::McpBackend;
 use crate::error::McpServerError;
@@ -76,6 +76,10 @@ pub struct McpServerConfig {
     /// Optional observer notified with a bounded, secret-free [`crate::McpAuditEvent`]
     /// after every `tools/call` invocation (R7, R9).
     pub audit_observer: Option<McpAuditObserver>,
+    /// Shared tool policy consulted before every approval prompt (R4). `None`
+    /// starts the server with its own default policy, reachable through
+    /// [`McpServer::tool_policy`].
+    pub tool_policy: Option<McpToolPolicy>,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -84,6 +88,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("bind_addr", &self.bind_addr)
             .field("approval_timeout", &self.approval_timeout)
             .field("has_audit_observer", &self.audit_observer.is_some())
+            .field("tool_policy", &self.tool_policy)
             .finish()
     }
 }
@@ -102,6 +107,7 @@ impl McpServerConfig {
             bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             audit_observer: None,
+            tool_policy: None,
         }
     }
 
@@ -112,6 +118,7 @@ impl McpServerConfig {
             bind_addr,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             audit_observer: None,
+            tool_policy: None,
         }
     }
 
@@ -127,6 +134,14 @@ impl McpServerConfig {
     #[must_use]
     pub fn with_audit_observer(mut self, observer: McpAuditObserver) -> Self {
         self.audit_observer = Some(observer);
+        self
+    }
+
+    /// Shares `policy` with the server so that later [`McpToolPolicy::set`] calls
+    /// apply to the next tool call without a restart (R4).
+    #[must_use]
+    pub fn with_tool_policy(mut self, policy: McpToolPolicy) -> Self {
+        self.tool_policy = Some(policy);
         self
     }
 }
@@ -238,6 +253,7 @@ impl McpServer {
                 approval_gate,
                 approval_timeout: Arc::new(RwLock::new(config.approval_timeout)),
                 audit_observer: config.audit_observer,
+                tool_policy: config.tool_policy.unwrap_or_default(),
                 active_token,
                 token_epoch_tx,
             },
@@ -311,6 +327,17 @@ impl McpServer {
     #[must_use]
     pub fn revoke_session(&self, session_id: &str) -> bool {
         self.state.dispatch.sessions.remove(session_id)
+    }
+
+    /// The shared tool policy this server consults before every approval prompt (R4).
+    #[must_use]
+    pub fn tool_policy(&self) -> McpToolPolicy {
+        self.state.dispatch.tool_policy.clone()
+    }
+
+    /// Replaces the tool policy live; the next tool call uses it (R4).
+    pub fn set_tool_policy(&self, policy: shellune_core::tool_policy::ToolPolicy) {
+        self.state.dispatch.tool_policy.set(policy);
     }
 
     /// Updates the interactive approval timeout live without restarting the listener (R8).
@@ -478,6 +505,23 @@ impl McpServerHandle {
             .as_ref()
             .expect("server present while handle is alive")
             .revoke_session(session_id)
+    }
+
+    /// The shared tool policy the server consults before every approval prompt (R4).
+    #[must_use]
+    pub fn tool_policy(&self) -> McpToolPolicy {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .tool_policy()
+    }
+
+    /// Replaces the tool policy live; the next tool call uses it (R4).
+    pub fn set_tool_policy(&self, policy: shellune_core::tool_policy::ToolPolicy) {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .set_tool_policy(policy);
     }
 
     /// Updates the interactive approval timeout live without restarting the listener (R8).

@@ -14,10 +14,12 @@
 //! auto-run or skip-approval bypass parameters.
 
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use shellune_core::tool_policy::{Capability, DenyReason, PolicyDecision};
 use shellune_core::{
     GroupPath, HostId, MAX_NOTE_TAGS, NoteScope, SecretString, check_note_body, check_note_tag,
     check_note_title,
@@ -27,7 +29,7 @@ use uuid::Uuid;
 
 use crate::approval::{
     ApprovalContext, ApprovalDecision, ApprovalGate, ApprovalOperation, ApprovalRequest,
-    EditedApprovalPayload, McpCallerInfo, assess_approval_risk_with_context,
+    EditedApprovalPayload, McpCallerInfo, McpToolPolicy, assess_approval_risk_with_context,
 };
 use crate::audit::{McpAuditEvent, McpAuditOutcome};
 use crate::backend::{
@@ -45,6 +47,16 @@ use crate::redact::redact_sensitive_text_with_secret;
 
 /// Default timeout waiting for interactive approval in the Shellune window (ADR-5).
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Structured tool error code returned when the user's tool policy refuses a call (R4).
+pub const POLICY_DENIED_CODE: &str = "policy_denied";
+
+/// Prefix of the error message returned when the user's tool policy refuses a call.
+const POLICY_DENIED_PREFIX: &str = "refused by the Shellune tool policy: ";
+
+/// [`McpAuditEvent::error_summary`] of a call that the user's tool policy ran
+/// without an approval prompt; its outcome is [`McpAuditOutcome::Approved`] (R4).
+pub const POLICY_AUTO_APPROVED_SUMMARY: &str = "auto-approved by tool policy";
 
 /// Complete ordered list of tool names exposed by Shellune's MCP server.
 pub const EXPOSED_TOOL_NAMES: &[&str] = &[
@@ -1232,6 +1244,21 @@ impl ToolDispatchResult {
         }
     }
 
+    fn policy_denied(reason: &DenyReason, target_summary: Option<String>, high_risk: bool) -> Self {
+        let message = format!("{POLICY_DENIED_PREFIX}{reason}");
+        Self {
+            outcome: ToolCallOutcome::Result(tool_structured_error(
+                POLICY_DENIED_CODE,
+                &message,
+                None,
+            )),
+            target_summary,
+            audit_outcome: McpAuditOutcome::Denied,
+            error_summary: Some(message),
+            high_risk,
+        }
+    }
+
     fn approved_ok(payload: Value, target_summary: Option<String>, high_risk: bool) -> Self {
         Self {
             outcome: ToolCallOutcome::Result(payload),
@@ -1256,11 +1283,13 @@ impl ToolDispatchResult {
         }
     }
 
-    fn approval_err(
-        error: &ApprovalError,
-        target_summary: Option<String>,
-        high_risk: bool,
-    ) -> Self {
+    fn approval_err(error: &GateError, target_summary: Option<String>, high_risk: bool) -> Self {
+        let error = match error {
+            GateError::Approval(error) => error,
+            GateError::Policy(reason) => {
+                return Self::policy_denied(reason, target_summary, high_risk);
+            }
+        };
         let (audit_outcome, error_summary) = match error {
             ApprovalError::Denied { reason } => (
                 McpAuditOutcome::Denied,
@@ -1294,6 +1323,7 @@ pub(crate) async fn dispatch_tool_call(
     backend: &dyn McpBackend,
     approval_gate: &dyn ApprovalGate,
     approval_timeout: Duration,
+    tool_policy: &McpToolPolicy,
     audit_observer: Option<&(dyn Fn(McpAuditEvent) + Send + Sync)>,
     active_token: &RwLock<SecretString>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -1303,14 +1333,16 @@ pub(crate) async fn dispatch_tool_call(
 ) -> ToolCallOutcome {
     let started = Instant::now();
     let caller_label = caller.display_label();
+    let policy = PolicyCheck::new(tool_policy);
 
-    let dispatched = dispatch_tool_call_inner(
+    let mut dispatched = dispatch_tool_call_inner(
         tool_name,
         raw_arguments,
         caller,
         backend,
         approval_gate,
         approval_timeout,
+        &policy,
         active_token,
         shutdown_rx,
         session_closed_rx,
@@ -1318,6 +1350,12 @@ pub(crate) async fn dispatch_tool_call(
         token_epoch_rx,
     )
     .await;
+
+    if policy.auto_approved.load(Ordering::Relaxed)
+        && dispatched.audit_outcome == McpAuditOutcome::Approved
+    {
+        dispatched.error_summary = Some(POLICY_AUTO_APPROVED_SUMMARY.to_owned());
+    }
 
     if let Some(observer) = audit_observer {
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1367,12 +1405,22 @@ async fn dispatch_tool_call_inner(
     backend: &dyn McpBackend,
     approval_gate: &dyn ApprovalGate,
     approval_timeout: Duration,
+    policy: &PolicyCheck<'_>,
     active_token: &RwLock<SecretString>,
     shutdown_rx: &mut watch::Receiver<bool>,
     session_closed_rx: &mut watch::Receiver<bool>,
     request_cancelled_rx: &mut watch::Receiver<bool>,
     token_epoch_rx: &mut watch::Receiver<u64>,
 ) -> ToolDispatchResult {
+    // Read tools never reach an approval prompt, so their capability is checked
+    // here; write tools are checked with their full payload in `await_approval`.
+    if Capability::for_tool(tool_name).is_some_and(Capability::is_read_only)
+        && let PolicyDecision::Deny(reason) =
+            policy.handle.snapshot().decide(tool_name, None, false)
+    {
+        return ToolDispatchResult::policy_denied(&reason, None, false);
+    }
+
     let args_value = if raw_arguments.is_null() {
         json!({})
     } else {
@@ -1689,6 +1737,7 @@ async fn dispatch_tool_call_inner(
                 assess_approval_risk_with_context(&operation, context).is_high();
 
             let edited = match await_approval(
+                policy,
                 caller,
                 operation.clone(),
                 context,
@@ -1787,6 +1836,7 @@ async fn dispatch_tool_call_inner(
                 assess_approval_risk_with_context(&operation, context).is_high();
 
             let edited = match await_approval(
+                policy,
                 caller,
                 operation.clone(),
                 context,
@@ -1899,6 +1949,7 @@ async fn dispatch_tool_call_inner(
             };
             let target = Some(operation.target_label());
             let edited = match await_approval(
+                policy,
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
@@ -1990,6 +2041,7 @@ async fn dispatch_tool_call_inner(
             };
             let target = Some(operation.target_label());
             let edited = match await_approval(
+                policy,
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
@@ -2082,6 +2134,7 @@ async fn dispatch_tool_call_inner(
             };
             let target = Some(operation.target_label());
             let edited = match await_approval(
+                policy,
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
@@ -2172,6 +2225,7 @@ async fn dispatch_tool_call_inner(
             let high_risk =
                 assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
             let edited = match await_approval(
+                policy,
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
@@ -2267,6 +2321,7 @@ async fn dispatch_tool_call_inner(
             let high_risk =
                 assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
             if let Err(error) = await_approval(
+                policy,
                 caller,
                 operation,
                 ApprovalContext::default(),
@@ -2328,6 +2383,7 @@ async fn dispatch_tool_call_inner(
             };
             let target = Some(operation.target_label());
             if let Err(error) = await_approval(
+                policy,
                 caller,
                 operation,
                 ApprovalContext::default(),
@@ -2389,6 +2445,7 @@ async fn dispatch_tool_call_inner(
             let high_risk =
                 assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
             if let Err(error) = await_approval(
+                policy,
                 caller,
                 operation,
                 ApprovalContext::default(),
@@ -2452,6 +2509,7 @@ async fn dispatch_tool_call_inner(
             let high_risk =
                 assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
             if let Err(error) = await_approval(
+                policy,
                 caller,
                 operation,
                 ApprovalContext::default(),
@@ -2500,6 +2558,7 @@ async fn dispatch_tool_call_inner(
             };
             let target = Some(operation.target_label());
             if let Err(error) = await_approval(
+                policy,
                 caller,
                 operation,
                 ApprovalContext::default(),
@@ -2582,6 +2641,7 @@ fn validate_note_addition(addition: &str) -> Result<(), String> {
 
 #[allow(clippy::too_many_arguments)]
 async fn await_approval(
+    policy: &PolicyCheck<'_>,
     caller: McpCallerInfo,
     operation: ApprovalOperation,
     context: ApprovalContext,
@@ -2591,9 +2651,28 @@ async fn await_approval(
     session_closed_rx: &mut watch::Receiver<bool>,
     request_cancelled_rx: &mut watch::Receiver<bool>,
     token_epoch_rx: &mut watch::Receiver<u64>,
-) -> Result<Option<EditedApprovalPayload>, ApprovalError> {
+) -> Result<Option<EditedApprovalPayload>, GateError> {
     if *shutdown_rx.borrow() || *session_closed_rx.borrow() || *request_cancelled_rx.borrow() {
-        return Err(ApprovalError::Cancelled);
+        return Err(ApprovalError::Cancelled.into());
+    }
+
+    let command = match &operation {
+        ApprovalOperation::ExecuteTerminalCommand { command, .. } => Some(command.as_str()),
+        ApprovalOperation::InsertTerminalText { text, .. } => Some(text.as_str()),
+        _ => None,
+    };
+    let high_risk = assess_approval_risk_with_context(&operation, context).is_high();
+    match policy
+        .handle
+        .snapshot()
+        .decide(operation.tool_name(), command, high_risk)
+    {
+        PolicyDecision::Deny(reason) => return Err(GateError::Policy(reason)),
+        PolicyDecision::Run => {
+            policy.auto_approved.store(true, Ordering::Relaxed);
+            return Ok(None);
+        }
+        PolicyDecision::Ask => {}
     }
 
     let timeout_secs = timeout.as_secs().max(1);
@@ -2638,8 +2717,8 @@ async fn await_approval(
         .await;
 
         match outcome {
-            WaitOutcome::Cancelled => return Err(ApprovalError::Cancelled),
-            WaitOutcome::TimedOut => return Err(ApprovalError::TimedOut { timeout_secs }),
+            WaitOutcome::Cancelled => return Err(ApprovalError::Cancelled.into()),
+            WaitOutcome::TimedOut => return Err(ApprovalError::TimedOut { timeout_secs }.into()),
             WaitOutcome::Approval(res) => res?,
         }
     };
@@ -2647,7 +2726,37 @@ async fn await_approval(
     match decision {
         ApprovalDecision::Approved => Ok(None),
         ApprovalDecision::ApprovedWithEdit(payload) => Ok(Some(payload)),
-        ApprovalDecision::Denied { reason } => Err(ApprovalError::Denied { reason }),
+        ApprovalDecision::Denied { reason } => Err(ApprovalError::Denied { reason }.into()),
+    }
+}
+
+/// The tool policy in force for one tool call, and whether it let the call run
+/// without a prompt.
+struct PolicyCheck<'a> {
+    handle: &'a McpToolPolicy,
+    auto_approved: AtomicBool,
+}
+
+impl<'a> PolicyCheck<'a> {
+    fn new(handle: &'a McpToolPolicy) -> Self {
+        Self {
+            handle,
+            auto_approved: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Why a write tool did not get to run.
+enum GateError {
+    /// The approval prompt failed or was refused.
+    Approval(ApprovalError),
+    /// The user's tool policy refused the call before any prompt.
+    Policy(DenyReason),
+}
+
+impl From<ApprovalError> for GateError {
+    fn from(error: ApprovalError) -> Self {
+        Self::Approval(error)
     }
 }
 

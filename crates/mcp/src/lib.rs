@@ -41,8 +41,8 @@ mod tests;
 pub use approval::{
     ApprovalContext, ApprovalDecision, ApprovalGate, ApprovalOperation, ApprovalReceiver,
     ApprovalRequest, ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRiskReason, BoxFuture,
-    ChannelApprovalGate, EditedApprovalPayload, McpCallerInfo, PendingApproval, approval_channel,
-    assess_approval_risk, assess_approval_risk_with_context,
+    ChannelApprovalGate, EditedApprovalPayload, McpCallerInfo, McpToolPolicy, PendingApproval,
+    approval_channel, assess_approval_risk, assess_approval_risk_with_context,
 };
 pub use audit::{
     MAX_AUDIT_CALLER_BYTES, MAX_AUDIT_ERROR_BYTES, MAX_AUDIT_TARGET_BYTES,
@@ -82,6 +82,7 @@ pub use stdio::{
     run_stdio_bridge_with_io, stdio_client_config_json, streamable_http_client_config_json,
 };
 pub use tools::{
-    APPROVAL_GATED_TOOL_NAMES, DEFAULT_APPROVAL_TIMEOUT, EXPOSED_TOOL_NAMES, ToolAnnotations,
-    ToolDefinition, tool_catalog, tool_catalog_for,
+    APPROVAL_GATED_TOOL_NAMES, DEFAULT_APPROVAL_TIMEOUT, EXPOSED_TOOL_NAMES,
+    POLICY_AUTO_APPROVED_SUMMARY, POLICY_DENIED_CODE, ToolAnnotations, ToolDefinition,
+    tool_catalog, tool_catalog_for,
 };
