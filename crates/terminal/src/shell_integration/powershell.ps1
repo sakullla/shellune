@@ -8,6 +8,7 @@
 if (-not (Test-Path Variable:Global:__ShelluneOn)) {
 $Global:__ShelluneOn = $true
 $Global:__ShelluneRan = $false
+$Global:__ShelluneFirst = $true
 $Global:__ShelluneHooked = $false
 $Global:__ShelluneCode = $Global:LASTEXITCODE
 $Global:__ShelluneHist = (Get-History -Count 1).Id
@@ -38,7 +39,10 @@ function Global:prompt {
   $b = [char]7
   $r = ''
   $h = Get-History -Count 1
-  $new = $h -and $h.Id -ne $Global:__ShelluneHist
+  # PowerShell 7 adds this script itself to the history once it has run, so the
+  # first prompt only records the baseline and never reports a block.
+  $new = $h -and $h.Id -ne $Global:__ShelluneHist -and -not $Global:__ShelluneFirst
+  $Global:__ShelluneFirst = $false
   if ($Global:__ShelluneRan -or (-not $Global:__ShelluneHooked -and $new)) {
     if (-not $Global:__ShelluneHooked) { $r += "$e]633;E;$(__ShelluneEsc $h.CommandLine)$b" }
     $x = 1

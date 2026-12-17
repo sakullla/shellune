@@ -44,15 +44,25 @@ pub fn resolve_local(text: &str, cwd: Option<&Path>, home: Option<&Path>) -> Opt
         return home.map(Path::to_path_buf);
     }
     if let Some(rest) = text.strip_prefix("~/") {
-        return home.map(|home| home.join(rest));
+        return home.map(|home| join_native(home.to_path_buf(), rest));
     }
     let path = Path::new(text);
     if path.is_absolute() {
-        return Some(path.to_path_buf());
+        return Some(join_native(PathBuf::new(), text));
     }
-    let base = cwd?;
-    let relative = text.strip_prefix("./").unwrap_or(text);
-    Some(base.join(relative))
+    Some(join_native(cwd?.to_path_buf(), text))
+}
+
+/// `base` followed by each component of `relative`, so the result uses the
+/// platform's own separator (output may say `src/a.rs` on Windows) and `.`
+/// components are dropped.
+fn join_native(mut base: PathBuf, relative: &str) -> PathBuf {
+    for component in Path::new(relative).components() {
+        if !matches!(component, std::path::Component::CurDir) {
+            base.push(component);
+        }
+    }
+    base
 }
 
 /// Resolves `text` printed by a remote shell into an absolute POSIX path.
@@ -205,12 +215,23 @@ mod tests {
             resolve_local("./a.txt", Some(cwd), Some(home)),
             Some(PathBuf::from("/work/project/a.txt"))
         );
+        assert_eq!(
+            resolve_local("./src/./main.rs", Some(cwd), Some(home)),
+            Some(cwd.join("src").join("main.rs"))
+        );
         // No reported directory: a relative path is not guessed.
         assert_eq!(resolve_local("./a.txt", None, Some(home)), None);
         assert_eq!(resolve_local("a.txt", None, Some(home)), None);
         assert_eq!(
             resolve_local("~/notes.md", None, Some(home)),
             Some(PathBuf::from("/home/me/notes.md"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_local("src/main.rs", Some(Path::new(r"C:\work")), None)
+                .map(|path| path.to_string_lossy().into_owned()),
+            Some(r"C:\work\src\main.rs".to_owned()),
+            "forward slashes from the output become native separators"
         );
         #[cfg(unix)]
         assert_eq!(
