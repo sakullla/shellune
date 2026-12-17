@@ -781,6 +781,49 @@ mod tests {
     }
 
     #[test]
+    fn url_userinfo_passwords_are_scrubbed_but_user_and_host_are_kept() {
+        let chip = |unredacted| {
+            ExplicitContext::new().with_chip(ContextChip::SelectedTerminalText {
+                label: None,
+                text: "$ git clone https://bob:s3cretPass@github.com/x/y.git\n\
+                       $ echo $DATABASE_URL\n\
+                       DATABASE_URL=postgres://admin:hunter2@db:5432/app"
+                    .to_owned(),
+                unredacted,
+            })
+        };
+
+        let redacted = chip(false);
+        let assembled = assemble_user_prompt("clone fails", &redacted, true);
+        assert!(!assembled.contains("s3cretPass"), "{assembled}");
+        assert!(!assembled.contains("hunter2"), "{assembled}");
+        assert!(
+            assembled.contains("https://bob:") && assembled.contains("@github.com/x/y.git"),
+            "{assembled}"
+        );
+        assert!(
+            assembled.contains("postgres://admin:") && assembled.contains("@db:5432/app"),
+            "{assembled}"
+        );
+        assert!(assembled.contains(REDACTED_PLACEHOLDER), "{assembled}");
+        assert!(
+            redacted.redaction_count(true) >= 2,
+            "{}",
+            redacted.redaction_count(true)
+        );
+        assert!(redacted.chips()[0].redaction_count() >= 2);
+
+        let lifted = chip(true);
+        let assembled_lifted = assemble_user_prompt("clone fails", &lifted, true);
+        assert!(
+            assembled_lifted.contains("s3cretPass"),
+            "{assembled_lifted}"
+        );
+        assert!(assembled_lifted.contains("hunter2"), "{assembled_lifted}");
+        assert_eq!(lifted.redaction_count(true), 0);
+    }
+
+    #[test]
     fn set_unredacted_lifts_only_the_targeted_terminal_chip() {
         let mut ctx =
             secret_context(false).with_chip(ContextChip::HostMetadata(HostMetadataContext {
