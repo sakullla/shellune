@@ -19,6 +19,7 @@ re-run the check each one names before accepting the upgrade.
 | Scroll chaining | `src/elements/div.rs` | the innermost scroll container that can still move takes the wheel and stops it; one at its end passes it on, so a list inside a scrolling dialog no longer turns both |
 | Unchanged window title | `src/platform/mac/window.rs` | `set_title` returns early when the title is the one the window already has, so a repeated title does not relayout the title bar and reset the mouse pointer |
 | Cursor readback for tests | `src/window.rs` | `Window::cursor_style_for_test` (test-support only) reads the cursor the drawn frame asks for under the mouse, since test windows are never hovered and never set the platform cursor. Check: the terminal pointer tests in `src/app/tests.rs` |
+| Window button visibility | `src/platform.rs`, `src/window.rs`, `src/platform/mac/window.rs` | `Window::set_window_buttons_hidden` hides or shows the macOS traffic lights so focus mode can give the session the top of the window; a no-op elsewhere. Check: enter and leave focus mode on macOS, the buttons disappear and return |
 
 ### Frame readback
 

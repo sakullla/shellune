@@ -4469,6 +4469,12 @@ impl Window {
         self.platform_window.titlebar_double_click();
     }
 
+    /// Hides or shows the window buttons the system draws over the window (the macOS
+    /// traffic lights). Other platforms draw no such buttons, so this does nothing there.
+    pub fn set_window_buttons_hidden(&self, hidden: bool) {
+        self.platform_window.set_window_buttons_hidden(hidden);
+    }
+
     /// Gets the window's title at the platform level.
     /// This is macOS specific.
     pub fn window_title(&self) -> String {

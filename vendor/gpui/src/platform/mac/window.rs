@@ -1534,6 +1534,23 @@ impl PlatformWindow for MacWindow {
             .detach()
     }
 
+    fn set_window_buttons_hidden(&self, hidden: bool) {
+        let native_window = self.0.lock().native_window;
+        let hidden = if hidden { YES } else { NO };
+        unsafe {
+            for kind in [
+                NSWindowButton::NSWindowCloseButton,
+                NSWindowButton::NSWindowMiniaturizeButton,
+                NSWindowButton::NSWindowZoomButton,
+            ] {
+                let button: id = msg_send![native_window, standardWindowButton: kind];
+                if button != nil {
+                    let _: () = msg_send![button, setHidden: hidden];
+                }
+            }
+        }
+    }
+
     fn titlebar_double_click(&self) {
         let this = self.0.lock();
         let window = this.native_window;

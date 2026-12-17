@@ -36434,6 +36434,44 @@ async fn dialog_validation_targets_required_fields_clears_all_borders_and_aborte
 // ===========================================================================
 
 #[gpui::test]
+async fn focus_mode_hides_the_window_buttons_and_leaves_no_caption_above_the_session(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = remote_view(cx);
+    vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    vcx.simulate_resize(narrow_window());
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    vcx.run_until_parked();
+    let before = bounds_of(vcx, "terminal.viewport");
+    assert!(!vcx.update(|_window, app| view.read(app).window_buttons_hidden()));
+
+    vcx.dispatch_action(crate::app::keymap::ToggleFocusMode);
+    vcx.run_until_parked();
+    redraw(vcx);
+    vcx.run_until_parked();
+    assert!(vcx.update(|_window, app| view.read(app).focus_mode()));
+    assert!(
+        vcx.update(|_window, app| view.read(app).window_buttons_hidden()),
+        "focus mode hides the system window buttons"
+    );
+    let focused = bounds_of(vcx, "terminal.viewport");
+    assert!(
+        focused.origin.y + px(10.0) < before.origin.y,
+        "focus mode gives the session the top of the window with no caption strip: before={before:?} focus={focused:?}"
+    );
+
+    vcx.dispatch_action(crate::app::keymap::ToggleFocusMode);
+    vcx.run_until_parked();
+    redraw(vcx);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_window, app| view.read(app).window_buttons_hidden()),
+        "leaving focus mode shows the window buttons again"
+    );
+}
+
+#[gpui::test]
 async fn focus_mode_hides_bottom_bars_prevents_overlap_supports_search_and_restores_chrome(
     cx: &mut TestAppContext,
 ) {

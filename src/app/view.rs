@@ -1577,6 +1577,9 @@ pub struct ShelluneView {
     /// local terminal, SSH, RDP and VNC sessions while keeping authentication,
     /// certificate, failure/reconnect banners and close confirmations visible.
     focus_mode: bool,
+    /// Whether the system's window buttons (the macOS traffic lights) were last asked to
+    /// hide. Focus mode hides them so no caption strip has to stay above the session.
+    window_buttons_hidden: bool,
     /// Where the window is in its start: the brand and the progress of the stages,
     /// then the page (R3).
     startup: startup::Startup,
@@ -4322,6 +4325,7 @@ impl ShelluneView {
             session_terminal: false,
             desktop_fullscreen: None,
             focus_mode: false,
+            window_buttons_hidden: false,
             startup: startup::Startup::Ready,
             startup_run: startup::StartupRun::default(),
             startup_scroll: gpui::ScrollHandle::new(),
@@ -6642,6 +6646,27 @@ impl ShelluneView {
         self.tab_menu = None;
         self.sync_panes_focus_mode(cx);
         self.reclaim_focus(window, cx);
+    }
+
+    /// Hides the system's window buttons while focus mode holds the window, and shows
+    /// them again when it ends.
+    ///
+    /// On macOS the traffic lights are drawn by the system over the top of the window.
+    /// Left on screen in focus mode they would sit over the session's first line, or
+    /// need a blank caption strip of their own, so focus mode hides them instead. The
+    /// top-edge hover zone and the corner pill still leave focus mode.
+    fn settle_window_buttons(&mut self, window: &mut Window) {
+        let hide = self.focus_mode && self.desktop_fullscreen.is_none();
+        if hide != self.window_buttons_hidden {
+            self.window_buttons_hidden = hide;
+            window.set_window_buttons_hidden(hide);
+        }
+    }
+
+    /// Whether the system's window buttons are currently hidden by focus mode.
+    #[cfg(test)]
+    pub(super) fn window_buttons_hidden(&self) -> bool {
+        self.window_buttons_hidden
     }
 
     /// Automatically leaves focus mode if the user navigates away from a session page
@@ -33106,12 +33131,9 @@ impl Render for ShelluneView {
         self.settle_focus_mode(cx);
         // In full screen or focus mode the session keeps the whole window: no tab strip
         // and no session bar above the workspace (R1, R18).
-        let header = if self.desktop_fullscreen.is_some() {
+        self.settle_window_buttons(window);
+        let header = if self.desktop_fullscreen.is_some() || self.focus_mode {
             None
-        } else if self.focus_mode {
-            // The system's window buttons stay on screen in focus mode, so a blank
-            // caption strip keeps them off the first line of the session.
-            self.focus_mode_caption(cx)
         } else {
             Some(self.session_header(window, cx))
         };
