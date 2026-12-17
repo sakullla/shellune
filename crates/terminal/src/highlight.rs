@@ -129,16 +129,33 @@ static MATCHER: LazyLock<Matcher> = LazyLock::new(|| {
                 r"|\b(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.,]\d{1,6})?\b",
             ),
         ),
+        // A Python traceback names its file in quotes followed by the line:
+        // `File "app/main.py", line 12`. Only the quoted path is the span.
+        (
+            Kind::Path,
+            MatchMode::Capture(1),
+            r#"\bFile "([^"<>\r\n]+)", line \d+"#,
+        ),
         (
             Kind::Path,
             MatchMode::PathToken,
             concat!(
+                r"(?:",
                 // Unix absolute paths with at least two segments (/etc/hosts, /var/log/syslog).
                 r"/(?:[A-Za-z0-9._~+-]+/)+[A-Za-z0-9._~+-]*",
                 // Home or explicit relative Unix paths (~/.ssh/config, ./deploy.sh, ../env).
                 r"|(?:\.{1,2}|~)/[A-Za-z0-9._~+/-]+",
                 // Windows drive paths (C:\Users\admin\app.log).
                 r#"|[A-Za-z]:\\(?:[^\s<>"'`|?*]+\\)*[^\s<>"'`|?*]+"#,
+                // Bare relative paths (src/main.rs) whose last segment has a file
+                // extension, so prose such as `read/write` or `10/20` is left alone.
+                r"|[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9._~+-]+)*/[A-Za-z0-9._~+-]*\.[A-Za-z][A-Za-z0-9]{0,9}",
+                // A bare file name only with a location (main.c:10:5); accepted
+                // further only in compiler or stack-trace shapes, see `refine_path_span`.
+                r"|[A-Za-z0-9_][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,9}:\d+(?::\d+)?",
+                r")",
+                // An optional `:line` or `:line:col` location.
+                r"(?::\d+(?::\d+)?)?",
             ),
         ),
         (
@@ -302,21 +319,25 @@ fn refine_path_span(line: &str, range: Range<usize>) -> Option<Range<usize>> {
     let bytes = line.as_bytes();
     if range.start > 0 {
         let prev = bytes[range.start - 1];
-        if !matches!(
-            prev,
-            b' ' | b'\t'
-                | b'('
-                | b'['
-                | b'{'
-                | b'"'
-                | b'\''
-                | b'='
-                | b':'
-                | b','
-                | b';'
-                | b'`'
-                | b'<'
-        ) {
+        // `file:///home/me/app.js:3:7`, as Node prints ES module frames.
+        let file_url = prev == b'/' && line[..range.start].ends_with("file://");
+        if !file_url
+            && !matches!(
+                prev,
+                b' ' | b'\t'
+                    | b'('
+                    | b'['
+                    | b'{'
+                    | b'"'
+                    | b'\''
+                    | b'='
+                    | b':'
+                    | b','
+                    | b';'
+                    | b'`'
+                    | b'<'
+            )
+        {
             return None;
         }
     }
@@ -346,7 +367,118 @@ fn refine_path_span(line: &str, range: Range<usize>) -> Option<Range<usize>> {
     if trimmed.len() < 3 || !trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
+    if is_bare_file_name(trimmed) {
+        // `example.com:8080` has the same shape as `main.c:10`, so a bare name
+        // counts only with a column (`main.c:10:5`), a compiler's trailing colon
+        // (`main_test.go:12: ...`) or inside a Java frame (`(Main.java:42)`).
+        let (_, location) = split_location(trimmed);
+        let (_, col) = location?;
+        let followed_by_colon = bytes.get(end) == Some(&b':');
+        let in_frame = range.start > 0 && bytes[range.start - 1] == b'(';
+        if col.is_none() && !followed_by_colon && !in_frame {
+            return None;
+        }
+    }
     Some(range.start..end)
+}
+
+/// Whether a path token is a plain file name, with no directory part.
+fn is_bare_file_name(token: &str) -> bool {
+    !token.contains(['/', '\\']) && !token.starts_with('~')
+}
+
+/// Splits a trailing `:line` or `:line:col` off a path token.
+fn split_location(token: &str) -> (&str, Option<(u32, Option<u32>)>) {
+    fn trailing_number(text: &str) -> Option<(&str, u32)> {
+        let digits = text.len() - text.trim_end_matches(|ch: char| ch.is_ascii_digit()).len();
+        if digits == 0 {
+            return None;
+        }
+        let rest = text[..text.len() - digits].strip_suffix(':')?;
+        let number = text[text.len() - digits..].parse().ok()?;
+        Some((rest, number))
+    }
+    let Some((rest, last)) = trailing_number(token) else {
+        return (token, None);
+    };
+    match trailing_number(rest) {
+        Some((path, line)) if !path.is_empty() && !path.ends_with(':') => {
+            (path, Some((line, Some(last))))
+        }
+        _ if !rest.is_empty() => (rest, Some((last, None))),
+        _ => (token, None),
+    }
+}
+
+/// A file path recognized in a line of output, with where in the file it points (R6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathMatch {
+    /// Bytes of the line the path and any `:line[:col]` cover: what a pointer hovers.
+    pub range: Range<usize>,
+    /// The path as written, without the location.
+    pub path: String,
+    /// The 1-based line the output points at, if any.
+    pub line: Option<u32>,
+    /// The 1-based column the output points at, if any.
+    pub col: Option<u32>,
+}
+
+/// The file path covering byte `at` of `line`, if one was recognized there (R6).
+///
+/// The same recognition that colours paths is used, so a path is clickable exactly
+/// where it is drawn as one; a link (`https://...`) is never a path. Whether the
+/// path exists is for the caller to decide.
+#[must_use]
+pub fn path_at(line: &str, at: usize) -> Option<PathMatch> {
+    let (range, kind) = spans(line)
+        .into_iter()
+        .find(|(range, _)| range.contains(&at))?;
+    if kind != Kind::Path {
+        return None;
+    }
+    path_match(line, range)
+}
+
+/// Every file path recognized in `line`, left to right (R6).
+#[must_use]
+pub fn paths(line: &str) -> Vec<PathMatch> {
+    spans(line)
+        .into_iter()
+        .filter(|(_, kind)| *kind == Kind::Path)
+        .filter_map(|(range, _)| path_match(line, range))
+        .collect()
+}
+
+fn path_match(line: &str, range: Range<usize>) -> Option<PathMatch> {
+    let token = &line[range.clone()];
+    // Python: `File "x.py", line 12` - the location follows the quoted path.
+    let python_line = line[range.end..]
+        .strip_prefix("\", line ")
+        .and_then(|rest| {
+            let digits = rest.len()
+                - rest
+                    .trim_start_matches(|ch: char| ch.is_ascii_digit())
+                    .len();
+            rest[..digits].parse::<u32>().ok()
+        })
+        .filter(|_| line[..range.start].ends_with("File \""));
+    let (path, location) = match python_line {
+        Some(number) => (token, Some((number, None))),
+        None => split_location(token),
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let (line_number, col) = match location {
+        Some((line_number, col)) => (Some(line_number), col),
+        None => (None, None),
+    };
+    Some(PathMatch {
+        range,
+        path: path.to_owned(),
+        line: line_number,
+        col,
+    })
 }
 
 /// Whether `token` looks like a genuine Git/Docker hex hash rather than a pure decimal
@@ -682,6 +814,144 @@ mod tests {
                 ("Terminating", Kind::Warning),
             ]
         );
+    }
+
+    fn path_of(line: &str) -> Vec<(String, Option<u32>, Option<u32>, &str)> {
+        paths(line)
+            .into_iter()
+            .map(|found| {
+                let text = &line[found.range.clone()];
+                (found.path, found.line, found.col, text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn paths_with_a_line_and_column_are_recognized_in_compiler_and_trace_output() {
+        assert_eq!(
+            path_of("  --> src/main.rs:3:5"),
+            [("src/main.rs".into(), Some(3), Some(5), "src/main.rs:3:5")]
+        );
+        assert_eq!(
+            path_of("main.c:10:5: error: expected ';'"),
+            [("main.c".into(), Some(10), Some(5), "main.c:10:5")]
+        );
+        assert_eq!(
+            path_of("    main_test.go:12: got 1, want 2"),
+            [("main_test.go".into(), Some(12), None, "main_test.go:12")]
+        );
+        assert_eq!(
+            path_of("/var/log/app/server.log:42 and ./deploy.sh and ~/.ssh/config:7"),
+            [
+                (
+                    "/var/log/app/server.log".into(),
+                    Some(42),
+                    None,
+                    "/var/log/app/server.log:42"
+                ),
+                ("./deploy.sh".into(), None, None, "./deploy.sh"),
+                ("~/.ssh/config".into(), Some(7), None, "~/.ssh/config:7"),
+            ]
+        );
+        assert_eq!(
+            path_of(r#"  File "/srv/app/views.py", line 88, in handler"#),
+            [(
+                "/srv/app/views.py".into(),
+                Some(88),
+                None,
+                "/srv/app/views.py"
+            )]
+        );
+        assert_eq!(
+            path_of(r#"  File "manage.py", line 22, in <module>"#),
+            [("manage.py".into(), Some(22), None, "manage.py")]
+        );
+        assert!(path_of(r#"  File "<stdin>", line 1, in <module>"#).is_empty());
+        assert_eq!(
+            path_of("    at Object.<anonymous> (/home/me/app/index.js:10:15)"),
+            [(
+                "/home/me/app/index.js".into(),
+                Some(10),
+                Some(15),
+                "/home/me/app/index.js:10:15"
+            )]
+        );
+        assert_eq!(
+            path_of("    at run (src/lib/run.ts:4:2)"),
+            [(
+                "src/lib/run.ts".into(),
+                Some(4),
+                Some(2),
+                "src/lib/run.ts:4:2"
+            )]
+        );
+        assert_eq!(
+            path_of("    at file:///home/me/app/main.mjs:3:7"),
+            [(
+                "/home/me/app/main.mjs".into(),
+                Some(3),
+                Some(7),
+                "/home/me/app/main.mjs:3:7"
+            )]
+        );
+        assert_eq!(
+            path_of("\tat com.example.Main.run(Main.java:42)"),
+            [("Main.java".into(), Some(42), None, "Main.java:42")]
+        );
+        assert_eq!(
+            path_of(r"C:\Users\ops\Program.cs:12 failed"),
+            [(
+                r"C:\Users\ops\Program.cs".into(),
+                Some(12),
+                None,
+                r"C:\Users\ops\Program.cs:12"
+            )]
+        );
+        assert_eq!(
+            path_of("modified:   crates/terminal/src/core.rs."),
+            [(
+                "crates/terminal/src/core.rs".into(),
+                None,
+                None,
+                "crates/terminal/src/core.rs"
+            )]
+        );
+    }
+
+    #[test]
+    fn urls_versions_times_hosts_and_fractions_are_not_paths() {
+        for line in [
+            "see https://example.com/src/main.rs:10:5",
+            "connect example.com:8080 or api.example.com:443",
+            "node v18.2.0 python 3.11.4 kernel 6.12.74",
+            "at 12:30:45 on 2026-12-17T05:00:04Z",
+            "ratio 10/20 read/write TCP/IP HTTP/1.1 and/or",
+            "listening on 0.0.0.0:22 and [::1]:8080",
+            "a 12.4ms 98.5% 512MiB",
+            "pkg@scope/name.js",
+        ] {
+            assert!(
+                path_of(line).is_empty(),
+                "{line:?} has no path: {:?}",
+                path_of(line)
+            );
+        }
+        assert_eq!(
+            kinds("see https://example.com/src/main.rs:10:5"),
+            [("https://example.com/src/main.rs:10:5", Kind::Link)]
+        );
+    }
+
+    #[test]
+    fn the_path_under_a_byte_is_found_only_inside_it() {
+        let line = "error at src/app.rs:3 here";
+        let found = path_at(line, 10).expect("inside the path");
+        assert_eq!(found.path, "src/app.rs");
+        assert_eq!(found.range, 9..21);
+        assert_eq!(path_at(line, 20).map(|found| found.line), Some(Some(3)));
+        assert_eq!(path_at(line, 8), None);
+        assert_eq!(path_at(line, 21), None);
+        assert_eq!(path_at("open https://example.com/a.rs", 10), None);
     }
 
     #[test]

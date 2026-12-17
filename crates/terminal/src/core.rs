@@ -1137,6 +1137,24 @@ pub struct Snapshot {
     pub images: Vec<VisibleImage>,
 }
 
+/// A file path in output, found at one visible position (R6).
+///
+/// The path is as written: a relative one is resolved, and its existence checked,
+/// by whoever opens it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathLink {
+    /// The path, without any `:line[:col]` after it.
+    pub path: String,
+    /// The 1-based line the output points at, if any.
+    pub line: Option<u32>,
+    /// The 1-based column the output points at, if any.
+    pub col: Option<u32>,
+    /// Viewport row index from the top.
+    pub row: usize,
+    /// Grid columns `[start..end)` the path and its location cover on that row.
+    pub span: Range<usize>,
+}
+
 /// A link found at one visible position: recognized `http(s)://` text, or an
 /// OSC 8 hyperlink.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2777,6 +2795,64 @@ impl TerminalCore {
             return None;
         }
         self.snapshot().link_at(row, column)
+    }
+
+    /// The file path at viewport `(row, column)` on the primary screen (R6).
+    ///
+    /// Only the hovered row is read, not the whole screen, so it is cheap enough to
+    /// call on every pointer move. A cell carrying an OSC 8 link belongs to that
+    /// link, and the alternate screen's layout belongs to its program, so neither
+    /// yields a path.
+    #[must_use]
+    pub fn path_link_at(&self, row: usize, column: usize) -> Option<PathLink> {
+        if self.on_alternate_screen() || row >= self.grid.rows || column >= self.grid.cols {
+            return None;
+        }
+        let point = self.grid_point(row, column);
+        let grid = self.term.grid();
+        let cells = &grid[point.line];
+        let mut line = String::new();
+        // For each byte of `line`, the grid columns of the cell it came from.
+        let mut byte_columns: Vec<Range<usize>> = Vec::new();
+        let mut hovered_byte = None;
+        for index in 0..self.grid.cols {
+            let cell = &cells[Column(index)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            let columns = index..index + width;
+            if columns.contains(&column) {
+                if cell.hyperlink().is_some() {
+                    return None;
+                }
+                hovered_byte = Some(line.len());
+            }
+            let start = line.len();
+            if cell.flags.contains(Flags::HIDDEN) || cell.c == '\t' || cell.c == '\0' {
+                line.push(' ');
+            } else {
+                line.push(cell.c);
+                if let Some(marks) = cell.zerowidth() {
+                    line.extend(marks.iter());
+                }
+            }
+            byte_columns.extend(std::iter::repeat_n(columns, line.len() - start));
+        }
+        let found = crate::highlight::path_at(&line, hovered_byte?)?;
+        let start = byte_columns.get(found.range.start)?.start;
+        let end = byte_columns.get(found.range.end.checked_sub(1)?)?.end;
+        Some(PathLink {
+            path: found.path,
+            line: found.line,
+            col: found.col,
+            row,
+            span: start..end,
+        })
     }
 
     /// Starts a mouse selection at a viewport row and column.
@@ -6612,6 +6688,58 @@ mod tests {
             &snapshot.row_text(*row).expect("row")[columns.clone()],
             "link"
         );
+    }
+
+    #[test]
+    fn a_path_link_is_found_on_the_hovered_row_with_its_location_and_columns() {
+        let mut terminal = TerminalCore::new(60, 6, 50);
+        terminal.feed("错误 src/main.rs:3:5 here\r\nplain text\r\n".as_bytes());
+        // "错误 " is 2 + 2 + 1 = 5 columns; "src/main.rs:3:5" spans columns 5..20.
+        assert_eq!(terminal.path_link_at(0, 4), None);
+        let link = terminal
+            .path_link_at(0, 5)
+            .expect("path at its first column");
+        assert_eq!(
+            link,
+            PathLink {
+                path: "src/main.rs".into(),
+                line: Some(3),
+                col: Some(5),
+                row: 0,
+                span: 5..20,
+            }
+        );
+        assert_eq!(terminal.path_link_at(0, 19), Some(link));
+        assert_eq!(terminal.path_link_at(0, 20), None);
+        assert_eq!(terminal.path_link_at(1, 2), None);
+        assert_eq!(terminal.path_link_at(99, 0), None);
+        assert_eq!(terminal.path_link_at(0, 99), None);
+    }
+
+    #[test]
+    fn a_path_link_follows_scrollback_and_is_not_offered_over_links_or_on_the_alternate_screen() {
+        let mut terminal = TerminalCore::new(40, 4, 50);
+        terminal.feed(b"see /etc/nginx/nginx.conf:12\r\n");
+        for index in 0..6 {
+            terminal.feed(format!("row-{index}\r\n").as_bytes());
+        }
+        assert_eq!(terminal.path_link_at(0, 6), None);
+        terminal.scroll(10);
+        let link = terminal.path_link_at(0, 6).expect("path in scrollback");
+        assert_eq!(link.path, "/etc/nginx/nginx.conf");
+        assert_eq!(link.line, Some(12));
+        assert_eq!(link.span, 4..28);
+        terminal.scroll(-10);
+
+        terminal.feed(b"\x1b[H\x1b[2J");
+        terminal.feed(&osc8(None, "https://example.com", "/srv/app/x.rs"));
+        terminal.feed(b" https://example.com/a/b.rs");
+        assert_eq!(terminal.path_link_at(0, 2), None, "the OSC 8 link wins");
+        assert_eq!(terminal.path_link_at(0, 20), None, "a URL is not a path");
+
+        terminal.feed(b"\x1b[?1049h\x1b[H/srv/app/main.rs:1:1");
+        assert_eq!(terminal.path_link_at(0, 2), None);
+        terminal.feed(b"\x1b[?1049l");
     }
 
     #[test]
