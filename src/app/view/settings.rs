@@ -363,6 +363,10 @@ pub(crate) enum Item {
     Clipboard,
     DefaultShell,
     Highlight,
+    /// Shell integration for new local shells (R1).
+    ShellIntegration,
+    /// The editor command for clicked file paths (R6).
+    ExternalEditor,
     /// The global triggers (R3).
     Triggers,
     Policy,
@@ -393,7 +397,7 @@ const APPEARANCE: [Item; 5] = [
     Item::Motion,
     Item::OsIcons,
 ];
-const TERMINAL: [Item; 10] = [
+const TERMINAL: [Item; 12] = [
     Item::Scheme,
     Item::FontSize,
     Item::FontFamily,
@@ -404,6 +408,8 @@ const TERMINAL: [Item; 10] = [
     Item::Clipboard,
     Item::Highlight,
     Item::DefaultShell,
+    Item::ShellIntegration,
+    Item::ExternalEditor,
 ];
 const CONNECTION: [Item; 2] = [Item::Policy, Item::Triggers];
 const WORKSPACE: [Item; 3] = [Item::Modules, Item::AiProviders, Item::McpServer];
@@ -541,7 +547,9 @@ impl Item {
             | Self::Scrollback
             | Self::Clipboard
             | Self::DefaultShell
-            | Self::Highlight => Category::Terminal,
+            | Self::Highlight
+            | Self::ShellIntegration
+            | Self::ExternalEditor => Category::Terminal,
             Self::Policy | Self::Triggers => Category::Connection,
             Self::Modules | Self::AiProviders | Self::McpServer => Category::Workspace,
             Self::Shortcuts => Category::Keys,
@@ -591,6 +599,8 @@ impl Item {
             Self::Clipboard => "clipboard",
             Self::DefaultShell => "default-shell",
             Self::Highlight => "highlight",
+            Self::ShellIntegration => "shell-integration",
+            Self::ExternalEditor => "external-editor",
             Self::Triggers => "triggers",
             Self::Policy => "policy",
             Self::KeysAndPassword => "keys-and-passwords",
@@ -632,6 +642,12 @@ impl Item {
             Self::Clipboard => ux.settings_clipboard,
             Self::DefaultShell => ux.settings_default_shell,
             Self::Highlight => ux.settings_highlight,
+            Self::ShellIntegration => {
+                copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_shell_integration
+            }
+            Self::ExternalEditor => {
+                copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_external_editor
+            }
             Self::Triggers => copy::automation_for(locale).triggers_title,
             Self::Policy => ux.settings_connection_policy,
             Self::KeysAndPassword => copy::security_for(locale).settings_item,
@@ -673,6 +689,14 @@ impl Item {
             Self::Clipboard => ux.settings_clipboard_hint,
             Self::DefaultShell => ux.settings_default_shell_hint,
             Self::Highlight => ux.settings_highlight_hint,
+            Self::ShellIntegration => {
+                copy::terminal_linkage_ux::terminal_linkage_for(locale)
+                    .settings_shell_integration_hint
+            }
+            Self::ExternalEditor => {
+                copy::terminal_linkage_ux::terminal_linkage_for(locale)
+                    .settings_external_editor_hint
+            }
             Self::Triggers => copy::automation_for(locale).triggers_hint_global,
             Self::Policy => ux.settings_connection_hint,
             Self::KeysAndPassword => copy::security_for(locale).settings_hint,
@@ -901,7 +925,11 @@ fn terminal_block_for_item(item: Item) -> Option<usize> {
         Item::Scheme => Some(1),
         Item::FontSize | Item::FontFamily | Item::LineHeight | Item::FontLigatures => Some(2),
         Item::Cursor | Item::Scrollback => Some(3),
-        Item::Clipboard | Item::Highlight | Item::DefaultShell => Some(4),
+        Item::Clipboard
+        | Item::Highlight
+        | Item::DefaultShell
+        | Item::ShellIntegration
+        | Item::ExternalEditor => Some(4),
         _ => None,
     }
 }
@@ -922,6 +950,7 @@ fn terminal_block_for_control_focus(id: &str) -> Option<usize> {
     } else if id.starts_with("settings.clipboard")
         || id.starts_with("settings.highlight")
         || id.starts_with("settings.shell")
+        || id.starts_with("settings.external_editor")
     {
         Some(4)
     } else {
@@ -1983,6 +2012,29 @@ impl ShelluneView {
                     |view, on, cx| view.set_highlight_output(on, cx),
                 )),
             ),
+            Item::ShellIntegration => self.settings_row(
+                "shell-integration",
+                label,
+                copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale())
+                    .settings_shell_integration_hint,
+                div().child(self.switch_control(
+                    "settings.shell_integration",
+                    self.shell_integration_enabled(),
+                    cx,
+                    |view, on, cx| view.set_shell_integration(on, cx),
+                )),
+            ),
+            Item::ExternalEditor => self.settings_stacked_row(
+                "external-editor",
+                label,
+                copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale())
+                    .settings_external_editor_hint,
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "settings.external_editor.input".to_owned())
+                    .child(self.external_editor_field.clone()),
+            ),
             Item::BellNotice => self.settings_row(
                 "bell-notice",
                 label,
@@ -2654,7 +2706,13 @@ impl ShelluneView {
             ),
             (
                 ux.settings_terminal_group_behavior,
-                &[Item::Clipboard, Item::Highlight, Item::DefaultShell],
+                &[
+                    Item::Clipboard,
+                    Item::Highlight,
+                    Item::DefaultShell,
+                    Item::ShellIntegration,
+                    Item::ExternalEditor,
+                ],
             ),
         ];
 
@@ -6016,6 +6074,7 @@ impl ShelluneView {
         (!allow_keys_search && focused(&self.keys_search))
             || self.terminal_font_picker.any_focused(window, cx)
             || focused(&self.terminal_scrollback_field)
+            || focused(&self.external_editor_field)
             || focused(&self.connection_fields.interval)
             || focused(&self.connection_fields.misses)
             || focused(&self.connection_fields.timeout)

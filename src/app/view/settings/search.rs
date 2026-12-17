@@ -54,6 +54,14 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 (Item::Scrollback, Locale::English) => "scrollback history buffer lines",
                 (Item::Clipboard, Locale::Chinese) => "划词 复制 剪贴板 右键 粘贴",
                 (Item::Clipboard, Locale::English) => "copy on select clipboard right click paste",
+                (Item::ShellIntegration, Locale::Chinese) => {
+                    "集成 命令块 钩子 zsh bash fish powershell"
+                }
+                (Item::ShellIntegration, Locale::English) => {
+                    "integration command blocks hooks osc 133 zsh bash fish powershell"
+                }
+                (Item::ExternalEditor, Locale::Chinese) => "编辑器 打开 路径 文件 vscode code",
+                (Item::ExternalEditor, Locale::English) => "editor open path file link vscode code",
                 (Item::Scheme, Locale::Chinese) => {
                     "主题 配色 catppuccin tokyo night dracula nord solarized gruvbox"
                 }
@@ -288,6 +296,8 @@ impl ShelluneView {
             Item::Clipboard => control(self, "settings.clipboard.copy_on_select"),
             Item::DefaultShell => control(self, "settings.shell"),
             Item::Highlight => control(self, "settings.highlight"),
+            Item::ShellIntegration => control(self, "settings.shell_integration"),
+            Item::ExternalEditor => self.external_editor_field.read(cx).focus_handle().clone(),
             Item::Triggers => self.automation_ui.global_focus(),
             Item::Policy => control(self, "settings.keepalive"),
             Item::KeysAndPassword => control(self, "security.locked.unlock"),

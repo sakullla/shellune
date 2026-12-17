@@ -1,0 +1,576 @@
+//! AI x terminal linkage wired into the app (T6): the preferences the linkage added,
+//! shell integration for local and SSH sessions (R1), clickable file paths (R6) and
+//! their settings.
+
+use super::*;
+use crate::app::copy::terminal_linkage_ux::terminal_linkage_for;
+use crate::app::path_open::OpenPlan;
+use crate::app::terminal::{IntegrationStatus, REMOTE_BOOTSTRAP_QUIET};
+
+/// The modifier that opens links on this platform.
+fn link_modifier() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers {
+            platform: true,
+            ..Modifiers::default()
+        }
+    } else {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    }
+}
+
+/// The centre of one cell of the visible terminal.
+fn cell_point(
+    cx: &mut VisualTestContext,
+    pane: &Entity<TerminalPane>,
+    row: usize,
+    column: usize,
+) -> gpui::Point<Pixels> {
+    let cell = cx.update(|_window, app| pane.read(app).cell_size());
+    let viewport = bounds_of(cx, "terminal.viewport");
+    point(
+        viewport.origin.x + px(cell.width * (column as f32 + 0.5)),
+        viewport.origin.y + px(cell.height * (row as f32 + 0.5)),
+    )
+}
+
+fn linkage_preferences() -> shellune_storage::Preferences {
+    let mut policy = shellune_core::tool_policy::ToolPolicy::default();
+    policy.deny.push("rm -rf".to_owned());
+    shellune_storage::Preferences {
+        shell_integration: Some(false),
+        ai_failure_hint: Some(false),
+        ai_redact_context: Some(false),
+        tool_policy: Some(policy),
+        external_editor: Some("code -g {path}:{line}:{col}".to_owned()),
+        ..shellune_storage::Preferences::default()
+    }
+}
+
+fn use_default_preferences(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&shellune_storage::Preferences::default(), cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn the_linkage_preferences_are_written_back_as_read_after_an_unrelated_change(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("linkage-prefs");
+    let (view, cx) = settings_view(cx, &dir);
+
+    // A file that never had them gets none of them back.
+    use_default_preferences(cx, &view);
+    let fresh = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+    assert_eq!(fresh.shell_integration, None);
+    assert_eq!(fresh.ai_failure_hint, None);
+    assert_eq!(fresh.ai_redact_context, None);
+    assert_eq!(fresh.tool_policy, None);
+    assert_eq!(fresh.external_editor, None);
+    assert!(cx.update(|_window, app| view.read(app).ai_redact_context()));
+
+    // A file that had them keeps every value through a save of something else.
+    let saved = linkage_preferences();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&saved, cx);
+        });
+    });
+    assert!(!cx.update(|_window, app| view.read(app).ai_redact_context()));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_terminal_scrollback(12_345, cx));
+    });
+    cx.run_until_parked();
+    let on_disk = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(on_disk.terminal_scrollback, Some(12_345));
+    assert_eq!(on_disk.shell_integration, saved.shell_integration);
+    assert_eq!(on_disk.ai_failure_hint, saved.ai_failure_hint);
+    assert_eq!(on_disk.ai_redact_context, saved.ai_redact_context);
+    assert_eq!(on_disk.tool_policy, saved.tool_policy);
+    assert_eq!(on_disk.external_editor, saved.external_editor);
+}
+
+#[gpui::test]
+async fn the_terminal_page_switches_shell_integration_and_saves_the_editor_command(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("linkage-settings");
+    let (view, cx) = settings_view(cx, &dir);
+    use_default_preferences(cx, &view);
+    click(cx, "settings.category.terminal");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.shell_integration");
+    assert!(cx.update(|_window, app| view.read(app).shell_integration_enabled_for_test()));
+    click(cx, "settings.shell_integration");
+    assert!(!cx.update(|_window, app| view.read(app).shell_integration_enabled_for_test()));
+    let on_disk = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(on_disk.shell_integration, Some(false));
+
+    scroll_fully_into_view(cx, "settings.scroll", "settings.external_editor.input");
+    type_into(cx, "settings.external_editor.input", "subl {path}:{line}");
+    let on_disk = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(
+        on_disk.external_editor.as_deref(),
+        Some("subl {path}:{line}")
+    );
+
+    // Back on: the file says so, because the user chose it.
+    scroll_fully_into_view(cx, "settings.scroll", "settings.shell_integration");
+    click(cx, "settings.shell_integration");
+    let on_disk = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(on_disk.shell_integration, Some(true));
+}
+
+#[gpui::test]
+async fn the_new_terminal_settings_fit_the_minimum_window_in_both_languages(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("linkage-settings-fit");
+    let (view, cx) = settings_view(cx, &dir);
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    click(cx, "settings.category.terminal");
+    for locale in [Locale::English, Locale::Chinese] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_locale(locale);
+                cx.notify();
+            });
+        });
+        redraw(cx);
+        let window = cx.update(|window, _app| window.viewport_size());
+        for row in [
+            "settings.row.shell-integration",
+            "settings.row.external-editor",
+        ] {
+            scroll_fully_into_view(cx, "settings.scroll", row);
+            let bounds = bounds_of(cx, row);
+            assert!(
+                bounds.origin.x >= px(0.0) && bounds.right() <= window.width + px(0.5),
+                "{row} overflows the window in {locale:?}: {bounds:?}"
+            );
+            let scroll = bounds_of(cx, "settings.scroll");
+            assert!(
+                bounds.right() <= scroll.right() + px(0.5),
+                "{row} is wider than the page in {locale:?}: {bounds:?} in {scroll:?}"
+            );
+        }
+        assert_inside_box(
+            bounds_of(cx, "settings.external_editor.input"),
+            bounds_of(cx, "settings.row.external-editor"),
+            "the editor field",
+        );
+    }
+}
+
+#[gpui::test]
+async fn the_block_panel_says_why_a_shell_reports_no_blocks(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("$ ", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, _cx| {
+            pane.apply_presentation(shellune_core::TerminalMode::Integrated);
+        });
+    });
+    for locale in [Locale::English, Locale::Chinese] {
+        let linkage = terminal_linkage_for(locale);
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.set_locale(locale, cx));
+        });
+        for (status, expected) in [
+            (IntegrationStatus::LocalOff, linkage.blocks_integration_off),
+            (
+                IntegrationStatus::Unsupported,
+                linkage.blocks_integration_unsupported,
+            ),
+            (
+                IntegrationStatus::RemoteOff,
+                linkage.blocks_remote_integration_off,
+            ),
+            (
+                IntegrationStatus::Loaded,
+                locale.strings().terminal_no_blocks,
+            ),
+            (
+                IntegrationStatus::Unknown,
+                locale.strings().terminal_no_blocks,
+            ),
+        ] {
+            cx.update(|_window, app| {
+                pane.update(app, |pane, cx| pane.set_integration_status(status, cx));
+            });
+            assert_eq!(
+                cx.update(|_window, app| pane.read(app).integration_note_for_test()),
+                Some(expected),
+                "{status:?} in {locale:?}"
+            );
+        }
+        // The not-integrated words differ from the failure words.
+        assert_ne!(
+            linkage.blocks_integration_off,
+            locale.strings().terminal_blocks_failed
+        );
+    }
+}
+
+#[gpui::test]
+async fn a_local_shell_starts_with_the_integration_only_when_the_switch_is_on(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, dir) = dialog_view(cx, Vec::new());
+    let Some(program) = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .selected_shell()
+            .map(|shell| shell.program().to_owned())
+    }) else {
+        eprintln!("skipped: this machine lists no local shell");
+        return;
+    };
+    let covered = shellune_terminal::IntegratedShell::from_program(&program);
+
+    for (switch, expected) in [
+        (Some(false), IntegrationStatus::LocalOff),
+        (
+            None,
+            if covered.is_some() {
+                IntegrationStatus::Loaded
+            } else {
+                IntegrationStatus::Unsupported
+            },
+        ),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.use_saved_preferences_for_test(
+                    &shellune_storage::Preferences {
+                        shell_integration: switch,
+                        ..shellune_storage::Preferences::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        go(cx, crate::app::actions::GoToLocalShells);
+        let Some(id) = start_local_session(cx, &view) else {
+            eprintln!("skipped: no local shell could start");
+            return;
+        };
+        let pane = cx
+            .update(|_window, app| view.read(app).pane_of(id).cloned())
+            .expect("the local shell has a terminal");
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).integration_status_for_test()),
+            expected,
+            "switch {switch:?} with {program}"
+        );
+    }
+    // The scripts went into this window's own data directory, never the user's.
+    if covered.is_some_and(|shell| shell.needs_scripts()) {
+        assert!(
+            dir.path()
+                .join(shellune_terminal::shell_integration::DIRECTORY_NAME)
+                .is_dir(),
+            "the scripts are written under the data directory"
+        );
+    }
+}
+
+/// Connects the first host of a dialog view through a scripted attempt whose shell
+/// printed `prompt`, and returns its terminal.
+fn connect_scripted(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    prompt: &[u8],
+) -> Entity<TerminalPane> {
+    click(cx, "hosts.connect.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![
+                    shellune_ssh::RemoteEvent::Connected,
+                    shellune_ssh::RemoteEvent::Data(prompt.to_vec()),
+                ],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    cx.update(|_window, app| view.read(app).pane().cloned())
+        .expect("the remote terminal is open")
+}
+
+fn sent_text(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>) -> String {
+    cx.update(|_window, app| String::from_utf8_lossy(pane.read(app).sent()).into_owned())
+}
+
+#[gpui::test]
+async fn an_ssh_host_with_remote_integration_types_the_bootstrap_at_its_first_prompt(
+    cx: &mut TestAppContext,
+) {
+    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    host.set_startup_command(Some("cd /srv"));
+    host.set_shell_integration(true);
+    let (view, cx, _dir) = dialog_view(cx, vec![host]);
+    let pane = connect_scripted(cx, &view, b"$ ");
+
+    // The startup command goes first; the bootstrap waits for the prompt to settle.
+    assert_eq!(sent_text(cx, &pane), "cd /srv\r");
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET / 2);
+    cx.run_until_parked();
+    assert_eq!(
+        sent_text(cx, &pane),
+        "cd /srv\r",
+        "nothing is typed before the output has been quiet long enough"
+    );
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET);
+    cx.run_until_parked();
+
+    let columns = cx.update(|_window, app| pane.read(app).grid().cols);
+    let expected = format!(
+        "cd /srv\r{}\r",
+        shellune_terminal::ssh_bootstrap_command(2, columns)
+    );
+    let sent = sent_text(cx, &pane);
+    assert_eq!(sent, expected);
+    assert!(
+        sent["cd /srv\r".len()..].starts_with(' '),
+        "the line starts with a space"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).integration_status_for_test()),
+        IntegrationStatus::Loaded
+    );
+
+    // Typed once: later quiet prompts send nothing more.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\r\n$ ", cx));
+    });
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 3);
+    cx.run_until_parked();
+    assert_eq!(sent_text(cx, &pane), expected);
+}
+
+#[gpui::test]
+async fn an_ssh_host_without_remote_integration_is_sent_nothing(cx: &mut TestAppContext) {
+    let host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    let (view, cx, _dir) = dialog_view(cx, vec![host]);
+    let pane = connect_scripted(cx, &view, b"$ ");
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().is_empty()),
+        "no byte is written to a host with the switch off"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).integration_status_for_test()),
+        IntegrationStatus::RemoteOff
+    );
+}
+
+#[gpui::test]
+async fn a_full_screen_program_at_the_start_cancels_the_bootstrap(cx: &mut TestAppContext) {
+    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    host.set_shell_integration(true);
+    let (view, cx, _dir) = dialog_view(cx, vec![host]);
+    let pane = connect_scripted(cx, &view, b"\x1b[?1049h menu");
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 2);
+    cx.run_until_parked();
+    // Leaving the program later does not bring the line back.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(b"\x1b[?1049l$ ", cx)
+        });
+    });
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 2);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).sent().is_empty()));
+}
+
+#[gpui::test]
+async fn the_host_form_saves_the_remote_integration_switch(cx: &mut TestAppContext) {
+    let host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    let id = host.id();
+    let (_view, cx, dir) = dialog_view(cx, vec![host]);
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+    click(cx, "hosts.edit.0");
+    click(cx, "hosts.advanced");
+    scroll_into_view(cx, "hosts.editor.body", "hosts.editor.shell_integration.on");
+    assert!(
+        cx.debug_bounds("hosts.editor.shell_integration").is_some(),
+        "the advanced section offers the switch"
+    );
+    click(cx, "hosts.editor.shell_integration.on");
+    click(cx, "hosts.save");
+    let book = HostStore::at(dir.path()).load().expect("the file loads");
+    assert!(book.host(id).expect("the record").shell_integration());
+}
+
+#[gpui::test]
+async fn a_local_path_lights_up_with_the_modifier_and_opens_in_the_editor_or_the_system(
+    cx: &mut TestAppContext,
+) {
+    let files = TempDir::new("linkage-paths");
+    std::fs::create_dir_all(files.path().join("src")).expect("src");
+    std::fs::write(files.path().join("src").join("notes.rs"), "fn main() {}\n").expect("file");
+    let dir = TempDir::new("linkage-paths-view");
+    let (view, cx) = sync_window(
+        cx,
+        &dir,
+        &Arc::new(shellune_storage::MemorySecrets::new()),
+        Destination::LocalShells,
+    );
+    use_default_preferences(cx, &view);
+    let cwd = crate::app::files::local_os_to_protocol(&files.path());
+    let content = format!(
+        "\x1b]7;file://{cwd}\x07\x1b[2J\x1b[Hsee src/notes.rs:3:5 and src/gone.rs:1 now\r\n"
+    );
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(content.as_bytes(), Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane().cloned())
+        .expect("a terminal");
+    let hovered = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).hovered_link_for_test().map(str::to_owned))
+    };
+    let opened = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).opened_paths_for_test().to_vec())
+    };
+    let target = files.path().join("src").join("notes.rs");
+
+    let row = cx
+        .update(|_window, app| pane.read(app).visible_text())
+        .iter()
+        .position(|line| line.starts_with("see src/"))
+        .expect("the output is on screen");
+
+    // Without the modifier the path is plain text.
+    let on_path = cell_point(cx, &pane, row, 8);
+    cx.simulate_mouse_move(on_path, None, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(hovered(cx), None);
+    cx.simulate_click(on_path, Modifiers::default());
+    cx.run_until_parked();
+    assert!(opened(cx).is_empty());
+
+    // With it, the existing file is underlined and a click opens it.
+    cx.simulate_mouse_move(on_path, None, link_modifier());
+    cx.run_until_parked();
+    assert_eq!(hovered(cx), Some(target.to_string_lossy().into_owned()));
+    cx.simulate_click(on_path, link_modifier());
+    cx.run_until_parked();
+    assert_eq!(opened(cx), vec![OpenPlan::System(target.clone())]);
+
+    // A path that does not exist is not a link.
+    let on_missing = cell_point(cx, &pane, row, 28);
+    cx.simulate_mouse_move(on_missing, None, link_modifier());
+    cx.run_until_parked();
+    assert_eq!(hovered(cx), None);
+    cx.simulate_click(on_missing, link_modifier());
+    cx.run_until_parked();
+    assert_eq!(opened(cx).len(), 1, "a missing file opens nothing");
+
+    // With an editor command, the editor gets the file, line and column.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_external_editor_for_test("code -g {path}:{line}:{col}", cx);
+        });
+    });
+    cx.simulate_mouse_move(on_path, None, link_modifier());
+    cx.simulate_click(on_path, link_modifier());
+    cx.run_until_parked();
+    assert_eq!(
+        opened(cx).last(),
+        Some(&OpenPlan::Editor {
+            program: "code".to_owned(),
+            args: vec!["-g".to_owned(), format!("{}:3:5", target.to_string_lossy())],
+        })
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().is_empty()),
+        "no path interaction reached the shell"
+    );
+}
+
+#[gpui::test]
+async fn an_ssh_path_click_reveals_the_file_in_the_session_file_view(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let answers = FileAnswers::accepting();
+    let channel = answers.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(channel), cx);
+        });
+    });
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the remote terminal");
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(
+                b"\x1b]7;file://web/srv/app\x07\x1b[2J\x1b[Herror at lib/run.py:12 here\r\n",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).files_open_for_test(id)));
+
+    let on_path = cell_point(cx, &pane, 0, 11);
+    cx.simulate_mouse_move(on_path, None, link_modifier());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).hovered_link_for_test().map(str::to_owned)),
+        Some("/srv/app/lib/run.py".to_owned())
+    );
+    cx.simulate_click(on_path, link_modifier());
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|_window, app| view.read(app).files_open_for_test(id)),
+        "the file view opens"
+    );
+    let listed = answers
+        .requests()
+        .iter()
+        .rev()
+        .find_map(|request| match request {
+            shellune_core::BrowseRequest::List { request, path } => Some((*request, path.clone())),
+            _ => None,
+        });
+    let (number, path) = listed.expect("the file's directory is listed");
+    assert_eq!(path, "/srv/app/lib");
+    answers.reply(
+        number,
+        "/srv/app/lib",
+        &[
+            ("other.py", shellune_core::FileKind::File),
+            ("run.py", shellune_core::FileKind::File),
+        ],
+    );
+    pump_files(cx, &view);
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .files_selected_for_test(id, FileSource::Remote)),
+        Some("run.py".to_owned()),
+        "the clicked file is selected"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().is_empty()),
+        "no path interaction reached the shell"
+    );
+}

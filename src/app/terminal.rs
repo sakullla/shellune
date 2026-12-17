@@ -1770,6 +1770,11 @@ pub enum PaneRequest {
     },
     /// An OSC 8 link was not opened, and why (R1).
     LinkRefused(LinkRefusal),
+    /// A file path on this computer was clicked with the link modifier (R6).
+    OpenLocalPath(crate::app::path_open::PathOpen),
+    /// A file path on the server was clicked with the link modifier: show it in the
+    /// session's file view (R6).
+    RevealRemotePath(String),
     /// The user changed the serial newline mode; persist it on the saved record.
     SerialFormatChanged(NewlineFormat),
     /// Reconnect this serial pane in-place, optionally switching to another detected port.
@@ -1796,6 +1801,40 @@ pub enum PaneRequest {
     /// the transfer list, or a word to the user (R8).
     Inband(crate::app::inband::InbandRequest),
 }
+
+/// Whether a pane's shell was started with Shellune's shell integration (R1), for
+/// the words the block panel shows while no command block has been reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IntegrationStatus {
+    /// Nothing is known: a pane that is not a shell Shellune started, or one whose
+    /// integration is the user's own.
+    #[default]
+    Unknown,
+    /// The integration was loaded (local) or will be typed at the first prompt (SSH).
+    Loaded,
+    /// The local switch in the terminal settings is off.
+    LocalOff,
+    /// The shell is not one the integration covers.
+    Unsupported,
+    /// The host's remote integration switch is off.
+    RemoteOff,
+}
+
+/// The SSH integration line's progress (R1, ADR-2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RemoteBootstrap {
+    /// Nothing to type.
+    #[default]
+    Off,
+    /// Waiting for the output to go quiet at a prompt.
+    Armed,
+    /// Typed, or given up on; never typed twice.
+    Done,
+}
+
+/// How long the output has to stay quiet before the first prompt is assumed to be
+/// waiting for input, so the SSH integration line can be typed (R1).
+pub const REMOTE_BOOTSTRAP_QUIET: Duration = Duration::from_millis(400);
 
 /// One piece of user input a broadcasting pane hands to the window (R1).
 ///
@@ -2092,6 +2131,15 @@ pub struct TerminalPane {
     visible_row_commands: std::cell::Cell<usize>,
     /// Openable `http(s)://` URL currently hovered while the primary modifier is held.
     hovered_link: Option<DetectedLink>,
+    /// The last local path checked for a hover, and whether it existed, so a still
+    /// pointer does not ask the file system on every redraw (R6).
+    path_exists_cache: Option<(std::path::PathBuf, bool)>,
+    /// Whether this pane's shell was started with the shell integration (R1).
+    integration: IntegrationStatus,
+    /// The SSH integration line waiting for the first prompt (R1).
+    remote_bootstrap: RemoteBootstrap,
+    /// The quiet-period timer that types [`Self::remote_bootstrap`].
+    remote_bootstrap_timer: Option<gpui::Task<()>>,
     /// Whether the modifier that opens the hovered link is held, so a click opens it.
     link_armed: bool,
     /// Last pointer position over the terminal viewport, for modifier-change updates.
@@ -2731,6 +2779,10 @@ impl TerminalPane {
             #[cfg(test)]
             visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
+            path_exists_cache: None,
+            integration: IntegrationStatus::Unknown,
+            remote_bootstrap: RemoteBootstrap::Off,
+            remote_bootstrap_timer: None,
             link_armed: false,
             last_hover_position: None,
             last_hover_modifiers: gpui::Modifiers::default(),
@@ -2888,6 +2940,10 @@ impl TerminalPane {
             #[cfg(test)]
             visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
+            path_exists_cache: None,
+            integration: IntegrationStatus::Unknown,
+            remote_bootstrap: RemoteBootstrap::Off,
+            remote_bootstrap_timer: None,
             link_armed: false,
             last_hover_position: None,
             last_hover_modifiers: gpui::Modifiers::default(),
@@ -3045,6 +3101,10 @@ impl TerminalPane {
             #[cfg(test)]
             visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
+            path_exists_cache: None,
+            integration: IntegrationStatus::Unknown,
+            remote_bootstrap: RemoteBootstrap::Off,
+            remote_bootstrap_timer: None,
             link_armed: false,
             last_hover_position: None,
             last_hover_modifiers: gpui::Modifiers::default(),
@@ -3199,6 +3259,10 @@ impl TerminalPane {
             #[cfg(test)]
             visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
+            path_exists_cache: None,
+            integration: IntegrationStatus::Unknown,
+            remote_bootstrap: RemoteBootstrap::Off,
+            remote_bootstrap_timer: None,
             link_armed: false,
             last_hover_position: None,
             last_hover_modifiers: gpui::Modifiers::default(),
@@ -3388,6 +3452,10 @@ impl TerminalPane {
             #[cfg(test)]
             visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
+            path_exists_cache: None,
+            integration: IntegrationStatus::Unknown,
+            remote_bootstrap: RemoteBootstrap::Off,
+            remote_bootstrap_timer: None,
             link_armed: false,
             last_hover_position: None,
             last_hover_modifiers: gpui::Modifiers::default(),
@@ -3637,6 +3705,10 @@ impl TerminalPane {
             #[cfg(test)]
             visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
+            path_exists_cache: None,
+            integration: IntegrationStatus::Unknown,
+            remote_bootstrap: RemoteBootstrap::Off,
+            remote_bootstrap_timer: None,
             link_armed: false,
             last_hover_position: None,
             last_hover_modifiers: gpui::Modifiers::default(),
@@ -4192,6 +4264,10 @@ impl TerminalPane {
             #[cfg(test)]
             visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
+            path_exists_cache: None,
+            integration: IntegrationStatus::Unknown,
+            remote_bootstrap: RemoteBootstrap::Off,
+            remote_bootstrap_timer: None,
             link_armed: false,
             last_hover_position: None,
             last_hover_modifiers: gpui::Modifiers::default(),
@@ -5561,6 +5637,8 @@ impl TerminalPane {
         if bytes.is_empty() {
             return;
         }
+        // Output means the prompt is not settled yet: the bootstrap waits for quiet.
+        self.schedule_remote_bootstrap(cx);
         let alternate = self.alternate_screen();
         let now = cx.background_executor().now();
         let effects = self.automation.model.output(bytes, alternate, now);
@@ -9321,6 +9399,88 @@ impl TerminalPane {
             .filter(|link| link.kind == LinkKind::Osc8 || is_openable_http_url(&link.url))
     }
 
+    /// The file path under `position`, resolved for this pane, with the link that
+    /// underlines it (R6).
+    ///
+    /// A local path counts only when it exists: relative paths start at the
+    /// directory the shell reported, or the shell's configured directory, or the
+    /// home directory a shell starts in. An SSH session's path is a server path
+    /// and cannot be checked from here, so it needs to be absolute or to start at a
+    /// directory the remote shell reported.
+    fn hit_test_path(
+        &mut self,
+        position: gpui::Point<Pixels>,
+    ) -> Option<(DetectedLink, crate::app::path_open::PathOpen)> {
+        use crate::app::path_open::{PathOpen, PathTarget, resolve_local, resolve_remote};
+        let (row, column) = self.strict_cell_at(position)?;
+        let found = self.core.path_link_at(row, column)?;
+        let target = match &self.origin {
+            PaneOrigin::Local(shell) => {
+                let home = shellune_storage::home_directory();
+                let reported = self
+                    .core
+                    .directory()
+                    .and_then(crate::app::files::local_protocol_to_os);
+                let fallback = shell
+                    .cwd()
+                    .map(std::path::Path::to_path_buf)
+                    .or(home.clone());
+                let resolved = resolve_local(
+                    &found.path,
+                    reported.as_deref(),
+                    fallback.as_deref(),
+                    home.as_deref(),
+                )?;
+                let exists = match &self.path_exists_cache {
+                    Some((cached, exists)) if *cached == resolved => *exists,
+                    _ => {
+                        let exists = std::fs::metadata(&resolved).is_ok();
+                        self.path_exists_cache = Some((resolved.clone(), exists));
+                        exists
+                    }
+                };
+                if !exists {
+                    return None;
+                }
+                PathTarget::Local(resolved)
+            }
+            PaneOrigin::Remote { .. } => {
+                PathTarget::Remote(resolve_remote(&found.path, self.core.directory())?)
+            }
+            PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. } => return None,
+        };
+        let url = match &target {
+            PathTarget::Local(path) => path.to_string_lossy().into_owned(),
+            PathTarget::Remote(path) => path.clone(),
+        };
+        let link = DetectedLink {
+            row: found.row,
+            columns: found.span.clone(),
+            url,
+            kind: LinkKind::Text,
+            spans: vec![(found.row, found.span)],
+        };
+        Some((
+            link,
+            PathOpen {
+                target,
+                line: found.line,
+                col: found.col,
+            },
+        ))
+    }
+
+    /// Hands a clicked path to the window, which knows the editor setting and the
+    /// session's file view (R6).
+    fn open_path(&mut self, open: crate::app::path_open::PathOpen, cx: &mut Context<Self>) {
+        use crate::app::path_open::PathTarget;
+        match open.target {
+            PathTarget::Remote(path) => cx.emit(PaneRequest::RevealRemotePath(path)),
+            PathTarget::Local(_) => cx.emit(PaneRequest::OpenLocalPath(open)),
+        }
+        cx.notify();
+    }
+
     fn link_modifier_active(modifiers: &gpui::Modifiers) -> bool {
         modifiers.number_of_modifiers() == 1 && modifiers.secondary()
     }
@@ -9359,7 +9519,7 @@ impl TerminalPane {
         // before anything is opened; recognized text only lights up with the
         // modifier that opens it, as before (R1).
         let modifier_active = Self::link_modifier_active(&modifiers);
-        let next = if self.drag.is_none() {
+        let mut next = if self.drag.is_none() {
             self.last_hover_position.and_then(|pos| {
                 if modifier_active {
                     self.hit_test_link(pos)
@@ -9371,6 +9531,14 @@ impl TerminalPane {
         } else {
             None
         };
+        // A file path lights up with the same modifier, after the links (R6).
+        if next.is_none()
+            && modifier_active
+            && self.drag.is_none()
+            && let Some(pos) = self.last_hover_position
+        {
+            next = self.hit_test_path(pos).map(|(link, _)| link);
+        }
         let armed = next.is_some() && modifier_active;
         if self.hovered_link == next && self.link_armed == armed {
             return false;
@@ -9415,6 +9583,13 @@ impl TerminalPane {
             && let Some(link) = self.hit_test_link(event.position)
         {
             self.open_link(&link.url, cx);
+            return;
+        }
+        if event.click_count == 1
+            && Self::link_modifier_active(&event.modifiers)
+            && let Some((_, open)) = self.hit_test_path(event.position)
+        {
+            self.open_path(open, cx);
             return;
         }
         if self.report_mouse(
@@ -12172,10 +12347,96 @@ impl TerminalPane {
         if self.core.integration_failed() {
             Some(strings.terminal_blocks_failed)
         } else if !self.core.shows_command_blocks() {
-            Some(strings.terminal_no_blocks)
+            // A shell that never reported a block says why when the reason is known:
+            // the switch is off or the shell is not covered, which is not a failure
+            // (R1).
+            let linkage = crate::app::copy::terminal_linkage_ux::terminal_linkage_for(self.locale);
+            Some(match self.integration {
+                IntegrationStatus::LocalOff => linkage.blocks_integration_off,
+                IntegrationStatus::Unsupported => linkage.blocks_integration_unsupported,
+                IntegrationStatus::RemoteOff => linkage.blocks_remote_integration_off,
+                IntegrationStatus::Unknown | IntegrationStatus::Loaded => {
+                    strings.terminal_no_blocks
+                }
+            })
         } else {
             None
         }
+    }
+
+    /// Records whether the shell was started with the integration (R1).
+    pub fn set_integration_status(&mut self, status: IntegrationStatus, cx: &mut Context<Self>) {
+        if self.integration != status {
+            self.integration = status;
+            cx.notify();
+        }
+    }
+
+    /// Whether the shell was started with the integration, for the tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn integration_status_for_test(&self) -> IntegrationStatus {
+        self.integration
+    }
+
+    /// The block panel's note while it shows no blocks, for the tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn integration_note_for_test(&self) -> Option<&'static str> {
+        self.integration_note()
+    }
+
+    /// Asks for the SSH integration line to be typed at the first prompt (R1,
+    /// ADR-2): once the output has been quiet for [`REMOTE_BOOTSTRAP_QUIET`] with the
+    /// cursor after a prompt on the primary screen and no login script at work.
+    pub fn arm_remote_bootstrap(&mut self, cx: &mut Context<Self>) {
+        if self.remote_bootstrap != RemoteBootstrap::Off {
+            return;
+        }
+        self.remote_bootstrap = RemoteBootstrap::Armed;
+        self.schedule_remote_bootstrap(cx);
+    }
+
+    /// (Re)starts the quiet-period timer of an armed bootstrap.
+    fn schedule_remote_bootstrap(&mut self, cx: &mut Context<Self>) {
+        if self.remote_bootstrap != RemoteBootstrap::Armed {
+            return;
+        }
+        let timer = cx.background_executor().timer(REMOTE_BOOTSTRAP_QUIET);
+        self.remote_bootstrap_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.remote_bootstrap_timer = None;
+                pane.try_remote_bootstrap(cx);
+            });
+        }));
+    }
+
+    /// Types the bootstrap line when the terminal sits at a prompt.
+    fn try_remote_bootstrap(&mut self, cx: &mut Context<Self>) {
+        if self.remote_bootstrap != RemoteBootstrap::Armed {
+            return;
+        }
+        if !self.state.accepts_input() || self.alternate_screen() {
+            // A full-screen program (tmux, a menu) owns the input: typing a shell line
+            // into it would be wrong, so the session stays without the integration.
+            self.remote_bootstrap = RemoteBootstrap::Done;
+            return;
+        }
+        let script_busy = self.automation.model.script_armed()
+            || self
+                .automation
+                .model
+                .script_status()
+                .is_some_and(|status| status.is_active());
+        let column = self.core.visible_cursor().map_or(0, |cursor| cursor.column);
+        if script_busy || column == 0 {
+            // Not at a prompt yet: the next output restarts the wait.
+            return;
+        }
+        let line = shellune_terminal::ssh_bootstrap_command(column, self.grid.cols);
+        self.remote_bootstrap = RemoteBootstrap::Done;
+        self.type_text(&format!("{line}\r"), cx);
     }
 
     /// Rebuilds the cached block id list when anything it is keyed by changed (R5):

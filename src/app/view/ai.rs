@@ -523,6 +523,12 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Whether terminal context chips are scrubbed of secrets before they are sent
+    /// (R5; absent in the preferences means on).
+    pub(crate) fn ai_redact_context(&self) -> bool {
+        self.linkage.ai_redact_context()
+    }
+
     /// Clears transient UI overlays (confirm bars, rename input, slash dismissal,
     /// keyboard reply index) without discarding draft-owned state (`editing_turn`,
     /// `edit_snapshot`, `preview_chip`), which [`Self::ai_sync_composer_draft`] saves
@@ -847,7 +853,11 @@ impl ShelluneView {
         let label = self.active.map(|id| self.tab_trusted_title(id));
         let added = self
             .ai_panel
-            .push_context_chip_dedup(ContextChip::SelectedTerminalText { label, text });
+            .push_context_chip_dedup(ContextChip::SelectedTerminalText {
+                label,
+                text,
+                unredacted: false,
+            });
         if !added {
             self.toast(
                 Tone::Info,
@@ -912,7 +922,12 @@ impl ShelluneView {
         let label = self.active.map(|id| self.tab_trusted_title(id));
         if !self
             .ai_panel
-            .push_context_chip_dedup(ContextChip::RecentTerminalOutput { label, lines, text })
+            .push_context_chip_dedup(ContextChip::RecentTerminalOutput {
+                label,
+                lines,
+                text,
+                unredacted: false,
+            })
         {
             self.toast(
                 Tone::Info,
@@ -2273,12 +2288,14 @@ impl ShelluneView {
         // synthetic chip summary labels into `User request:` (R4).
         let stored_user_text = prompt_text.clone();
 
+        let redact = self.ai_redact_context();
         let history: Vec<ChatMessage> = match mode {
             AiDispatchMode::NewTurn => {
                 let history = build_chat_history(
                     self.ai_history.get(&conv_id),
                     None,
                     &self.ai_panel.turn_contexts,
+                    redact,
                 );
                 self.ai_history.push_message_in_scope(
                     conv_id.clone(),
@@ -2301,6 +2318,7 @@ impl ShelluneView {
                     self.ai_history.get(&conv_id),
                     None,
                     &self.ai_panel.turn_contexts,
+                    redact,
                 );
                 self.ai_history.push_message_in_scope(
                     conv_id.clone(),
@@ -2329,6 +2347,7 @@ impl ShelluneView {
                     self.ai_history.get(&conv_id),
                     trailing_user_idx,
                     &self.ai_panel.turn_contexts,
+                    redact,
                 );
                 self.ai_history.ensure_last_user_turn(
                     conv_id.clone(),
@@ -2353,6 +2372,7 @@ impl ShelluneView {
                     self.ai_history.get(&conv_id),
                     trailing_matching_user,
                     &self.ai_panel.turn_contexts,
+                    redact,
                 );
                 self.ai_history.ensure_last_user_turn(
                     conv_id.clone(),
@@ -2409,7 +2429,7 @@ impl ShelluneView {
         self.ai_panel.transcript_conversation = Some(conv_id.clone());
         self.ai_panel.jump_to_bottom();
 
-        let assembled_user = assemble_user_prompt(&prompt_text, &context);
+        let assembled_user = assemble_user_prompt(&prompt_text, &context, redact);
         let mut wire_messages = history;
         wire_messages.push(ChatMessage::user(assembled_user));
         let system_prompt = self.ai_system_prompt_for(&scope, assistant_mode);
@@ -6938,6 +6958,7 @@ impl ShelluneView {
                 output: block.output,
                 exit_code,
                 cwd: block.cwd.or(cwd),
+                unredacted: false,
             },
             cx,
         );
@@ -8163,6 +8184,7 @@ impl ShelluneView {
                             output: block.output,
                             exit_code,
                             cwd: block.cwd.or(cwd),
+                            unredacted: false,
                         },
                         cx,
                     );
@@ -13535,6 +13557,7 @@ fn build_chat_history(
     conv: Option<&shellune_storage::AiConversation>,
     stop_before: Option<usize>,
     turn_contexts: &std::collections::HashMap<(String, u64), ExplicitContext>,
+    redact: bool,
 ) -> Vec<ChatMessage> {
     let Some(conv) = conv else {
         return Vec::new();
@@ -13554,7 +13577,7 @@ fn build_chat_history(
                     let wire = turn_contexts
                         .get(&(conv.id.clone(), msg_id))
                         .filter(|ctx| !ctx.is_empty())
-                        .map(|ctx| assemble_user_prompt(&msg.content, ctx))
+                        .map(|ctx| assemble_user_prompt(&msg.content, ctx, redact))
                         .unwrap_or_else(|| msg.content.clone());
                     ChatMessage::user(wire)
                 }
@@ -14111,10 +14134,11 @@ mod note_title_tests {
             ExplicitContext::new().with_chip(ContextChip::SelectedTerminalText {
                 label: Some("prod".to_owned()),
                 text: "OOM killer invoked".to_owned(),
+                unredacted: false,
             }),
         );
 
-        let wire = build_chat_history(Some(conv), None, &turn_contexts);
+        let wire = build_chat_history(Some(conv), None, &turn_contexts, true);
         let last_wire = wire.last().expect("last wire message");
         assert!(last_wire.content.contains("OOM killer invoked"));
         assert!(

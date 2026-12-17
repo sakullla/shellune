@@ -10321,6 +10321,7 @@ pub mod menus_redesign_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod redesign_ux;
 pub mod tabs_panes_ux;
+pub mod terminal_linkage_ux;
 pub mod terminal_pane_ux;
 
 /// Checks a [`locale_table`] the way the other tables are checked: both columns hold

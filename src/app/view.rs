@@ -799,6 +799,54 @@ pub(super) enum SessionSidePanel {
     Ai,
 }
 
+/// The AI x terminal linkage preferences (R1, R2, R4-R6), held as the file had them.
+///
+/// Every field stays an `Option`, so a document that never mentioned one is saved
+/// without it and one that did is saved with the same value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct LinkagePrefs {
+    /// Whether local shells start with the shell integration (absent = on).
+    pub(super) shell_integration: Option<bool>,
+    /// Whether a failed command block offers the AI hint (absent = on).
+    pub(super) ai_failure_hint: Option<bool>,
+    /// Whether terminal context is redacted before an AI request (absent = on).
+    pub(super) ai_redact_context: Option<bool>,
+    /// The tool authorization policy (absent = the default policy).
+    pub(super) tool_policy: Option<shellune_core::tool_policy::ToolPolicy>,
+    /// The external editor command template for clicked paths.
+    pub(super) external_editor: Option<String>,
+}
+
+impl LinkagePrefs {
+    fn from_preferences(saved: &shellune_storage::Preferences) -> Self {
+        Self {
+            shell_integration: saved.shell_integration,
+            ai_failure_hint: saved.ai_failure_hint,
+            ai_redact_context: saved.ai_redact_context,
+            tool_policy: saved.tool_policy.clone(),
+            external_editor: saved.external_editor.clone(),
+        }
+    }
+
+    /// Whether local shells get the integration injected.
+    pub(super) fn shell_integration(&self) -> bool {
+        self.shell_integration.unwrap_or(true)
+    }
+
+    /// Whether terminal context is scrubbed before it goes to a model.
+    pub(super) fn ai_redact_context(&self) -> bool {
+        self.ai_redact_context.unwrap_or(true)
+    }
+
+    /// The external editor template, when one is set and not blank.
+    pub(super) fn external_editor(&self) -> Option<&str> {
+        self.external_editor
+            .as_deref()
+            .map(str::trim)
+            .filter(|template| !template.is_empty())
+    }
+}
+
 /// The application shell view.
 pub struct ShelluneView {
     workspace: Workspace,
@@ -1144,6 +1192,17 @@ pub struct ShelluneView {
     notes_panel: NotesPanelState,
     /// Device-local preference: send AI prompt on Enter (Shift+Enter inserts newline) (R4).
     ai_send_on_enter: bool,
+    /// The AI x terminal linkage preferences, kept exactly as read so a save writes
+    /// back what the file said (R1, R2, R4-R7).
+    linkage: LinkagePrefs,
+    /// The shell integration scripts, written into the data directory the first time
+    /// a local shell starts with the integration on (R1).
+    shell_integration: std::sync::Arc<std::sync::OnceLock<shellune_terminal::ShellIntegration>>,
+    /// The external editor field on the terminal settings page (R6).
+    external_editor_field: Entity<TextField>,
+    /// What clicked local paths would have opened, instead of opening them (R6).
+    #[cfg(test)]
+    opened_paths: Vec<crate::app::path_open::OpenPlan>,
     /// Saved non-secret AI model provider configurations (`ai_providers.json`, R5).
     ai_providers: AiProviderLibrary,
     /// Device-local AI conversation history (`ai_history.json`, R5, R11).
@@ -3673,6 +3732,13 @@ impl ShelluneView {
         });
         let ux_init = copy::ux_for(workspace.locale());
         let terminal_font_picker = settings::TerminalFontPickerState::new(ux_init, cx);
+        let external_editor_field = cx.new(|cx| {
+            TextField::new(
+                copy::terminal_linkage_ux::terminal_linkage_for(workspace.locale())
+                    .settings_external_editor_placeholder,
+                cx,
+            )
+        });
         let terminal_scrollback_field = cx.new(|cx| {
             TextField::with_text(
                 "",
@@ -4034,6 +4100,11 @@ impl ShelluneView {
             notes_enabled: true,
             ai_enabled: true,
             ai_send_on_enter: false,
+            linkage: LinkagePrefs::default(),
+            shell_integration: std::sync::Arc::default(),
+            external_editor_field,
+            #[cfg(test)]
+            opened_paths: Vec::new(),
             notes: NoteLibrary::load(note_store),
             notes_panel: NotesPanelState::new(),
             ai_providers: AiProviderLibrary::load(ai_provider_store),
@@ -4444,6 +4515,7 @@ impl ShelluneView {
         self.terminal_right_click =
             terminal::TerminalRightClick::from_id(saved.terminal_right_click());
         self.terminal_ligatures = saved.terminal_ligatures();
+        self.linkage = LinkagePrefs::from_preferences(&saved);
         self.sync_terminal_fields(cx);
         if let Some(collapsed) = saved.sidebar_collapsed {
             self.home_sidebar_fold = Some(collapsed);
@@ -4629,6 +4701,11 @@ impl ShelluneView {
             default_shell,
             last_upload_dir,
             last_download_dir,
+            shell_integration,
+            ai_failure_hint,
+            ai_redact_context,
+            tool_policy,
+            external_editor,
         } = prefs;
         let expected_theme = match self.theme_choice {
             theme::ThemeChoice::System => "system",
@@ -4710,6 +4787,11 @@ impl ShelluneView {
             && default_shell.as_deref() == self.workspace.default_shell_name()
             && *last_upload_dir == self.inband_dirs.upload
             && *last_download_dir == self.inband_dirs.download
+            && *shell_integration == self.linkage.shell_integration
+            && *ai_failure_hint == self.linkage.ai_failure_hint
+            && *ai_redact_context == self.linkage.ai_redact_context
+            && *tool_policy == self.linkage.tool_policy
+            && *external_editor == self.linkage.external_editor
     }
 
     /// The preferences as they stand now.
@@ -4826,6 +4908,13 @@ impl ShelluneView {
             // (R8): this device's folders, which a sync does not carry.
             last_upload_dir: self.inband_dirs.upload.clone(),
             last_download_dir: self.inband_dirs.download.clone(),
+            // The AI x terminal linkage switches: a value the file never had stays
+            // out of it, and one it had is written back unchanged.
+            shell_integration: self.linkage.shell_integration,
+            ai_failure_hint: self.linkage.ai_failure_hint,
+            ai_redact_context: self.linkage.ai_redact_context,
+            tool_policy: self.linkage.tool_policy.clone(),
+            external_editor: self.linkage.external_editor.clone(),
         }
     }
 
@@ -8451,6 +8540,7 @@ impl ShelluneView {
                             output,
                             exit_code,
                             cwd,
+                            unredacted: false,
                         },
                         cx,
                     );
@@ -8512,6 +8602,14 @@ impl ShelluneView {
                     LinkRefusal::Malformed => ux.terminal_link_refused_malformed.to_owned(),
                 };
                 self.toast(Tone::Warning, title, None, cx);
+                return;
+            }
+            terminal::PaneRequest::OpenLocalPath(open) => {
+                self.open_clicked_local_path(open, cx);
+                return;
+            }
+            terminal::PaneRequest::RevealRemotePath(path) => {
+                self.reveal_remote_path(id, &path, cx);
                 return;
             }
             terminal::PaneRequest::SerialFormatChanged(format) => {
@@ -16005,6 +16103,18 @@ impl ShelluneView {
         // The login script runs once the session is there, after the startup command
         // (R3); a script that sends a vault password waits for the vault first.
         self.start_pane_login_script(id, &pane, cx);
+        // A host with remote integration on gets the one-line bootstrap at its first
+        // quiet prompt, after the startup command and the login script; a host with
+        // it off is sent nothing at all (R1, ADR-2).
+        let remote_integration = host.shell_integration();
+        pane.update(cx, |pane, cx| {
+            if remote_integration {
+                pane.set_integration_status(terminal::IntegrationStatus::Loaded, cx);
+                pane.arm_remote_bootstrap(cx);
+            } else {
+                pane.set_integration_status(terminal::IntegrationStatus::RemoteOff, cx);
+            }
+        });
         // The terminal the user was waiting for is shown at once. A connection that
         // finished in the background only adds its tab, so it does not cover the
         // form or session the user is looking at.
@@ -17154,9 +17264,24 @@ impl ShelluneView {
         self.show_terminal_start(id, cx);
         let program = shell.clone();
         let grid = GridSize::initial();
-        let open = cx
-            .background_executor()
-            .spawn(async move { shellune_terminal::LocalSession::spawn(&program, grid, None) });
+        // The integration's scripts are written once, off the window's thread, the
+        // first time a shell starts with the switch on (R1). A failed write starts
+        // the shell as before and says why in the log.
+        let integrate = self.linkage.shell_integration();
+        let integration = self.shell_integration.clone();
+        let data_root = self.store.root().to_path_buf();
+        let open = cx.background_executor().spawn(async move {
+            let integration = integrate.then(|| {
+                integration.get_or_init(|| {
+                    let prepared = shellune_terminal::ShellIntegration::prepare(&data_root);
+                    if let Some(problem) = prepared.install_error() {
+                        eprintln!("shellune: {problem}");
+                    }
+                    prepared
+                })
+            });
+            shellune_terminal::LocalSession::spawn_integrated(&program, grid, None, integration)
+        });
         cx.spawn(async move |this, cx| {
             let opened = open.await;
             let _ = this.update(cx, |view, cx| {
@@ -17206,6 +17331,13 @@ impl ShelluneView {
                 }
                 let mode = view.workspace.layout().session_mode(id);
                 let terminal_appearance = view.terminal_appearance_now(cx);
+                let integration = if !integrate {
+                    terminal::IntegrationStatus::LocalOff
+                } else if session.integrated_shell().is_some() {
+                    terminal::IntegrationStatus::Loaded
+                } else {
+                    terminal::IntegrationStatus::Unsupported
+                };
                 let pane = cx.new(|pane_cx| {
                     let mut pane = TerminalPane::from_local(
                         shell,
@@ -17218,6 +17350,7 @@ impl ShelluneView {
                         pane_cx,
                     );
                     pane.apply_presentation(mode);
+                    pane.set_integration_status(integration, pane_cx);
                     pane
                 });
                 view.workspace.session_connected(id);
@@ -20076,6 +20209,46 @@ impl ShelluneView {
             }
         })
         .detach();
+
+        // The editor command is saved as it is typed; an emptied field takes the
+        // setting out of the file again (R6).
+        let editor_field = self.external_editor_field.clone();
+        cx.observe(&editor_field, |view, field, cx| {
+            if view.terminal_fields_syncing {
+                return;
+            }
+            let typed = field.read(cx).text().to_owned();
+            view.set_external_editor(&typed, cx);
+        })
+        .detach();
+    }
+
+    /// Changes the external editor command for clicked paths and saves it (R6).
+    pub(super) fn set_external_editor(&mut self, typed: &str, cx: &mut Context<Self>) {
+        let next = (!typed.trim().is_empty()).then(|| typed.to_owned());
+        if self.linkage.external_editor == next {
+            return;
+        }
+        self.linkage.external_editor = next;
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Turns the shell integration of new local shells on or off and saves it (R1).
+    ///
+    /// Shells that are already running keep what they started with.
+    pub(super) fn set_shell_integration(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.linkage.shell_integration() == on {
+            return;
+        }
+        self.linkage.shell_integration = Some(on);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Whether new local shells start with the integration (R1).
+    pub(super) fn shell_integration_enabled(&self) -> bool {
+        self.linkage.shell_integration()
     }
 
     /// Synchronizes the Settings terminal text fields from current state without triggering loops.
@@ -20086,6 +20259,12 @@ impl ShelluneView {
             field.set_invalid(false, cx);
             if field.text() != scrollback {
                 field.set_text(scrollback, cx);
+            }
+        });
+        let editor = self.linkage.external_editor.clone().unwrap_or_default();
+        self.external_editor_field.update(cx, |field, cx| {
+            if field.text() != editor {
+                field.set_text(editor, cx);
             }
         });
         self.terminal_fields_syncing = false;
@@ -24160,6 +24339,88 @@ impl ShelluneView {
     ///
     /// Opening asks the connection for the login directory and nothing else, so the
     /// path on screen is only ever one the server resolved.
+    /// Opens a local path clicked in a terminal: with the editor command from the
+    /// terminal settings when there is one, else with the system default (R6).
+    fn open_clicked_local_path(
+        &mut self,
+        open: crate::app::path_open::PathOpen,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::app::path_open::{PathTarget, plan_open};
+        let PathTarget::Local(path) = open.target else {
+            return;
+        };
+        let plan = plan_open(self.linkage.external_editor(), &path, open.line, open.col);
+        #[cfg(test)]
+        {
+            self.opened_paths.push(plan);
+            let _ = cx;
+        }
+        #[cfg(not(test))]
+        match plan {
+            crate::app::path_open::OpenPlan::System(path) => cx.open_with_system(&path),
+            crate::app::path_open::OpenPlan::Editor { program, args } => {
+                // Started without a shell, so nothing in the path is interpreted; the
+                // editor is left running on its own.
+                if let Err(error) = std::process::Command::new(&program)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    let strings =
+                        copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale());
+                    let title = copy::fill(
+                        strings.path_open_failed,
+                        &[("path", &path.to_string_lossy())],
+                    );
+                    self.toast(Tone::Warning, title, Some(error.to_string()), cx);
+                }
+            }
+        }
+    }
+
+    /// Sets the external editor command as the settings field would, for the tests.
+    #[cfg(test)]
+    pub(crate) fn set_external_editor_for_test(&mut self, typed: &str, cx: &mut Context<Self>) {
+        self.set_external_editor(typed, cx);
+    }
+
+    /// Whether new local shells start with the integration, for the tests (R1).
+    #[cfg(test)]
+    pub(crate) fn shell_integration_enabled_for_test(&self) -> bool {
+        self.shell_integration_enabled()
+    }
+
+    /// What clicked local paths would have opened, for the tests (R6).
+    #[cfg(test)]
+    pub(crate) fn opened_paths_for_test(&self) -> &[crate::app::path_open::OpenPlan] {
+        &self.opened_paths
+    }
+
+    /// Shows a server path clicked in an SSH terminal in that session's file view:
+    /// the view opens on the remote side, lists the path's directory and selects
+    /// the file (R6).
+    fn reveal_remote_path(&mut self, id: SessionId, path: &str, cx: &mut Context<Self>) {
+        let (directory, name) = crate::app::path_open::remote_parent_and_name(path);
+        if !self.files.can_browse(id) {
+            let strings = copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale());
+            let title = copy::fill(strings.path_remote_unavailable, &[("path", path)]);
+            self.toast(Tone::Info, title, None, cx);
+            return;
+        }
+        if !self.files.is_open(id) {
+            self.toggle_files(id, cx);
+        }
+        self.files.show(id, FileSource::Remote);
+        self.files.list_at(id, FileSource::Remote, &directory);
+        self.files.select(id, FileSource::Remote, name);
+        self.files_panel_focus_pending = Some(FileSource::Remote);
+        self.watch_files(cx);
+        cx.notify();
+    }
+
     fn toggle_files(&mut self, id: SessionId, cx: &mut Context<Self>) {
         if self.files.is_open(id) {
             self.close_files_question(id);

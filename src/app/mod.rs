@@ -57,6 +57,8 @@ pub mod notes;
 pub mod notify;
 pub mod os_icons;
 pub mod palette;
+/// Clickable file paths in terminal output (R6).
+pub mod path_open;
 pub mod product;
 /// The loopback bridge that carries a remote desktop through its proxy (R5).
 pub mod proxy_bridge;

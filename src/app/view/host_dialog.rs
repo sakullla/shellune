@@ -2175,6 +2175,57 @@ impl ShelluneView {
             })
     }
 
+    /// Per-host remote shell integration switch with what it does on the server (R1).
+    fn shell_integration_section(
+        &self,
+        draft: &HostDraft,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let strings = copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale());
+        let enabled = draft.shell_integration();
+        let mut row = components::segmented(metrics)
+            .debug_selector(|| "hosts.editor.shell_integration".to_owned());
+        for (value, label, selector) in [
+            (
+                false,
+                strings.host_shell_integration_off,
+                "hosts.editor.shell_integration.off",
+            ),
+            (
+                true,
+                strings.host_shell_integration_on,
+                "hosts.editor.shell_integration.on",
+            ),
+        ] {
+            row = row.child(
+                components::segment(label, value == enabled, metrics)
+                    .id(selector)
+                    .debug_selector(move || selector.to_owned())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        if let Some(draft) = view.hosts.draft_mut()
+                            && draft.shell_integration() != value
+                        {
+                            draft.set_shell_integration(value);
+                            view.mark_host_draft_dirty();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::NARROW))
+            .child(row)
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(strings.host_shell_integration_note),
+            )
+    }
+
     /// Per-host optional automatic reconnect override (R10).
     fn ssh_auto_reconnect_section(
         &self,
@@ -2998,6 +3049,17 @@ impl ShelluneView {
                                     .child(fields.startup.clone()),
                             )
                             .child(components::form_hint(strings.host_startup_note, metrics)),
+                    )
+                    .child(
+                        group(
+                            Icon::Terminal,
+                            copy::terminal_linkage_ux::terminal_linkage_for(
+                                self.workspace.locale(),
+                            )
+                            .host_shell_integration_label,
+                        )
+                        .debug_selector(|| "hosts.group.shell_integration".to_owned())
+                        .child(self.shell_integration_section(&draft, metrics, cx)),
                     )
                     .child(
                         group(Icon::Transfer, ux.host_group_transfer)

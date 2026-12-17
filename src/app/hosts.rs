@@ -1023,6 +1023,9 @@ pub struct HostDraft {
     ///
     /// Off by default so local keys are never exposed unless explicitly enabled.
     forward_agent: bool,
+    /// Whether SSH sessions to this host type the shell integration bootstrap at
+    /// their first prompt (R1). Off by default.
+    shell_integration: bool,
     /// Optional per-host SSH transport security profile override (R2).
     /// `None` inherits the global security profile preference.
     security_profile: Option<SshSecurityProfile>,
@@ -1066,6 +1069,7 @@ impl HostDraft {
             protocol: TransferProtocol::Sftp,
             x11: X11Forwarding::Off,
             forward_agent: false,
+            shell_integration: false,
             security_profile: None,
             auto_reconnect: None,
             connection: HostConnectionDraft::of(None, ConnectionDefaults::default()),
@@ -1114,6 +1118,7 @@ impl HostDraft {
             protocol: host.transfer_protocol(),
             x11: host.x11(),
             forward_agent: host.forward_agent(),
+            shell_integration: host.shell_integration(),
             security_profile: host.security_profile(),
             auto_reconnect: host.auto_reconnect(),
             connection: HostConnectionDraft::of(host.connection(), ConnectionDefaults::default()),
@@ -1185,6 +1190,19 @@ impl HostDraft {
     pub fn set_forward_agent(&mut self, forward: bool) -> bool {
         let changed = self.forward_agent != forward;
         self.forward_agent = forward;
+        changed
+    }
+
+    /// Whether SSH sessions to this host load the shell integration (R1).
+    #[must_use]
+    pub fn shell_integration(&self) -> bool {
+        self.shell_integration
+    }
+
+    /// Turns the remote shell integration on or off, returning whether it changed.
+    pub fn set_shell_integration(&mut self, on: bool) -> bool {
+        let changed = self.shell_integration != on;
+        self.shell_integration = on;
         changed
     }
 
@@ -1340,6 +1358,7 @@ impl HostDraft {
             || self.protocol != TransferProtocol::Sftp
             || self.x11 != X11Forwarding::Off
             || self.forward_agent
+            || self.shell_integration
             || self.security_profile.is_some()
             || self.auto_reconnect.is_some()
             || !self.login_script.is_empty()
@@ -1717,6 +1736,7 @@ impl HostDraft {
         host.set_transfer_protocol(self.protocol);
         host.set_x11(self.x11);
         host.set_forward_agent(self.forward_agent);
+        host.set_shell_integration(self.shell_integration);
         host.set_security_profile(self.security_profile);
         host.set_auto_reconnect(self.auto_reconnect);
         Ok(())
