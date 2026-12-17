@@ -5610,3 +5610,144 @@ fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
         server.shutdown().await;
     });
 }
+
+/// Sends one JSON-RPC `method` request and parses the reply body.
+async fn rpc(
+    addr: SocketAddr,
+    token: &str,
+    session_id: &str,
+    method: &str,
+    params: Value,
+) -> Value {
+    let reply = post_json(
+        addr,
+        token,
+        Some(session_id),
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{method}: {}", reply.body);
+    serde_json::from_str(&reply.body).expect("json")
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn read_terminal_policy_also_guards_session_output_resource_and_prompts() {
+    use shellune_core::tool_policy::{Capability, Grant, ToolPolicy};
+
+    use crate::{McpToolPolicy, POLICY_DENIED_CODE};
+
+    block_on(async {
+        let backend = build_fixture_backend();
+        let (gate, mut rx) = approval_channel();
+        let events: Arc<Mutex<Vec<McpAuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let token = generate_token().expect("token");
+        let shared = McpToolPolicy::new(ToolPolicy::default());
+        let config = McpServerConfig::localhost(0)
+            .with_tool_policy(shared.clone())
+            .with_audit_observer(Arc::new(move |event| {
+                sink.lock().expect("lock").push(event);
+            }));
+        let server = McpServer::start(config, token.clone(), backend.clone(), Arc::new(gate))
+            .await
+            .expect("start");
+        let addr = server.local_addr();
+        let sid = initialize_session(addr, token.expose()).await;
+
+        let output_uri = "shellune://sessions/sess-live-1/output";
+        let requests = [
+            ("resources/read", json!({ "uri": output_uri })),
+            (
+                "prompts/get",
+                json!({
+                    "name": "troubleshoot_session",
+                    "arguments": { "session_id": "sess-live-1" }
+                }),
+            ),
+            (
+                "prompts/get",
+                json!({
+                    "name": "diagnose_failed_command",
+                    "arguments": { "session_id": "sess-live-1" }
+                }),
+            ),
+        ];
+
+        // Never and Ask both refuse every path that exposes terminal content,
+        // with no content, no prompt, and a Denied audit entry.
+        for grant in [Grant::Never, Grant::Ask] {
+            let mut policy = ToolPolicy::default();
+            policy.set_grant(Capability::ReadTerminal, grant);
+            shared.set(policy);
+            for (method, params) in &requests {
+                let before = events.lock().expect("lock").len();
+                let reply = rpc(addr, token.expose(), &sid, method, params.clone()).await;
+                assert!(reply.get("result").is_none(), "{grant:?} {method}: {reply}");
+                let error = &reply["error"];
+                assert_eq!(error["code"], -32001, "{reply}");
+                assert_eq!(error["data"]["code"], POLICY_DENIED_CODE, "{reply}");
+                let message = error["message"].as_str().expect("message");
+                assert!(message.contains("read_terminal"), "{message}");
+                assert!(!reply.to_string().contains("nginx"), "{reply}");
+                assert!(rx.try_recv().is_none(), "a read must not prompt");
+
+                let events = events.lock().expect("lock");
+                assert_eq!(events.len(), before + 1, "{method} must be audited");
+                let event = events.last().expect("event");
+                assert_eq!(event.tool_name, *method);
+                assert_eq!(event.outcome, McpAuditOutcome::Denied);
+                assert!(
+                    event
+                        .target_summary
+                        .as_deref()
+                        .is_some_and(|t| t.contains("sess-live-1"))
+                );
+                assert!(
+                    event
+                        .error_summary
+                        .as_deref()
+                        .is_some_and(|s| s.contains("read_terminal"))
+                );
+            }
+        }
+
+        // Always and the default policy serve the content as before.
+        let mut always = ToolPolicy::default();
+        always.set_grant(Capability::ReadTerminal, Grant::Always);
+        for policy in [always, ToolPolicy::default()] {
+            shared.set(policy);
+            for (method, params) in &requests {
+                let reply = rpc(addr, token.expose(), &sid, method, params.clone()).await;
+                assert!(reply.get("error").is_none(), "{method}: {reply}");
+                assert!(reply.get("result").is_some(), "{method}: {reply}");
+            }
+        }
+        let diag = rpc(
+            addr,
+            token.expose(),
+            &sid,
+            "prompts/get",
+            requests[2].1.clone(),
+        )
+        .await;
+        assert!(diag.to_string().contains("cat /var/log/nginx/error.log"));
+
+        // Other resources are not terminal reads and stay available.
+        let mut never = ToolPolicy::default();
+        never.set_grant(Capability::ReadTerminal, Grant::Never);
+        shared.set(never);
+        let hosts = rpc(
+            addr,
+            token.expose(),
+            &sid,
+            "resources/read",
+            json!({ "uri": "shellune://hosts" }),
+        )
+        .await;
+        assert!(hosts.get("result").is_some(), "{hosts}");
+
+        server.shutdown().await;
+    });
+}

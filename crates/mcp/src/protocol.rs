@@ -13,13 +13,17 @@ use uuid::Uuid;
 
 use crate::approval::{ApprovalGate, McpCallerInfo, McpToolPolicy};
 use crate::audit::McpAuditObserver;
+use crate::audit::{McpAuditEvent, McpAuditOutcome};
 use crate::backend::{
     DEFAULT_BLOCK_MAX_OUTPUT_BYTES, DEFAULT_COMMAND_BLOCKS_LIMIT, DEFAULT_READ_MAX_BYTES,
     DEFAULT_READ_MAX_LINES, MAX_LIST_SNIPPETS_LIMIT, MAX_SEARCH_NOTES_LIMIT, McpBackend,
     SearchNotesQuery, enforce_bounded_terminal_text,
 };
 use crate::redact::redact_sensitive_text_with_secret;
-use crate::tools::{ToolCallOutcome, dispatch_tool_call, tool_catalog_for};
+use crate::tools::{
+    POLICY_DENIED_CODE, ToolCallOutcome, dispatch_tool_call, terminal_read_refusal,
+    tool_catalog_for,
+};
 
 /// Preferred MCP protocol version advertised by this server (MCP `2025-06-18`).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -43,6 +47,8 @@ const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 const MCP_RESOURCE_NOT_FOUND: i64 = -32002;
+/// The user's tool policy refused a `resources/read` or `prompts/get` request.
+const MCP_POLICY_DENIED: i64 = -32001;
 
 /// Checks whether a client-supplied `MCP-Protocol-Version` header value is supported.
 #[must_use]
@@ -711,7 +717,8 @@ async fn handle_single_message(
                     protocol_version: proto_out,
                 };
             };
-            let body = handle_resource_read(req_id, uri, ctx).await;
+            let caller = caller_label(&session.client_name, session.client_version.as_deref());
+            let body = handle_resource_read(req_id, uri, &caller, ctx).await;
             PostOutcome::JsonResponse {
                 body,
                 session_id: Some(session.id),
@@ -743,7 +750,8 @@ async fn handle_single_message(
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            let body = handle_prompt_get(req_id, name, &arguments, ctx).await;
+            let caller = caller_label(&session.client_name, session.client_version.as_deref());
+            let body = handle_prompt_get(req_id, name, &arguments, &caller, ctx).await;
             PostOutcome::JsonResponse {
                 body,
                 session_id: Some(session.id),
@@ -812,7 +820,64 @@ fn list_resource_templates(notes_enabled: bool) -> Vec<Value> {
     templates
 }
 
-async fn handle_resource_read(req_id: Value, uri: &str, ctx: &DispatchContext) -> Value {
+fn caller_label(client_name: &str, client_version: Option<&str>) -> String {
+    McpCallerInfo {
+        client_name: client_name.to_owned(),
+        client_version: client_version.map(str::to_owned),
+        session_id: String::new(),
+    }
+    .display_label()
+}
+
+/// Refuses a non-`tools/call` request that would expose terminal content the
+/// way `read_tools` do, when the tool policy forbids those reads.
+///
+/// Returns the JSON-RPC error to send and records a `Denied` audit event, or
+/// `None` when the request may proceed.
+fn refuse_terminal_read(
+    req_id: &Value,
+    read_tools: &[&str],
+    caller: &str,
+    audit_name: &str,
+    target_summary: &str,
+    ctx: &DispatchContext,
+) -> Option<Value> {
+    let message = read_tools
+        .iter()
+        .find_map(|tool| terminal_read_refusal(&ctx.tool_policy, tool))?;
+    if let Some(observer) = ctx.audit_observer.as_deref() {
+        let token = ctx
+            .active_token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        observer(McpAuditEvent::build(
+            caller,
+            audit_name,
+            Some(target_summary),
+            McpAuditOutcome::Denied,
+            0,
+            Some(&message),
+            false,
+            Some(&token),
+        ));
+    }
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": req_id.clone(),
+        "error": {
+            "code": MCP_POLICY_DENIED,
+            "message": message,
+            "data": { "code": POLICY_DENIED_CODE }
+        }
+    }))
+}
+
+async fn handle_resource_read(
+    req_id: Value,
+    uri: &str,
+    caller: &str,
+    ctx: &DispatchContext,
+) -> Value {
     match uri {
         "shellune://hosts" => match ctx.backend.list_hosts(None, None).await {
             Ok(hosts) => resource_json_ok(req_id, uri, &json!({ "hosts": hosts })),
@@ -857,6 +922,16 @@ async fn handle_resource_read(req_id: Value, uri: &str, ctx: &DispatchContext) -
                 && !session_id.is_empty()
                 && !session_id.contains('/')
             {
+                if let Some(refusal) = refuse_terminal_read(
+                    &req_id,
+                    &["read_terminal_output"],
+                    caller,
+                    "resources/read",
+                    uri,
+                    ctx,
+                ) {
+                    return refusal;
+                }
                 return match ctx
                     .backend
                     .read_terminal_output_with_state(
@@ -1017,6 +1092,7 @@ async fn handle_prompt_get(
     req_id: Value,
     name: &str,
     arguments: &serde_json::Map<String, Value>,
+    caller: &str,
     ctx: &DispatchContext,
 ) -> Value {
     let arg_str = |key: &str| -> Option<String> {
@@ -1037,6 +1113,16 @@ async fn handle_prompt_get(
                     "prompt 'troubleshoot_session' requires argument 'session_id'",
                 );
             };
+            if let Some(refusal) = refuse_terminal_read(
+                &req_id,
+                &["read_terminal_output", "read_command_blocks"],
+                caller,
+                "prompts/get",
+                &format!("{name} session:{session_id}"),
+                ctx,
+            ) {
+                return refusal;
+            }
             let symptom = arg_str("symptom");
             let readable = match ctx
                 .backend
@@ -1119,6 +1205,16 @@ async fn handle_prompt_get(
                     "prompt 'diagnose_failed_command' requires argument 'session_id'",
                 );
             };
+            if let Some(refusal) = refuse_terminal_read(
+                &req_id,
+                &["read_command_blocks"],
+                caller,
+                "prompts/get",
+                &format!("{name} session:{session_id}"),
+                ctx,
+            ) {
+                return refusal;
+            }
             let blocks_resp = match ctx
                 .backend
                 .read_command_blocks(

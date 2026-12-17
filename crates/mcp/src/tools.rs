@@ -1418,22 +1418,8 @@ async fn dispatch_tool_call_inner(
 ) -> ToolDispatchResult {
     // Read tools never reach an approval prompt, so their capability is checked
     // here; write tools are checked with their full payload in `await_approval`.
-    if let Some(capability) = Capability::for_tool(tool_name).filter(|c| c.is_read_only()) {
-        match policy.handle.snapshot().decide(tool_name, None, false) {
-            PolicyDecision::Run => {}
-            PolicyDecision::Deny(reason) => {
-                return ToolDispatchResult::policy_denied(&reason, None, false);
-            }
-            // There is no approval prompt for reads, so a read the user wants to
-            // approve one by one is refused rather than run silently.
-            PolicyDecision::Ask => {
-                return ToolDispatchResult::policy_denied(
-                    &ReadAskUnsupported(capability),
-                    None,
-                    false,
-                );
-            }
-        }
+    if let Some(reason) = read_policy_refusal(policy.handle, tool_name) {
+        return ToolDispatchResult::policy_denied(&reason, None, false);
     }
 
     let args_value = if raw_arguments.is_null() {
@@ -2759,6 +2745,30 @@ impl<'a> PolicyCheck<'a> {
             auto_approved: AtomicBool::new(false),
         }
     }
+}
+
+/// Why the tool policy refuses the read-only tool `tool_name`, or `None` when the
+/// read may run (or `tool_name` is not a read tool).
+///
+/// Reads never reach an approval prompt, so a read the user wants to approve one
+/// by one (`Ask`) is refused rather than run silently.
+fn read_policy_refusal(policy: &McpToolPolicy, tool_name: &str) -> Option<String> {
+    let capability = Capability::for_tool(tool_name).filter(|c| c.is_read_only())?;
+    match policy.snapshot().decide(tool_name, None, false) {
+        PolicyDecision::Run => None,
+        PolicyDecision::Deny(reason) => Some(reason.to_string()),
+        PolicyDecision::Ask => Some(ReadAskUnsupported(capability).to_string()),
+    }
+}
+
+/// The full refusal message when the tool policy forbids reading terminal content
+/// the way the read tool `tool_name` does.
+///
+/// Used by MCP paths other than `tools/call` that expose the same content
+/// (`resources/read` of session output, troubleshooting prompts), so they cannot
+/// bypass the policy that guards the read tools.
+pub(crate) fn terminal_read_refusal(policy: &McpToolPolicy, tool_name: &str) -> Option<String> {
+    read_policy_refusal(policy, tool_name).map(|reason| format!("{POLICY_DENIED_PREFIX}{reason}"))
 }
 
 /// A read tool whose capability is set to ask: MCP clients cannot be prompted for
