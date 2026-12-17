@@ -39,8 +39,8 @@ locale_table! {
         allow_title: "Allowed commands", "允许的命令";
         /// Allow list: what an entry does.
         allow_hint:
-            "Commands that start with one of these run without asking, unless they chain commands or are high risk.",
-            "以这些内容开头的命令无需询问即可运行；串联多条命令或高风险时仍会询问。";
+            "Simple commands that start with one of these run without asking. Quotes, variables, redirection, chaining or high risk still ask.",
+            "以这些内容开头的简单命令无需询问即可运行；含引号、变量、重定向、串联或高风险时仍会询问。";
         /// Allow list: field placeholder.
         allow_placeholder: "e.g. git status", "例如 git status";
         /// Deny list: title.
