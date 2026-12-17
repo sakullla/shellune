@@ -504,6 +504,106 @@ fn check_bootstrap(label: &'static str, program: &str) {
     );
 }
 
+/// bash with a DEBUG trap of the user's own, set the way bash-preexec and similar
+/// tools set one on bash 3.2: the integration chains it instead of losing to it,
+/// leaves `$_` as the user's command sees it, and records a line that is only a
+/// subshell, which the DEBUG trap never sees. Run with the local injection and,
+/// when `bootstrap` is set, through the SSH bootstrap line.
+fn check_bash_edge_cases(label: &'static str, bootstrap: bool, user_trap: bool) {
+    if cfg!(windows) || !program_exists("bash") {
+        println!("skipped {label}: bash is not available here");
+        return;
+    }
+    let scratch = Scratch::new(label);
+    let home = scratch.home();
+    let bashrc = if user_trap {
+        // Like bash-preexec, the trap passes `$_` on so that it survives.
+        "PS1='PROMPT> '\nSHELLUNE_TEST_TRAPS=0\nshellune_test_trap() { SHELLUNE_TEST_TRAPS=$((SHELLUNE_TEST_TRAPS+1)); }\ntrap 'shellune_test_trap \"$_\"' DEBUG\n"
+    } else {
+        "PS1='PROMPT> '\n"
+    };
+    let rc = vec![
+        write(&home.join(".bashrc"), bashrc),
+        write(&home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n"),
+    ];
+    let rc_before = snapshot(&rc);
+    let integration = ShellIntegration::prepare(&scratch.0.join("data"));
+    let shell = LocalShell::new(label, "bash")
+        .with_cwd(Some(home.clone()))
+        .with_env(environment(IntegratedShell::Bash, &home));
+    let grid = GridSize::new(100, 40);
+    let mut rig = if bootstrap {
+        let pty = LocalSession::spawn(&shell, grid, None).expect("the shell starts");
+        let mut rig = Rig::new(pty, grid);
+        rig.wait("the plain prompt", |rig| rig.screen().contains("PROMPT>"));
+        std::thread::sleep(Duration::from_millis(200));
+        rig.pump();
+        let column = rig.core.visible_cursor().map_or(0, |cursor| cursor.column);
+        rig.type_line(&ssh_bootstrap_command(column, grid.cols));
+        rig
+    } else {
+        let pty = LocalSession::spawn_integrated(&shell, grid, None, Some(&integration))
+            .expect("the shell starts");
+        assert_eq!(pty.integrated_shell(), Some(IntegratedShell::Bash));
+        Rig::new(pty, grid)
+    };
+    rig.wait("the first integrated prompt", |rig| rig.prompts > 0);
+
+    rig.run("mkdir -p dd && cd $_ && pwd");
+    rig.run("(exit 3)");
+    rig.run("echo traps-$SHELLUNE_TEST_TRAPS");
+    let blocks = rig.finished();
+    let summary: Vec<(String, BlockStatus)> = blocks
+        .iter()
+        .map(|block| (block.command.clone(), block.status))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "mkdir -p dd && cd $_ && pwd".to_owned(),
+                BlockStatus::Exited(0)
+            ),
+            ("(exit 3)".to_owned(), BlockStatus::Exited(3)),
+            (
+                "echo traps-$SHELLUNE_TEST_TRAPS".to_owned(),
+                BlockStatus::Exited(0)
+            ),
+        ],
+        "{label}: the transcript was\n{}",
+        String::from_utf8_lossy(&rig.transcript)
+    );
+    assert_eq!(
+        rig.core.directory(),
+        Some(format!("{}/dd", home.to_string_lossy()).as_str()),
+        "{label}: `cd $_` went where the user meant"
+    );
+    if user_trap {
+        let traps = blocks[2].output.trim();
+        assert!(
+            traps.starts_with("traps-") && traps != "traps-0",
+            "{label}: the user's own DEBUG trap still runs: {traps:?}"
+        );
+    }
+    rig.pty.close();
+    assert_eq!(snapshot(&rc), rc_before);
+}
+
+#[test]
+fn bash_keeps_dollar_underscore_and_records_a_bare_subshell() {
+    check_bash_edge_cases("bash-edge", false, false);
+}
+
+#[test]
+fn bash_chains_a_debug_trap_the_users_rc_file_set() {
+    check_bash_edge_cases("bash-edge-trap", false, true);
+}
+
+#[test]
+fn the_bash_bootstrap_keeps_dollar_underscore_subshells_and_the_users_debug_trap() {
+    check_bash_edge_cases("bash-edge-bootstrap", true, true);
+}
+
 #[test]
 fn the_ssh_bootstrap_integrates_a_running_bash() {
     check_bootstrap("bash-bootstrap", "bash");
