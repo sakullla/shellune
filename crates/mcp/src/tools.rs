@@ -78,7 +78,8 @@ pub const EXPOSED_TOOL_NAMES: &[&str] = &[
     "connect_host",
 ];
 
-/// Tool names that require interactive per-call user approval in the Shellune window.
+/// Tool names gated by the user's tool policy: depending on it a call is refused,
+/// runs, or waits for approval in the Shellune window (high-risk calls always ask).
 pub const APPROVAL_GATED_TOOL_NAMES: &[&str] = &[
     "insert_terminal_text",
     "execute_terminal_command",
@@ -665,7 +666,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "insert_terminal_text".to_owned(),
-            description: "Insert single-line draft text (no line breaks or control/escape characters) into an open terminal session without pressing Enter. Requires explicit per-call human approval in the Shellune window. Use execute_terminal_command to run commands.".to_owned(),
+            description: "Insert single-line draft text (no line breaks or control/escape characters) into an open terminal session without pressing Enter. Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window. Use execute_terminal_command to run commands.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -696,7 +697,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "execute_terminal_command".to_owned(),
             description: format!(
-                "Submit and execute a command in an open, live terminal session. Requires explicit per-call human approval in the Shellune window. Optionally set wait_for_completion=true (up to {MAX_EXECUTE_WAIT_TIMEOUT_SECS}s) to capture exit code and redacted output."
+                "Submit and execute a command in an open, live terminal session. Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window. Optionally set wait_for_completion=true (up to {MAX_EXECUTE_WAIT_TIMEOUT_SECS}s) to capture exit code and redacted output."
             ),
             input_schema: json!({
                 "type": "object",
@@ -748,7 +749,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "create_note".to_owned(),
-            description: "Create a new plaintext Runbook note (never store secrets). Requires explicit per-call human approval in the Shellune window and Runbook notes to be enabled.".to_owned(),
+            description: "Create a new plaintext Runbook note (never store secrets). Requires Runbook notes to be enabled. Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -779,7 +780,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "update_note".to_owned(),
-            description: "Replace the title, tags, and Markdown body of an existing Runbook note. Requires explicit per-call human approval in the Shellune window and Runbook notes to be enabled.".to_owned(),
+            description: "Replace the title, tags, and Markdown body of an existing Runbook note. Requires Runbook notes to be enabled. Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -810,7 +811,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "append_note".to_owned(),
-            description: "Append Markdown text to an existing Runbook note. Requires explicit per-call human approval in the Shellune window and Runbook notes to be enabled.".to_owned(),
+            description: "Append Markdown text to an existing Runbook note. Requires Runbook notes to be enabled. Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -841,7 +842,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "sftp_write_file".to_owned(),
             description: format!(
-                "Write UTF-8 text to a remote file over an existing SSH session's multiplexed SFTP channel (max {MAX_SFTP_WRITE_BYTES} bytes). Requires explicit per-call human approval in the Shellune window."
+                "Write UTF-8 text to a remote file over an existing SSH session's multiplexed SFTP channel (max {MAX_SFTP_WRITE_BYTES} bytes). Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window."
             ),
             input_schema: json!({
                 "type": "object",
@@ -877,7 +878,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "sftp_upload_file".to_owned(),
-            description: "Upload a local file to a remote path over an existing SSH session's multiplexed SFTP channel. Requires explicit per-call human approval in the Shellune window.".to_owned(),
+            description: "Upload a local file to a remote path over an existing SSH session's multiplexed SFTP channel. Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -904,7 +905,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "sftp_download_file".to_owned(),
-            description: "Download a remote file to a local path over an existing SSH session's multiplexed SFTP channel. Requires explicit per-call human approval in the Shellune window.".to_owned(),
+            description: "Download a remote file to a local path over an existing SSH session's multiplexed SFTP channel. Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -931,7 +932,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "sftp_delete_path".to_owned(),
-            description: "Delete a remote file or directory over an existing SSH session's multiplexed SFTP channel. Always flagged high-risk and requires explicit per-call human approval in the Shellune window.".to_owned(),
+            description: "Delete a remote file or directory over an existing SSH session's multiplexed SFTP channel. Always flagged high-risk, so it always asks for approval in the Shellune window whatever the tool policy.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -967,7 +968,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "sftp_rename_path".to_owned(),
-            description: "Rename or move a remote file or directory over an existing SSH session's multiplexed SFTP channel. Requires explicit per-call human approval in the Shellune window.".to_owned(),
+            description: "Rename or move a remote file or directory over an existing SSH session's multiplexed SFTP channel. Approval follows the user's Shellune tool policy; high-risk calls always ask in the Shellune window.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1002,7 +1003,7 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "connect_host".to_owned(),
-            description: "Open a session to a saved Shellune host using Shellune's local Vault and authentication UI. Requires explicit per-call human approval and returns only a desensitized session summary (never credentials).".to_owned(),
+            description: "Open a session to a saved Shellune host using Shellune's local Vault and authentication UI. Approval follows the user's Shellune tool policy (high-risk calls always ask in the Shellune window). Returns only a desensitized session summary (never credentials).".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

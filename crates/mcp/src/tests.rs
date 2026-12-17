@@ -426,6 +426,26 @@ fn tool_catalog_exposes_exact_twenty_tools_with_output_schemas_and_zero_excluded
     assert_eq!(names.len(), 20);
     assert_eq!(APPROVAL_GATED_TOOL_NAMES.len(), 11);
 
+    // Gated tools describe approval as following the user's tool policy, not as
+    // an unconditional per-call prompt (an allow-listed call may run directly).
+    for tool in catalog
+        .iter()
+        .filter(|t| APPROVAL_GATED_TOOL_NAMES.contains(&t.name.as_str()))
+    {
+        assert!(
+            !tool.description.contains("per-call"),
+            "tool {} still claims per-call approval: {}",
+            tool.name,
+            tool.description
+        );
+        assert!(
+            tool.description.contains("tool policy") && tool.description.contains("always ask"),
+            "tool {} must say approval follows the tool policy: {}",
+            tool.name,
+            tool.description
+        );
+    }
+
     // Every tool explicitly sets additionalProperties: false and defines a valid object outputSchema.
     for tool in &catalog {
         assert_eq!(
@@ -5440,6 +5460,39 @@ fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
         assert_eq!(
             chained["result"]["structuredContent"]["error"]["code"],
             "approval_denied"
+        );
+
+        // An allow-listed prefix followed by a redirection or a process
+        // substitution is not a plain command, so it still waits for the user.
+        let mut allow_ls = ToolPolicy::default();
+        allow_ls.allow.push("ls".to_owned());
+        shared.set(allow_ls);
+        for command in ["ls > ~/.bashrc", "ls <(id)"] {
+            let tok = token.expose().to_owned();
+            let sid_shaped = sid.clone();
+            let shaped = tokio::spawn(async move {
+                call_tool(
+                    addr,
+                    &tok,
+                    &sid_shaped,
+                    "execute_terminal_command",
+                    json!({ "session_id": "sess-live-1", "command": command }),
+                )
+                .await
+            });
+            let pending = recv_approval(&mut rx).await;
+            assert_eq!(pending.request().operation.full_content(), command);
+            assert!(pending.deny(None));
+            let shaped = shaped.await.expect("join");
+            assert_eq!(
+                shaped["result"]["structuredContent"]["error"]["code"], "approval_denied",
+                "{command}: {shaped}"
+            );
+        }
+        assert_eq!(
+            backend.state().sessions["sess-live-1"].executed_commands,
+            vec!["git status --short".to_owned()],
+            "no shaped command may run without approval"
         );
 
         // 3. Always, set through the server: a high-risk command still waits for

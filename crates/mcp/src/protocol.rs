@@ -32,7 +32,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 pub(crate) const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Server instructions included in `initialize` responses.
-const SERVER_INSTRUCTIONS: &str = "Shellune local MCP server. Read-only tools and resources return desensitized metadata, secret-redacted terminal output, and read-only SFTP/snippet views. Write, SFTP mutation, host connection, and command execution tools require explicit per-call human approval in the Shellune window.";
+const SERVER_INSTRUCTIONS: &str = "Shellune local MCP server. Read-only tools and resources return desensitized metadata, secret-redacted terminal output, and read-only SFTP/snippet views. Write, SFTP mutation, host connection, and command execution tools follow the user's Shellune tool policy: a call may be refused, run, or wait for approval in the Shellune window, and high-risk calls always ask.";
 
 /// Maximum concurrent MCP sessions retained in memory before LRU eviction.
 pub(crate) const MAX_SESSIONS: usize = 128;
