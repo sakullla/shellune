@@ -28,11 +28,13 @@ pub mod io_budget;
 mod markdown;
 mod note;
 mod proxy;
+pub mod redact;
 mod session;
 mod shell;
 mod snippet;
 mod syntax;
 mod task;
+pub mod tool_policy;
 mod vault;
 mod workspace;
 

@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use shellune_core::tool_policy::ToolPolicy;
 use shellune_core::{AutoReconnectConfig, ConnectionDefaults, LocalShell, SshSecurityProfile};
 
 use crate::error::PersistError;
@@ -305,6 +306,28 @@ pub struct Preferences {
     /// computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_download_dir: Option<String>,
+    /// Whether local shells start with Shellune's shell integration injected (R1).
+    /// Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell_integration: Option<bool>,
+    /// Whether a failed command block offers the AI explain/fix hint (R2). Absent
+    /// means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_failure_hint: Option<bool>,
+    /// Whether terminal context attached to AI requests is scrubbed of secrets
+    /// before sending (R5). Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_redact_context: Option<bool>,
+    /// The capability grants and command allow/deny lists for AI and MCP tool calls
+    /// (R4). Absent means the default policy: reads run, writes ask. Local to this
+    /// computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<ToolPolicy>,
+    /// Command template that opens a clicked file path in an external editor, such
+    /// as `code -g {path}:{line}:{col}` (R6). Absent means the system default
+    /// application. Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_editor: Option<String>,
 }
 
 impl Preferences {
@@ -416,6 +439,39 @@ impl Preferences {
     #[must_use]
     pub fn local_shells(&self) -> &[LocalShell] {
         self.local_shells.as_deref().unwrap_or_default()
+    }
+
+    /// Whether local shells get the shell integration injected (defaults to `true`).
+    #[must_use]
+    pub fn shell_integration(&self) -> bool {
+        self.shell_integration.unwrap_or(true)
+    }
+
+    /// Whether failed command blocks offer the AI hint (defaults to `true`).
+    #[must_use]
+    pub fn ai_failure_hint(&self) -> bool {
+        self.ai_failure_hint.unwrap_or(true)
+    }
+
+    /// Whether AI terminal context is redacted before sending (defaults to `true`).
+    #[must_use]
+    pub fn ai_redact_context(&self) -> bool {
+        self.ai_redact_context.unwrap_or(true)
+    }
+
+    /// The effective tool policy (defaults to [`ToolPolicy::default`]).
+    #[must_use]
+    pub fn tool_policy(&self) -> ToolPolicy {
+        self.tool_policy.clone().unwrap_or_default()
+    }
+
+    /// The external editor command template, when one is set and not blank.
+    #[must_use]
+    pub fn external_editor(&self) -> Option<&str> {
+        self.external_editor
+            .as_deref()
+            .map(str::trim)
+            .filter(|template| !template.is_empty())
     }
 }
 
@@ -565,9 +621,76 @@ mod tests {
             default_shell: Some("Git Bash".to_owned()),
             last_upload_dir: Some("/home/me/up".to_owned()),
             last_download_dir: Some("/home/me/down".to_owned()),
+            shell_integration: Some(false),
+            ai_failure_hint: Some(false),
+            ai_redact_context: Some(false),
+            tool_policy: Some({
+                let mut policy = ToolPolicy::default();
+                policy.set_grant(
+                    shellune_core::tool_policy::Capability::ExecuteCommand,
+                    shellune_core::tool_policy::Grant::Always,
+                );
+                policy.deny.push("rm -rf".to_owned());
+                policy
+            }),
+            external_editor: Some("code -g {path}:{line}:{col}".to_owned()),
         };
         store.save(&preferences).expect("saves");
         assert_eq!(store.load(), preferences);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn terminal_linkage_fields_default_and_leave_older_files_byte_identical() {
+        let defaults = Preferences::default();
+        assert!(defaults.shell_integration());
+        assert!(defaults.ai_failure_hint());
+        assert!(defaults.ai_redact_context());
+        assert!(defaults.tool_policy().is_default());
+        assert_eq!(defaults.external_editor(), None);
+
+        let older = Preferences {
+            theme: Some("dark".to_owned()),
+            ai_enabled: Some(true),
+            terminal_scrollback: Some(20_000),
+            ..Preferences::default()
+        };
+        let dir = scratch("linkage-legacy");
+        let store = PreferencesStore::at(&dir);
+        store.save(&older).expect("saves");
+        let before = std::fs::read(store.path()).expect("reads");
+        let text = String::from_utf8(before.clone()).expect("utf-8");
+        for field in [
+            "shell_integration",
+            "ai_failure_hint",
+            "ai_redact_context",
+            "tool_policy",
+            "external_editor",
+        ] {
+            assert!(!text.contains(field), "{field} leaked into {text}");
+        }
+        let loaded = store.load();
+        assert_eq!(loaded, older);
+        store.save(&loaded).expect("saves again");
+        assert_eq!(std::fs::read(store.path()).expect("reads"), before);
+
+        // A file written by an earlier build, byte for byte.
+        let legacy = "{\n  \"theme\": \"light\",\n  \"language\": \"zh\",\n  \"ai_enabled\": false,\n  \"terminal_ligatures\": true\n}";
+        std::fs::write(store.path(), legacy).expect("writes legacy");
+        let (from_legacy, problem) = store.load_reported();
+        assert_eq!(problem, None);
+        assert!(from_legacy.tool_policy.is_none());
+        store.save(&from_legacy).expect("rewrites");
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("reads"),
+            legacy
+        );
+
+        let blank_editor = Preferences {
+            external_editor: Some("   ".to_owned()),
+            ..Preferences::default()
+        };
+        assert_eq!(blank_editor.external_editor(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

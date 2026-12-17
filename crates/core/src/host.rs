@@ -412,6 +412,13 @@ pub struct HostConfig {
     /// Output patterns watched in sessions to this host only (R3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     triggers: Vec<Trigger>,
+    /// Whether an SSH session to this host types the shell integration bootstrap
+    /// once the remote shell is ready (R1).
+    ///
+    /// Off by default because it types a command into the remote shell; omitted
+    /// when false so older host records stay byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shell_integration: bool,
 }
 
 /// The stored shape of a host.
@@ -481,6 +488,9 @@ struct HostConfigWire {
     /// Absent in format 1 files.
     #[serde(default)]
     triggers: Vec<Trigger>,
+    /// Absent in files written before remote shell integration was stored.
+    #[serde(default)]
+    shell_integration: bool,
 }
 
 impl TryFrom<HostConfigWire> for HostConfig {
@@ -542,6 +552,7 @@ impl TryFrom<HostConfigWire> for HostConfig {
             proxy: wire.proxy,
             login_script: wire.login_script,
             triggers: wire.triggers,
+            shell_integration: wire.shell_integration,
         })
     }
 }
@@ -611,6 +622,7 @@ impl HostConfig {
             proxy: None,
             login_script: Vec::new(),
             triggers: Vec::new(),
+            shell_integration: false,
         })
     }
 
@@ -787,6 +799,14 @@ impl HostConfig {
     #[must_use]
     pub fn forward_agent(&self) -> bool {
         self.forward_agent
+    }
+
+    /// Whether SSH sessions to this host inject the shell integration bootstrap (R1).
+    ///
+    /// Off unless the user enabled it on this host.
+    #[must_use]
+    pub fn shell_integration(&self) -> bool {
+        self.shell_integration
     }
 
     /// What this host chose for its own keepalive and connect timeout (R20).
@@ -1105,6 +1125,13 @@ impl HostConfig {
     /// match older files.
     pub fn set_forward_agent(&mut self, forward: bool) {
         self.forward_agent = forward;
+    }
+
+    /// Enables or disables the remote shell integration bootstrap for this host (R1).
+    ///
+    /// Turning it off again omits the field on disk so records match older files.
+    pub fn set_shell_integration(&mut self, enabled: bool) {
+        self.shell_integration = enabled;
     }
 
     /// Records or clears this host's own connection values (R20).
@@ -4049,6 +4076,41 @@ mod sign_in_tests {
             !off_again.contains("\"forward_agent\""),
             "turning off must omit the field again: {off_again}"
         );
+    }
+
+    #[test]
+    fn shell_integration_defaults_off_and_older_records_round_trip_unchanged() {
+        let mut host = host();
+        assert!(!host.shell_integration());
+        let legacy_json = serde_json::to_string(&host).expect("serializes");
+        assert!(
+            !legacy_json.contains("shell_integration"),
+            "false default must be omitted: {legacy_json}"
+        );
+        let from_legacy: HostConfig = serde_json::from_str(&legacy_json).expect("deserializes");
+        assert!(!from_legacy.shell_integration());
+        assert_eq!(
+            serde_json::to_string(&from_legacy).expect("serializes"),
+            legacy_json,
+            "an older record must round-trip byte-identically"
+        );
+
+        host.set_shell_integration(true);
+        let enabled_json = serde_json::to_string(&host).expect("serializes");
+        assert!(
+            enabled_json.contains("\"shell_integration\":true"),
+            "{enabled_json}"
+        );
+        let from_enabled: HostConfig = serde_json::from_str(&enabled_json).expect("deserializes");
+        assert!(from_enabled.shell_integration());
+        assert_eq!(
+            serde_json::to_string(&from_enabled).expect("serializes"),
+            enabled_json
+        );
+
+        host.set_shell_integration(false);
+        let off_again = serde_json::to_string(&host).expect("serializes");
+        assert_eq!(off_again, legacy_json);
     }
 
     #[test]
