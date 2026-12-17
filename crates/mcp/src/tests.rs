@@ -5541,6 +5541,66 @@ fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
             POLICY_DENIED_CODE
         );
 
+        // 5. Reading the terminal set to Ask: MCP has no read prompt, so both read
+        // tools fail closed instead of reading silently.
+        let mut ask_reads = ToolPolicy::default();
+        ask_reads.set_grant(Capability::ReadTerminal, Grant::Ask);
+        shared.set(ask_reads);
+        for (tool, args) in [
+            (
+                "read_terminal_output",
+                json!({ "session_id": "sess-live-1" }),
+            ),
+            (
+                "read_command_blocks",
+                json!({ "session_id": "sess-live-1" }),
+            ),
+        ] {
+            let read = call_tool(addr, token.expose(), &sid, tool, args).await;
+            assert_eq!(read["result"]["isError"], true, "{read}");
+            let error = &read["result"]["structuredContent"]["error"];
+            assert_eq!(error["code"], POLICY_DENIED_CODE, "{read}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("read_terminal") && m.contains("ask")),
+                "{error}"
+            );
+            assert!(
+                read["result"]["structuredContent"].get("text").is_none(),
+                "no terminal content may leak: {read}"
+            );
+            let event = last_event();
+            assert_eq!(event.tool_name, tool);
+            assert_eq!(event.outcome, McpAuditOutcome::Denied);
+            assert!(rx.try_recv().is_none(), "a read must not prompt");
+        }
+
+        // Always (and the default) lets reads run.
+        let mut always_reads = ToolPolicy::default();
+        always_reads.set_grant(Capability::ReadTerminal, Grant::Always);
+        shared.set(always_reads);
+        let read = call_tool(
+            addr,
+            token.expose(),
+            &sid,
+            "read_terminal_output",
+            json!({ "session_id": "sess-live-1" }),
+        )
+        .await;
+        assert_eq!(read["result"]["isError"], false, "{read}");
+        assert_eq!(last_event().outcome, McpAuditOutcome::ReadAllowed);
+        shared.set(ToolPolicy::default());
+        let read = call_tool(
+            addr,
+            token.expose(),
+            &sid,
+            "read_command_blocks",
+            json!({ "session_id": "sess-live-1" }),
+        )
+        .await;
+        assert_eq!(read["result"]["isError"], false, "{read}");
+
         // Unmapped read tools are never affected.
         let hosts = call_tool(addr, token.expose(), &sid, "list_hosts", json!({})).await;
         assert_eq!(hosts["result"]["isError"], false);

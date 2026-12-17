@@ -1244,7 +1244,11 @@ impl ToolDispatchResult {
         }
     }
 
-    fn policy_denied(reason: &DenyReason, target_summary: Option<String>, high_risk: bool) -> Self {
+    fn policy_denied(
+        reason: &dyn std::fmt::Display,
+        target_summary: Option<String>,
+        high_risk: bool,
+    ) -> Self {
         let message = format!("{POLICY_DENIED_PREFIX}{reason}");
         Self {
             outcome: ToolCallOutcome::Result(tool_structured_error(
@@ -1414,11 +1418,22 @@ async fn dispatch_tool_call_inner(
 ) -> ToolDispatchResult {
     // Read tools never reach an approval prompt, so their capability is checked
     // here; write tools are checked with their full payload in `await_approval`.
-    if Capability::for_tool(tool_name).is_some_and(Capability::is_read_only)
-        && let PolicyDecision::Deny(reason) =
-            policy.handle.snapshot().decide(tool_name, None, false)
-    {
-        return ToolDispatchResult::policy_denied(&reason, None, false);
+    if let Some(capability) = Capability::for_tool(tool_name).filter(|c| c.is_read_only()) {
+        match policy.handle.snapshot().decide(tool_name, None, false) {
+            PolicyDecision::Run => {}
+            PolicyDecision::Deny(reason) => {
+                return ToolDispatchResult::policy_denied(&reason, None, false);
+            }
+            // There is no approval prompt for reads, so a read the user wants to
+            // approve one by one is refused rather than run silently.
+            PolicyDecision::Ask => {
+                return ToolDispatchResult::policy_denied(
+                    &ReadAskUnsupported(capability),
+                    None,
+                    false,
+                );
+            }
+        }
     }
 
     let args_value = if raw_arguments.is_null() {
@@ -2743,6 +2758,21 @@ impl<'a> PolicyCheck<'a> {
             handle,
             auto_approved: AtomicBool::new(false),
         }
+    }
+}
+
+/// A read tool whose capability is set to ask: MCP clients cannot be prompted for
+/// reads, so the call fails closed.
+struct ReadAskUnsupported(Capability);
+
+impl std::fmt::Display for ReadAskUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "capability `{}` is set to ask, and MCP clients cannot be prompted for reads; \
+             set it to always allow to permit this tool",
+            self.0
+        )
     }
 }
 
