@@ -430,3 +430,376 @@ fn a_high_risk_mcp_request_offers_no_always_allow(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("mcp.approval.banner").is_some());
     assert!(cx.debug_bounds("mcp.approval.always_allow").is_none());
 }
+
+/// Like [`assistant_window`], with one SSH host connected through a scripted attempt
+/// so the assistant's terminal tools have a live pane. Returns the session too.
+fn assistant_with_live_terminal<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &TempDir,
+    secrets: &Arc<shellune_storage::MemorySecrets>,
+    server: &shellune_ai::testing::MockAiServer,
+    policy: Option<ToolPolicy>,
+) -> (Entity<ShelluneView>, &'a mut VisualTestContext, SessionId) {
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    seed_plain_ai_providers(dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, dir, secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let session = live_remote(cx, &view);
+    cx.update(|_window, app| {
+        let pane = view
+            .read(app)
+            .pane_for_test(session)
+            .expect("live terminal pane")
+            .clone();
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(b"policy-marker-output\r\n$ ", cx);
+        });
+    });
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut prefs = view.current_preferences_for_test();
+            prefs.tool_policy = policy;
+            view.use_saved_preferences_for_test(&prefs, cx);
+            view.open_ai_panel(cx);
+            view.ai_set_assistant_mode(true, cx);
+        });
+    });
+    cx.run_until_parked();
+    (view, cx, session)
+}
+
+fn conversation(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> String {
+    cx.update(|_window, app| view.read(app).ai_conversation_id_for_test())
+}
+
+fn pending_tool(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Option<String> {
+    let conv = conversation(cx, view);
+    cx.update(|_window, app| view.read(app).ai_pending_approval_tool_for_test(&conv))
+}
+
+/// Waits until the conversation on screen shows an approval card for `tool`.
+fn wait_for_pending_here(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, tool: &str) {
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if pending_tool(cx, view).as_deref() == Some(tool) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("expected a pending approval for {tool}");
+}
+
+fn sent_bytes(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    session: SessionId,
+) -> Vec<u8> {
+    cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session)
+            .expect("pane")
+            .read(app)
+            .sent()
+            .to_vec()
+    })
+}
+
+fn sent_contains(sent: &[u8], needle: &str) -> bool {
+    sent.windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+fn tool_records(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+) -> Vec<shellune_storage::AiStoredToolRecord> {
+    let conv = conversation(cx, view);
+    cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv))
+        .into_iter()
+        .flat_map(|message| message.tool_records)
+        .collect()
+}
+
+fn execute_call(command: &str) -> serde_json::Value {
+    serde_json::json!({ "command": command })
+}
+
+/// Asks the assistant to run `command` and returns once the model got its result.
+fn run_command_call(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    server: &shellune_ai::testing::MockAiServer,
+    command: &str,
+) {
+    server.enqueue(tool_call_reply(
+        "call_exec",
+        "execute_terminal_command",
+        execute_call(command),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Done."],
+    ));
+    send(cx, view, "Run it");
+    wait_for_ai_stream(cx, view);
+}
+
+#[gpui::test]
+fn executing_commands_set_to_never_refuses_the_command_with_the_reason_in_the_transcript(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("tool-policy-exec-never");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let mut policy = ToolPolicy::default();
+    policy.set_grant(Capability::ExecuteCommand, Grant::Never);
+    let (view, cx, session) =
+        assistant_with_live_terminal(cx, &dir, &secrets, &server, Some(policy));
+
+    run_command_call(cx, &view, &server, "uname -a");
+
+    assert_eq!(pending_tool(cx, &view), None, "no card for a refused call");
+    assert!(
+        !sent_contains(&sent_bytes(cx, &view, session), "uname -a"),
+        "nothing reaches the terminal"
+    );
+    let results = tool_results(&server);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].contains("Refused by the Shellune tool policy"),
+        "{}",
+        results[0]
+    );
+    let records = tool_records(cx, &view);
+    let record = records
+        .first()
+        .expect("the refused call is in the transcript");
+    assert_eq!(record.tool_name, "execute_terminal_command");
+    assert_eq!(record.status, "policy_denied");
+    assert!(
+        record
+            .result_summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("Refused by the Shellune tool policy")),
+        "the transcript shows the reason: {:?}",
+        record.result_summary
+    );
+}
+
+#[gpui::test]
+fn an_allow_listed_command_runs_without_a_card_and_others_still_ask(cx: &mut TestAppContext) {
+    let dir = TempDir::new("tool-policy-allow-list");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let policy = ToolPolicy {
+        allow: vec!["git status".to_owned()],
+        ..ToolPolicy::default()
+    };
+    let (view, cx, session) =
+        assistant_with_live_terminal(cx, &dir, &secrets, &server, Some(policy));
+
+    run_command_call(cx, &view, &server, "git status");
+    assert_eq!(
+        pending_tool(cx, &view),
+        None,
+        "the allow list skips the card"
+    );
+    assert!(
+        sent_contains(&sent_bytes(cx, &view, session), "git status\r"),
+        "the allowed command was submitted"
+    );
+    let records = tool_records(cx, &view);
+    assert_eq!(
+        records.last().map(|record| record.status.as_str()),
+        Some("ok")
+    );
+
+    server.enqueue(tool_call_reply(
+        "call_push",
+        "execute_terminal_command",
+        execute_call("git push"),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Pushed."],
+    ));
+    send(cx, &view, "Now push");
+    wait_for_pending_here(cx, &view, "execute_terminal_command");
+    assert!(cx.debug_bounds("ai.approval.approve").is_some());
+    assert!(
+        !sent_contains(&sent_bytes(cx, &view, session), "git push"),
+        "a command off the list waits for the card"
+    );
+}
+
+#[gpui::test]
+fn a_deny_listed_command_is_refused_without_a_card(cx: &mut TestAppContext) {
+    let dir = TempDir::new("tool-policy-deny-list");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let policy = ToolPolicy {
+        deny: vec!["rm -rf".to_owned()],
+        ..ToolPolicy::default()
+    };
+    let (view, cx, session) =
+        assistant_with_live_terminal(cx, &dir, &secrets, &server, Some(policy));
+
+    run_command_call(cx, &view, &server, "rm -rf /tmp/x");
+
+    assert_eq!(pending_tool(cx, &view), None);
+    assert!(!sent_contains(&sent_bytes(cx, &view, session), "rm -rf"));
+    let results = tool_results(&server);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].contains("Refused by the Shellune tool policy"),
+        "{}",
+        results[0]
+    );
+    let records = tool_records(cx, &view);
+    assert_eq!(
+        records.first().map(|record| record.status.as_str()),
+        Some("policy_denied")
+    );
+}
+
+#[gpui::test]
+fn a_high_risk_command_still_asks_when_executing_is_always_allowed(cx: &mut TestAppContext) {
+    let dir = TempDir::new("tool-policy-high-risk");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let mut policy = ToolPolicy::default();
+    policy.set_grant(Capability::ExecuteCommand, Grant::Always);
+    let (view, cx, session) =
+        assistant_with_live_terminal(cx, &dir, &secrets, &server, Some(policy));
+
+    server.enqueue(tool_call_reply(
+        "call_reboot",
+        "execute_terminal_command",
+        execute_call("sudo reboot"),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Rebooting."],
+    ));
+    send(cx, &view, "Reboot the box");
+    wait_for_pending_here(cx, &view, "execute_terminal_command");
+    assert!(
+        !sent_contains(&sent_bytes(cx, &view, session), "sudo reboot"),
+        "high risk waits for the card even under Always"
+    );
+    assert!(
+        cx.debug_bounds("ai.approval.always_allow").is_none(),
+        "a high-risk card offers no always-allow"
+    );
+}
+
+#[gpui::test]
+fn reading_the_terminal_set_to_ask_shows_a_read_card_and_reads_only_after_approval(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("tool-policy-read-ask");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let mut policy = ToolPolicy::default();
+    policy.set_grant(Capability::ReadTerminal, Grant::Ask);
+    let (view, cx, _session) =
+        assistant_with_live_terminal(cx, &dir, &secrets, &server, Some(policy));
+
+    server.enqueue(tool_call_reply(
+        "call_read",
+        "read_terminal_output",
+        serde_json::json!({}),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["I see it."],
+    ));
+    send(cx, &view, "What is on my terminal?");
+    wait_for_pending_here(cx, &view, "read_terminal_output");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("ai.approval.read_note").is_some(),
+        "the card explains it is a read"
+    );
+    assert_eq!(
+        server.recorded_requests().len(),
+        1,
+        "nothing is read before approval"
+    );
+
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    let results = tool_results(&server);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].contains("policy-marker-output"),
+        "the approved read returns the terminal text: {}",
+        results[0]
+    );
+    let records = tool_records(cx, &view);
+    assert_eq!(
+        records.first().map(|record| record.status.as_str()),
+        Some("ok")
+    );
+}
+
+#[gpui::test]
+fn a_grant_changed_on_the_permissions_page_reaches_the_running_mcp_server(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_mcp_enabled(true, cx));
+    });
+    cx.run_until_parked();
+    let (port, token) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().expect("port"),
+            v.mcp_token_for_test().expect("token"),
+        )
+    });
+    let sid = mcp_initialize_session(cx, port, &token);
+
+    // Never for executing commands, set on the page while the server runs.
+    click(cx, "nav.settings");
+    click(cx, "settings.category.workspace");
+    scroll_fully_into_view(
+        cx,
+        "settings.scroll",
+        "settings.tool_policy.execute_command",
+    );
+    click(cx, "settings.tool_policy.execute_command.0");
+
+    let rx = spawn_mcp_post(
+        port,
+        Some(token),
+        None,
+        Some(sid),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":30,"method":"tools/call",
+            "params":{"name":"execute_terminal_command","arguments":{
+                "session_id": session.to_string(),
+                "command": "uname -a"
+            }}
+        })
+        .to_string(),
+    );
+    let reply = pump_until_mcp_reply(cx, &rx).expect("a refused call replies at once");
+    let json: serde_json::Value = serde_json::from_str(&reply.body).expect("json");
+    assert_eq!(json["result"]["isError"].as_bool(), Some(true), "{json}");
+    assert!(
+        reply.body.contains("policy_denied"),
+        "the server applies the new grant: {}",
+        reply.body
+    );
+    assert!(
+        cx.debug_bounds("mcp.approval.banner").is_none(),
+        "a refused call never asks"
+    );
+    assert!(!sent_contains(&sent_bytes(cx, &view, session), "uname -a"));
+}
