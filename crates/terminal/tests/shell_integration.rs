@@ -123,10 +123,34 @@ impl Rig {
         self.core.snapshot().text().join("\n")
     }
 
+    /// Types `line`, waits for its echo, then presses Enter on its own, the way a
+    /// person would. PSReadLine on Unix reads cursor-position replies from the
+    /// same input, and an Enter that arrives while it waits for one can be lost.
     fn type_line(&mut self, line: &str) {
-        let mut bytes = line.as_bytes().to_vec();
-        bytes.push(b'\r');
-        self.pty.write(&bytes).expect("the shell accepts input");
+        if !line.is_empty() {
+            let written = self.transcript.len();
+            self.pty
+                .write(line.as_bytes())
+                .expect("the shell accepts input");
+            self.wait(&format!("the echo of `{line}`"), |rig| {
+                rig.transcript.len() > written
+            });
+            self.settle();
+        }
+        self.pty.write(b"\r").expect("the shell accepts input");
+    }
+
+    /// Waits until the shell has written nothing new for a moment.
+    fn settle(&mut self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let seen = self.transcript.len();
+            std::thread::sleep(Duration::from_millis(150));
+            self.pump();
+            if self.transcript.len() == seen || Instant::now() >= deadline {
+                return;
+            }
+        }
     }
 
     /// The blocks that ended. The prompt being typed at is listed as a running
