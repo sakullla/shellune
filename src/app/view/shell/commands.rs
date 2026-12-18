@@ -5,7 +5,15 @@ use crate::app::snippets::body_preview;
 use gpui::{StyledText, uniform_list};
 use shellune_core::{Snippet, Template, TemplatePart};
 
-const ROW_HEIGHT: f32 = 54.0;
+use crate::app::view::snippet_use::COMMAND_ROW_HEIGHT;
+
+const SPLIT_MIN_WIDTH: f32 = 706.0;
+const FULL_SIDEBAR_MIN_WIDTH: f32 = 840.0;
+const WORKSPACE_RESERVED_HEIGHT: f32 = 252.0;
+const CONTENT_MIN_HEIGHT: f32 = 158.0;
+const CONTENT_MAX_HEIGHT: f32 = 414.0;
+const CODE_MIN_HEIGHT: f32 = 52.0;
+const CODE_LINE_HEIGHT: f32 = 22.0;
 
 impl ShelluneView {
     fn clear_command_filters(&mut self, cx: &mut Context<Self>) {
@@ -73,7 +81,7 @@ impl ShelluneView {
         total: usize,
         available: Pixels,
     ) -> Pixels {
-        let row = metrics.scale(ROW_HEIGHT);
+        let row = metrics.scale(COMMAND_ROW_HEIGHT);
         row * (available / row).floor().max(1.).min(total as f32)
     }
 
@@ -81,9 +89,11 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let viewport = window.viewport_size();
-        let side_by_side = viewport.width >= metrics.scale(706.0);
-        let height = (viewport.height - metrics.scale(252.0))
-            .clamp(metrics.scale(158.0), metrics.scale(414.0));
+        let side_by_side = viewport.width >= metrics.scale(SPLIT_MIN_WIDTH);
+        let height = (viewport.height - metrics.scale(WORKSPACE_RESERVED_HEIGHT)).clamp(
+            metrics.scale(CONTENT_MIN_HEIGHT),
+            metrics.scale(CONTENT_MAX_HEIGHT),
+        );
         let matches = self.snippet_panel.results(&self.snippets);
         let count = matches.len();
         let total = self.snippets.snippets().len();
@@ -111,7 +121,7 @@ impl ShelluneView {
         let list = if count == 0 {
             div()
                 .debug_selector(|| "snippets.search.empty".to_owned())
-                .h(visible.max(metrics.scale(108.0)))
+                .h(visible.max(metrics.scale(COMMAND_ROW_HEIGHT * 2.0)))
                 .flex()
                 .flex_col()
                 .justify_center()
@@ -163,7 +173,7 @@ impl ShelluneView {
                     self.snippet_panel.scroll(),
                 ))
         };
-        let small = viewport.width < metrics.scale(840.0);
+        let small = viewport.width < metrics.scale(FULL_SIDEBAR_MIN_WIDTH);
         let left = div()
             .flex()
             .flex_col()
@@ -433,7 +443,7 @@ impl ShelluneView {
             components::ControlState::Resting
         };
         components::list_row_frame(state, metrics)
-            .h(metrics.scale(ROW_HEIGHT))
+            .h(metrics.scale(COMMAND_ROW_HEIGHT))
             .cursor_pointer()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -649,12 +659,12 @@ impl ShelluneView {
                 div()
                     .id(SharedString::from(format!("snippet.code.{id}")))
                     .debug_selector(|| "snippet.detail.code".to_owned())
-                    .min_h(metrics.scale(52.0))
+                    .min_h(metrics.scale(CODE_MIN_HEIGHT))
                     .max_h(height * 0.53)
                     .overflow_scroll()
                     .font_family(terminal::monospace_family())
                     .text_size(metrics.label_size())
-                    .line_height(metrics.scale(22.0))
+                    .line_height(metrics.scale(CODE_LINE_HEIGHT))
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(code),
             );

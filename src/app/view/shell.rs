@@ -3500,7 +3500,11 @@ impl ShelluneView {
                     cx,
                 );
                 if let Some(session) = self.active {
-                    self.snippet_note = Some(SnippetNote { session, toast });
+                    self.snippet_note = Some(SnippetNote {
+                        session,
+                        toast,
+                        report_submission: execute,
+                    });
                 }
                 cx.notify();
             }

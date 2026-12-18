@@ -61569,6 +61569,11 @@ async fn broadcast_skips_disconnected_members_and_closes_cleanly(cx: &mut TestAp
             view.update(app, |view, cx| view.use_snippet(snippet, true, cx));
         });
         cx.run_until_parked();
+        assert!(cx.update(|_, app| view.read(app).paste_prompt_open_for_test(app)));
+        for (pane, count) in panes.iter().zip(&before) {
+            assert_eq!(typed(cx, pane).len(), *count, "nothing before confirmation");
+        }
+        click(cx, "terminal.paste.confirm");
         assert_eq!(
             typed(cx, &panes[0]).len(),
             before[0],
@@ -66548,12 +66553,23 @@ async fn r12_paste_confirmation_cancel_session_close_and_target_isolation(cx: &m
             "a line that really was inserted says so: {entries:?}"
         );
 
-        // The same holds for running one: it is written and submitted before it is reported.
+        // Even a one-line run waits for confirmation before reporting submission.
         let before = snippet_sent(cx, &view, session);
         cx.update(|_window, app| {
             view.update(app, |view, cx| view.use_snippet(plain, true, cx));
         });
         cx.run_until_parked();
+        assert_eq!(snippet_sent(cx, &view, session), before);
+        let entries = claims(cx);
+        assert!(waits(&entries));
+        assert!(
+            !entries
+                .iter()
+                .any(|(tone, title)| *tone == Tone::Positive
+                    && title == copy::ENGLISH_UX.snippet_sent)
+        );
+        click(cx, "terminal.paste.confirm");
+        assert!(!waits(&claims(cx)));
         assert_eq!(
             snippet_sent(cx, &view, session),
             [before, b"cargo build\r".to_vec()].concat(),

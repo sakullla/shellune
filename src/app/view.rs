@@ -401,6 +401,8 @@ struct SnippetNote {
     session: SessionId,
     /// The toast that says so, so it can be taken away before it expires.
     toast: u64,
+    /// A shortcut run reports submission only once the user accepts it.
+    report_submission: bool,
 }
 
 /// One or more files dragged from one column onto the other.
@@ -7128,27 +7130,28 @@ impl ShelluneView {
             .take()
             .filter(|editor| editor.session == id)
             .map(|editor| editor.area.read(cx).text().to_owned());
-        let wrote = match edited {
-            Some(text) => {
-                let non_empty = !text.is_empty();
-                pane.update(cx, |pane, cx| {
-                    pane.confirm_edited_paste(&text, cx);
-                });
-                non_empty
-            }
-            None => {
-                pane.update(cx, |pane, cx| {
-                    pane.confirm_paste(cx);
-                });
-                true
-            }
-        };
+        let report_submission = self
+            .snippet_note
+            .is_some_and(|note| note.session == id && note.report_submission)
+            && pane.read(cx).pending_paste_runs()
+            && (pane.read(cx).state().accepts_input()
+                || (pane.read(cx).pending_paste_broadcasts()
+                    && self
+                        .broadcast_group_of(id)
+                        .is_some_and(|group| self.broadcast_reach(group, cx).0 > 0)));
+        let wrote = pane.update(cx, |pane, cx| match edited {
+            Some(text) => pane.confirm_edited_paste(&text, cx) && !text.is_empty(),
+            None => pane.confirm_paste(cx),
+        });
         if wrote {
             self.notes_on_runbook_paste_confirmed(id, &pane, cx);
         } else {
             self.notes_on_runbook_paste_cancelled(id);
         }
         self.settle_after_paste_answer(id, cx);
+        if wrote && report_submission {
+            self.toast(Tone::Positive, copy::ux().snippet_sent, None, cx);
+        }
         true
     }
 

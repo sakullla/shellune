@@ -37,6 +37,10 @@ use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
 /// Wide enough for a host row with its steps on one line and an output pane beside the
 /// list; the dialog falls back to the viewport minus its margin at 720 pixels.
 const BATCH_DIALOG_WIDTH: f32 = 1040.0;
+const TWO_COLUMN_MIN_WIDTH: f32 = 900.0;
+const INLINE_TABS_MIN_WIDTH: f32 = 700.0;
+const SIDEBAR_WIDTH: f32 = 352.0;
+const TASK_PREVIEW_MAX_HEIGHT: f32 = 210.0;
 
 /// The tallest the saved tasks and the stored runs grow before they scroll.
 const LIST_MAX_HEIGHT: f32 = 320.0;
@@ -920,7 +924,7 @@ impl ShelluneView {
     fn batch_library_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let wide = window.viewport_size().width >= metrics.scale(900.0);
+        let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             ux.batch_library_title.to_owned(),
@@ -1049,7 +1053,7 @@ impl ShelluneView {
                     .min_w_0()
                     .gap(metrics.scale(spacing::TIGHT))
                     .when(wide, |pane| {
-                        pane.w(metrics.scale(352.0))
+                        pane.w(metrics.scale(SIDEBAR_WIDTH))
                             .flex_none()
                             .pr(metrics.scale(spacing::LOOSE))
                             .border_r_1()
@@ -1193,7 +1197,7 @@ impl ShelluneView {
         let mut commands = div()
             .id(SharedString::from(format!("batch.library.code.{id}")))
             .overflow_y_scroll()
-            .max_h(metrics.scale(210.0))
+            .max_h(metrics.scale(TASK_PREVIEW_MAX_HEIGHT))
             .rounded(px(radius::MEDIUM))
             .bg(theme::swatch(palette::SURFACE_SUNKEN))
             .p(metrics.scale(spacing::SNUG))
@@ -1259,7 +1263,7 @@ impl ShelluneView {
     fn batch_history_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let wide = window.viewport_size().width >= metrics.scale(900.0);
+        let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             ux.batch_history_title.to_owned(),
@@ -2074,8 +2078,8 @@ impl ShelluneView {
     fn batch_preview_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let wide = window.viewport_size().width >= metrics.scale(900.0);
-        let inline_tabs = window.viewport_size().width >= metrics.scale(700.0);
+        let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
+        let inline_tabs = window.viewport_size().width >= metrics.scale(INLINE_TABS_MIN_WIDTH);
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             ux.batch_title.to_owned(),
@@ -2118,7 +2122,7 @@ impl ShelluneView {
             .batch_targets_section(wide, window, cx)
             .when(wide, |pane| {
                 pane.flex_none()
-                    .w(metrics.scale(352.0))
+                    .w(metrics.scale(SIDEBAR_WIDTH))
                     .pr(metrics.scale(spacing::LOOSE))
                     .border_r_1()
                     .border_color(theme::swatch(palette::BORDER))
@@ -2388,7 +2392,7 @@ impl ShelluneView {
                     .id("batch.steps.scroll")
                     .flex()
                     .flex_col()
-                    .max_h(metrics.scale(320.0))
+                    .max_h(metrics.scale(LIST_MAX_HEIGHT))
                     .overflow_y_scroll()
                     .child(fields.flex_none()),
             )
@@ -2518,7 +2522,7 @@ impl ShelluneView {
             .task()
             .name()
             .map_or_else(|| ux.batch_title.to_owned(), str::to_owned);
-        let wide = window.viewport_size().width >= metrics.scale(900.0);
+        let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             title,

@@ -38,6 +38,9 @@ const FILL_WIDTH: f32 = 620.0;
 
 /// The tallest the chooser's list grows before it scrolls.
 const PICKER_LIST_MAX_HEIGHT: f32 = 324.0;
+const PICKER_RESERVED_HEIGHT: f32 = 212.0;
+pub(super) const COMMAND_ROW_HEIGHT: f32 = 54.0;
+const PREVIEW_LINE_HEIGHT: f32 = 20.0;
 
 /// The tallest the preview of the filled-in command grows before it scrolls.
 const PREVIEW_MAX_HEIGHT: f32 = 140.0;
@@ -704,7 +707,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .flex_none()
-                    .min_h(metrics.scale(20.0))
+                    .min_h(metrics.scale(PREVIEW_LINE_HEIGHT))
                     .whitespace_normal()
                     .child(SharedString::from(line.trim_end_matches('\r').to_owned())),
             );
@@ -1077,7 +1080,8 @@ impl ShelluneView {
             metrics,
             self.snippets.snippets().len(),
             metrics.scale(PICKER_LIST_MAX_HEIGHT).min(
-                (window.viewport_size().height - metrics.scale(212.)).max(metrics.scale(108.)),
+                (window.viewport_size().height - metrics.scale(PICKER_RESERVED_HEIGHT))
+                    .max(metrics.scale(COMMAND_ROW_HEIGHT * 2.0)),
             ),
         );
         let list = if matches.is_empty() {
@@ -1089,7 +1093,7 @@ impl ShelluneView {
                 strings.picker_no_match
             };
             div()
-                .h(height.max(metrics.scale(54.)))
+                .h(height.max(metrics.scale(COMMAND_ROW_HEIGHT)))
                 .py(metrics.scale(spacing::SNUG))
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
