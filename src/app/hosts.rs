@@ -2840,8 +2840,7 @@ impl HostsPanel {
     /// typed `user@host` finds the host saved at that address (ADR-3).
     fn search_hits(&self, host: &HostConfig) -> bool {
         host_matches(host, &self.search)
-            || host
-                .target()
+            || ssh_address(host)
                 .to_lowercase()
                 .contains(&self.search.trim().to_lowercase())
     }
@@ -4017,6 +4016,16 @@ impl HostFilter {
 // ---------------------------------------------------------------------------
 // The home dashboard (R1)
 // ---------------------------------------------------------------------------
+
+/// The pasteable SSH endpoint. Brackets keep a non-default port separate
+/// from the last component of an IPv6 address.
+pub(crate) fn ssh_address(host: &HostConfig) -> String {
+    if host.address().contains(':') && !host.address().starts_with('[') {
+        format!("{}@[{}]:{}", host.user(), host.address(), host.port())
+    } else {
+        host.target()
+    }
+}
 
 /// An address typed into the home page's quick-connect bar: `user@host[:port]`.
 ///

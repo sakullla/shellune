@@ -2116,7 +2116,6 @@ impl ShelluneView {
         let (id, position) = self.host_menu?;
         let record = self.book.connection(id)?;
         let is_ssh = record.protocol() == shellune_core::ProtocolKind::Ssh;
-        let target = self.record_target(&record);
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
@@ -2243,10 +2242,8 @@ impl ShelluneView {
                     false,
                 )
                 .on_click(cx.listener(move |this, _event, window, cx| {
-                    let copied = target.clone();
                     this.close_host_menu(window, cx);
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied));
-                    window.dispatch_action(Box::new(crate::app::actions::ShowCopied), cx);
+                    this.copy_host_address(id, window, cx);
                 })),
             )
             .child(

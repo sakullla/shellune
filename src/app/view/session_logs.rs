@@ -175,6 +175,15 @@ impl LogBrowser {
 }
 
 impl ShelluneView {
+    fn log_target(&self, session: &Session) -> String {
+        self.panes
+            .iter()
+            .find(|pane| pane.tag == session.tag())
+            .and_then(|pane| pane.resume.as_ref())
+            .map(home::ResumeIdentity::log_target)
+            .unwrap_or_else(|| self.target_of(session))
+    }
+
     pub(crate) fn start_session_log(&mut self, id: SessionId, cx: &mut Context<Self>) {
         let Some(pane) = self.pane_for(id).cloned() else {
             return;
@@ -190,7 +199,7 @@ impl ShelluneView {
         let root = self.store.root();
         let started_at = remote::now_unix();
         let source = session.title().to_owned();
-        let target = self.target_of(session);
+        let target = self.log_target(session);
         let start = || -> Result<PathBuf, String> {
             let logs = SessionLogs::load(root)?;
             let dir = logs.prepare_directory(root)?;
@@ -348,7 +357,7 @@ impl ShelluneView {
         .detach();
         let target = id
             .and_then(|id| self.workspace.session(id))
-            .map(|session| self.target_of(session));
+            .map(|session| self.log_target(session));
         self.field_focus_pending = Some(search.read(cx).focus_handle().clone());
         self.log_browser = Some(LogBrowser {
             search,

@@ -6,7 +6,6 @@ use gpui::{
 };
 use shellune_core::{
     BindExposure, ForwardFault, ForwardId, ForwardKind, ForwardRule, HostConfig, HostId, SessionId,
-    SessionKind, SessionState,
 };
 use shellune_ssh::{ForwardCommand, ForwardFailure};
 use shellune_storage::ForwardStore;
@@ -357,7 +356,7 @@ impl ShelluneView {
                 .font_family(crate::app::terminal::monospace_family())
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
-                .children(chosen.map(|host| SharedString::from(host.target()))),
+                .children(chosen.map(|host| SharedString::from(self.saved_ssh_target(host)))),
         )
         .child(icons::icon(
             if open {
@@ -459,7 +458,7 @@ impl ShelluneView {
                             .font_family(crate::app::terminal::monospace_family())
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(host.target())),
+                            .child(SharedString::from(self.saved_ssh_target(host))),
                     )
                     .on_click(cx.listener(move |view, _event, window, cx| {
                         view.pick_forward_host(id, window, cx);
@@ -880,11 +879,7 @@ impl ShelluneView {
             .items()
             .iter()
             .find_map(|session| {
-                let SessionKind::Remote { host: saved } = session.kind() else {
-                    return None;
-                };
-                if *saved == host
-                    && matches!(session.state(), SessionState::Connected)
+                if self.reusable_ssh(host, session)
                     // A forwarding listener is an SSH capability; asking the set keeps a
                     // protocol without one from ever being offered as its carrier (R18).
                     && self
@@ -950,8 +945,8 @@ impl ShelluneView {
         let ids: Vec<SessionId> = self.forward_carriers.keys().copied().collect();
         let mut changed = false;
         for id in ids {
-            let dead = self.forward_carriers.get_mut(&id).is_some_and(|link| {
-                link.drain().iter().any(|event| {
+            let dead = self.forward_carriers.get_mut(&id).is_some_and(|carrier| {
+                carrier.link.drain().iter().any(|event| {
                     matches!(
                         event,
                         crate::app::remote::LinkEvent::Exited { .. }
@@ -983,6 +978,18 @@ impl ShelluneView {
             let Some(rule) = self.forwards.book().rule(id).cloned() else {
                 continue;
             };
+            // A record, a nested gateway or the rule's through-host may
+            // have changed while authentication was in progress.
+            if self
+                .workspace
+                .session(session)
+                .and_then(|live| self.current_ssh_route(rule.host(), live))
+                .is_none()
+            {
+                let words = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
+                self.report_forward_action_error(words.host_route_changed.to_owned(), cx);
+                continue;
+            }
             // Exposure was already accepted before this connection was dialled.
             // Re-arm it: the first confirmation was spent when the dial was chosen.
             if rule.needs_exposure_confirmation() {

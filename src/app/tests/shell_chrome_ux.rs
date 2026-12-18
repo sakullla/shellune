@@ -1178,3 +1178,218 @@ async fn same_named_records_show_their_routes_and_domains_in_both_layouts(cx: &m
         assert_eq!(actual, expected);
     }
 }
+
+#[gpui::test]
+async fn host_copy_address_omits_proxy_and_jump_path(cx: &mut TestAppContext) {
+    let dir = TempDir::new("host-copy-endpoint");
+    let mut gateway = stored_host("gateway", "192.0.2.1", 22, "admin", None);
+    gateway.set_proxy(Some(test_proxy(None))).unwrap();
+    let mut host = stored_host("app", "2001:db8::2", 2202, "ops", None);
+    let expected = "ops@[2001:db8::2]:2202";
+    host.set_jumps([gateway.id()]);
+    seed(&dir.store(), vec![host.clone(), gateway]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    assert!(cx.update(|_, app| {
+        view.read(app)
+            .saved_target(host.id())
+            .unwrap()
+            .contains('→')
+    }));
+    type_into(cx, "hosts.search", "app");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(expected.to_owned())
+    );
+    cx.update(|_, app| app.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.copy_target");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(expected.to_owned())
+    );
+    let parsed = crate::app::hosts::parse_quick_target(expected).unwrap();
+    assert_eq!(parsed.host, host.address());
+    assert_eq!(parsed.port, Some(2202));
+    clear_field(cx, "hosts.search", "app".len());
+    type_into(cx, "hosts.search", expected);
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_cursor()),
+        Some(host.id())
+    );
+}
+
+#[gpui::test]
+async fn proxy_command_history_follows_the_same_endpoint_across_languages(cx: &mut TestAppContext) {
+    use shellune_storage::session_logs::SessionLogs;
+    let dir = TempDir::new("host-log-locale");
+    let mut host = stored_host("web", "server.example.com", 22, "ops", None);
+    host.set_proxy_command(Some("proxy --secret hidden-value"))
+        .unwrap();
+    seed(&dir.store(), vec![host]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_, app| view.update(app, |view, cx| view.set_capture_locale(Locale::Chinese, cx)));
+    let first = live_remote(cx, &view);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.start_session_log(first, cx);
+            view.stop_session_log(first, cx);
+            view.set_capture_locale(Locale::English, cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "nav.hosts");
+    click(cx, "hosts.connect.0");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+            view.pump_remote_once(cx);
+            let second = view.active_session().unwrap();
+            assert_ne!(first, second);
+            view.open_session_logs(Some(second), cx);
+            assert_eq!(view.session_logs_for_test().unwrap().0, 1);
+        })
+    });
+    let logs = SessionLogs::load(&dir.path()).unwrap();
+    assert_eq!(
+        logs.entries[0].target,
+        "ProxyCommand → ops@server.example.com:22"
+    );
+}
+
+#[gpui::test]
+async fn host_files_skip_old_ssh_after_edit_and_only_open_for_the_requested_dial(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("host-sftp-edit");
+    let mut host = stored_host("app", "192.0.2.20", 22, "ops", None);
+    let mut book = seed(&dir.store(), vec![host.clone()]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let old = live_remote(cx, &view);
+    let old_target = host.target();
+    host.set_address("192.0.2.21").unwrap();
+    book.apply(&HostEdit::replace(host.clone())).unwrap();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(
+                old,
+                "app",
+                &old_target,
+                Box::new(FileAnswers::accepting()),
+                cx,
+            );
+            view.adopt_hosts_for_test(book, cx);
+        })
+    });
+    click(cx, "nav.hosts");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.files");
+    assert!(!cx.update(|_, app| view.read(app).files_visible(old)));
+    let requested = cx.update(|_, app| view.read(app).active_session().unwrap());
+    assert_ne!(requested, old);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(Vec::new(), cx);
+            view.attach_files_for_test(
+                requested,
+                "app",
+                &host.target(),
+                Box::new(FileAnswers::accepting()),
+                cx,
+            );
+            // A second dial to the same host completes first.
+            view.open_remote(&host, cx);
+            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+            let other = view.active_session().unwrap();
+            assert_ne!(requested, other);
+            view.attach_files_for_test(
+                other,
+                "app",
+                &host.target(),
+                Box::new(FileAnswers::accepting()),
+                cx,
+            );
+            view.pump_remote_once(cx);
+            assert!(!view.files_visible(other));
+            assert!(view.push_scripted_for_test(requested, shellune_ssh::RemoteEvent::Connected));
+            view.pump_remote_once(cx);
+            assert!(view.files_visible(requested));
+            assert!(!view.files_visible(old));
+            assert_eq!(view.active_session(), Some(other));
+        })
+    });
+}
+
+#[gpui::test]
+async fn forwarding_skips_existing_and_dedicated_carriers_after_a_route_change(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("host-forward-edit");
+    let mut host = stored_host("app", "127.0.0.1", 22, "ops", None);
+    let mut jump = stored_host("jump", "192.0.2.10", 22, "gateway", None);
+    jump.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    let id = host.id();
+    let mut book = seed(&dir.store(), vec![host.clone(), jump.clone()]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let old = live_remote(cx, &view);
+    let rule = |port| {
+        ForwardRule::local(
+            id,
+            Endpoint::loopback(port).unwrap(),
+            Endpoint::new("127.0.0.1", 80).unwrap(),
+        )
+    };
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let mut old_link =
+                view.install_listening_forward_for_test(old, rule(18101), "127.0.0.1", 18101);
+            view.seed_dropped_forwards_for_test(vec![rule(18102)], cx);
+            host.set_jumps([jump.id()]);
+            book.apply(&HostEdit::replace(host.clone())).unwrap();
+            view.adopt_hosts_for_test(book.clone(), cx);
+            view.restart_dropped_forwards_for_test(cx);
+            assert!(old_link.commands().is_empty());
+            assert_eq!(view.forward_dial_hosts_for_test(), vec![id]);
+            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+            let dedicated = view.active_session().unwrap();
+            assert_ne!(old, dedicated);
+            let mut link =
+                view.install_listening_forward_for_test(dedicated, rule(18103), "127.0.0.1", 18103);
+            view.pump_remote_once(cx);
+            assert_eq!(link.commands().len(), 1);
+            view.seed_dropped_forwards_for_test(vec![rule(18104)], cx);
+            view.restart_dropped_forwards_for_test(cx);
+            assert_eq!(link.commands().len(), 1);
+            jump.set_address("192.0.2.11").unwrap();
+            book.apply(&HostEdit::replace(jump)).unwrap();
+            view.adopt_hosts_for_test(book.clone(), cx);
+            view.seed_dropped_forwards_for_test(vec![rule(18105)], cx);
+            view.restart_dropped_forwards_for_test(cx);
+            assert!(link.commands().is_empty());
+            assert!(old_link.commands().is_empty());
+            assert_eq!(view.forward_dial_hosts_for_test(), vec![id]);
+            // A second edit during authentication invalidates the queued rule.
+            view.script_remote_attempt(Vec::new(), cx);
+            let pending = view.active_session().unwrap();
+            let mut stale =
+                view.install_listening_forward_for_test(pending, rule(18106), "127.0.0.1", 18106);
+            host.set_address("192.0.2.99").unwrap();
+            book.apply(&HostEdit::replace(host)).unwrap();
+            view.adopt_hosts_for_test(book, cx);
+            assert!(view.push_scripted_for_test(pending, shellune_ssh::RemoteEvent::Connected));
+            view.pump_remote_once(cx);
+            assert!(stale.commands().is_empty());
+            assert!(view.forward_action_error_for_test().is_some());
+        })
+    });
+}

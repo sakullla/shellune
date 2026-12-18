@@ -325,7 +325,7 @@ struct LiveSessionBox {
     files_filter_fields: Vec<(FileSource, Entity<TextField>)>,
     transfers: Option<crate::app::transfers::DetachedSessionTransfers>,
     forward_carrier_link: Option<shellune_ssh::ForwardLink>,
-    forward_carrier_attempt: Option<AttemptLink>,
+    forward_carrier_attempt: Option<ForwardCarrier>,
     session_security: Option<Vec<shellune_ssh::NegotiatedSecurity>>,
     x11: Option<X11Status>,
     agent_forward: Option<AgentForwardStatus>,
@@ -596,6 +596,12 @@ struct SplitDrag {
     origin: gpui::Point<gpui::Pixels>,
     origin_ratio: u16,
     span: f32,
+}
+
+/// A shell-less tunnel has no terminal to preserve its dialled route.
+struct ForwardCarrier {
+    link: AttemptLink,
+    resume: Option<home::ResumeIdentity>,
 }
 
 /// One connection attempt.
@@ -1079,8 +1085,8 @@ pub struct ShelluneView {
     /// One-shot in-memory SSH password/passphrase typed when "Save & Connect" is pressed
     /// with "Remember password" unticked: consumed once on dial and never written to disk.
     ephemeral_ssh_secrets: std::collections::HashMap<HostId, shellune_core::SecretString>,
-    /// Saved SSH host whose next successful connection should immediately open the SFTP file view.
-    pending_open_files: Option<HostId>,
+    /// Only this generation of the requested SSH tab should open SFTP.
+    pending_open_files: HashMap<SessionId, u32>,
     /// Field highlighted by the last SSH host form validation refusal, cleared on edit.
     last_invalid_host_field: Option<Result<HostField, ConnectionField>>,
     /// Fields whose `TextField` currently holds `invalid == true` on the SSH host form.
@@ -1335,7 +1341,7 @@ pub struct ShelluneView {
     /// A stop or a delete the user has been asked about and not answered yet.
     forward_confirm: Option<(ForwardId, ForwardConfirm)>,
     /// Pure-forward connections, kept alive without a terminal pane.
-    forward_carriers: HashMap<SessionId, AttemptLink>,
+    forward_carriers: HashMap<SessionId, ForwardCarrier>,
     /// Why the last upload or download could not start at all (R10).
     ///
     /// A path this window refuses keeps its own question open; a connection that cannot
@@ -4367,7 +4373,7 @@ impl ShelluneView {
             protocol_fields: None,
             desktop_secrets: std::collections::HashMap::new(),
             ephemeral_ssh_secrets: std::collections::HashMap::new(),
-            pending_open_files: None,
+            pending_open_files: HashMap::new(),
             last_invalid_host_field: None,
             invalid_host_fields: Vec::new(),
             last_invalid_protocol_field: None,
@@ -5815,17 +5821,9 @@ impl ShelluneView {
                     self.hosts_page_new(cx);
                     true
                 }
-                "c" if page_focused => {
-                    if let Some(id) = self.active_hosts_cursor()
-                        && let Some(target) = self.saved_target(id)
-                    {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(target));
-                        window.dispatch_action(Box::new(crate::app::actions::ShowCopied), cx);
-                        true
-                    } else {
-                        false
-                    }
-                }
+                "c" if page_focused => self
+                    .active_hosts_cursor()
+                    .is_some_and(|id| self.copy_host_address(id, window, cx)),
                 _ => false,
             };
         }
@@ -6024,7 +6022,6 @@ impl ShelluneView {
                         self.workspace.disarm();
                         return;
                     };
-                    self.pending_open_files = None;
                     self.active_forward_dial = None;
                     self.park_focused_form();
                     self.workspace.arm_split(axis);
@@ -6193,14 +6190,8 @@ impl ShelluneView {
             .sessions()
             .items()
             .iter()
-            .find_map(|session| {
-                matches!(session.kind(), SessionKind::Remote { host } if *host == id)
-                    .then(|| session.id())
-                    .filter(|sid| {
-                        matches!(session.state(), SessionState::Connected)
-                            && self.files.can_browse(*sid)
-                    })
-            })
+            .find(|session| self.files.can_browse(session.id()) && self.reusable_ssh(id, session))
+            .map(Session::id)
         {
             self.activate_in(session_id, window, cx);
             if !self.files.is_open(session_id) {
@@ -6217,10 +6208,13 @@ impl ShelluneView {
         ) {
             self.select(Destination::LocalShells, window, cx);
         }
-        self.active_forward_dial = None;
-        self.park_focused_form();
-        self.pending_open_files = Some(id);
-        self.open_remote_after_park(&host, cx);
+        // Register the tab even if credentials are still needed. Another
+        // attempt for this same host can finish or close in the meantime.
+        let requested = self.open_remote_duplicate(&host, false, cx);
+        if let Some(session) = self.workspace.session(requested) {
+            self.pending_open_files
+                .insert(requested, session.generation());
+        }
     }
 
     /// Opens the editor filled with a saved host, by identifier.
@@ -9118,8 +9112,8 @@ impl ShelluneView {
         // Forwards first: a listener that outlived its connection would keep a port
         // bound and a rule "running" with nothing behind it (R17).
         self.stop_session_forwards(id);
-        if let Some(mut link) = self.forward_carriers.remove(&id) {
-            link.close();
+        if let Some(mut carrier) = self.forward_carriers.remove(&id) {
+            carrier.link.close();
         }
         self.forwards.detach(id);
         // A lost connection fails its running transfers with that reason; a close or a
@@ -9153,13 +9147,7 @@ impl ShelluneView {
         if self.active == Some(id) {
             self.security_popover_open = false;
         }
-        if let Some(host) = self.workspace.session(id).and_then(|s| match s.kind() {
-            SessionKind::Remote { host } => Some(*host),
-            _ => None,
-        }) && self.pending_open_files == Some(host)
-        {
-            self.pending_open_files = None;
-        }
+        self.pending_open_files.remove(&id);
         self.forget_session_desktop_secret(id);
         self.security_drop_pending_session(id);
         self.end_session_surface(id, cx);
@@ -14805,7 +14793,6 @@ impl ShelluneView {
     ) {
         self.remote_opened_from_workspace =
             self.workspace.destination() == Destination::LocalShells && !self.panes.is_empty();
-        self.pending_open_files = None;
         self.active_forward_dial = None;
         self.park_focused_form();
         self.ephemeral_ssh_secrets.clear();
@@ -14835,14 +14822,13 @@ impl ShelluneView {
         host: &HostConfig,
         is_unsaved: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> SessionId {
         self.security_reset_reveal();
         if self.workspace.destination() != Destination::LocalShells {
             self.workspace.select(Destination::LocalShells);
         }
         self.remote_opened_from_workspace = true;
         self.session_terminal = true;
-        self.pending_open_files = None;
         self.active_forward_dial = None;
         self.park_focused_form();
         self.ephemeral_ssh_secrets.clear();
@@ -14870,6 +14856,7 @@ impl ShelluneView {
         self.connect_when_ready(host, cx);
         self.ensure_form_attempt(new_id, host);
         cx.notify();
+        new_id
     }
 
     fn open_remote_after_park_inner(&mut self, host: &HostConfig, cx: &mut Context<Self>) {
@@ -16161,7 +16148,8 @@ impl ShelluneView {
             if let Some(forward_link) = forward_link {
                 self.forwards.attach(id, forward_link);
             }
-            self.forward_carriers.insert(id, link);
+            self.forward_carriers
+                .insert(id, ForwardCarrier { link, resume });
             self.workspace.session_verified_and_authenticated(id);
             self.workspace.session_connected(id);
             if ephemeral {
@@ -16290,9 +16278,16 @@ impl ShelluneView {
         if show {
             self.activate(id, cx);
         }
-        if self.pending_open_files == Some(host.id()) {
-            self.pending_open_files = None;
-            if self.files.can_browse(id) && !self.files.is_open(id) {
+        if self.pending_open_files.remove(&id) == Some(tag.generation) {
+            if self
+                .workspace
+                .session(id)
+                .and_then(|session| self.current_ssh_route(host.id(), session))
+                .is_none()
+            {
+                let words = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
+                self.toast(Tone::Warning, words.host_route_changed, None, cx);
+            } else if self.files.can_browse(id) && !self.files.is_open(id) {
                 self.toggle_files(id, cx);
             }
         }
@@ -17294,7 +17289,6 @@ impl ShelluneView {
         self.workspace.disarm();
         self.reconnect = None;
         self.pending_ephemeral = None;
-        self.pending_open_files = None;
         self.chain = None;
         self.active_forward_dial = None;
         cx.notify();
@@ -24556,8 +24550,11 @@ impl ShelluneView {
             self.ensure_files_filters(id, cx);
             // The keyboard lands on the server's column, which is the side a file view is
             // opened for: the rows and the batch keys are reachable without a pointer
-            // from the first frame (R4, R14).
-            self.files_panel_focus_pending = Some(FileSource::Remote);
+            // from the first frame (R4, R14). A pending SFTP dial can finish
+            // behind a different tab, which should keep the keyboard.
+            if self.active == Some(id) {
+                self.files_panel_focus_pending = Some(FileSource::Remote);
+            }
             self.watch_files(cx);
         }
         cx.notify();

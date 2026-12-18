@@ -11,6 +11,7 @@ locale_table! {
         host_last_column: "Last used", "最近使用";
         host_switch: "Switch", "切回会话";
         host_sessions: "Choose a session", "选择要切回的会话";
+        host_route_changed: "The saved connection changed. Check the destination and try again.", "连接信息已更改，请核对目标后重试。";
         host_session_gone: "This session has ended. Choose another session.", "该会话已结束，请重新选择。";
         host_session_new: "New connection", "另开连接";
         host_tab: "Tab", "标签";

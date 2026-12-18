@@ -35,7 +35,7 @@ use crate::app::copy::{self, Strings, UxStrings};
 use crate::app::hosts::{
     GroupAction, HomeSection, HostList, HostListRow, HostProtocolFilter, HostSessionChoice,
     HostSort, HostStatusFilter, HostView, QuickTarget, SidebarGroupRow, format_unix,
-    parse_quick_target,
+    parse_quick_target, ssh_address,
 };
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Destination;
@@ -480,6 +480,16 @@ impl ResumeIdentity {
     }
 
     pub(super) fn target(&self, locale: copy::Locale) -> String {
+        self.label(copy::ux_for(locale).palette_host_proxy_command)
+    }
+
+    /// A history entry survives a language switch. Keep the protocol name
+    /// stable here, and leave the private command and its arguments out.
+    pub(super) fn log_target(&self) -> String {
+        self.label("ProxyCommand")
+    }
+
+    fn label(&self, proxy_command: &str) -> String {
         let mut parts = Vec::new();
         if let Some(proxy) = &self.proxy {
             // Don't display URI credentials pasted into a proxy host field.
@@ -497,7 +507,7 @@ impl ResumeIdentity {
             parts.push(format!("{} {login}{endpoint}", proxy.kind().label()));
         }
         if self.proxy_command {
-            parts.push(copy::ux_for(locale).palette_host_proxy_command.to_owned());
+            parts.push(proxy_command.to_owned());
         }
         for hop in &self.hops {
             parts.push(format!(
@@ -551,13 +561,29 @@ impl ShelluneView {
             .map(|record| self.record_target(&record))
     }
 
+    /// Keep the route in the UI. Copy only the endpoint the user can
+    /// paste into the search box or a quick connection.
+    pub(super) fn copy_host_address(
+        &self,
+        id: HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(record) = self.book.connection(id) else {
+            return false;
+        };
+        let address = match &record {
+            ConnectionRecord::Ssh(host) => ssh_address(host),
+            _ => record.target(),
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(address));
+        window.dispatch_action(Box::new(crate::app::actions::ShowCopied), cx);
+        true
+    }
+
     pub(super) fn saved_ssh_target(&self, host: &HostConfig) -> String {
         if host.jumps().is_empty() && host.proxy().is_none() && host.proxy_command().is_none() {
-            return format!(
-                "{}@{}",
-                host.user(),
-                socket_label(host.address(), host.port().get())
-            );
+            return ssh_address(host);
         }
         ResumeIdentity::saved_ssh(host, &self.book)
             .map(|route| route.target(self.workspace.locale()))
@@ -574,13 +600,43 @@ impl ShelluneView {
         }
     }
 
+    /// The session that a saved SSH action would actually use. Shell-less
+    /// connections have a transport but no pane. Only the dial that started
+    /// an opaque ProxyCommand may use it, never another host action.
+    pub(super) fn current_ssh_route(
+        &self,
+        id: HostId,
+        session: &Session,
+    ) -> Option<&ResumeIdentity> {
+        if !matches!(session.kind(), SessionKind::Remote { host } if *host == id)
+            || !matches!(session.state(), SessionState::Connected)
+        {
+            return None;
+        }
+        let identity = self
+            .panes
+            .iter()
+            .find(|pane| pane.tag == session.tag())
+            .and_then(|pane| pane.resume.as_ref())
+            .or_else(|| self.forward_carriers.get(&session.id())?.resume.as_ref())?;
+        let saved = ResumeIdentity::saved_ssh(self.book.host(id)?, &self.book)?;
+        (identity == &saved).then_some(identity)
+    }
+
+    pub(super) fn reusable_ssh(&self, id: HostId, session: &Session) -> bool {
+        self.current_ssh_route(id, session)
+            .is_some_and(|route| !route.proxy_command)
+    }
+
     /// Only a live pane for the same endpoint can be resumed. Editing a record
     /// preserves its ID, while a running session keeps the original endpoint.
     fn matches_saved_target(&self, id: HostId, session: &Session) -> bool {
         let host = match session.kind() {
             SessionKind::Local { .. } => return false,
-            SessionKind::Remote { host }
-            | SessionKind::Rdp { host }
+            SessionKind::Remote { .. } => {
+                return self.pane_for(session.id()).is_some() && self.reusable_ssh(id, session);
+            }
+            SessionKind::Rdp { host }
             | SessionKind::Vnc { host }
             | SessionKind::Serial { host }
             | SessionKind::Telnet { host } => *host,
