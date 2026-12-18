@@ -1281,6 +1281,11 @@ pub struct ShelluneView {
     /// Inline AI input (thread rename or Settings provider editor) waiting for focus
     /// on the next draw without touching the outer modal return-focus stack.
     ai_inline_focus_pending: Option<FocusHandle>,
+    ai_global_rule_actions: [FocusHandle; 2],
+    ai_host_rule_actions: [FocusHandle; 2],
+    ai_slash_actions: [FocusHandle; 2],
+    ai_leave_actions: [FocusHandle; 2],
+    ai_leave_reveal: std::rc::Rc<std::cell::Cell<bool>>,
     /// WebDAV sync: its settings, the job running in the background, the conflict
     /// question and the marker (R7, R8, R10).
     sync: sync::SyncCenter,
@@ -4191,6 +4196,11 @@ impl ShelluneView {
             snippet_focus_pending: None,
             field_focus_pending: None,
             ai_inline_focus_pending: None,
+            ai_global_rule_actions: std::array::from_fn(|_| cx.focus_handle()),
+            ai_host_rule_actions: std::array::from_fn(|_| cx.focus_handle()),
+            ai_slash_actions: std::array::from_fn(|_| cx.focus_handle()),
+            ai_leave_actions: std::array::from_fn(|_| cx.focus_handle()),
+            ai_leave_reveal: Default::default(),
             sync: sync_center,
             // A capture draws offline, so it never has an updater to call.
             update: update::UpdateCenter::new(if online {

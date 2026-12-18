@@ -225,6 +225,17 @@ fn ai_builtin_slash_commands(locale: copy::Locale) -> Vec<AiSlashCommand> {
     ]
 }
 
+fn reveal_settings_row(scroll: &gpui::ScrollHandle, row: gpui::Bounds<gpui::Pixels>) {
+    let clip = scroll.bounds();
+    let dy = if row.top() < clip.top() {
+        clip.top() - row.top()
+    } else {
+        (clip.bottom() - row.bottom()).min(px(0.0))
+    };
+    let offset = scroll.offset();
+    scroll.set_offset(gpui::point(offset.x, offset.y + dy));
+}
+
 /// Resolved `(provider, model)` binding for one conversation plus any gentle
 /// fallback notice when a previously bound provider or model was removed (R2).
 #[derive(Clone, Debug)]
@@ -10610,6 +10621,10 @@ impl ShelluneView {
         if editor.is_dirty(cx) {
             if self.ai_provider_leave.is_none() {
                 self.ai_provider_leave = Some(intent);
+                self.settings_pending_reveal.set(false);
+                self.settings_pending_reveal_item.set(None);
+                self.ai_inline_focus_pending = Some(self.ai_leave_actions[0].clone());
+                self.ai_leave_reveal.set(true);
             }
             cx.notify();
             return false;
@@ -10625,7 +10640,12 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         match intent {
-            AiProviderLeaveIntent::Cancel => self.close_ai_provider_editor(cx),
+            AiProviderLeaveIntent::Cancel => {
+                self.close_ai_provider_editor(cx);
+                if let Some(window) = window {
+                    self.focus_settings_control("settings.ai.add", window, cx);
+                }
+            }
             AiProviderLeaveIntent::Add => self.open_new_ai_provider(cx),
             AiProviderLeaveIntent::Edit(id) => self.open_edit_ai_provider(id, cx),
             AiProviderLeaveIntent::SettingsCategory(category) => {
@@ -10699,7 +10719,11 @@ impl ShelluneView {
 
     fn keep_ai_provider_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ai_provider_leave = None;
-        if let Some(focus) = self.ai_provider_last_focus.clone() {
+        if let Some(editor) = self.ai_provider_editor.as_ref() {
+            let focus = self
+                .ai_provider_last_focus
+                .clone()
+                .unwrap_or_else(|| editor.name.read(cx).focus_handle().clone());
             window.focus(&focus);
         }
         cx.notify();
@@ -11925,6 +11949,68 @@ impl ShelluneView {
         card.child(providers_section)
     }
 
+    // The first children are the label/host selector (when present), then the
+    // editable fields. Save and Cancel share the final row, after any error.
+    fn ai_rule_form(
+        &self,
+        mut fields: Vec<gpui::FocusHandle>,
+        actions: &[gpui::FocusHandle; 2],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let first = usize::from(fields.len() == 1);
+        let inputs = fields.len();
+        fields.extend_from_slice(actions);
+        let bounds = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let measured = bounds.clone();
+        div()
+            .on_children_prepainted(move |rows, _, _| *measured.borrow_mut() = rows)
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if this.open_picker_kind().is_some() {
+                    return;
+                }
+                if key.key == "down"
+                    && key.modifiers.alt
+                    && key.modifiers.number_of_modifiers() == 1
+                    && fields[inputs] == this.ai_host_rule_actions[0]
+                {
+                    let count = this.book.hosts().len() + this.book.connections().len();
+                    this.toggle_picker(PickerKind::AiHostRule, count, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if key.key != "tab"
+                    || key.modifiers.alt
+                    || key.modifiers.control
+                    || key.modifiers.platform
+                {
+                    return;
+                }
+                let Some(index) = fields.iter().position(|f| f.is_focused(window)) else {
+                    return;
+                };
+                let delta = if key.modifiers.shift {
+                    fields.len() - 1
+                } else {
+                    1
+                };
+                let next = (index + delta) % fields.len();
+                this.settings_pending_reveal.set(false);
+                this.settings_pending_reveal_item.set(None);
+                window.focus(&fields[next]);
+                let rows = bounds.borrow();
+                if let Some(row) = if next < inputs {
+                    rows.get(first + next)
+                } else {
+                    rows.last()
+                } {
+                    reveal_settings_row(&this.settings_scroll, *row);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+    }
+
     pub(super) fn settings_ai_rules_page(&self, cx: &mut Context<Self>) -> Div {
         self.settings_surface_card("ai-rules")
             .p(px(0.0))
@@ -11960,48 +12046,69 @@ impl ShelluneView {
         // Global system rule editor or read summary.
         if let Some(area) = self.ai_panel.settings_global_rule.as_ref() {
             section = section.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .p(metrics.scale(spacing::BASE))
-                    .rounded(px(radius::MEDIUM))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    .bg(theme::swatch(palette::SURFACE))
-                    .debug_selector(|| "settings.ai.global_rule.editor".to_owned())
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(strings.global_rule_label),
-                    )
-                    .child(area.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(
-                                components::compact_button(strings.save, Variant::Primary, metrics)
-                                    .id("settings.ai.global_rule.save")
-                                    .debug_selector(|| "settings.ai.global_rule.save".to_owned())
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.ai_save_global_rule(cx);
-                                    })),
-                            )
-                            .child(
-                                components::compact_button(strings.cancel, Variant::Ghost, metrics)
-                                    .id("settings.ai.global_rule.cancel")
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.ai_panel.settings_global_rule = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                self.ai_rule_form(
+                    vec![area.read(cx).focus_handle().clone()],
+                    &self.ai_global_rule_actions,
+                    cx,
+                )
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::TIGHT))
+                .p(metrics.scale(spacing::BASE))
+                .rounded(px(radius::MEDIUM))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER_STRONG))
+                .bg(theme::swatch(palette::SURFACE))
+                .debug_selector(|| "settings.ai.global_rule.editor".to_owned())
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(strings.global_rule_label),
+                )
+                .child(area.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(
+                            components::compact_button(strings.save, Variant::Primary, metrics)
+                                .id("settings.ai.global_rule.save")
+                                .track_focus(&self.ai_global_rule_actions[0])
+                                .focus(super::files_focus_ring)
+                                .debug_selector(|| "settings.ai.global_rule.save".to_owned())
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.ai_save_global_rule(cx);
+                                    if this.ai_panel.settings_global_rule.is_none() {
+                                        this.focus_settings_control(
+                                            "settings.ai.global_rule.edit",
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            components::compact_button(strings.cancel, Variant::Ghost, metrics)
+                                .id("settings.ai.global_rule.cancel")
+                                .track_focus(&self.ai_global_rule_actions[1])
+                                .focus(super::files_focus_ring)
+                                .debug_selector(|| "settings.ai.global_rule.cancel".to_owned())
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.ai_panel.settings_global_rule = None;
+                                    this.focus_settings_control(
+                                        "settings.ai.global_rule.edit",
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                ),
             );
         } else {
             let current_global = book.global_system_prompt().unwrap_or("");
@@ -12077,15 +12184,14 @@ impl ShelluneView {
         // Per-host rules list + add/edit form.
         let saved_hosts: Vec<(HostId, String)> = self
             .book
-            .hosts()
+            .records()
             .iter()
-            .map(|host| (host.id(), host.name().to_owned()))
-            .chain(
-                self.book
-                    .connections()
-                    .iter()
-                    .map(|c| (c.id(), c.name().to_owned())),
-            )
+            .map(|record| {
+                (
+                    record.id(),
+                    format!("{} · {}", record.name(), self.record_target(record)),
+                )
+            })
             .collect();
         let has_hosts = !saved_hosts.is_empty();
         let mut host_header = div()
@@ -12139,66 +12245,78 @@ impl ShelluneView {
                 .enumerate()
                 .map(|(i, (id, name))| {
                     PickerItem::new(format!("settings.ai.host_rule.host.{i}"), name.clone())
+                        .tooltip(name.clone())
                         .chosen(*id == editing_host_id)
                 })
                 .collect();
             section = section.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .p(metrics.scale(spacing::BASE))
-                    .rounded(px(radius::MEDIUM))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    .bg(theme::swatch(palette::SURFACE))
-                    .debug_selector(|| "settings.ai.host_rule.editor".to_owned())
-                    .child(self.select_control(
-                        PickerKind::AiHostRule,
-                        "settings.ai.host_rule.picker",
-                        host_label,
-                        None,
-                        true,
-                        host_items,
-                        move |this, index, _window, cx| {
-                            if let Some(hid) = host_ids.get(index) {
-                                this.ai_open_host_rule_editor(*hid, cx);
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(area.clone())
-                    .children(ai_inline_problem(
-                        "settings.ai.host_rule.problem",
-                        self.ai_panel.settings_host_rule_problem.as_deref(),
-                        metrics,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(
-                                components::compact_button(strings.save, Variant::Primary, metrics)
-                                    .id("settings.ai.host_rule.save")
-                                    .debug_selector(|| "settings.ai.host_rule.save".to_owned())
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.ai_save_host_rule(cx);
-                                    })),
-                            )
-                            .child(
-                                components::compact_button(strings.cancel, Variant::Ghost, metrics)
-                                    .id("settings.ai.host_rule.cancel")
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.ai_panel.settings_host_rule_host = None;
-                                        this.ai_panel.settings_host_rule_prompt = None;
-                                        this.ai_panel.settings_host_rule_problem = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                self.ai_rule_form(
+                    vec![area.read(cx).focus_handle().clone()],
+                    &self.ai_host_rule_actions,
+                    cx,
+                )
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::TIGHT))
+                .p(metrics.scale(spacing::BASE))
+                .rounded(px(radius::MEDIUM))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER_STRONG))
+                .bg(theme::swatch(palette::SURFACE))
+                .debug_selector(|| "settings.ai.host_rule.editor".to_owned())
+                .child(self.select_control_styled(
+                    PickerKind::AiHostRule,
+                    "settings.ai.host_rule.picker",
+                    host_label.clone(),
+                    None,
+                    true,
+                    components::TriggerShape::default(),
+                    Some(SharedString::from(host_label)),
+                    host_items,
+                    move |this, index, _window, cx| {
+                        if let Some(hid) = host_ids.get(index) {
+                            this.ai_open_host_rule_editor(*hid, cx);
+                        }
+                    },
+                    cx,
+                ))
+                .child(area.clone())
+                .children(ai_inline_problem(
+                    "settings.ai.host_rule.problem",
+                    self.ai_panel.settings_host_rule_problem.as_deref(),
+                    metrics,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(
+                            components::compact_button(strings.save, Variant::Primary, metrics)
+                                .id("settings.ai.host_rule.save")
+                                .track_focus(&self.ai_host_rule_actions[0])
+                                .focus(super::files_focus_ring)
+                                .debug_selector(|| "settings.ai.host_rule.save".to_owned())
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.ai_save_host_rule(cx);
+                                })),
+                        )
+                        .child(
+                            components::compact_button(strings.cancel, Variant::Ghost, metrics)
+                                .id("settings.ai.host_rule.cancel")
+                                .track_focus(&self.ai_host_rule_actions[1])
+                                .focus(super::files_focus_ring)
+                                .debug_selector(|| "settings.ai.host_rule.cancel".to_owned())
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.ai_panel.settings_host_rule_host = None;
+                                    this.ai_panel.settings_host_rule_prompt = None;
+                                    this.ai_panel.settings_host_rule_problem = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
             );
         }
 
@@ -12217,10 +12335,10 @@ impl ShelluneView {
             let mut rules_list = div().flex().flex_col().w_full().min_w_0();
             for (ridx, rule) in book.host_system_prompts().iter().enumerate() {
                 let hid = rule.host_id;
-                let host_name = self
-                    .book
-                    .connection(hid)
-                    .map(|c| c.name().to_owned())
+                let host_name = saved_hosts
+                    .iter()
+                    .find(|(id, _)| *id == hid)
+                    .map(|(_, label)| label.clone())
                     .unwrap_or_else(|| hid.to_string());
                 rules_list = rules_list.child(
                     div()
@@ -12245,6 +12363,15 @@ impl ShelluneView {
                                         .text_size(metrics.label_size())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .id(("settings.ai.host_rule.target", ridx))
+                                        .debug_selector(move || {
+                                            format!("settings.ai.host_rule.target.{ridx}")
+                                        })
+                                        .min_w_0()
+                                        .truncate()
+                                        .tooltip(components::tooltip(SharedString::from(
+                                            host_name.clone(),
+                                        )))
                                         .child(SharedString::from(host_name)),
                                 )
                                 .child(
@@ -12365,58 +12492,68 @@ impl ShelluneView {
             )
         {
             section = section.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .p(metrics.scale(spacing::BASE))
-                    .rounded(px(radius::MEDIUM))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    .bg(theme::swatch(palette::SURFACE))
-                    .debug_selector(|| "settings.ai.slash.editor".to_owned())
-                    .child(
-                        components::field_row(strings.slash_cmd_label, metrics)
-                            .child(cmd_f.clone()),
-                    )
-                    .child(
-                        components::field_row(strings.slash_title_label, metrics)
-                            .child(title_f.clone()),
-                    )
-                    .child(
-                        components::field_row(strings.slash_prompt_label, metrics)
-                            .child(prompt_f.clone()),
-                    )
-                    .children(ai_inline_problem(
-                        "settings.ai.slash.problem",
-                        self.ai_panel.settings_slash_problem.as_deref(),
-                        metrics,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(
-                                components::compact_button(strings.save, Variant::Primary, metrics)
-                                    .id("settings.ai.slash.save")
-                                    .debug_selector(|| "settings.ai.slash.save".to_owned())
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.ai_save_slash_template(cx);
-                                    })),
-                            )
-                            .child(
-                                components::compact_button(strings.cancel, Variant::Ghost, metrics)
-                                    .id("settings.ai.slash.cancel")
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.ai_panel.settings_slash_editing = None;
-                                        this.ai_panel.settings_slash_problem = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                self.ai_rule_form(
+                    vec![
+                        cmd_f.read(cx).focus_handle().clone(),
+                        title_f.read(cx).focus_handle().clone(),
+                        prompt_f.read(cx).focus_handle().clone(),
+                    ],
+                    &self.ai_slash_actions,
+                    cx,
+                )
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::TIGHT))
+                .p(metrics.scale(spacing::BASE))
+                .rounded(px(radius::MEDIUM))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER_STRONG))
+                .bg(theme::swatch(palette::SURFACE))
+                .debug_selector(|| "settings.ai.slash.editor".to_owned())
+                .child(components::field_row(strings.slash_cmd_label, metrics).child(cmd_f.clone()))
+                .child(
+                    components::field_row(strings.slash_title_label, metrics)
+                        .child(title_f.clone()),
+                )
+                .child(
+                    components::field_row(strings.slash_prompt_label, metrics)
+                        .child(prompt_f.clone()),
+                )
+                .children(ai_inline_problem(
+                    "settings.ai.slash.problem",
+                    self.ai_panel.settings_slash_problem.as_deref(),
+                    metrics,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(
+                            components::compact_button(strings.save, Variant::Primary, metrics)
+                                .id("settings.ai.slash.save")
+                                .track_focus(&self.ai_slash_actions[0])
+                                .focus(super::files_focus_ring)
+                                .debug_selector(|| "settings.ai.slash.save".to_owned())
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.ai_save_slash_template(cx);
+                                })),
+                        )
+                        .child(
+                            components::compact_button(strings.cancel, Variant::Ghost, metrics)
+                                .id("settings.ai.slash.cancel")
+                                .track_focus(&self.ai_slash_actions[1])
+                                .focus(super::files_focus_ring)
+                                .debug_selector(|| "settings.ai.slash.cancel".to_owned())
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.ai_panel.settings_slash_editing = None;
+                                    this.ai_panel.settings_slash_problem = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
             );
         }
 
@@ -13397,6 +13534,7 @@ impl ShelluneView {
                 .on_children_prepainted(move |bounds, _, _| row.set(bounds.last().copied()))
         };
         let action_bounds = measure[4].clone();
+        let confirming = self.ai_provider_leave.is_some();
         let mut form = div()
             .flex()
             .flex_col()
@@ -13409,6 +13547,14 @@ impl ShelluneView {
                 {
                     return;
                 }
+                if confirming {
+                    let next = usize::from(this.ai_leave_actions[0].is_focused(window));
+                    window.focus(&this.ai_leave_actions[next]);
+                    this.ai_leave_reveal.set(true);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if let Some(index) = order.iter().position(|focus| focus.is_focused(window)) {
                     let delta = if m.shift { order.len() - 1 } else { 1 };
                     let next = (index + delta) % order.len();
@@ -13416,14 +13562,7 @@ impl ShelluneView {
                     this.settings_pending_reveal_item.set(None);
                     window.focus(&order[next]);
                     if let Some(row) = rows[next.min(4)].get() {
-                        let clip = scroll.bounds();
-                        let dy = if row.top() < clip.top() {
-                            clip.top() - row.top()
-                        } else {
-                            (clip.bottom() - row.bottom()).min(px(0.0))
-                        };
-                        let offset = scroll.offset();
-                        scroll.set_offset(gpui::point(offset.x, offset.y + dy));
+                        reveal_settings_row(&scroll, row);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -13590,8 +13729,18 @@ impl ShelluneView {
         }
 
         if self.ai_provider_leave.is_some() {
+            let reveal = self.ai_leave_reveal.clone();
+            let scroll = self.settings_scroll.clone();
             form = form.child(
                 components::banner(Tone::Warning, metrics)
+                    .on_children_prepainted(move |bounds, window, _| {
+                        if reveal.replace(false)
+                            && let (Some(first), Some(last)) = (bounds.first(), bounds.last())
+                        {
+                            reveal_settings_row(&scroll, first.union(last));
+                            window.request_animation_frame();
+                        }
+                    })
                     .debug_selector(|| "settings.ai.editor.discard_guard".to_owned())
                     .flex_wrap()
                     .items_center()
@@ -13611,6 +13760,8 @@ impl ShelluneView {
                             metrics,
                         )
                         .id("settings.ai.editor.keep")
+                        .track_focus(&self.ai_leave_actions[0])
+                        .focus(super::files_focus_ring)
                         .debug_selector(|| "settings.ai.editor.keep".to_owned())
                         .on_click(cx.listener(
                             |this, _event, window, cx| {
@@ -13625,6 +13776,8 @@ impl ShelluneView {
                             metrics,
                         )
                         .id("settings.ai.editor.discard")
+                        .track_focus(&self.ai_leave_actions[1])
+                        .focus(super::files_focus_ring)
                         .debug_selector(|| "settings.ai.editor.discard".to_owned())
                         .on_click(cx.listener(
                             |this, _event, window, cx| {
@@ -14768,6 +14921,11 @@ impl ShelluneView {
                 AiConnectionTestState::Failed { message } => format!("err:{message}"),
                 AiConnectionTestState::VaultLocked => "vault_locked".to_owned(),
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_global_rule_open_for_test(&self) -> bool {
+        self.ai_panel.settings_global_rule.is_some()
     }
 
     #[cfg(test)]

@@ -3683,8 +3683,8 @@ fn workspace_ux_rule_drafts_survive_section_changes_and_repeated_add(cx: &mut Te
     seed(
         &dir.store(),
         vec![
-            stored_host("Alpha", "10.0.0.1", 22, "qa", None),
-            stored_host("Beta", "10.0.0.2", 22, "qa", None),
+            stored_host("twin", "10.0.0.1", 22, "qa", None),
+            stored_host("twin", "10.0.0.2", 22, "qa", None),
         ],
     );
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
@@ -3711,19 +3711,26 @@ fn workspace_ux_rule_drafts_survive_section_changes_and_repeated_add(cx: &mut Te
     assert_eq!(cx.update(|_, app| view.read(app).book().hosts().len()), 2);
     redraw(cx);
     click(cx, "settings.ai.host_rule.add");
+    press_key(cx, "alt-down");
+    type_here(cx, "10.0.0.2");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).picker_drawn_for_test().unwrap().1),
+        vec!["settings.ai.host_rule.host.1"]
+    );
+    press_key(cx, "enter");
     type_here(cx, "only for the selected host");
     click(cx, "settings.ai.host_rule.picker");
-    click(cx, "settings.ai.host_rule.host.1");
+    click(cx, "settings.ai.host_rule.host.0");
     assert!(cx.debug_bounds("settings.ai.host_rule.problem").is_some());
     click(cx, "settings.ai.host_rule.save");
     cx.update(|_, app| {
         let v = view.read(app);
         let rules = v.ai_providers_book_for_test();
         assert_eq!(
-            rules.host_system_prompt(v.book().hosts()[0].id()),
+            rules.host_system_prompt(v.book().hosts()[1].id()),
             Some("only for the selected host")
         );
-        assert!(rules.host_system_prompt(v.book().hosts()[1].id()).is_none());
+        assert!(rules.host_system_prompt(v.book().hosts()[0].id()).is_none());
     });
     click(cx, "settings.ai.slash.add");
     type_here(cx, "preserved");
@@ -3735,4 +3742,88 @@ fn workspace_ux_rule_drafts_survive_section_changes_and_repeated_add(cx: &mut Te
         cx.update(|_, app| view.read(app).ai_slash_cmd_for_test(app)),
         Some("preserved".to_string())
     );
+}
+
+#[gpui::test]
+fn workspace_ux_provider_discard_and_rules_have_keyboard_decisions(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-discard-keyboard");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(narrow_window());
+    let search = |cx: &mut VisualTestContext, text: &str| {
+        cx.update(|window, app| {
+            window.focus(view.read(app).destination_focus(Destination::Settings))
+        });
+        redraw(cx);
+        press_key(cx, "secondary-f");
+        type_here(cx, text);
+        settings_enter(cx);
+        settings_enter(cx);
+    };
+    search(cx, "api key");
+    type_here(cx, "unsaved");
+    for _ in 0..5 {
+        press_key(cx, "tab");
+    }
+    settings_enter(cx);
+    redraw(cx);
+    assert!(cx.update(|_, app| view.read(app).ai_provider_leave_pending_for_test()));
+    assert!(
+        bounds_of(cx, "settings.scroll")
+            .contains(&bounds_of(cx, "settings.ai.editor.keep").center())
+    );
+    settings_enter(cx);
+    assert!(!cx.update(|_, app| view.read(app).ai_provider_leave_pending_for_test()));
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_provider_editor_name_for_test(app))
+            .as_deref(),
+        Some("unsaved")
+    );
+    press_key(cx, "escape");
+    redraw(cx);
+    assert!(cx.update(|_, app| view.read(app).ai_provider_leave_pending_for_test()));
+    press_key(cx, "tab");
+    settings_enter(cx);
+    assert!(
+        cx.update(|_, app| view.read(app).ai_provider_editor_id_for_test())
+            .is_none()
+    );
+    assert!(cx.update(|_, app| {
+        view.read(app)
+            .ai_providers_book_for_test()
+            .providers()
+            .is_empty()
+    }));
+    for (input, key) in [("keep me", "tab"), (" unsaved", "shift-tab")] {
+        search(cx, "slash");
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("settings.ai.global_rule.editor").is_some(),
+            "{key} did not open"
+        );
+        type_here(cx, input);
+        press_key(cx, key);
+        redraw(cx);
+        let selector = if key == "tab" {
+            "settings.ai.global_rule.save"
+        } else {
+            "settings.ai.global_rule.cancel"
+        };
+        let button = bounds_of(cx, selector);
+        let clip = bounds_of(cx, "settings.scroll");
+        assert!(clip.contains(&button.center()), "{key} {button:?} {clip:?}");
+        settings_enter(cx);
+        redraw(cx);
+        assert!(!cx.update(|_, app| view.read(app).ai_global_rule_open_for_test()));
+        assert!(cx.debug_bounds("settings.ai.global_rule.edit").is_some());
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .ai_providers_book_for_test()
+                .global_system_prompt()
+                .map(str::to_owned))
+                .as_deref(),
+            Some("keep me")
+        );
+    }
 }
