@@ -10892,6 +10892,11 @@ impl TerminalPane {
                 selected,
                 metrics,
             )
+            .when(command == ContextCommand::LogStart, |entry| {
+                entry.tooltip(components::tooltip(
+                    crate::app::copy::session_logs_for(self.locale).privacy,
+                ))
+            })
             .when_some(shortcut, |item, shortcut| {
                 item.child(components::menu_shortcut(
                     SharedString::from(shortcut),

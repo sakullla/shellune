@@ -75,6 +75,7 @@ struct LogTarget {
 }
 
 pub(super) struct LogBrowser {
+    pub(super) opened_after_toast: u64,
     pub(super) search: Entity<TextField>,
     query: String,
     target: Option<LogTarget>,
@@ -381,7 +382,10 @@ impl ShelluneView {
             .and_then(|id| self.workspace.session(id))
             .map(|session| self.log_target(session));
         self.field_focus_pending = Some(search.read(cx).focus_handle().clone());
+        self.toasts_hovered = false;
+        self.toast_cards_hovered.clear();
         self.log_browser = Some(LogBrowser {
+            opened_after_toast: self.next_toast,
             search,
             query: String::new(),
             filter: target.is_some(),
@@ -885,20 +889,29 @@ impl ShelluneView {
                 }
             }
         }
-        Some(self.modal_with(
-            window,
-            "logs.browser",
-            760.0,
-            components::ModalContent {
-                header,
-                subtitle,
-                body: body.into_any_element(),
-                footer: Some(footer),
-            },
-            components::ModalBehaviour {
-                scroll: Some(browser.scroll.clone()),
-                ..Default::default()
-            },
-        ))
+        Some(
+            self.modal_with(
+                window,
+                "logs.browser",
+                760.0,
+                components::ModalContent {
+                    header: div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .child(header)
+                        .children(self.log_notice(browser.opened_after_toast)),
+                    subtitle,
+                    body: body.into_any_element(),
+                    footer: Some(footer),
+                },
+                components::ModalBehaviour {
+                    scroll: Some(browser.scroll.clone()),
+                    ..Default::default()
+                },
+            ),
+        )
     }
 }

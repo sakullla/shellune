@@ -74,6 +74,13 @@ async fn session_logs_can_be_found_from_home_previewed_and_forgotten_without_del
             .1
             .is_some_and(|text| text.ends_with("中文"))
     }));
+    // The file can disappear between preview and Open. A fresh error
+    // must remain readable without blocking Back or Forget.
+    let moved = path.with_extension("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    click(cx, "logs.open");
+    assert!(bounds_of(cx, "logs.notice").bottom() <= bounds_of(cx, "logs.forget").top());
+    std::fs::rename(moved, &path).unwrap();
     click(cx, "logs.forget");
     assert_eq!(SessionLogs::load(&dir.path()).unwrap().entries.len(), 1);
     assert!(path.exists());
@@ -240,9 +247,6 @@ async fn session_logs_filter_to_the_target_and_fail_closed_when_the_folder_disap
             view.stop_session_log(id, cx);
         })
     });
-    // The failure and start/stop notices share the right side with Options.
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(10));
     cx.update(|_, app| view.update(app, |view, cx| view.open_session_logs(Some(id), cx)));
     cx.run_until_parked();
     assert_eq!(
@@ -406,9 +410,6 @@ async fn session_logs_finish_on_serial_switch_and_disconnect_and_follow_the_devi
             .any(|title| title.contains(failed.file_name().unwrap().to_str().unwrap()))
     );
     cx.update(|_, app| view.update(app, |view, cx| view.start_session_log(id, cx)));
-    // Let the previous error toast clear the serial strip.
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(10));
     cx.run_until_parked();
     assert_fits_inside(
         bounds_of(cx, "serial.disconnect"),

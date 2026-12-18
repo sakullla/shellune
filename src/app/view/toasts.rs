@@ -1,4 +1,4 @@
-//! Short messages about something that just happened, in the bottom-right corner.
+//! Short messages about something that just happened, beside the current work area.
 //!
 //! A toast is for a result the user does not have to act on: a change applied, a
 //! path copied, an upload started or that could not start. It never takes room
@@ -262,14 +262,46 @@ impl ShelluneView {
         true
     }
 
+    /// Keep notices that arrive during log browsing out of the way of the
+    /// recording options and file actions. Details remain available on hover.
+    pub(super) fn log_notice(&self, after: u64) -> Option<gpui::Stateful<Div>> {
+        let toast = self.toasts.iter().rev().find(|toast| toast.id > after)?;
+        let metrics = self.metrics();
+        let text = SharedString::from(match &toast.detail {
+            Some(detail) => format!("{} · {detail}", toast.title),
+            None => toast.title.clone(),
+        });
+        Some(
+            div()
+                .id("logs.notice")
+                .debug_selector(|| "logs.notice".to_owned())
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::BASE))
+                .pb(metrics.scale(spacing::TIGHT))
+                .truncate()
+                .text_size(metrics.caption_size())
+                .text_color(toast.tone.text())
+                .tooltip(components::tooltip(text.clone()))
+                .child(text),
+        )
+    }
+
     /// The messages, newest at the bottom, in the corner above the page.
     pub(super) fn toast_stack(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
-        if self.toasts.is_empty() {
+        if self.toasts.is_empty() || self.log_browser.is_some() {
             return None;
         }
         let metrics = self.metrics();
+        let side = self
+            .session_side_panel
+            .is_some_and(|tab| self.side_panel_tab_drawn(tab));
+        let serial = self.shows_terminal(self.workspace.destination())
+            && self
+                .active_pane()
+                .is_some_and(|pane| pane.read(cx).is_serial());
         // Lift the stack above the bottom session bar so a toast never covers
-        // `terminal.search` or `session.more` in the bottom-right corner.
+        // `terminal.search` or `session.more` beside the current work area.
         let bottom_clearance = metrics
             .hit_target()
             .max(metrics.scale(crate::app::terminal::SHELL_BAR_HEIGHT))
@@ -278,8 +310,16 @@ impl ShelluneView {
             .id("toasts")
             .debug_selector(|| "toasts".to_owned())
             .absolute()
-            .right(metrics.scale(spacing::LOOSE))
-            .bottom(bottom_clearance)
+            .when(side, |stack| stack.left(metrics.scale(spacing::LOOSE)))
+            .when(!side, |stack| stack.right(metrics.scale(spacing::LOOSE)))
+            .when(
+                serial || (side && !self.side_panel_dock_capable()),
+                |stack| stack.top(bottom_clearance + metrics.control_height()),
+            )
+            .when(
+                !serial && (!side || self.side_panel_dock_capable()),
+                |stack| stack.bottom(bottom_clearance),
+            )
             .flex()
             .flex_col()
             .items_end()
