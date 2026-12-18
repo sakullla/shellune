@@ -4036,10 +4036,10 @@ pub struct UxStrings {
     pub terminal_link_refused_malformed: &'static str,
     /// Toast when an OSC 8 file link named another computer and was not opened; {host}
     pub terminal_link_refused_remote_file: &'static str,
-    /// Terminal menu/palette: start logging output as plain text
-    pub terminal_log_start_plain: &'static str,
-    /// Terminal menu/palette: start logging output byte for byte
-    pub terminal_log_start_raw: &'static str,
+    /// Terminal menu/palette: start logging with the current preferences
+    pub terminal_log_start: &'static str,
+    /// Terminal menu/palette: browse the local index and recording preferences
+    pub terminal_log_history: &'static str,
     /// Terminal menu/palette: stop the running session log
     pub terminal_log_stop: &'static str,
     /// Toast when a session log starts; {name}
@@ -4747,8 +4747,8 @@ impl UxStrings {
             self.terminal_link_refused_scheme,
             self.terminal_link_refused_malformed,
             self.terminal_link_refused_remote_file,
-            self.terminal_log_start_plain,
-            self.terminal_log_start_raw,
+            self.terminal_log_start,
+            self.terminal_log_history,
             self.terminal_log_stop,
             self.terminal_log_started,
             self.terminal_log_stopped,
@@ -5427,8 +5427,8 @@ included",
     terminal_link_refused_scheme: "Didn't open a {scheme}: link",
     terminal_link_refused_malformed: "Didn't open a link with an unusable address",
     terminal_link_refused_remote_file: "Didn't open a file on another computer ({host})",
-    terminal_log_start_plain: "Start session log (plain text)…",
-    terminal_log_start_raw: "Start session log (raw)…",
+    terminal_log_start: "Start session log",
+    terminal_log_history: "Session logs…",
     terminal_log_stop: "Stop session log",
     terminal_log_started: "Logging to {name}",
     terminal_log_stopped: "Session log saved: {name}",
@@ -6102,9 +6102,9 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     terminal_link_refused_scheme: "未打开 {scheme}: 链接",
     terminal_link_refused_malformed: "链接地址无法使用，未打开",
     terminal_link_refused_remote_file: "未打开其他计算机（{host}）上的文件",
-    terminal_log_start_plain: "开始记录会话（纯文本）…",
-    terminal_log_start_raw: "开始记录会话（原始）…",
-    terminal_log_stop: "停止记录会话",
+    terminal_log_start: "开始记录",
+    terminal_log_history: "会话记录…",
+    terminal_log_stop: "停止记录",
     terminal_log_started: "正在记录到 {name}",
     terminal_log_stopped: "会话日志已保存：{name}",
     terminal_log_failed: "会话日志已停止：无法写入 {name}",
@@ -10315,6 +10315,51 @@ macro_rules! locale_table {
         /// The table in Chinese.
         pub static $chinese: $name = $name { $($field: $zh,)* };
     };
+}
+
+locale_table! {
+    SessionLogStrings, ENGLISH_LOGS, CHINESE_LOGS {
+        local: "On this computer", "仅保存在本机";
+        current: "This host", "当前主机";
+        all_hosts: "All hosts", "全部主机";
+        search: "Search by host or address", "搜索主机名或地址";
+        options: "Recording options", "记录选项";
+        folder: "Choose folder…", "更改文件夹…";
+        plain: "Readable text", "可读文本";
+        raw: "Raw output", "原始输出";
+        privacy: "Only output received after you start is saved. Echoed text may contain secrets. Raw output includes control sequences.", "只记录开始后收到的输出。回显内容可能包含敏感信息。原始输出保留控制序列。";
+        empty: "No recordings. Right-click a terminal and choose More → Start session log.", "暂无记录。在终端中右键选择「更多 → 开始记录」。";
+        no_match: "No matching session logs", "没有匹配的会话记录";
+        saved: "Saved", "已保存";
+        unfinished: "Unfinished", "未完成";
+        failed: "Write failed", "写入失败";
+        partial: "Incomplete", "不完整";
+        unavailable: "File missing or unreadable", "文件已移动或无法读取";
+        already: "This terminal is already being logged.", "此终端正在记录。";
+        read_error: "Could not access session logs", "无法访问会话记录";
+        open: "Open file", "打开文件";
+        reveal: "Show in folder", "显示所在文件夹";
+        forget: "Remove from list only", "仅从列表移除";
+        previous: "Previous", "上一页";
+        next: "Next", "下一页";
+        back: "Back to logs", "返回列表";
+        no_output: "No readable output on this page", "此页没有可读输出";
+        retry: "Check the folder in More → Session logs → Recording options.", "请在「更多 → 会话记录 → 记录选项」检查保存文件夹。";
+        after: "Find it under More → Session logs.", "可在「更多 → 会话记录」中查看。";
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn session_logs_are_localized() {
+    assert_table_complete(&ENGLISH_LOGS.all(), &CHINESE_LOGS.all());
+}
+
+pub fn session_logs_for(locale: Locale) -> &'static SessionLogStrings {
+    match locale {
+        Locale::English => &ENGLISH_LOGS,
+        Locale::Chinese => &CHINESE_LOGS,
+    }
 }
 
 pub mod ai_ux;

@@ -15,6 +15,7 @@
 //!   included, and the changes that keep it and the hosts agreeing when a group is
 //!   moved, renamed or deleted.
 //! * `ForwardStore` — saved local, remote and dynamic forwarding rules.
+//! * `session_logs::SessionLogs` — local-only terminal log metadata and output preferences.
 //! * `WorkspaceStore` — the workspace snapshot: tabs, pane tree and panel.
 //! * `SnippetStore` — the saved commands: a name and a command body each, in their
 //!   own file, with no field that could hold a credential.
@@ -83,6 +84,7 @@ mod platforms;
 mod portable;
 mod preferences;
 mod security;
+pub mod session_logs;
 mod snippets;
 mod ssh_config;
 mod store;

@@ -1103,41 +1103,51 @@ impl ShelluneView {
                 current: false,
             });
         }
-        // Logging the terminal on screen, local, SSH or serial alike (R3).
-        if on_screen
-            && let Some(id) = self.active
-            && self.pane_for(id).is_some()
+        let log_target = self
+            .active
+            .filter(|&id| on_screen && self.pane_for(id).is_some());
+        if let Some(id) = log_target
+            && (self.palette_logging
+                || self.workspace.session(id).is_some_and(|session| {
+                    crate::app::workspace::SessionStatus::of(session)
+                        .phase()
+                        .is_live()
+                }))
         {
-            if self.palette_logging {
-                entries.push(Entry {
-                    command: Command::StopSessionLog(id),
-                    group: Group::Actions,
-                    title: ux.terminal_log_stop.to_owned(),
-                    detail: tab_title.clone(),
-                    shortcut: None,
-                    icon: Icon::Stop,
-                    current: false,
-                });
+            let (command, title, icon) = if self.palette_logging {
+                (
+                    Command::StopSessionLog(id),
+                    ux.terminal_log_stop,
+                    Icon::Stop,
+                )
             } else {
-                for (format, title) in [
-                    (
-                        shellune_terminal::LogFormat::Plain,
-                        ux.terminal_log_start_plain,
-                    ),
-                    (shellune_terminal::LogFormat::Raw, ux.terminal_log_start_raw),
-                ] {
-                    entries.push(Entry {
-                        command: Command::StartSessionLog(id, format),
-                        group: Group::Actions,
-                        title: title.to_owned(),
-                        detail: tab_title.clone(),
-                        shortcut: None,
-                        icon: Icon::File,
-                        current: false,
-                    });
-                }
-            }
+                (
+                    Command::StartSessionLog(id),
+                    ux.terminal_log_start,
+                    Icon::Play,
+                )
+            };
+            entries.push(Entry {
+                command,
+                group: Group::Actions,
+                title: title.to_owned(),
+                detail: tab_title.clone(),
+                shortcut: None,
+                icon,
+                current: false,
+            });
         }
+        entries.push(Entry {
+            command: Command::SessionLogs(log_target),
+            group: Group::Actions,
+            title: ux.terminal_log_history.to_owned(),
+            detail: copy::session_logs_for(self.workspace.locale())
+                .local
+                .to_owned(),
+            shortcut: None,
+            icon: Icon::Clock,
+            current: false,
+        });
         // The login script of the terminal on screen can be cancelled, and the line of
         // one that stopped dismissed, without the pointer (R3).
         if on_screen
@@ -1569,7 +1579,8 @@ impl ShelluneView {
                     pane.update(cx, |pane, cx| pane.toggle_search(window, cx));
                 }
             }
-            Command::StartSessionLog(id, format) => self.start_session_log(id, format, cx),
+            Command::StartSessionLog(id) => self.start_session_log(id, cx),
+            Command::SessionLogs(id) => self.open_session_logs(id, cx),
             Command::StopSessionLog(id) => self.stop_session_log(id, cx),
             Command::EndLoginScript(id) => {
                 if let Some(pane) = self.pane_for(id).cloned() {

@@ -17918,9 +17918,14 @@ async fn a_local_terminal_logs_through_its_menu_and_shows_that_it_does(cx: &mut 
         .update(|_window, app| view.read(app).pane_of(id).cloned())
         .expect("its terminal");
     let dir = log_dir("local-menu");
-    let target = dir.join("local.raw");
+    let root = cx.update(|_, app| view.read(app).data_root_for_test());
+    shellune_storage::session_logs::SessionLogs::update(&root, |logs| {
+        logs.directory = Some(dir.clone());
+        logs.raw = true;
+    })
+    .unwrap();
 
-    // The right-click menu offers both formats while nothing is logged.
+    // The right-click menu starts immediately in the chosen format.
     let viewport = bounds_of(cx, "terminal.viewport");
     let inside = point(viewport.origin.x + px(40.0), viewport.origin.y + px(40.0));
     cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
@@ -17928,25 +17933,18 @@ async fn a_local_terminal_logs_through_its_menu_and_shows_that_it_does(cx: &mut 
     cx.run_until_parked();
     // The log commands wait under the menu's "More" (ADR-6).
     click(cx, "terminal.menu.more");
-    assert!(cx.debug_bounds("terminal.menu.log_plain").is_some());
-    click(cx, "terminal.menu.log_raw");
-    assert!(
-        cx.did_prompt_for_new_path(),
-        "the user picks where the log goes"
-    );
-    let offered = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let seen = offered.clone();
-    let chosen = target.clone();
-    cx.simulate_new_path_selection(move |directory| {
-        *seen.borrow_mut() = Some(directory.to_owned());
-        Some(chosen)
-    });
-    cx.run_until_parked();
-    assert!(offered.borrow().is_some(), "a directory was offered");
-    assert_eq!(
-        cx.update(|_window, app| pane.read(app).logging().map(|(p, f)| (p.to_owned(), f))),
-        Some((target.clone(), shellune_terminal::LogFormat::Raw))
-    );
+    assert!(cx.debug_bounds("terminal.menu.log_history").is_some());
+    click(cx, "terminal.menu.log_start");
+    assert!(!cx.did_prompt_for_new_path());
+    let (target, format) = cx
+        .update(|_, app| {
+            pane.read(app)
+                .logging()
+                .map(|(path, format)| (path.to_owned(), format))
+        })
+        .expect("a fresh log");
+    assert_eq!(format, shellune_terminal::LogFormat::Raw);
+    assert!(target.starts_with(&dir));
     redraw(cx);
     let badge = bounds_of(cx, "terminal.log.indicator");
     let bar = bounds_of(cx, "terminal.bar");
@@ -17971,7 +17969,7 @@ async fn a_local_terminal_logs_through_its_menu_and_shows_that_it_does(cx: &mut 
     assert!(
         cx.update(|_window, app| view.read(app).toast_titles())
             .iter()
-            .any(|title| title.contains("local.raw")),
+            .any(|title| title.contains(&*target.file_name().unwrap().to_string_lossy())),
         "stopping says where the log is"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -17985,14 +17983,21 @@ async fn a_serial_terminal_logs_what_the_device_sent_and_its_local_echo(cx: &mut
     let (link, device, _peer) = scripted_serial();
     let id = mount_scripted_serial(&view, cx, "bench", "/dev/ttyFAKE0", true, link);
     let dir = log_dir("serial");
-    let path = dir.join("serial.log");
+    let root = cx.update(|_, app| view.read(app).data_root_for_test());
+    shellune_storage::session_logs::SessionLogs::update(&root, |logs| {
+        logs.directory = Some(dir.clone())
+    })
+    .unwrap();
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
-            view.start_session_log(id, shellune_terminal::LogFormat::Plain, cx);
+            view.start_session_log(id, cx);
         })
     });
-    let chosen = path.clone();
-    cx.simulate_new_path_selection(move |_directory| Some(chosen));
+    let path = shellune_storage::session_logs::SessionLogs::load(&root)
+        .unwrap()
+        .entries[0]
+        .path
+        .clone();
     cx.run_until_parked();
 
     device.push_from_device(b"boot ok\r\n");
@@ -18064,14 +18069,21 @@ async fn an_ssh_terminal_logs_what_the_server_sent(cx: &mut TestAppContext) {
         .expect("the remote terminal");
 
     let logs = log_dir("ssh");
-    let path = logs.join("ssh.log");
+    let root = cx.update(|_, app| view.read(app).data_root_for_test());
+    shellune_storage::session_logs::SessionLogs::update(&root, |prefs| {
+        prefs.directory = Some(logs.clone())
+    })
+    .unwrap();
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
-            view.start_session_log(id, shellune_terminal::LogFormat::Plain, cx);
+            view.start_session_log(id, cx);
         })
     });
-    let chosen = path.clone();
-    cx.simulate_new_path_selection(move |_directory| Some(chosen));
+    let path = shellune_storage::session_logs::SessionLogs::load(&root)
+        .unwrap()
+        .entries[0]
+        .path
+        .clone();
     cx.run_until_parked();
     assert!(cx.update(|_window, app| pane.read(app).logging().is_some()));
 
@@ -18108,9 +18120,8 @@ async fn an_ssh_terminal_logs_what_the_server_sent(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn a_log_that_fails_to_write_stops_and_the_terminal_carries_on(cx: &mut TestAppContext) {
-    if !std::path::Path::new("/dev/full").exists() {
-        return;
-    }
+    let dir = TempDir::new("removed-log");
+    let path = dir.path().join("removed.log");
     let Some((view, cx)) = two_shells(cx) else {
         return;
     };
@@ -18122,15 +18133,12 @@ async fn a_log_that_fails_to_write_stops_and_the_terminal_carries_on(cx: &mut Te
         .expect("its terminal");
     let started = cx.update(|_window, app| {
         pane.update(app, |pane, cx| {
-            pane.start_log(
-                std::path::Path::new("/dev/full"),
-                shellune_terminal::LogFormat::Raw,
-                cx,
-            )
+            pane.start_log(&path, shellune_terminal::LogFormat::Raw, cx)
         })
     });
     assert_eq!(started, Ok(()));
-    let chunk = vec![b'x'; 64 * 1024];
+    std::fs::remove_file(&path).unwrap();
+    let chunk = vec![b'x'; 1024];
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline
         && cx.update(|_window, app| pane.read(app).logging().is_some())
@@ -18145,7 +18153,7 @@ async fn a_log_that_fails_to_write_stops_and_the_terminal_carries_on(cx: &mut Te
     assert!(
         cx.update(|_window, app| view.read(app).toast_titles())
             .iter()
-            .any(|title| title.contains("full")),
+            .any(|title| title.contains("removed.log")),
         "the window says the log stopped and which file"
     );
     feed_session(cx, &view, id, b"still here\r\n");
@@ -22167,7 +22175,7 @@ async fn the_recent_strip_reconnects_from_the_whole_list_and_steps_aside_while_s
 
     type_into(cx, "hosts.search", "node");
     assert!(
-        !cx.update(|_window, app| view.read(app).home_strip_and_enter_for_test().0),
+        cx.debug_bounds("hosts.recent.strip").is_none(),
         "a search is already the way to a host: the strip steps aside"
     );
     clear_field(cx, "hosts.search", 4);
@@ -68198,6 +68206,7 @@ mod inline_ai_ux;
 mod markdown_ux;
 mod mcp_redesign_ux;
 mod menus_redesign_ux;
+mod session_logs;
 mod settings_panel_ux;
 mod shell_chrome_ux;
 mod tabs_panes_ux;

@@ -221,7 +221,8 @@ pub fn frecency_key(command: Command) -> Option<String> {
         | Command::CycleTabAccent(_)
         | Command::ClearTabAccent(_)
         | Command::SearchTerminal(_)
-        | Command::StartSessionLog(_, _)
+        | Command::StartSessionLog(_)
+        | Command::SessionLogs(_)
         | Command::StopSessionLog(_)
         | Command::EndLoginScript(_)
         | Command::StepTerminalFont(_, _)
@@ -325,7 +326,9 @@ pub enum Command {
     /// Opens the search bar of the terminal on screen.
     SearchTerminal(SessionId),
     /// Starts logging the output of the terminal on screen (R3).
-    StartSessionLog(SessionId, shellune_terminal::LogFormat),
+    StartSessionLog(SessionId),
+    /// Browse records for the current target or all local records.
+    SessionLogs(Option<SessionId>),
     /// Stops logging the output of the terminal on screen (R3).
     StopSessionLog(SessionId),
     /// Cancels the running login script of the terminal on screen, or hides the line

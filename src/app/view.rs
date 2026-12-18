@@ -120,6 +120,7 @@ mod overlays;
 mod panes;
 mod proxy_form;
 pub(crate) mod security;
+mod session_logs;
 mod sessions;
 pub(crate) mod settings;
 mod shell;
@@ -199,14 +200,6 @@ impl PaneKind {
             SessionKind::Telnet { .. } => Self::Telnet,
         }
     }
-}
-
-/// Where a session log is offered when none was saved yet (R3): the Downloads folder
-/// of the home directory when there is one, else the home directory itself.
-fn default_log_dir() -> std::path::PathBuf {
-    let home = shellune_storage::home_directory().unwrap_or_else(|| std::path::PathBuf::from("."));
-    let downloads = home.join("Downloads");
-    if downloads.is_dir() { downloads } else { home }
 }
 
 /// What the block panel says about a local shell's integration (R1).
@@ -1857,8 +1850,8 @@ pub struct ShelluneView {
     /// When `true`, skips restoring tabs from `workspace.json` (used for freshly opened
     /// additional windows and tear-off target windows).
     skip_workspace_restore: bool,
-    /// Where the last session log was saved; the next one is offered there (R3).
-    last_log_dir: Option<std::path::PathBuf>,
+    /// On-demand terminal output browser. Closed by default on every page.
+    log_browser: Option<session_logs::LogBrowser>,
     /// Whether the operating system asks for reduced motion, as last read. Combined with
     /// the user's preference on every draw; re-read when the window comes back to the
     /// front, which is when a setting changed elsewhere can have changed.
@@ -4444,7 +4437,7 @@ impl ShelluneView {
             sync_update_started: false,
             restore_window_index: None,
             skip_workspace_restore: false,
-            last_log_dir: None,
+            log_browser: None,
             system_reduces_motion: false,
             layout_persist: false,
             layout_error: None,
@@ -8684,8 +8677,12 @@ impl ShelluneView {
                 self.split_session_pane(id, axis, cx);
                 return;
             }
-            terminal::PaneRequest::StartLog(format) => {
-                self.start_session_log(id, format, cx);
+            terminal::PaneRequest::LogHistory => {
+                self.open_session_logs(Some(id), cx);
+                return;
+            }
+            terminal::PaneRequest::StartLog => {
+                self.start_session_log(id, cx);
                 return;
             }
             terminal::PaneRequest::StopLog => {
@@ -8693,9 +8690,14 @@ impl ShelluneView {
                 return;
             }
             terminal::PaneRequest::LogFailed { path, reason } => {
-                let ux = copy::ux();
-                let title = copy::fill(ux.terminal_log_failed, &[("name", &file_label(&path))]);
-                self.toast(Tone::Danger, title, Some(reason), cx);
+                self.report_log_end(
+                    Some(shellune_terminal::LogReport {
+                        path,
+                        error: Some(reason),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
                 return;
             }
             terminal::PaneRequest::LinkRefused(refusal) => {
@@ -17724,91 +17726,6 @@ impl ShelluneView {
         .detach();
     }
 
-    /// Asks where to save a log of one terminal's output, then starts it there (R3).
-    ///
-    /// The same for local, SSH and serial terminals: the right-click menu and the
-    /// palette both end here. Cancelling the dialog starts nothing.
-    pub(crate) fn start_session_log(
-        &mut self,
-        id: SessionId,
-        format: shellune_terminal::LogFormat,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pane) = self.pane_for(id).cloned() else {
-            return;
-        };
-        let directory = self.last_log_dir.clone().unwrap_or_else(default_log_dir);
-        let name = pane
-            .read(cx)
-            .default_log_name(crate::app::remote::now_unix());
-        let answer = cx.prompt_for_new_path(&directory, Some(&name));
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = answer.await else {
-                return;
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.last_log_dir = path.parent().map(std::path::Path::to_owned);
-                // The terminal may have closed, or been replaced by a reconnect, while
-                // the dialog was open: a log is only started on the one still shown.
-                if view
-                    .pane_for(id)
-                    .is_none_or(|current| current.entity_id() != pane.entity_id())
-                {
-                    return;
-                }
-                let started = pane.update(cx, |pane, cx| pane.start_log(&path, format, cx));
-                let ux = copy::ux();
-                match started {
-                    Ok(()) => {
-                        let title =
-                            copy::fill(ux.terminal_log_started, &[("name", &file_label(&path))]);
-                        view.toast(Tone::Positive, title, None, cx);
-                    }
-                    Err(reason) => {
-                        view.toast(Tone::Danger, ux.terminal_log_start_failed, Some(reason), cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Stops one terminal's log and says where it is (R3).
-    pub(crate) fn stop_session_log(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        let Some(pane) = self.pane_for(id).cloned() else {
-            return;
-        };
-        let report = pane.update(cx, |pane, cx| pane.stop_log(cx));
-        self.report_log_end(report, cx);
-    }
-
-    /// Says how a log ended (R3): saved, saved with bytes the disk could not take,
-    /// or stopped by a failure, which is never called "saved".
-    fn report_log_end(
-        &mut self,
-        report: Option<shellune_terminal::LogReport>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(report) = report else {
-            return;
-        };
-        let ux = copy::ux();
-        let name = file_label(&report.path);
-        if let Some(reason) = report.error {
-            let title = copy::fill(ux.terminal_log_failed, &[("name", &name)]);
-            self.toast(Tone::Danger, title, Some(reason), cx);
-            return;
-        }
-        let title = copy::fill(ux.terminal_log_stopped, &[("name", &name)]);
-        let detail = (report.dropped > 0).then(|| {
-            copy::fill(
-                ux.terminal_log_dropped,
-                &[("bytes", &report.dropped.to_string())],
-            )
-        });
-        self.toast(Tone::Positive, title, detail, cx);
-    }
-
     /// Goes to the terminal whose notification was clicked (R2), if it is still open.
     ///
     /// The terminal is chosen before the window is brought forward, so the window's
@@ -20538,7 +20455,10 @@ impl ShelluneView {
 
     /// Whether `handle` belongs to a persistent overlay/modal control rather than page content.
     pub(super) fn is_overlay_internal_focus(&self, handle: &FocusHandle, cx: &gpui::App) -> bool {
-        handle == &self.snippet_focus
+        self.log_browser
+            .as_ref()
+            .is_some_and(|dialog| dialog.search.read(cx).focus_handle() == handle)
+            || handle == &self.snippet_focus
             || handle == &self.snippet_tag_focus
             || handle == &self.snippet_folder_focus
             || handle == &self.transfer_inspection.center_focus
@@ -20651,6 +20571,7 @@ impl ShelluneView {
     /// close when one appears.
     fn dialog_over_pickers_open(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
+            || self.log_browser.is_some()
             || self.update_confirm_open()
             || self.sync_dialog_open()
             || self.security_dialog_open()
@@ -20663,6 +20584,7 @@ impl ShelluneView {
     /// Whether a modal dialog or tool overlay currently isolates keyboard input over the page.
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
+            || self.log_browser.is_some()
             || self.tool.is_some()
             || self.notes_panel.template_fill.is_some()
             || self.notes_panel.template_manager.is_some()
@@ -20707,6 +20629,9 @@ impl ShelluneView {
         }
         if let Some(field) = self.palette.as_ref() {
             return field.read(cx).focus_handle().clone();
+        }
+        if let Some(dialog) = &self.log_browser {
+            return dialog.focus(&self.root_focus, cx);
         }
         if self.broadcast_picker_open() {
             return self.broadcast_focus.clone();
@@ -21245,6 +21170,10 @@ impl ShelluneView {
         }
         if self.palette.is_some() {
             self.close_palette(window, cx);
+            return true;
+        }
+        if self.log_browser.is_some() {
+            self.close_session_logs(cx);
             return true;
         }
         // The clear-text question before a Telnet connection: whatever the window
@@ -33272,6 +33201,7 @@ impl Render for ShelluneView {
             window.focus(&handle);
         }
         let any_form_modal_open = self.host_fields.is_some()
+            || self.log_browser.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
             || self.security_dialog_open()
@@ -33628,6 +33558,12 @@ impl Render for ShelluneView {
                         _ => {}
                     }
                     cx.stop_propagation();
+                    return;
+                }
+                if !mcp_banner_focused && !this.palette_open() && this.log_browser.is_some() {
+                    if this.session_logs_key(event, window, cx) {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 // The task centre's lists are a keyboard walk of their own: Up and Down
@@ -34070,6 +34006,7 @@ impl Render for ShelluneView {
         let session_more = self.session_more_overlay(window, cx);
         push_layer(self.session_security_popover_overlay(window, cx));
         push_layer(self.mcp_status_popover_overlay(window, cx));
+        push_layer(self.session_logs_overlay(window, cx));
         push_layer(self.palette_overlay(window, cx));
         push_layer(self.key_capture_overlay(window, cx));
         push_layer(self.paste_overlay(window, cx));

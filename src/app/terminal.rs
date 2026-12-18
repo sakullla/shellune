@@ -1846,8 +1846,10 @@ pub enum PaneRequest {
     },
     /// Split this terminal's pane along `axis`.
     Split(shellune_core::SplitAxis),
-    /// Start writing this terminal's output to a file the user picks (R3).
-    StartLog(LogFormat),
+    /// Start with this computer's chosen format and directory.
+    StartLog,
+    /// Browse the local record index for this pane's target.
+    LogHistory,
     /// Stop the running log; the window says where it was saved (R3).
     StopLog,
     /// The log stopped because writing failed; the terminal goes on (R3).
@@ -2138,7 +2140,7 @@ pub struct TerminalPane {
     /// What the pane is running: a program here, or a host over SSH.
     origin: PaneOrigin,
     /// The file this terminal's output is being written to, while it is (R3).
-    log: Option<SessionLog>,
+    log: Option<ActiveLog>,
     /// The login script, the triggers and the log mask of this session (R3).
     automation: AutomationState,
     /// Images converted for drawing, by the pixels they were made from, so pixels
@@ -2762,8 +2764,8 @@ enum ContextCommand {
     SplitRight,
     SplitDown,
     LogStop,
-    LogPlain,
-    LogRaw,
+    LogStart,
+    LogHistory,
     /// Choose files and send them with trzsz (R8).
     TrzszUpload,
 }
@@ -2859,6 +2861,13 @@ pub struct SearchBarState {
     pub note: SearchNote,
     /// How many command blocks the list below the bar is drawing.
     pub blocks: usize,
+}
+
+struct ActiveLog {
+    writer: SessionLog,
+    started: std::time::Instant,
+    // Cancels the timer on every stop, including a pane dropped by a reconnect.
+    _tick: gpui::Task<()>,
 }
 
 impl TerminalPane {
@@ -5622,26 +5631,25 @@ impl TerminalPane {
     /// the grid receives, before it is parsed, so the log is the same stream.
     fn record_output(&self, bytes: &[u8]) {
         if let Some(log) = &self.log {
-            log.write(bytes);
+            log.writer.write(bytes);
         }
     }
 
     /// Stops a log whose writing failed and tells the window why (R3). The terminal
     /// is not touched: the session goes on, only the file stops growing.
     fn check_log(&mut self, cx: &mut Context<Self>) {
-        let Some(reason) = self.log.as_mut().and_then(SessionLog::poll_error) else {
+        let Some(reason) = self.log.as_mut().and_then(|log| log.writer.poll_error()) else {
             return;
         };
         if let Some(log) = self.log.take() {
-            let path = log.path().to_owned();
-            drop(log.stop());
+            let path = log.writer.path().to_owned();
+            drop(log.writer.stop());
             cx.emit(PaneRequest::LogFailed { path, reason });
             cx.notify();
         }
     }
 
-    /// Starts writing this terminal's output to `path` (R3), replacing a log that
-    /// was running.
+    /// Starts a new output log without replacing any file or active writer.
     ///
     /// # Errors
     ///
@@ -5652,13 +5660,35 @@ impl TerminalPane {
         format: LogFormat,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        drop(self.log.take());
+        if self.log.is_some() {
+            return Err(crate::app::copy::session_logs_for(self.locale)
+                .already
+                .to_owned());
+        }
         // The secrets the login script sent are masked in every log of this session,
         // including one started after they were sent (R3).
         let mask = self.automation.model.mask().clone();
         let log =
             SessionLog::start_masked(path, format, mask).map_err(|error| error.to_string())?;
-        self.log = Some(log);
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this
+                    .update(cx, |pane, cx| {
+                        pane.check_log(cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.log = Some(ActiveLog {
+            writer: log,
+            started: std::time::Instant::now(),
+            _tick: tick,
+        });
         cx.notify();
         Ok(())
     }
@@ -5668,7 +5698,7 @@ impl TerminalPane {
     /// A terminal without a log is left untouched: the window asks every terminal of
     /// an ending session, and a redraw requested here would make it ask again.
     pub fn stop_log(&mut self, cx: &mut Context<Self>) -> Option<LogReport> {
-        let report = self.log.take().map(SessionLog::stop)?;
+        let report = self.log.take()?.writer.stop();
         cx.notify();
         Some(report)
     }
@@ -5676,7 +5706,9 @@ impl TerminalPane {
     /// The file this terminal is logging to and how, while it is (R3).
     #[must_use]
     pub fn logging(&self) -> Option<(&std::path::Path, LogFormat)> {
-        self.log.as_ref().map(|log| (log.path(), log.format()))
+        self.log
+            .as_ref()
+            .map(|log| (log.writer.path(), log.writer.format()))
     }
 
     /// The name a new log of this terminal is offered under (R3):
@@ -7667,9 +7699,9 @@ impl TerminalPane {
         if self.log.is_some() {
             rows.push((ContextCommand::LogStop, true));
         } else {
-            rows.push((ContextCommand::LogPlain, true));
-            rows.push((ContextCommand::LogRaw, true));
+            rows.push((ContextCommand::LogStart, self.state.accepts_input()));
         }
+        rows.push((ContextCommand::LogHistory, true));
         rows
     }
 
@@ -7980,13 +8012,13 @@ impl TerminalPane {
                 self.close_menus(cx);
                 cx.emit(PaneRequest::StopLog);
             }
-            ContextCommand::LogPlain => {
+            ContextCommand::LogStart => {
                 self.close_menus(cx);
-                cx.emit(PaneRequest::StartLog(LogFormat::Plain));
+                cx.emit(PaneRequest::StartLog);
             }
-            ContextCommand::LogRaw => {
+            ContextCommand::LogHistory => {
                 self.close_menus(cx);
-                cx.emit(PaneRequest::StartLog(LogFormat::Raw));
+                cx.emit(PaneRequest::LogHistory);
             }
             ContextCommand::TrzszUpload => {
                 self.close_menus(cx);
@@ -10494,17 +10526,17 @@ impl TerminalPane {
                 None,
                 "terminal.menu.log_stop",
             ),
-            ContextCommand::LogPlain => (
-                ux.terminal_log_start_plain,
-                Icon::File,
+            ContextCommand::LogStart => (
+                ux.terminal_log_start,
+                Icon::Play,
                 None,
-                "terminal.menu.log_plain",
+                "terminal.menu.log_start",
             ),
-            ContextCommand::LogRaw => (
-                ux.terminal_log_start_raw,
-                Icon::File,
+            ContextCommand::LogHistory => (
+                ux.terminal_log_history,
+                Icon::Clock,
                 None,
-                "terminal.menu.log_raw",
+                "terminal.menu.log_history",
             ),
             ContextCommand::TrzszUpload => (
                 crate::app::copy::inband_for(self.locale).menu_upload,
@@ -14635,6 +14667,7 @@ impl TerminalPane {
     /// file in its tooltip (R3). It sits with the bar's tools, never over the grid.
     fn log_badge(&self, metrics: Metrics) -> Option<gpui::Stateful<gpui::Div>> {
         let (path, _format) = self.logging()?;
+        let elapsed = self.log.as_ref()?.started.elapsed().as_secs();
         let ux = crate::app::copy::ux_for(self.locale);
         let path = path.display().to_string();
         Some(
@@ -14659,7 +14692,12 @@ impl TerminalPane {
                         .rounded_full()
                         .bg(theme::swatch(shell_palette::DANGER)),
                 )
-                .child(ux.terminal_log_indicator)
+                .child(format!(
+                    "{} {:02}:{:02}",
+                    ux.terminal_log_indicator,
+                    elapsed / 60,
+                    elapsed % 60
+                ))
                 .tooltip(components::tooltip(SharedString::from(path))),
         )
     }
@@ -15712,7 +15750,11 @@ pub fn default_log_name(label: &str, now_unix: u64) -> String {
     source = if trimmed.is_empty() {
         "session".to_owned()
     } else {
-        trimmed.chars().take(64).collect()
+        // Reserve bytes for the UTC timestamp, unique suffix and extension.
+        trimmed[..trimmed.floor_char_boundary(192)]
+            .chars()
+            .take(64)
+            .collect()
     };
     // "2026-11-27 03:15 UTC" -> "202611270315", then the seconds.
     let minutes: String = crate::app::hosts::format_unix(now_unix)

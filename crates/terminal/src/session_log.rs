@@ -226,7 +226,7 @@ pub struct SessionLog {
 }
 
 impl SessionLog {
-    /// Creates (or truncates) the file at `path` and starts writing to it.
+    /// Creates a new file exclusively at `path` and starts writing to it.
     ///
     /// # Errors
     ///
@@ -244,7 +244,22 @@ impl SessionLog {
     ///
     /// As [`SessionLog::start`].
     pub fn start_masked(path: &Path, format: LogFormat, mask: LogMask) -> std::io::Result<Self> {
-        let file = File::create(path)?;
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        Self::with_writer(path, format, mask, options.open(path)?)
+    }
+
+    fn with_writer(
+        path: &Path,
+        format: LogFormat,
+        mask: LogMask,
+        file: File,
+    ) -> std::io::Result<Self> {
         let (sender, receiver) = sync_channel(QUEUE);
         let shared = Arc::new(Shared::default());
         let thread_shared = shared.clone();
@@ -694,6 +709,21 @@ mod tests {
     }
 
     #[test]
+    fn a_log_never_overwrites_an_existing_file() {
+        let dir = scratch("exclusive");
+        let path = dir.join("existing.log");
+        std::fs::write(&path, b"old").unwrap();
+        assert_eq!(
+            SessionLog::start(&path, LogFormat::Plain)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_log_that_cannot_be_created_starts_nothing() {
         let dir = scratch("missing");
         let path = dir.join("no-such-dir").join("out.log");
@@ -753,16 +783,10 @@ mod tests {
         let folder = dir.join("logs");
         std::fs::create_dir_all(&folder).expect("a folder");
         let path = folder.join("out.log");
-        std::fs::write(&path, b"").expect("the file exists first");
+        let file = File::create(&path).expect("the file exists first");
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555))
             .expect("the folder is read-only");
-        // Root (as in CI containers) can still open the file; others cannot start.
-        let Ok(log) = SessionLog::start(&path, LogFormat::Raw) else {
-            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755))
-                .expect("restored");
-            let _ = std::fs::remove_dir_all(dir);
-            return;
-        };
+        let log = SessionLog::with_writer(&path, LogFormat::Raw, LogMask::new(), file).unwrap();
         for _ in 0..5 {
             log.write(b"output\r\n");
             std::thread::sleep(TARGET_CHECK_INTERVAL / 2);
@@ -818,7 +842,11 @@ mod tests {
     #[test]
     fn a_failing_disk_stops_the_log_and_reports_why_once() {
         // /dev/full accepts the open and refuses every write with "no space left".
-        let log = SessionLog::start(Path::new("/dev/full"), LogFormat::Raw);
+        let path = Path::new("/dev/full");
+        let log = File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| SessionLog::with_writer(path, LogFormat::Raw, LogMask::new(), file));
         let Ok(mut log) = log else {
             return;
         };
