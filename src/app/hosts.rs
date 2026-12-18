@@ -1865,9 +1865,19 @@ impl HostsMessage {
     }
 }
 
+/// A snapshot of the connected panes offered when a host is open more than
+/// once. Position in a changing list must never decide which pane gets focus.
+#[derive(Debug)]
+pub(crate) struct HostSessionChoice {
+    pub host: HostId,
+    pub panes: Vec<(shellune_core::SessionId, String)>,
+    pub selected: usize,
+}
+
 /// Everything the hosts destination holds apart from the records themselves.
 #[derive(Debug, Default)]
 pub struct HostsPanel {
+    pub(crate) session_choice: Option<HostSessionChoice>,
     view: HostView,
     /// Whether the home sidebar currently shows the vault workbench instead of the host list.
     vault: bool,

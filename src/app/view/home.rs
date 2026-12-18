@@ -24,14 +24,15 @@ use gpui::{
     AnyElement, Context, Div, IntoElement, Pixels, Point, SharedString, Stateful, WeakEntity,
     Window, div, px, uniform_list,
 };
-use shellune_core::{GroupPath, HostId, SessionKind, SessionState};
+use shellune_core::{GroupPath, HostId, SessionId, SessionKind, SessionState};
 
 use super::shell::ModalContent;
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy::{self, Strings, UxStrings};
 use crate::app::hosts::{
-    GroupAction, HomeSection, HostList, HostListRow, HostProtocolFilter, HostSort,
-    HostStatusFilter, HostView, QuickTarget, SidebarGroupRow, format_unix, parse_quick_target,
+    GroupAction, HomeSection, HostList, HostListRow, HostProtocolFilter, HostSessionChoice,
+    HostSort, HostStatusFilter, HostView, QuickTarget, SidebarGroupRow, format_unix,
+    parse_quick_target,
 };
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Destination;
@@ -66,15 +67,15 @@ const GROUP_ROW: &str = "hosts-tree-row";
 /// The window height below which the page scrolls as one column, before zoom.
 pub(super) const SHORT_HEIGHT: f32 = 320.0;
 
-/// Below this width a row leaves out its duplicate tool, before zoom.
-const ROW_DUPLICATE_MIN_WIDTH: f32 = 760.0;
+/// Consistent room for either the connect or the switch action.
+const ROW_ACTION_WIDTH: f32 = 84.0;
 
 /// Below this width a row leaves out its group tag and its time, before zoom.
-const ROW_META_MIN_WIDTH: f32 = 600.0;
+const ROW_META_MIN_WIDTH: f32 = 572.0;
 
 /// The width of a row's group-tag column, before zoom. A longer tag ends in an ellipsis
 /// inside it, so every row's tag starts and its time ends at the same x.
-const ROW_TAG_WIDTH: f32 = 128.0;
+const ROW_TAG_WIDTH: f32 = 104.0;
 
 /// The width of a row's last-connected column, before zoom: room for the longest
 /// relative time ("59 min ago", "29 days ago") in either language.
@@ -91,26 +92,6 @@ const MENU_WIDTH: f32 = 232.0;
 
 /// The shortest height a toolbar menu keeps when the window is cramped, before zoom.
 const MENU_MIN_HEIGHT: f32 = 120.0;
-
-/// How many records the book holds before the recent strip is drawn: fewer than about
-/// a screen of rows are all in view already, and the strip would only repeat them.
-const RECENT_STRIP_MIN_RECORDS: usize = 8;
-
-/// The window height below which the recent strip gives its line back to the list.
-const RECENT_STRIP_MIN_HEIGHT: f32 = 520.0;
-
-/// The most hosts the recent strip names.
-const RECENT_STRIP_MAX: usize = 6;
-
-/// The widest one host of the recent strip is drawn, before zoom; a longer name ends in
-/// an ellipsis inside it.
-const RECENT_CHIP_WIDTH: f32 = 168.0;
-
-/// The edge of the small letter tile inside a recent chip, before zoom.
-const RECENT_CHIP_TILE: f32 = 20.0;
-
-/// The room the strip's label and its "View all" take, before zoom.
-const RECENT_STRIP_FRAME_WIDTH: f32 = 180.0;
 
 /// The width of the filter panel: the five protocols on one line at the default text
 /// size.
@@ -324,9 +305,6 @@ struct ConnectionRowView {
     enter: bool,
     /// Whether the record is marked as a favourite (R1).
     favorite: bool,
-    /// Whether the window is wide enough for the copy tool, as for a host row, so both
-    /// kinds of row keep their columns at the same x.
-    show_duplicate: bool,
     /// Which of the tag and time columns the list draws (see [`MetaColumns`]).
     show_meta: MetaColumns,
     /// Whether this record is currently selected for batch operations (R11).
@@ -373,8 +351,6 @@ struct HostRowView {
     cursor: bool,
     /// Whether Enter in the search opens this row (see [`ConnectionRowView::enter`]).
     enter: bool,
-    /// Whether the row has room for the duplicate tool beside edit and delete.
-    show_duplicate: bool,
     /// Which of the tag and time columns the list draws (see [`MetaColumns`]).
     show_meta: MetaColumns,
     /// Whether any host is picked, which keeps every checkbox in view: once a
@@ -421,7 +397,7 @@ impl ShelluneView {
         })
     }
 
-    /// Whether a saved desktop or serial record has a session running here (R2).
+    /// Whether a saved desktop, Telnet or serial record is running here.
     ///
     /// The same rule as a host row's: the state is read from the sessions this window
     /// already holds, never from the saved record, so a connection that was saved and
@@ -430,15 +406,236 @@ impl ShelluneView {
         self.workspace.sessions().items().iter().any(|session| {
             matches!(
                 session.kind(),
-                SessionKind::Rdp { host } | SessionKind::Vnc { host } | SessionKind::Serial { host }
+                SessionKind::Rdp { host } | SessionKind::Vnc { host } | SessionKind::Serial { host } | SessionKind::Telnet { host }
                     if *host == id
             ) && matches!(session.state(), SessionState::Connected)
         })
     }
 
-    /// Whether any saved record (SSH, RDP, VNC or Serial) has an open session in this window (R11).
+    /// Whether any saved record has an open session in this window.
     pub(super) fn record_is_open(&self, id: HostId) -> bool {
         self.host_is_open(id) || self.connection_is_open(id)
+    }
+
+    /// Select a particular live pane, including one in a split tab. A menu
+    /// click still refers to the original pane if another connection ends.
+    fn is_host_session(&self, host_id: HostId, id: SessionId) -> bool {
+        self.workspace.session(id).is_some_and(|session| {
+            matches!(session.kind(),
+                SessionKind::Remote { host } | SessionKind::Rdp { host }
+                | SessionKind::Vnc { host } | SessionKind::Serial { host }
+                | SessionKind::Telnet { host } if *host == host_id
+            ) && matches!(session.state(), SessionState::Connected)
+        })
+    }
+
+    /// Default activation, shared by the keyboard, the row and its action.
+    /// The host menu's Connect action always opens another connection.
+    pub(super) fn open_home_record(
+        &mut self,
+        id: HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.point_at_host(id, cx);
+        if !self.record_is_open(id) {
+            self.connect_saved_connection(id, cx);
+            return;
+        }
+        let labels = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
+        let mut panes = Vec::new();
+        for (tab_index, tab) in self.workspace.layout().tabs().iter().enumerate() {
+            for (pane_index, session) in tab.session_ids().into_iter().enumerate() {
+                if !self.is_host_session(id, session) {
+                    continue;
+                }
+                let name = self.tab_label(session).0;
+                let mut position = format!("{} {}", labels.host_tab, tab_index + 1);
+                if tab.pane_count() > 1 {
+                    position.push_str(&format!(" · {} {}", labels.host_pane, pane_index + 1));
+                }
+                panes.push((session, format!("{position}   {name}")));
+            }
+        }
+        match panes.as_slice() {
+            [] => {
+                self.toast(Tone::Warning, labels.host_session_gone, None, cx);
+            }
+            [(session, _)] => self.switch_home_session(id, *session, window, cx),
+            _ => {
+                self.remember_focus(window, cx);
+                self.hosts.session_choice = Some(HostSessionChoice {
+                    host: id,
+                    panes,
+                    selected: 0,
+                });
+                self.tab_list_scroll.scroll_to_item(0);
+                window.focus(&self.tab_list_focus);
+                cx.notify();
+            }
+        }
+    }
+
+    fn switch_home_session(
+        &mut self,
+        host: HostId,
+        session: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_host_session(host, session) || self.workspace.tab_of_session(session).is_none()
+        {
+            let copy = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
+            self.toast(Tone::Warning, copy.host_session_gone, None, cx);
+        } else {
+            self.activate_in(session, window, cx);
+        }
+    }
+
+    fn dismiss_host_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hosts.session_choice = None;
+        self.restore_overlay_focus(window, cx);
+        cx.notify();
+    }
+
+    fn host_session_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(choice) = self.hosts.session_choice.as_mut() else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        match key {
+            "up" | "down" | "tab" => {
+                let back = key == "up" || (key == "tab" && event.keystroke.modifiers.shift);
+                choice.selected = crate::app::palette::step(
+                    choice.selected,
+                    if back { -1 } else { 1 },
+                    choice.panes.len() + 1,
+                );
+                self.tab_list_scroll
+                    .scroll_to_item(choice.selected.min(choice.panes.len() - 1));
+                cx.notify();
+            }
+            "enter" if !event.is_held => {
+                let host = choice.host;
+                let selected = choice.panes.get(choice.selected).map(|(id, _)| *id);
+                self.dismiss_host_sessions(window, cx);
+                if let Some(id) = selected {
+                    self.switch_home_session(host, id, window, cx);
+                } else {
+                    self.connect_saved_connection(host, cx);
+                }
+            }
+            "escape" => self.dismiss_host_sessions(window, cx),
+            _ => {}
+        }
+        cx.stop_propagation();
+    }
+
+    fn host_session_picker(
+        &self,
+        choice: &HostSessionChoice,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let labels = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
+        let viewport = window.viewport_size();
+        let host = choice.host;
+        let mut menu = components::menu_card("hosts.sessions", metrics)
+            .w(metrics
+                .scale(360.0)
+                .min(viewport.width - metrics.scale(spacing::WIDE)))
+            .child(
+                div()
+                    .p(metrics.scale(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(labels.host_sessions),
+            );
+        let mut options = div()
+            .id("hosts.sessions.list")
+            .max_h((viewport.height - metrics.scale(140.0)).max(metrics.control_height()))
+            .overflow_y_scroll();
+        for (index, (id, title)) in choice.panes.iter().enumerate() {
+            let session = *id;
+            let selected = choice.selected == index;
+            options = options.child(
+                div()
+                    .id(("hosts.session", index))
+                    .debug_selector(move || format!("hosts.session.{index}"))
+                    .child(
+                        components::compact_row_frame(
+                            if selected {
+                                ControlState::Selected
+                            } else {
+                                ControlState::Resting
+                            },
+                            false,
+                            metrics,
+                        )
+                        .h(metrics.control_height())
+                        .child(components::status_dot(Tone::Positive, metrics))
+                        .child(
+                            div()
+                                .truncate()
+                                .min_w_0()
+                                .child(components::line_text(title.clone())),
+                        ),
+                    )
+                    .cursor_pointer()
+                    .tooltip(components::tooltip(title.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.dismiss_host_sessions(window, cx);
+                        this.switch_home_session(host, session, window, cx);
+                    })),
+            );
+        }
+        menu = menu
+            .child(options.track_scroll(&self.tab_list_scroll))
+            .child(components::menu_divider(metrics))
+            .child(
+                components::menu_entry_selected(
+                    labels.host_session_new,
+                    "hosts.session.new",
+                    Some(Icon::Plus),
+                    true,
+                    false,
+                    choice.selected == choice.panes.len(),
+                    metrics,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dismiss_host_sessions(window, cx);
+                    this.connect_saved_connection(host, cx);
+                })),
+            );
+        super::overlay_layer().child(
+            div()
+                .id("hosts.sessions.overlay")
+                .track_focus(&self.tab_list_focus)
+                .on_key_down(cx.listener(Self::host_session_key))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(viewport.width)
+                .h(viewport.height)
+                .child(
+                    div()
+                        .id("hosts.sessions.dismiss")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                            this.dismiss_host_sessions(window, cx)
+                        })),
+                )
+                .child(menu.occlude()),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -453,11 +650,6 @@ impl ShelluneView {
             .unwrap_or_else(|| self.viewport_width < self.metrics().scale(SIDEBAR_FOLD_BELOW))
     }
 
-    /// How many cards a line of the grid holds in this window, or `None` while the
-    /// hosts are laid out as rows.
-    ///
-    /// It is read from the window's width the way the recent strip reads its room, so
-    /// the keyboard, the scrolling and the drawing agree on one number in the same frame.
     /// The widest the page's column is drawn: the grid of cards takes a wider one than
     /// a list of rows, whose name, facts and actions are not pulled apart across a
     /// wide screen.
@@ -469,19 +661,31 @@ impl ShelluneView {
         }
     }
 
-    pub(crate) fn hosts_grid_columns(&self) -> Option<usize> {
-        if self.host_layout != HostLayout::Grid {
-            return None;
-        }
+    /// The space remaining for the records after navigation and page margins.
+    fn home_records_width(&self) -> Pixels {
         let metrics = self.metrics();
         let sidebar = if self.home_sidebar_folded() {
             SIDEBAR_FOLDED_WIDTH
         } else {
             SIDEBAR_WIDTH
         };
-        let content = (self.viewport_width - metrics.scale(sidebar))
-            .min(metrics.scale(GRID_CONTENT_MAX_WIDTH))
-            - metrics.scale(spacing::WIDE * 2.0);
+        let rail = if self.shows_activity_rail() {
+            components::ACTIVITY_RAIL_WIDTH
+        } else {
+            0.0
+        };
+        (self.viewport_width - metrics.scale(sidebar + rail))
+            .min(metrics.scale(self.content_max_width()))
+            - metrics.scale(spacing::WIDE * 2.0)
+    }
+
+    /// Keyboard, scrolling and rendering use the same number of columns.
+    pub(crate) fn hosts_grid_columns(&self) -> Option<usize> {
+        if self.host_layout != HostLayout::Grid {
+            return None;
+        }
+        let metrics = self.metrics();
+        let content = self.home_records_width();
         let fits = ((content + metrics.scale(HOST_GRID_GAP))
             / metrics.scale(HOST_CARD_MIN_WIDTH + HOST_GRID_GAP))
         .floor();
@@ -762,7 +966,8 @@ impl ShelluneView {
 
     /// Closes the home page's menu, when one is open.
     pub(super) fn close_home_menu(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.home_menu.take().is_some() {
+        let picker_open = self.hosts.session_choice.take().is_some();
+        if self.home_menu.take().is_some() || picker_open {
             cx.notify();
             true
         } else {
@@ -816,10 +1021,7 @@ impl ShelluneView {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            // The page is drawn on the chrome: the tab strip, the sidebar and the frame
-            // around the content are one surface, and the content is one rounded card
-            // inset in it. Two stacked bars with a hairline between them and a sidebar
-            // with an edge of its own read as an old admin page.
+            // The navigation uses the same surface as the tab strip.
             .bg(theme::swatch(palette::CHROME));
         if matches!(state, SectionState::Loading | SectionState::Failed) {
             let strings = self.strings();
@@ -868,10 +1070,20 @@ impl ShelluneView {
             .child(self.home_entrance(self.home_card(main), "startup.page.list", 1))
     }
 
-    /// The inset card the main column sits in: the page's floor with a hairline edge and
-    /// a soft lift, rounded, a margin of chrome around it on the right and below.
+    /// One continuous surface from the search field to the last row.
     fn home_card(&self, main: Stateful<Div>) -> Div {
-        super::workspace_inset_sheet(main, false, Some("home.card"), self.metrics())
+        div()
+            .debug_selector(|| "home.card".to_owned())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme::swatch(super::PAGE_FLOOR))
+            .border_l_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .overflow_hidden()
+            .child(main)
     }
 
     /// The sidebar: every record, the favourites, the recent hosts, the groups, and the
@@ -939,7 +1151,7 @@ impl ShelluneView {
             let item = if folded {
                 components::sidebar_icon_item(icon, chosen, metrics)
             } else {
-                components::sidebar_item(icon, label, Some(count), chosen, metrics)
+                components::sidebar_item(icon, label, (!chosen).then_some(count), chosen, metrics)
             };
             bar = bar.child(
                 item.id(selector)
@@ -1749,13 +1961,8 @@ impl ShelluneView {
             .when(!short, |body| body.min_h_0())
             .gap(metrics.scale(spacing::TIGHT))
             .px(metrics.scale(spacing::WIDE))
-            .pt(metrics.scale(spacing::WIDE))
+            .pt(metrics.scale(spacing::TIGHT))
             .pb(metrics.scale(spacing::SNUG))
-            // The welcome says what the page is for in its own words; a "0" heading
-            // over it only repeated that there is nothing yet.
-            .when(!self.home_welcome_shown(), |body| {
-                body.child(self.home_heading(list))
-            })
             .children(
                 self.local_error
                     .as_ref()
@@ -1877,9 +2084,7 @@ impl ShelluneView {
         if !self.hosts.selected().is_empty() {
             body = body.child(self.hosts_selection_strip(list, cx));
         }
-        body = body
-            .children(self.home_recent_strip(list, cx))
-            .child(self.hosts_body(list, cx));
+        body = body.child(self.hosts_body(list, cx));
 
         div()
             .id("home.scroll")
@@ -1924,11 +2129,6 @@ impl ShelluneView {
             )
     }
 
-    /// The head of the list: the place in a page title and how many records it holds.
-    ///
-    /// It is the first line of the content, not a word squeezed into the toolbar
-    /// between the sidebar's switch and the search: the place is what the page is, so
-    /// it is said once, large, where the eye starts.
     fn home_welcome_shown(&self) -> bool {
         self.book.hosts().is_empty()
             && self.book.connections().is_empty()
@@ -1936,79 +2136,118 @@ impl ShelluneView {
             && !self.host_filters_active()
     }
 
-    fn home_heading(&self, list: &HostList) -> Div {
+    /// The selected place already names the filter. Keep a single, quiet
+    /// heading in line with the data, and only label columns that are present.
+    fn home_heading(&self, list: &HostList, rows: &[SnapshotRow]) -> Div {
         let metrics = self.metrics();
-        let connected_label =
-            copy::session_state_label(&SessionState::Connected, self.workspace.locale());
+        let labels = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
+        let mut columns = MetaColumns::default();
+        let mut open_count = 0;
+        for row in rows {
+            let (meta, open) = match row {
+                SnapshotRow::Host(host) => (host.show_meta, host.open),
+                SnapshotRow::Connection(conn) => (conn.show_meta, conn.open),
+                SnapshotRow::Direct(_) => continue,
+            };
+            open_count += usize::from(open);
+            if self.host_layout == HostLayout::List {
+                columns = meta;
+            }
+        }
         let count = if list.matched_len() == list.total() {
             list.matched_len().to_string()
         } else {
             format!("{} / {}", list.matched_len(), list.total())
         };
-        let open_count = list
-            .rows()
-            .iter()
-            .filter(|row| match row {
-                HostListRow::Host(host) => self.host_is_open(host.id),
-                HostListRow::Connection(conn) => self.connection_is_open(conn.id),
-                HostListRow::Group(_) => false,
-            })
-            .count();
-        div()
+        let title = if !self.home_sidebar_folded() && self.hosts.section() == HomeSection::All {
+            labels.host_column.to_owned()
+        } else {
+            self.home_title()
+        };
+        let connected =
+            copy::session_state_label(&SessionState::Connected, self.workspace.locale());
+        let gap = metrics.scale(spacing::SNUG);
+        let mut heading = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT + 2.0))
-            .min_w_0()
-            .pb(metrics.scale(spacing::HAIRLINE))
+            .h(metrics.control_height())
+            .px(gap)
+            .gap(gap)
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .font_weight(metrics.medium_weight())
             .child(
                 div()
+                    .flex()
+                    .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(metrics.heading_size())
-                    .font_weight(metrics.title_weight())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(|| "header.title".to_owned())
-                    .child(components::line_text(self.home_title())),
-            )
-            .child(
-                // A soft pill centred on the title: a bare number beside a large title
-                // sat on its baseline and read as a subscript.
-                div()
-                    .flex_none()
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HALF))
-                    .rounded_full()
-                    .bg(theme::swatch(palette::SURFACE_SELECTED))
-                    .text_size(metrics.caption_size())
-                    .font_weight(metrics.medium_weight())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(|| "header.count".to_owned())
-                    .child(components::line_text(count)),
-            )
-            .when(open_count > 0, |row| {
-                row.child(
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .truncate()
+                            .min_w_0()
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .debug_selector(|| "header.title".to_owned())
+                            .child(components::line_text(title)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "header.count".to_owned())
+                            .child(components::line_text(count)),
+                    )
+                    .when(open_count > 0, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.scale(spacing::NARROW))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_color(theme::swatch(palette::POSITIVE))
+                                .debug_selector(|| "header.live".to_owned())
+                                .child(components::status_dot(Tone::Positive, metrics))
+                                .child(div().min_w_0().truncate().child(components::line_text(
+                                    format!("{open_count} {connected}"),
+                                ))),
+                        )
+                    }),
+            );
+        if columns.tag || columns.time {
+            // Mirror row_meta and row_facts_and_actions, including the invisible
+            // space held by the action and the favourite star on resting rows.
+            heading = heading
+                .child(
                     div()
                         .flex()
                         .flex_none()
-                        .items_center()
-                        .gap(metrics.scale(spacing::NARROW))
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HALF))
-                        .rounded_full()
-                        .bg(theme::swatch(palette::POSITIVE_TINT))
-                        .border_1()
-                        .border_color(theme::faded(theme::swatch(palette::POSITIVE), 0.28))
-                        .text_size(metrics.caption_size())
-                        .font_weight(metrics.medium_weight())
-                        .text_color(theme::swatch(palette::POSITIVE))
-                        .debug_selector(|| "header.live".to_owned())
-                        .child(components::status_dot(Tone::Positive, metrics))
-                        .child(components::line_text(format!(
-                            "{open_count} {connected_label}"
-                        ))),
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .when(columns.tag, |row| {
+                            row.child(
+                                div()
+                                    .w(metrics.scale(ROW_TAG_WIDTH))
+                                    .debug_selector(|| "hosts.column.group".to_owned())
+                                    .child(self.strings().host_field_group),
+                            )
+                        })
+                        .when(columns.time, |row| {
+                            row.child(
+                                div()
+                                    .w(metrics.scale(ROW_TIME_WIDTH))
+                                    .text_right()
+                                    .debug_selector(|| "hosts.column.time".to_owned())
+                                    .child(labels.host_last_column),
+                            )
+                        })
+                        .child(div().w(metrics.small_icon_size()))
+                        .child(div().w(metrics.scale(ROW_ACTION_WIDTH))),
                 )
-            })
+                .child(div().w(metrics.scale(STAR_TARGET_SIZE)))
+                .child(div().w(metrics.hit_target()));
+        }
+        heading
     }
 
     /// The toolbar of the list: the sidebar's switch, the search, the filter menu, the
@@ -2170,7 +2409,22 @@ impl ShelluneView {
     }
 
     /// The menu open over the home page, if one is: the filter, the "⋯" or a group's.
-    pub(super) fn home_menu_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn home_menu_overlay(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if let Some(choice) = &self.hosts.session_choice {
+            if self.home_page_shown()
+                && self.tab_list_focus.is_focused(window)
+                && !self.tab_list_open
+            {
+                return Some(self.host_session_picker(choice, window, cx));
+            }
+            // A global shortcut can move focus without pressing the backdrop.
+            // Never reopen an old host's choices when the tab list gets focus.
+            self.hosts.session_choice = None;
+        }
         let menu = self.home_menu.clone()?;
         let metrics = self.metrics();
         let strings = self.strings();
@@ -2659,182 +2913,6 @@ impl ShelluneView {
         )
     }
 
-    /// The hosts reached last, one press from a reconnect, above the whole list.
-    ///
-    /// Most days start with the server of yesterday, and in a list long enough to
-    /// scroll it is rarely on top. The strip names the few reached last, newest first;
-    /// a press connects, the tooltip says where and when, and "View all" is the recent
-    /// view. It is a shortcut and never the only way: the same hosts are rows below.
-    ///
-    /// It is drawn only where it saves a search or a scroll: the whole list, nothing
-    /// typed or filtered, nothing picked, a book longer than one screen of rows, and a
-    /// window tall enough to give a line to it. As many hosts as fit on that one line
-    /// are named, so a chip is never cut in half.
-    fn home_recent_strip(&self, list: &HostList, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.home_recent_strip_applies(list) {
-            return None;
-        }
-        let metrics = self.metrics();
-        let ux = copy::ux();
-        let recent = self.book.recent_records();
-        // The room inside the centred content column (`CONTENT_MAX_WIDTH` minus `WIDE * 2`
-        // horizontal padding), minus the strip's label and "View all" button.
-        let sidebar = if self.home_sidebar_folded() {
-            SIDEBAR_FOLDED_WIDTH
-        } else {
-            SIDEBAR_WIDTH
-        };
-        let content_width =
-            (self.viewport_width - metrics.scale(sidebar)).min(metrics.scale(CONTENT_MAX_WIDTH));
-        let room = content_width - metrics.scale(spacing::WIDE * 2.0 + RECENT_STRIP_FRAME_WIDTH);
-        let fits = (room / metrics.scale(RECENT_CHIP_WIDTH + spacing::TIGHT)).floor();
-        let shown = (fits.max(1.0) as usize).min(RECENT_STRIP_MAX);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        let monograms = self.monograms_cached();
-        let mut strip = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .min_w_0()
-            .overflow_hidden()
-            .debug_selector(|| "hosts.recent.strip".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .pl(metrics.scale(spacing::HALF))
-                    .text_size(metrics.caption_size())
-                    .font_weight(metrics.medium_weight())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(icons::icon(
-                        Icon::Clock,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    ))
-                    .child(ux.home_recent_strip),
-            );
-        for (number, (record, last_connected_unix, _connections)) in
-            recent.iter().take(shown).enumerate()
-        {
-            let id = record.id();
-            let name = record.name().to_owned();
-            let letters: std::borrow::Cow<'_, str> = monograms
-                .get(&id)
-                .map(|s| std::borrow::Cow::Borrowed(s.as_str()))
-                .unwrap_or_else(|| std::borrow::Cow::Owned(crate::app::monogram::initials(&name)));
-            let platform = record
-                .protocol()
-                .is_ssh()
-                .then(|| self.host_platform(id))
-                .flatten();
-            let when = copy::relative_time(*last_connected_unix, now, copy::Locale::current());
-            let target_label = if record.protocol().is_ssh() {
-                record.target()
-            } else {
-                format!("{} · {}", record.protocol().label(), record.target())
-            };
-            let tip = copy::fill(
-                ux.home_recent_strip_hint,
-                &[("target", &target_label), ("when", &when)],
-            );
-            let open = self.record_is_open(id);
-            let hover = theme::swatch(palette::SURFACE_HOVER);
-            strip = strip.child(
-                div()
-                    .id(SharedString::from(format!("hosts.recent.chip.{number}")))
-                    .debug_selector(move || format!("hosts.recent.chip.{number}"))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::NARROW))
-                    .max_w(metrics.scale(RECENT_CHIP_WIDTH))
-                    .min_w_0()
-                    .h(metrics.compact_control_height())
-                    .pl(metrics.scale(spacing::HALF))
-                    .pr(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::MEDIUM))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::SURFACE))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .tooltip(components::tooltip(tip))
-                    // The list's own tile, small: one look for a record wherever it is.
-                    .child(super::host_avatar_sized(
-                        &name,
-                        &letters,
-                        platform,
-                        false,
-                        RECENT_CHIP_TILE,
-                        metrics,
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.label_size())
-                            .font_weight(metrics.medium_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(components::line_text(name)),
-                    )
-                    .when(open, |chip| {
-                        chip.child(components::status_dot(Tone::Positive, metrics))
-                    })
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_host_menu(id, event, window, cx);
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.connect_saved_connection(id, cx);
-                    })),
-            );
-        }
-        Some(
-            strip.child(
-                components::compact_button(ux.home_recent_strip_all, Variant::Ghost, metrics)
-                    .id("hosts.recent.strip.all")
-                    .debug_selector(|| "hosts.recent.strip.all".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.show_home_section(HomeSection::Recent, cx);
-                    })),
-            ),
-        )
-    }
-
-    /// Whether the recent strip is drawn over this list (see [`Self::home_recent_strip`]).
-    fn home_recent_strip_applies(&self, list: &HostList) -> bool {
-        let filtered = self.hosts.filter().status() != HostStatusFilter::Any
-            || self.hosts.filter().protocol() != HostProtocolFilter::All;
-        self.hosts.section() == HomeSection::All
-            && self.hosts.search().trim().is_empty()
-            && !filtered
-            && self.hosts.selected().is_empty()
-            && list.total() >= RECENT_STRIP_MIN_RECORDS
-            && self.viewport_height >= self.metrics().scale(RECENT_STRIP_MIN_HEIGHT)
-            && !self.book.recent_records().is_empty()
-    }
-
-    /// Whether the recent strip is on the page now, and which record Enter in the search
-    /// opens: the frame keeps a selector it once drew, so a test asks the view instead.
-    #[cfg(test)]
-    pub fn home_strip_and_enter_for_test(&self) -> (bool, Option<HostId>) {
-        let list = self
-            .hosts
-            .list(&self.book, &self.groups, &|id| self.record_is_open(id));
-        (
-            self.home_recent_strip_applies(&list),
-            self.home_enter_target(&list),
-        )
-    }
-
     /// What the selection holds, what it covers, and what can be done with it.
     fn hosts_selection_strip(&self, list: &HostList, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
@@ -2954,6 +3032,9 @@ impl ShelluneView {
                 let shown = list.matched_len();
                 move || format!("hosts.list.{shown}")
             });
+        let body = body.when(!self.home_welcome_shown(), |body| {
+            body.child(self.home_heading(list, &rows))
+        });
         if rows.is_empty() {
             return body.child(self.hosts_empty_list(cx));
         }
@@ -2981,13 +3062,9 @@ impl ShelluneView {
                 ));
             return body.child(grid).children(self.home_more_ways(list, cx));
         }
-        // The rows sit on one panel that is as tall as they are: three hosts are a
-        // short card with the page's room under it, not three lines floating at the
-        // top of an empty column. A list taller than the window shrinks the panel to
-        // the room there is, and the list scrolls inside it.
-        let inset = metrics.scale(spacing::HALF);
+        // Hairlines keep the virtualised rows in the page, without a nested card.
         #[allow(clippy::cast_precision_loss)]
-        let content = metrics.list_row_height() * rows.len() as f32 + inset * 2.0 + px(PANEL_EDGES);
+        let content = metrics.list_row_height() * rows.len() as f32 + px(PANEL_EDGES);
         let panel = div()
             .relative()
             .flex()
@@ -2997,11 +3074,9 @@ impl ShelluneView {
             .min_w_0()
             .when(!short, |panel| panel.min_h_0())
             .h(content)
-            .p(inset)
-            .rounded(px(radius::LARGE))
-            .bg(theme::swatch(palette::RAISED))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .border_t_1()
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .overflow_hidden()
             .debug_selector(|| "hosts.panel".to_owned())
             .child(self.hosts_virtual_list(rows, None, cx))
@@ -3700,8 +3775,10 @@ impl ShelluneView {
             .map_or(0, |elapsed| elapsed.as_secs());
         let cursor = self.active_hosts_cursor();
         let enter = self.home_enter_target(list);
-        let show_duplicate = self.viewport_width >= metrics.scale(ROW_DUPLICATE_MIN_WIDTH);
-        let show_meta = self.viewport_width >= metrics.scale(ROW_META_MIN_WIDTH);
+        // Break on the space the list actually has after navigation. A manually
+        // expanded sidebar can take most of a narrow window.
+        let show_meta = self.host_layout == HostLayout::Grid
+            || self.home_records_width() >= metrics.scale(ROW_META_MIN_WIDTH);
         let mut rows = Vec::with_capacity(list.len() + 1);
         if let Some(target) = self.home_direct_row(list) {
             rows.push(SnapshotRow::Direct(DirectRowView {
@@ -3764,7 +3841,6 @@ impl ShelluneView {
                         selected: self.hosts.selected().contains(host.id),
                         cursor: cursor == Some(host.id),
                         enter: enter == Some(host.id),
-                        show_duplicate,
                         show_meta: MetaColumns::default(),
                         selecting: !self.hosts.selected().is_empty(),
                         favorite: self.book.is_favorite(host.id),
@@ -3847,7 +3923,6 @@ impl ShelluneView {
                         cursor: cursor == Some(row.id),
                         enter: enter == Some(row.id),
                         favorite: self.book.is_favorite(row.id),
-                        show_duplicate,
                         show_meta: MetaColumns::default(),
                         selected: self.hosts.selected().contains(row.id),
                         selecting: !self.hosts.selected().is_empty(),
@@ -4681,13 +4756,19 @@ fn row_meta(
             } else {
                 crate::app::palette::highlights(group.as_ref(), query)
             };
-            let pill = if marks.is_empty() {
-                components::tag(group, metrics)
-            } else {
-                highlighted_tag(group, marks, metrics)
-            };
-            pill.max_w_full()
+            #[cfg(test)]
+            if !marks.is_empty() {
+                home_highlights::record_tag(group.as_ref(), &marks);
+            }
+            div()
+                .id(SharedString::from(format!("{prefix}.tag.{number}")))
                 .debug_selector(move || format!("{prefix}.tag.{number}"))
+                .min_w_0()
+                .truncate()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .tooltip(components::tooltip(group.clone()))
+                .child(components::highlighted_text(group, marks))
         }));
     let time_column = div()
         .flex()
@@ -4725,7 +4806,6 @@ fn row_meta(
         })
 }
 
-/// The commands a row reveals under the pointer and on the keyboard's row.
 /// One starting point: an icon tile, a name and one line on what it does, the whole
 /// card a target. The welcome and the foot of a small book both draw these, so a way
 /// to start looks the same wherever it is offered.
@@ -4844,80 +4924,54 @@ fn start_chip(
 /// The hover group of one [`start_tile`].
 const START_TILE_GROUP: &str = "start-tile";
 
-fn row_tools() -> Div {
-    div().flex().flex_none().items_center().gap(px(0.0))
-}
-
-/// The secondary tools give way before the name does. Connect and More stay visible
-/// beside them, so a row's main action and its complete menu never depend on hover.
-///
-/// `keycap` is drawn over the slot while the tools are hidden, at its right edge: the
-/// Enter keycap of the search's first match takes the room the tools keep anyway, so it
-/// moves no column of its row. The pointer brings the tools back over it.
-fn row_tools_slot(tools: Div, cursor: bool, keycap: Option<Stateful<Div>>) -> Div {
-    let tools = div()
-        .flex()
-        .justify_end()
-        .min_w_0()
-        .when(!cursor, |slot| {
-            slot.opacity(0.0)
-                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
-        })
-        .child(tools);
+/// Reserve one action column for every row, including resting rows. The
+/// Enter hint occupies the name column so it cannot move group and time.
+fn row_facts_and_actions(meta: Div, connect: Stateful<Div>, metrics: Metrics) -> Div {
     div()
-        .relative()
-        .flex()
-        .flex_shrink()
-        .justify_end()
-        .min_w_0()
-        .overflow_hidden()
-        .child(tools)
-        .children(keycap.filter(|_| !cursor).map(|keycap| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
-                .flex()
-                .items_center()
-                .group_hover(components::ROW_GROUP, |style| style.opacity(0.0))
-                .child(keycap)
-        }))
-}
-
-/// The quiet facts of a row beside its actions in a non-overlapping flex layout.
-///
-/// Metadata (group tag, last connected time, online status dot) remains visible even
-/// when the row is selected by keyboard or highlighted as a search match, with the
-/// action controls placed to its right instead of covering it with an opaque overlay.
-fn row_facts_and_actions(
-    meta: Div,
-    tools: Div,
-    connect: Stateful<Div>,
-    shown: bool,
-    metrics: Metrics,
-) -> Div {
-    let actions = div()
         .flex()
         .flex_none()
         .items_center()
-        .justify_end()
         .gap(metrics.scale(spacing::TIGHT))
-        .when(!shown, |cover| {
-            cover
-                .opacity(0.0)
-                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
+        .child(meta)
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .w(metrics.scale(ROW_ACTION_WIDTH))
+                .child(connect),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_action(
+    id: HostId,
+    selector: String,
+    open: bool,
+    emphasized: bool,
+    card: bool,
+    weak: &WeakEntity<ShelluneView>,
+    metrics: Metrics,
+    strings: &'static Strings,
+) -> Stateful<Div> {
+    let labels = copy::redesign_ux::redesign_ux_for(copy::Locale::current());
+    let (label, tip) = if open {
+        (labels.host_switch, labels.host_switch)
+    } else {
+        (strings.remote_connect, copy::ux().hosts_connect_hint)
+    };
+    let view = weak.clone();
+    components::row_action_button(label, open || emphasized, metrics)
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .when(card, |btn| {
+            btn.h(metrics.scale(CARD_TOOL_SIZE))
+                .px(metrics.scale(spacing::TIGHT))
         })
-        .child(tools)
-        .child(connect);
-    div()
-        .flex()
-        .flex_shrink()
-        .min_w_0()
-        .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
-        .child(meta.min_w_0().flex_shrink())
-        .child(actions)
+        .tooltip(components::tooltip(tip))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = view.update(cx, |view, cx| view.open_home_record(id, window, cx));
+        })
 }
 
 /// The always-visible entry to every command a saved record offers.
@@ -4962,10 +5016,6 @@ fn host_row_element(
     let selected = host.selected;
     let cursor = host.cursor;
     let pick = weak.clone();
-    let connect = weak.clone();
-    let edit = weak.clone();
-    let duplicate = weak.clone();
-    let delete = weak.clone();
     let open_row = weak.clone();
     let menu_row = weak.clone();
     let state = if cursor || host.enter {
@@ -5111,59 +5161,17 @@ fn host_row_element(
         .clone()
         .map(|last| (last, host.last_exact.clone().unwrap_or_default()));
 
-    // The tools of a host are quiet icons and the one thing a row is for - connecting -
-    // is the labelled button at its end. Every press stops at its button, so a quick
-    // double press on an icon never also opens the host underneath it.
     let card_tool_size = metrics.scale(CARD_TOOL_SIZE);
-    let tools = row_tools()
-        .child(
-            components::icon_only_button(Icon::Pencil, metrics)
-                .when(card, |btn| btn.size(card_tool_size))
-                .id(SharedString::from(format!("hosts.edit.{number}")))
-                .debug_selector(move || format!("hosts.edit.{number}"))
-                .tooltip(components::tooltip(strings.host_edit))
-                .on_click(move |_event, _window, cx| {
-                    cx.stop_propagation();
-                    let _ = edit.update(cx, |view, cx| view.edit_saved_host(id, cx));
-                }),
-        )
-        .when(host.show_duplicate, |tools| {
-            tools.child(
-                components::icon_only_button(Icon::Copy, metrics)
-                    .when(card, |btn| btn.size(card_tool_size))
-                    .id(SharedString::from(format!("hosts.duplicate.{number}")))
-                    .debug_selector(move || format!("hosts.duplicate.{number}"))
-                    .tooltip(components::tooltip(strings.connection_duplicate))
-                    .on_click(move |_event, _window, cx| {
-                        cx.stop_propagation();
-                        let _ = duplicate
-                            .update(cx, |view, cx| view.duplicate_saved_connection(id, cx));
-                    }),
-            )
-        })
-        .child(
-            components::danger_icon_button(Icon::Trash, metrics)
-                .when(card, |btn| btn.size(card_tool_size))
-                .id(SharedString::from(format!("hosts.delete.{number}")))
-                .debug_selector(move || format!("hosts.delete.{number}"))
-                .tooltip(components::tooltip(strings.host_delete))
-                .on_click(move |_event, _window, cx| {
-                    cx.stop_propagation();
-                    let _ = delete.update(cx, |view, cx| view.ask_delete_host(id, cx));
-                }),
-        );
-    let connect_button =
-        components::row_action_button(strings.remote_connect, cursor || host.enter, metrics)
-            .id(SharedString::from(format!("hosts.connect.{number}")))
-            .debug_selector(move || format!("hosts.connect.{number}"))
-            .when(card, |btn| {
-                btn.h(card_tool_size).px(metrics.scale(spacing::TIGHT))
-            })
-            .tooltip(components::tooltip(ux.hosts_connect_hint))
-            .on_click(move |_event, _window, cx| {
-                cx.stop_propagation();
-                let _ = connect.update(cx, |view, cx| view.connect_saved_host(id, cx));
-            });
+    let connect_button = record_action(
+        id,
+        format!("hosts.connect.{number}"),
+        host.open,
+        cursor || host.enter,
+        card,
+        weak,
+        metrics,
+        strings,
+    );
 
     let frame = if card {
         card_frame(state, selected, host.open, metrics)
@@ -5186,9 +5194,9 @@ fn host_row_element(
         })
         // A single press points at the row; a double press opens it; a right press
         // offers every action on the record.
-        .on_click(move |event, _window, cx| {
+        .on_click(move |event, window, cx| {
             if event.click_count() >= 2 {
-                let _ = open_row.update(cx, |view, cx| view.connect_saved_host(id, cx));
+                let _ = open_row.update(cx, |view, cx| view.open_home_record(id, window, cx));
             } else {
                 let _ = open_row.update(cx, |view, cx| view.point_at_host(id, cx));
             }
@@ -5208,13 +5216,9 @@ fn host_row_element(
         query,
         metrics,
     );
-    let tools = row_tools_slot(
-        tools,
-        cursor,
-        host.enter
-            .then(|| enter_keycap(format!("hosts.enter.{number}"), metrics, ux)),
-    );
-    let shown = cursor || host.enter;
+    let hint = host
+        .enter
+        .then(|| enter_keycap(format!("hosts.enter.{number}"), metrics, ux));
     let star = favorite_star(
         host.favorite,
         cursor,
@@ -5247,14 +5251,22 @@ fn host_row_element(
                     query,
                     metrics,
                 ),
-                tools,
+                hint,
                 connect_button,
                 metrics,
             ));
     }
     frame
         .child(leading)
-        .child(text)
+        .child(
+            text.id(SharedString::from(format!("hosts.identity.{number}")))
+                .debug_selector(move || format!("hosts.identity.{number}"))
+                .tooltip(components::tooltip(format!(
+                    "{}\n{}",
+                    host.name, host.target
+                ))),
+        )
+        .children(hint)
         .child(row_facts_and_actions(
             row_meta(
                 number,
@@ -5267,9 +5279,7 @@ fn host_row_element(
                 metrics,
                 ux,
             ),
-            tools,
             connect_button,
-            shown,
             metrics,
         ))
         .child(star)
@@ -5278,11 +5288,7 @@ fn host_row_element(
 
 /// One saved connection of another protocol inside the list.
 ///
-/// The row says what the connection is and what it would reach, and offers the three
-/// things that belong to a record: edit it, copy it, delete it. Connecting is the row's
-/// one main action, said with the same labelled button a host row ends with, and it
-/// starts the record's own protocol instead of opening a form; there is no checkbox,
-/// because a batch or group move only takes SSH hosts.
+/// Its primary action and menu occupy the same columns as SSH hosts.
 #[allow(clippy::too_many_arguments)]
 fn connection_row_element(
     connection: &ConnectionRowView,
@@ -5300,12 +5306,8 @@ fn connection_row_element(
     let selected = connection.selected;
     let picking = selected || connection.selecting;
     let pick = weak.clone();
-    let edit = weak.clone();
-    let connect = weak.clone();
     let open_row = weak.clone();
     let menu_row = weak.clone();
-    let copy = weak.clone();
-    let delete = weak.clone();
     let state = if selected || cursor || connection.enter {
         ControlState::Selected
     } else {
@@ -5387,64 +5389,16 @@ fn connection_row_element(
         badges.into_any_element()
     });
     let card_tool_size = metrics.scale(CARD_TOOL_SIZE);
-    let tools = row_tools()
-        .child(
-            components::icon_only_button(Icon::Pencil, metrics)
-                .when(card, |btn| btn.size(card_tool_size))
-                .id(SharedString::from(format!(
-                    "hosts.connection.edit.{number}"
-                )))
-                .debug_selector(move || format!("hosts.connection.edit.{number}"))
-                .tooltip(components::tooltip(strings.host_edit))
-                .on_click(move |_event, _window, cx| {
-                    cx.stop_propagation();
-                    let _ = edit.update(cx, |view, cx| view.edit_saved_connection(id, cx));
-                }),
-        )
-        // Like a host row's duplicate, the copy gives way in a narrow window (it stays on
-        // the right-press menu), so both kinds of row keep the same tools and columns.
-        .when(connection.show_duplicate, |tools| {
-            tools.child(
-                components::icon_only_button(Icon::Copy, metrics)
-                    .when(card, |btn| btn.size(card_tool_size))
-                    .id(SharedString::from(format!(
-                        "hosts.connection.copy.{number}"
-                    )))
-                    .debug_selector(move || format!("hosts.connection.copy.{number}"))
-                    .tooltip(components::tooltip(strings.connection_duplicate))
-                    .on_click(move |_event, _window, cx| {
-                        cx.stop_propagation();
-                        let _ = copy.update(cx, |view, cx| view.duplicate_saved_connection(id, cx));
-                    }),
-            )
-        })
-        .child(
-            components::danger_icon_button(Icon::Trash, metrics)
-                .when(card, |btn| btn.size(card_tool_size))
-                .id(SharedString::from(format!(
-                    "hosts.connection.delete.{number}"
-                )))
-                .debug_selector(move || format!("hosts.connection.delete.{number}"))
-                .tooltip(components::tooltip(strings.connection_delete))
-                .on_click(move |_event, _window, cx| {
-                    cx.stop_propagation();
-                    let _ = delete.update(cx, |view, cx| view.ask_delete_host(id, cx));
-                }),
-        );
-    let connect_button =
-        components::row_action_button(strings.remote_connect, cursor || connection.enter, metrics)
-            .id(SharedString::from(format!(
-                "hosts.connection.connect.{number}"
-            )))
-            .debug_selector(move || format!("hosts.connection.connect.{number}"))
-            .when(card, |btn| {
-                btn.h(card_tool_size).px(metrics.scale(spacing::TIGHT))
-            })
-            .tooltip(components::tooltip(ux.hosts_connect_hint))
-            .on_click(move |_event, _window, cx| {
-                cx.stop_propagation();
-                let _ = connect.update(cx, |view, cx| view.connect_saved_connection(id, cx));
-            });
+    let connect_button = record_action(
+        id,
+        format!("hosts.connection.connect.{number}"),
+        connection.open,
+        cursor || connection.enter,
+        card,
+        weak,
+        metrics,
+        strings,
+    );
     let frame = if card {
         card_frame(state, selected, connection.open, metrics)
     } else {
@@ -5463,9 +5417,9 @@ fn connection_row_element(
         })
         // A single press points at the row; a double press connects it; a right press
         // opens the record's menu.
-        .on_click(move |event, _window, cx| {
+        .on_click(move |event, window, cx| {
             if event.click_count() >= 2 {
-                let _ = open_row.update(cx, |view, cx| view.connect_saved_connection(id, cx));
+                let _ = open_row.update(cx, |view, cx| view.open_home_record(id, window, cx));
             } else {
                 let _ = open_row.update(cx, |view, cx| view.point_at_host(id, cx));
             }
@@ -5533,14 +5487,9 @@ fn connection_row_element(
         .last
         .clone()
         .map(|last| (last, connection.last_exact.clone().unwrap_or_default()));
-    let tools = row_tools_slot(
-        tools,
-        cursor,
-        connection
-            .enter
-            .then(|| enter_keycap(format!("hosts.connection.enter.{number}"), metrics, ux)),
-    );
-    let shown = cursor || connection.enter;
+    let hint = connection
+        .enter
+        .then(|| enter_keycap(format!("hosts.connection.enter.{number}"), metrics, ux));
     let star = favorite_star(
         connection.favorite,
         cursor,
@@ -5573,15 +5522,24 @@ fn connection_row_element(
                     query,
                     metrics,
                 ),
-                tools,
+                hint,
                 connect_button,
                 metrics,
             ));
     }
     frame
         .child(leading)
-        .child(text)
-        // A running session of this record says so, exactly as a host row does (R2).
+        .child(
+            text.id(SharedString::from(format!(
+                "hosts.connection.identity.{number}"
+            )))
+            .debug_selector(move || format!("hosts.connection.identity.{number}"))
+            .tooltip(components::tooltip(format!(
+                "{}\n{}",
+                connection.name, connection.target
+            ))),
+        )
+        .children(hint)
         .child(row_facts_and_actions(
             row_meta(
                 number,
@@ -5594,9 +5552,7 @@ fn connection_row_element(
                 metrics,
                 ux,
             ),
-            tools,
             connect_button,
-            shown,
             metrics,
         ))
         .child(star)
@@ -5705,14 +5661,19 @@ fn card_head(
 /// The foot of a card: its facts on the left and its tools and Connect on the right in
 /// a non-overlapping layout separated from the head by a quiet hairline. Metadata stays
 /// visible on hover and keyboard focus instead of being wiped out by an overlay.
-fn card_foot(facts: Div, tools: Div, connect: Stateful<Div>, metrics: Metrics) -> Div {
+fn card_foot(
+    facts: Div,
+    hint: Option<Stateful<Div>>,
+    connect: Stateful<Div>,
+    metrics: Metrics,
+) -> Div {
     let actions = div()
         .flex()
         .flex_none()
         .items_center()
         .justify_end()
         .gap(metrics.scale(spacing::HAIRLINE))
-        .child(tools)
+        .children(hint)
         .child(connect);
     div()
         .flex()

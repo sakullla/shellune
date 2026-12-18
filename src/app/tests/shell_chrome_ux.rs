@@ -448,3 +448,159 @@ async fn escape_closes_the_session_submenu_before_the_telnet_question(cx: &mut T
         "the third cancels the question"
     );
 }
+
+/// The whole host list is the one result surface, even when many records
+/// have history. A hovered action cannot push its neighbours to another column.
+#[gpui::test]
+async fn host_rows_keep_their_columns_and_manage_records_through_more(cx: &mut TestAppContext) {
+    let dir = TempDir::new("home-columns");
+    let mut book = seed(
+        &dir.store(),
+        (0..28)
+            .map(|index| {
+                stored_host(
+                    "edge",
+                    &format!("192.0.2.{}", index + 1),
+                    22,
+                    "deploy",
+                    Some(if index % 2 == 0 {
+                        "Production"
+                    } else {
+                        "Development"
+                    }),
+                )
+            })
+            .collect(),
+    );
+    for index in 0..2 {
+        let id = book.hosts()[index].id();
+        book.record_connection(id, 1_700_000_000).expect("history");
+    }
+    dir.store().save(&book).expect("save");
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    if cx.update(|_, app| view.read(app).hosts_grid_columns().is_some()) {
+        click(cx, "hosts.layout");
+    }
+    assert!(cx.debug_bounds("hosts.recent.strip").is_none());
+    assert!(cx.debug_bounds("hosts.edit.0").is_none());
+    assert!(cx.debug_bounds("hosts.delete.0").is_none());
+    assert!(cx.debug_bounds("hosts.duplicate.0").is_none());
+    for appearance in [theme::Appearance::Light, theme::Appearance::Dark] {
+        theme::set_appearance(appearance);
+        for (window, locale, zoom) in chrome_matrix() {
+            cx.simulate_resize(window);
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.set_capture_locale(locale, cx);
+                    view.workspace_mut_for_test().set_zoom(zoom);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            redraw(cx);
+            let what = format!("host columns {window:?} {locale:?} {zoom:?} {appearance:?}");
+            let actions = [
+                "hosts.identity.0",
+                "hosts.connect.0",
+                "hosts.favorite.0",
+                "hosts.more.0",
+            ];
+            assert_apart(cx, &actions, &what);
+            for selector in actions {
+                assert_fits_inside(bounds_of(cx, selector), window, &what);
+            }
+            let before = bounds_of(cx, "hosts.identity.0");
+            hover(cx, "hosts.identity.0");
+            assert_eq!(bounds_of(cx, "hosts.identity.0"), before, "{what}");
+            if window == design_window() {
+                let group = bounds_of(cx, "hosts.column.group");
+                let time = bounds_of(cx, "hosts.column.time");
+                for row in ["hosts.tag.0", "hosts.tag.1"] {
+                    assert!(
+                        (bounds_of(cx, row).left() - group.left()).abs() < px(1.5),
+                        "{what}: {row}"
+                    );
+                }
+                for row in ["hosts.last.0", "hosts.last.1"] {
+                    assert!(
+                        (bounds_of(cx, row).right() - time.right()).abs() < px(1.5),
+                        "{what}: {row}"
+                    );
+                }
+            }
+        }
+    }
+    click(cx, "hosts.more.0");
+    assert!(cx.update(|_, app| view.read(app).host_menu_open()));
+    assert!(cx.debug_bounds("host.menu.edit").is_some());
+    assert!(cx.debug_bounds("host.menu.duplicate").is_some());
+    assert!(cx.debug_bounds("host.menu.delete").is_some());
+    assert!(cx.update(|_, app| view.read(app).open_tabs().is_empty()));
+}
+
+/// Returning to the host page preserves the user's search. A single live
+/// session is resumed directly, while two sessions require an explicit choice.
+#[gpui::test]
+async fn host_primary_action_resumes_the_chosen_session_without_reconnecting(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let first = live_remote(cx, &view);
+    click(cx, "nav.hosts");
+    type_into(cx, "hosts.search", "web");
+    click(cx, "hosts.connect.0");
+    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+    assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), vec![first]);
+    assert!(cx.update(|window, app| {
+        view.read(app)
+            .pane_of(first)
+            .is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
+    }));
+    click(cx, "nav.hosts");
+    assert!(cx.update(|_, app| view.read(app).hosts_state().search() == "web"));
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.connect");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    let tabs = cx.update(|_, app| view.read(app).open_tabs());
+    assert_eq!(tabs.len(), 2);
+    click(cx, "nav.hosts");
+    click(cx, "hosts.connect.0");
+    assert!(cx.debug_bounds("hosts.session.new").is_some());
+    assert_apart(
+        cx,
+        &["hosts.session.0", "hosts.session.1", "hosts.session.new"],
+        "choose active pane",
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.session.new").is_none());
+    assert_eq!(destination_of(&view, cx), Destination::Hosts);
+    click(cx, "hosts.connect.0");
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(tabs[1])
+    );
+    assert!(cx.update(|window, app| {
+        view.read(app)
+            .pane_of(tabs[1])
+            .is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
+    }));
+    click(cx, "nav.hosts");
+    click(cx, "hosts.connect.0");
+    click(cx, "hosts.session.0");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(first)
+    );
+    assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), tabs);
+}
