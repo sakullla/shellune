@@ -24,7 +24,9 @@ use gpui::{
     AnyElement, Context, Div, IntoElement, Pixels, Point, SharedString, Stateful, WeakEntity,
     Window, div, px, uniform_list,
 };
-use shellune_core::{GroupPath, HostId, SessionId, SessionKind, SessionState};
+use shellune_core::{
+    ConnectionRecord, GroupPath, HostId, Session, SessionId, SessionKind, SessionState,
+};
 
 use super::shell::ModalContent;
 use crate::app::components::{self, ControlState, Variant};
@@ -86,6 +88,11 @@ const ROW_TEXT_MIN_WIDTH: f32 = 96.0;
 
 /// The narrowest the search is drawn, before zoom.
 const SEARCH_MIN_WIDTH: f32 = 160.0;
+
+/// The session picker keeps its header and new-connection command in view
+/// even when the list of matching panes has to scroll.
+const SESSION_PICKER_WIDTH: f32 = 360.0;
+const SESSION_PICKER_FRAME: f32 = 140.0;
 
 /// How wide the toolbar's menus are, before zoom.
 const MENU_WIDTH: f32 = 232.0;
@@ -185,48 +192,11 @@ const CARD_TOOLTIP_TARGET_CHARS: usize = 24;
 /// The room between two cards, across and down, before zoom.
 const HOST_GRID_GAP: f32 = spacing::SNUG;
 
-/// One line of the card grid, as the virtual list draws it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GridLine {
-    /// The "connect to …" row of an address search, across the whole line.
-    Direct(usize),
-    /// The records from the first index up to the second, one card each.
-    Cards(usize, usize),
-}
-
-/// Lays the snapshot's rows out in lines of `columns` cards. The "connect to …" row
-/// keeps a line of its own, so the saved records under it start a fresh line.
-fn grid_lines(rows: &[SnapshotRow], columns: usize) -> Vec<GridLine> {
-    lay_out_lines(
-        rows.iter().map(|row| matches!(row, SnapshotRow::Direct(_))),
-        columns,
-    )
-}
-
-/// [`grid_lines`] over whether each row is the "connect to …" row.
-fn lay_out_lines(direct: impl ExactSizeIterator<Item = bool>, columns: usize) -> Vec<GridLine> {
-    let columns = columns.max(1);
-    let total = direct.len();
-    let mut lines = Vec::new();
-    let mut start: Option<usize> = None;
-    for (index, is_direct) in direct.enumerate() {
-        if is_direct {
-            if let Some(first) = start.take() {
-                lines.push(GridLine::Cards(first, index));
-            }
-            lines.push(GridLine::Direct(index));
-            continue;
-        }
-        let first = *start.get_or_insert(index);
-        if index + 1 - first == columns {
-            lines.push(GridLine::Cards(first, index + 1));
-            start = None;
-        }
-    }
-    if let Some(first) = start {
-        lines.push(GridLine::Cards(first, total));
-    }
-    lines
+/// Each line holds a range of saved records. The variable-height direct
+/// connection preview sits above the virtual list in both layouts.
+fn grid_line(line: usize, count: usize, columns: usize) -> std::ops::Range<usize> {
+    let start = line * columns;
+    start..(start + columns).min(count)
 }
 
 /// A menu of the home page: the toolbar's two and a group's own.
@@ -259,22 +229,10 @@ fn adjacent_choice<T: Copy + PartialEq>(choices: &[T], current: T, backward: boo
 
 /// One row of the list, as the window draws it.
 enum SnapshotRow {
-    /// The unsaved `user@host[:port]` the search reads as an address.
-    Direct(DirectRowView),
     /// A saved host.
     Host(HostRowView),
     /// A saved connection of another protocol.
     Connection(ConnectionRowView),
-}
-
-/// The "connect to …" row on top of a search that reads as an address.
-struct DirectRowView {
-    /// "Connect to user@host:port".
-    title: SharedString,
-    /// That nothing is saved.
-    hint: SharedString,
-    /// Whether Enter in the search opens it: no row has the keyboard cursor.
-    enter: bool,
 }
 
 /// One connection of another protocol, with what its row shows (R2, R11, R18).
@@ -385,48 +343,56 @@ struct MetaColumns {
 }
 
 impl ShelluneView {
-    /// Whether this window already holds a session to one host.
-    ///
-    /// Read from the sessions the workspace has, which is state this window already
-    /// produced by connecting. Asking the book would say what was saved, and asking a
-    /// server would be exactly the background traffic R18 rules out.
+    /// Only a live pane for the same endpoint can be resumed. Editing a record
+    /// preserves its ID, while a running session keeps the original endpoint.
+    fn matches_saved_target(&self, id: HostId, session: &Session) -> bool {
+        let host = match session.kind() {
+            SessionKind::Local { .. } => return false,
+            SessionKind::Remote { host }
+            | SessionKind::Rdp { host }
+            | SessionKind::Vnc { host }
+            | SessionKind::Serial { host }
+            | SessionKind::Telnet { host } => *host,
+        };
+        if host != id || !matches!(session.state(), SessionState::Connected) {
+            return false;
+        }
+        let Some(target) = self.connected_target(session.id()) else {
+            return false;
+        };
+        self.book.connection(id).is_some_and(|record| {
+            session.kind().protocol() == Some(record.protocol())
+                && target
+                    == match &record {
+                        // Telnet connects to a socket before any interactive login.
+                        ConnectionRecord::Telnet(config) => {
+                            crate::app::telnet::endpoint_label(config)
+                        }
+                        _ => record.target(),
+                    }
+        })
+    }
+
+    /// SSH-only callers such as batch commands must not include other protocols.
     pub(super) fn host_is_open(&self, id: HostId) -> bool {
         self.workspace.sessions().items().iter().any(|session| {
-            matches!(session.kind(), SessionKind::Remote { host } if *host == id)
-                && matches!(session.state(), SessionState::Connected)
+            matches!(session.kind(), SessionKind::Remote { .. })
+                && self.matches_saved_target(id, session)
         })
     }
 
-    /// Whether a saved desktop, Telnet or serial record is running here.
-    ///
-    /// The same rule as a host row's: the state is read from the sessions this window
-    /// already holds, never from the saved record, so a connection that was saved and
-    /// never started is not drawn as online.
-    pub(super) fn connection_is_open(&self, id: HostId) -> bool {
-        self.workspace.sessions().items().iter().any(|session| {
-            matches!(
-                session.kind(),
-                SessionKind::Rdp { host } | SessionKind::Vnc { host } | SessionKind::Serial { host } | SessionKind::Telnet { host }
-                    if *host == id
-            ) && matches!(session.state(), SessionState::Connected)
-        })
-    }
-
-    /// Whether any saved record has an open session in this window.
     pub(super) fn record_is_open(&self, id: HostId) -> bool {
-        self.host_is_open(id) || self.connection_is_open(id)
+        self.workspace
+            .sessions()
+            .items()
+            .iter()
+            .any(|session| self.matches_saved_target(id, session))
     }
 
-    /// Select a particular live pane, including one in a split tab. A menu
-    /// click still refers to the original pane if another connection ends.
     fn is_host_session(&self, host_id: HostId, id: SessionId) -> bool {
-        self.workspace.session(id).is_some_and(|session| {
-            matches!(session.kind(),
-                SessionKind::Remote { host } | SessionKind::Rdp { host }
-                | SessionKind::Vnc { host } | SessionKind::Serial { host }
-                | SessionKind::Telnet { host } if *host == host_id
-            ) && matches!(session.state(), SessionState::Connected)
-        })
+        self.workspace
+            .session(id)
+            .is_some_and(|session| self.matches_saved_target(host_id, session))
     }
 
     /// Default activation, shared by the keyboard, the row and its action.
@@ -548,7 +514,7 @@ impl ShelluneView {
         let host = choice.host;
         let mut menu = components::menu_card("hosts.sessions", metrics)
             .w(metrics
-                .scale(360.0)
+                .scale(SESSION_PICKER_WIDTH)
                 .min(viewport.width - metrics.scale(spacing::WIDE)))
             .child(
                 div()
@@ -559,7 +525,10 @@ impl ShelluneView {
             );
         let mut options = div()
             .id("hosts.sessions.list")
-            .max_h((viewport.height - metrics.scale(140.0)).max(metrics.control_height()))
+            .max_h(
+                (viewport.height - metrics.scale(SESSION_PICKER_FRAME))
+                    .max(metrics.control_height()),
+            )
             .overflow_y_scroll();
         for (index, (id, title)) in choice.panes.iter().enumerate() {
             let session = *id;
@@ -694,18 +663,11 @@ impl ShelluneView {
         Some(columns)
     }
 
-    /// The item of the virtual list that holds the snapshot row `row_index`: the row
-    /// itself in the list, its line in the grid.
+    /// The keyboard counts the direct preview first. It wraps independently
+    /// above the uniform list, so only saved records contribute to its index.
     pub(crate) fn hosts_scroll_index(&self, row_index: usize) -> usize {
-        let Some(columns) = self.hosts_grid_columns() else {
-            return row_index;
-        };
         let direct = usize::from(self.home_direct_target().is_some());
-        if row_index < direct {
-            0
-        } else {
-            direct + (row_index - direct) / columns
-        }
+        row_index.saturating_sub(direct) / self.hosts_grid_columns().unwrap_or(1)
     }
 
     /// How far Up and Down move the keyboard's cursor: one card line in the grid, one
@@ -767,9 +729,8 @@ impl ShelluneView {
         parse_quick_target(self.hosts.search())
     }
 
-    /// Whether the list draws the "connect to …" row on top of its records: the search
-    /// reads as an address and something else is listed under it. With nothing listed,
-    /// the empty state offers the same connection as its action instead.
+    /// Whether the keyboard should reserve the first position above saved records
+    /// for the direct connection. A search with no matches has no saved positions.
     pub(super) fn home_direct_row(&self, list: &HostList) -> Option<QuickTarget> {
         self.home_direct_target().filter(|_| !list.is_empty())
     }
@@ -784,7 +745,7 @@ impl ShelluneView {
     pub(super) fn home_enter_target(&self, list: &HostList) -> Option<HostId> {
         if self.hosts.search().trim().is_empty()
             || self.active_hosts_cursor().is_some()
-            || self.home_direct_row(list).is_some()
+            || self.home_direct_target().is_some()
         {
             return None;
         }
@@ -798,18 +759,10 @@ impl ShelluneView {
     /// Whether the "connect to …" row is on screen now, for a key that has no list.
     pub(super) fn home_direct_row_shown(&self) -> bool {
         self.home_direct_target().is_some()
-            && !self
-                .hosts
-                .list(&self.book, &self.groups, &|id| self.record_is_open(id))
-                .is_empty()
     }
 
-    /// Dials the address the search reads as, without saving it (ADR-3).
-    ///
-    /// The search is emptied first, so the list is whole again when the page comes back.
-    /// Enter is handled inside the field, which empties its own text when told the press
-    /// was used, so `from_field` leaves the field alone; a press on a row empties it
-    /// here. Returns whether there was an address to dial.
+    /// Starts an unsaved connection without changing the current list or its
+    /// query. A failed connection leaves the original text available for edits.
     pub(super) fn connect_home_direct(
         &mut self,
         from_field: bool,
@@ -819,15 +772,12 @@ impl ShelluneView {
         let Some(target) = self.home_direct_target() else {
             return false;
         };
-        if !from_field {
-            self.hosts_search
-                .update(cx, |field, cx| field.set_text(String::new(), cx));
-        }
-        self.hosts.set_search(String::new());
-        self.hosts_cursor = None;
         self.connect_quick_target(&target, window, cx);
         cx.notify();
-        true
+        // The page asks whether Enter was handled. The input instead asks
+        // whether to clear its contents. An address can never fall through
+        // to a saved match (home_enter_target).
+        !from_field
     }
 
     /// Gives the keyboard to the page's search, with what it holds kept.
@@ -2147,7 +2097,6 @@ impl ShelluneView {
             let (meta, open) = match row {
                 SnapshotRow::Host(host) => (host.show_meta, host.open),
                 SnapshotRow::Connection(conn) => (conn.show_meta, conn.open),
-                SnapshotRow::Direct(_) => continue,
             };
             open_count += usize::from(open);
             if self.host_layout == HostLayout::List {
@@ -3014,6 +2963,76 @@ impl ShelluneView {
             )
     }
 
+    /// Keep the full parsed address visible without requiring hover or moving
+    /// focus out of the search. A long name wraps without widening the action.
+    fn direct_preview(
+        &self,
+        target: QuickTarget,
+        empty: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let enter = self.active_hosts_cursor().is_none();
+        let action = if empty {
+            "hosts.nomatch.connect"
+        } else {
+            "hosts.direct.connect"
+        };
+        let label = target.label();
+        components::list_row_frame(
+            if enter {
+                ControlState::Selected
+            } else {
+                ControlState::Resting
+            },
+            metrics,
+        )
+        .id("hosts.direct")
+        .debug_selector(|| "hosts.direct".to_owned())
+        .cursor_pointer()
+        .tooltip(components::tooltip(label.clone()))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            // The rendered choice, not a different address typed after the click began.
+            if this.home_direct_target().as_ref() == Some(&target) {
+                this.connect_quick_target(&target, window, cx);
+            }
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HALF))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .font_family(crate::app::terminal::monospace_family())
+                        .text_size(metrics.body_size())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .debug_selector(|| "hosts.direct.target".to_owned())
+                        .child(components::line_text(format!("SSH · {label}"))),
+                )
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(ux.home_quick_temporary_hint),
+                ),
+        )
+        .when(enter, |row| {
+            row.child(components::kbd(ux.home_quick_enter, metrics))
+        })
+        .child(
+            components::compact_button(self.strings().remote_connect, Variant::Primary, metrics)
+                .id(action)
+                .debug_selector(move || action.to_owned()),
+        )
+    }
+
     /// The list, or what an empty one says.
     fn hosts_body(&self, list: &HostList, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
@@ -3032,6 +3051,9 @@ impl ShelluneView {
                 let shown = list.matched_len();
                 move || format!("hosts.list.{shown}")
             });
+        let body = body.when_some(self.home_direct_target(), |body, target| {
+            body.child(self.direct_preview(target, rows.is_empty(), cx))
+        });
         let body = body.when(!self.home_welcome_shown(), |body| {
             body.child(self.home_heading(list, &rows))
         });
@@ -3041,9 +3063,9 @@ impl ShelluneView {
         if let Some(columns) = self.hosts_grid_columns() {
             // The cards are their own surfaces, so the grid lies on the page itself:
             // as tall as its lines, and scrolling inside the room there is when taller.
-            let lines = Rc::new(grid_lines(&rows, columns));
+            let lines = rows.len().div_ceil(columns);
             #[allow(clippy::cast_precision_loss)]
-            let content = self.hosts_grid_line_height() * lines.len() as f32;
+            let content = self.hosts_grid_line_height() * lines as f32;
             let grid = div()
                 .relative()
                 .flex()
@@ -3055,7 +3077,7 @@ impl ShelluneView {
                 .h(content)
                 .overflow_hidden()
                 .debug_selector(|| "hosts.panel".to_owned())
-                .child(self.hosts_virtual_list(rows, Some((lines, columns)), cx))
+                .child(self.hosts_virtual_list(rows, Some(columns), cx))
                 .child(crate::app::scrollbar::for_list(
                     "hosts.rows.scrollbar",
                     &self.hosts_scroll,
@@ -3285,38 +3307,26 @@ impl ShelluneView {
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.clear_host_narrowing(window, cx);
             }));
-            let action = match self.home_direct_target() {
-                Some(target) => div()
+            if self.home_direct_target().is_some() {
+                return div()
+                    .debug_selector(|| "hosts.nomatch".to_owned())
                     .flex()
-                    .flex_wrap()
-                    .justify_center()
+                    .items_center()
+                    .justify_between()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        components::icon_label_button(
-                            Icon::ArrowRight,
-                            copy::fill(ux.home_quick_temporary, &[("target", &target.label())]),
-                            Variant::Primary,
-                            metrics,
-                        )
-                        .id("hosts.nomatch.connect")
-                        .debug_selector(|| "hosts.nomatch.connect".to_owned())
-                        .tooltip(components::tooltip(ux.home_quick_temporary_hint))
-                        .on_click(cx.listener(
-                            |this, _event, window, cx| {
-                                this.connect_home_direct(false, window, cx);
-                            },
-                        )),
-                    )
+                    .px(metrics.scale(spacing::SNUG))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(strings.hosts_no_match)
                     .child(clear)
-                    .into_any_element(),
-                None => clear.into_any_element(),
-            };
+                    .into_any_element();
+            }
             return note(
                 "hosts.nomatch",
                 Icon::Search,
                 SharedString::from(strings.hosts_no_match),
                 Some(SharedString::from(ux.hosts_no_match_hint)),
-                action,
+                clear.into_any_element(),
             );
         }
         let all = components::button_sized(
@@ -3625,7 +3635,7 @@ impl ShelluneView {
     fn hosts_virtual_list(
         &self,
         rows: Rc<Vec<SnapshotRow>>,
-        grid: Option<(Rc<Vec<GridLine>>, usize)>,
+        grid: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let metrics = self.metrics();
@@ -3655,9 +3665,6 @@ impl ShelluneView {
         let search_query = SharedString::from(self.hosts.search().trim().to_owned());
         let record = move |row: &SnapshotRow, height: Pixels, card: bool| -> AnyElement {
             match row {
-                SnapshotRow::Direct(direct) => {
-                    direct_row_element(direct, &weak, height, metrics, ux).into_any_element()
-                }
                 SnapshotRow::Host(host) => host_row_element(
                     host,
                     &weak,
@@ -3683,17 +3690,16 @@ impl ShelluneView {
                 .into_any_element(),
             }
         };
-        let count = grid.as_ref().map_or(rows.len(), |(lines, _)| lines.len());
+        let count = grid.map_or(rows.len(), |columns| rows.len().div_ceil(columns));
         uniform_list("hosts.rows", count, move |range, _window, _cx| {
             drawn.set(drawn.get().max(range.len()));
-            let Some((lines, columns)) = &grid else {
+            let Some(columns) = grid else {
                 return rows[range]
                     .iter()
                     .map(|row| record(row, row_height, false))
                     .collect::<Vec<_>>();
             };
-            lines[range]
-                .iter()
+            range
                 .map(|line| {
                     // Every line is one height, as the virtual list requires: the
                     // card's and the gap under it.
@@ -3704,48 +3710,24 @@ impl ShelluneView {
                         .h(line_height)
                         .pb(gap)
                         .gap(gap);
-                    match *line {
-                        GridLine::Direct(index) => frame
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .w_full()
-                                    .min_w_0()
-                                    .h_full()
-                                    .px(metrics.scale(spacing::HAIRLINE))
-                                    .rounded(px(radius::LARGE))
-                                    .bg(theme::swatch(palette::CARD))
-                                    .border_1()
-                                    .border_color(theme::swatch(palette::BORDER))
-                                    .child(record(&rows[index], row_height, false)),
-                            )
-                            .into_any_element(),
-                        GridLine::Cards(first, end) => {
-                            let empty = columns.saturating_sub(end - first);
-                            frame
-                                .children(
-                                    rows[first..end]
-                                        .iter()
-                                        .map(|row| record(row, card_height, true)),
-                                )
-                                // A short last line keeps the width of a full one, so
-                                // its cards stand in the columns above them. A spacer
-                                // takes a card's padding and edge as well: a flex basis
-                                // of zero still counts them, and a bare spacer would
-                                // leave the last cards wider than the ones above.
-                                .children((0..empty).map(|_| {
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .p(metrics.scale(spacing::SNUG))
-                                        .border_1()
-                                        .border_color(gpui::transparent_black())
-                                }))
-                                .into_any_element()
-                        }
-                    }
+                    let cards = grid_line(line, rows.len(), columns);
+                    let empty = columns - cards.len();
+                    frame
+                        .children(rows[cards].iter().map(|row| record(row, card_height, true)))
+                        // A short last line keeps the width of a full one, so
+                        // its cards stand in the columns above them. A spacer
+                        // takes a card's padding and edge as well: a flex basis
+                        // of zero still counts them, and a bare spacer would
+                        // leave the last cards wider than the ones above.
+                        .children((0..empty).map(|_| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .p(metrics.scale(spacing::SNUG))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                        }))
+                        .into_any_element()
                 })
                 .collect::<Vec<_>>()
         })
@@ -3769,7 +3751,6 @@ impl ShelluneView {
     /// Reads every row of the list once, for the frame about to be drawn.
     fn host_rows_snapshot(&self, list: &HostList) -> Rc<Vec<SnapshotRow>> {
         let metrics = self.metrics();
-        let ux = copy::ux();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
@@ -3779,17 +3760,7 @@ impl ShelluneView {
         // expanded sidebar can take most of a narrow window.
         let show_meta = self.host_layout == HostLayout::Grid
             || self.home_records_width() >= metrics.scale(ROW_META_MIN_WIDTH);
-        let mut rows = Vec::with_capacity(list.len() + 1);
-        if let Some(target) = self.home_direct_row(list) {
-            rows.push(SnapshotRow::Direct(DirectRowView {
-                title: SharedString::from(copy::fill(
-                    ux.home_quick_temporary,
-                    &[("target", &target.label())],
-                )),
-                hint: SharedString::from(ux.home_quick_temporary_hint),
-                enter: cursor.is_none(),
-            }));
-        }
+        let mut rows = Vec::with_capacity(list.len());
         let monograms = self.monograms_cached();
         let monogram = |id: HostId, name: &str| {
             SharedString::from(
@@ -3903,7 +3874,7 @@ impl ShelluneView {
                         group: show_meta
                             .then(|| saved.group_text().map(SharedString::from))
                             .flatten(),
-                        open: self.connection_is_open(row.id),
+                        open: self.record_is_open(row.id),
                         last: recent.as_ref().filter(|_| show_meta).map(|recent| {
                             SharedString::from(copy::relative_time(
                                 recent.last_connected_unix(),
@@ -3948,10 +3919,9 @@ impl ShelluneView {
         // A group column says something only when the rows differ in it: a list
         // narrowed to one group (the sidebar's choice) would repeat that choice on
         // every row and squeeze the names for it.
-        let mut groups = rows.iter().filter_map(|row| match row {
-            SnapshotRow::Host(host) => Some(host.group.as_ref()),
-            SnapshotRow::Connection(connection) => Some(connection.group.as_ref()),
-            SnapshotRow::Direct(_) => None,
+        let mut groups = rows.iter().map(|row| match row {
+            SnapshotRow::Host(host) => host.group.as_ref(),
+            SnapshotRow::Connection(connection) => connection.group.as_ref(),
         });
         let first = groups.next().flatten();
         let groups_differ = first.is_some_and(|first| groups.any(|group| group != Some(first)))
@@ -3963,7 +3933,6 @@ impl ShelluneView {
                 let group = match row {
                     SnapshotRow::Host(host) => host.group.as_deref(),
                     SnapshotRow::Connection(connection) => connection.group.as_deref(),
-                    SnapshotRow::Direct(_) => None,
                 };
                 group.is_some_and(|text| {
                     !in_single_group
@@ -3975,14 +3944,12 @@ impl ShelluneView {
             time: rows.iter().any(|row| match row {
                 SnapshotRow::Host(host) => host.last.is_some(),
                 SnapshotRow::Connection(connection) => connection.last.is_some(),
-                SnapshotRow::Direct(_) => false,
             }),
         };
         for row in &mut rows {
             match row {
                 SnapshotRow::Host(host) => host.show_meta = columns,
                 SnapshotRow::Connection(connection) => connection.show_meta = columns,
-                SnapshotRow::Direct(_) => {}
             }
         }
         Rc::new(rows)
@@ -3998,7 +3965,6 @@ impl ShelluneView {
             SnapshotRow::Connection(connection) => {
                 connection.show_meta.tag && connection.group.is_some()
             }
-            SnapshotRow::Direct(_) => false,
         })
     }
 
@@ -4508,47 +4474,6 @@ fn group_tree_row_element(
                 });
             },
         )
-}
-
-/// The "connect to …" row on top of a search that reads as an address: one press, or
-/// Enter in the search, dials it without saving it (ADR-3).
-fn direct_row_element(
-    direct: &DirectRowView,
-    weak: &WeakEntity<ShelluneView>,
-    row_height: Pixels,
-    metrics: Metrics,
-    ux: &'static UxStrings,
-) -> Stateful<Div> {
-    let connect = weak.clone();
-    let state = if direct.enter {
-        ControlState::Selected
-    } else {
-        ControlState::Resting
-    };
-    components::list_row_frame(state, metrics)
-        .h(row_height)
-        .id("hosts.direct")
-        .debug_selector(|| "hosts.direct".to_owned())
-        .cursor_pointer()
-        .on_click(move |_event, window, cx| {
-            let _ = connect.update(cx, |view, cx| view.connect_home_direct(false, window, cx));
-        })
-        .child(components::leading_icon(
-            Icon::ArrowRight,
-            Tone::Accent,
-            metrics,
-        ))
-        .child(row_text(
-            direct.title.clone(),
-            direct.hint.clone(),
-            false,
-            None,
-            "",
-            metrics,
-        ))
-        .when(direct.enter, |row| {
-            row.child(components::kbd(ux.home_quick_enter, metrics))
-        })
 }
 
 fn home_highlighted_line(text: SharedString, query: &str) -> gpui::StyledText {
@@ -5942,35 +5867,14 @@ pub(crate) mod home_highlights {
 
 #[cfg(test)]
 mod grid_tests {
-    use super::{GridLine, lay_out_lines};
+    use super::grid_line;
 
     #[test]
     fn records_fill_lines_of_the_column_count_and_a_short_last_line_ends_the_grid() {
-        assert_eq!(
-            lay_out_lines([false; 7].into_iter(), 3),
-            vec![
-                GridLine::Cards(0, 3),
-                GridLine::Cards(3, 6),
-                GridLine::Cards(6, 7)
-            ]
-        );
-        assert_eq!(lay_out_lines([false; 0].into_iter(), 3), Vec::new());
-        // A column count of zero is read as one, never as a line with no room.
-        assert_eq!(
-            lay_out_lines([false; 2].into_iter(), 0),
-            vec![GridLine::Cards(0, 1), GridLine::Cards(1, 2)]
-        );
-    }
-
-    #[test]
-    fn the_connect_to_row_keeps_a_line_of_its_own_above_the_cards() {
-        assert_eq!(
-            lay_out_lines([true, false, false, false].into_iter(), 2),
-            vec![
-                GridLine::Direct(0),
-                GridLine::Cards(1, 3),
-                GridLine::Cards(3, 4)
-            ]
-        );
+        assert_eq!(grid_line(0, 7, 3), 0..3);
+        assert_eq!(grid_line(1, 7, 3), 3..6);
+        assert_eq!(grid_line(2, 7, 3), 6..7);
+        assert!(grid_line(0, 0, 3).is_empty());
+        assert_eq!(grid_line(1, 2, 1), 1..2);
     }
 }

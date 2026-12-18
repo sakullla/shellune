@@ -604,3 +604,181 @@ async fn host_primary_action_resumes_the_chosen_session_without_reconnecting(
     );
     assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), tabs);
 }
+
+/// Editing a saved target keeps its ID. The old tab should remain available,
+/// but it must not become the action or a picker choice for the new endpoint.
+#[gpui::test]
+async fn host_edited_while_connected_only_resumes_the_new_endpoint(cx: &mut TestAppContext) {
+    let dir = TempDir::new("home-edit-target");
+    let book = seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let id = book.hosts()[0].id();
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let old = live_remote(cx, &view);
+    click(cx, "nav.hosts");
+    assert!(cx.debug_bounds("hosts.state.0").is_some());
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
+    clear_field(cx, "hosts.field.address", "10.0.0.5".len());
+    type_into(cx, "hosts.field.address", "10.0.0.8");
+    click(cx, "hosts.save");
+    assert_eq!(
+        dir.store().load().unwrap().host(id).unwrap().address(),
+        "10.0.0.8"
+    );
+    // A removed element may keep its previous debug bounds. Check the
+    // connected filter's actual result, then activate the edited record.
+    click(cx, "hosts.filter");
+    click(cx, "hosts.status.connected");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.list.0").is_some());
+    click(cx, "hosts.filter.clear");
+    click(cx, "hosts.connect.0");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).remote_state().unwrap().host().target()),
+        "deploy@10.0.0.8:22",
+    );
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    let new = cx.update(|_, app| view.read(app).active_session().unwrap());
+    assert_ne!(old, new);
+    click(cx, "nav.hosts");
+    click(cx, "hosts.connect.0");
+    assert!(cx.debug_bounds("hosts.session.new").is_none());
+    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(new)
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).open_tabs()),
+        vec![old, new]
+    );
+}
+
+#[gpui::test]
+async fn host_direct_preview_wraps_the_entire_endpoint_above_matches_and_empty_results(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("home-long-direct");
+    let domain = format!(
+        "{}.{}.{}.test",
+        "alpha".repeat(11),
+        "beta".repeat(13),
+        "gamma".repeat(10)
+    );
+    let address = format!("deploy@{domain}:22222");
+    seed(
+        &dir.store(),
+        vec![stored_host("edge", &domain, 22222, "deploy", None)],
+    );
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.simulate_resize(narrow_window());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    type_into(cx, "hosts.search", &address);
+    for (action, below, target) in [
+        ("hosts.direct.connect", "hosts.row.0", address.clone()),
+        (
+            "hosts.nomatch.connect",
+            "hosts.nomatch.clear",
+            format!("deploy@{domain}:22221"),
+        ),
+    ] {
+        if target != address {
+            cx.simulate_keystrokes("backspace");
+            cx.simulate_input("1");
+            cx.run_until_parked();
+        }
+        crate::app::components::drawn::clear();
+        redraw(cx);
+        let preview = bounds_of(cx, "hosts.direct.target");
+        assert!(preview.size.height > Metrics::new(Zoom::Comfortable).control_height());
+        let endpoint = format!("SSH · {target}");
+        assert_eq!(
+            crate::app::components::drawn::shown(&endpoint),
+            Some(endpoint)
+        );
+        for selector in ["hosts.direct.target", action, below] {
+            assert_fits_inside(bounds_of(cx, selector), narrow_window(), selector);
+        }
+        assert_apart(
+            cx,
+            &["hosts.direct.target", action, below],
+            "long direct target",
+        );
+        assert!(bounds_of(cx, "hosts.direct").bottom() <= bounds_of(cx, below).top() + px(0.5));
+    }
+}
+
+#[gpui::test]
+async fn host_direct_failure_keeps_the_original_query_for_mouse_and_keyboard(
+    cx: &mut TestAppContext,
+) {
+    for (input, selector) in [
+        ("ops@127.0.0.1:1", Some("hosts.direct")),
+        ("ssh://ops@127.0.0.1:1", Some("hosts.nomatch.connect")),
+        ("ops@127.0.0.1:1", None),
+    ] {
+        let dir = TempDir::new("home-direct-return");
+        seed(
+            &dir.store(),
+            vec![stored_host("saved", "127.0.0.1", 1, "ops", None)],
+        );
+        let (view, vcx) = hosts_view_with_trust(cx, &dir);
+        type_into(vcx, "hosts.search", input);
+        if let Some(selector) = selector {
+            click(vcx, selector);
+        } else {
+            vcx.simulate_keystrokes("enter");
+            vcx.run_until_parked();
+        }
+        vcx.update(|_, app| {
+            view.update(app, |view, cx| {
+                let host = view.remote_state().expect("direct target").host();
+                assert_eq!(host.target(), "ops@127.0.0.1:1");
+                // Replace the quick connection already running on this tab.
+                view.end_scripted_attempt(cx);
+                view.script_remote_attempt(
+                    vec![shellune_ssh::RemoteEvent::Failed(
+                        shellune_ssh::ConnectError::AuthRejected,
+                    )],
+                    cx,
+                )
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, app| {
+            view.read(app)
+                .workspace()
+                .sessions()
+                .items()
+                .iter()
+                .any(|session| matches!(session.state(), SessionState::Failed(_)))
+        }));
+        click(vcx, "nav.hosts");
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).hosts_state().search().to_owned()),
+            input
+        );
+        assert!(vcx.debug_bounds("hosts.direct.target").is_some());
+        assert_eq!(vcx.update(|_, app| view.read(app).open_tabs().len()), 1);
+        close_test_windows(cx);
+    }
+}
