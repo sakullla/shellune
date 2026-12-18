@@ -864,6 +864,7 @@ impl AiPendingOperation {
 
 /// One tool call awaiting inline human approval inside a Chat turn (R3, R4).
 pub struct AiPendingToolApproval {
+    pub input_revision: Option<u64>,
     /// A session ID survives reconnect, but its process generation changes.
     pub session_tag: Option<shellune_core::EventTag>,
     /// Lets the window Escape handler leave the review before closing the AI panel.

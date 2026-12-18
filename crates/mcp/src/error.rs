@@ -82,6 +82,9 @@ impl ApprovalError {
 /// Domain or operational error returned by [`crate::McpBackend`] implementations (R8).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum McpBackendError {
+    /// A queued side effect had not begun when the request was cancelled.
+    #[error("the request was cancelled before execution")]
+    RequestCancelled,
     /// The Runbook Notes module is disabled in Shellune settings (R1, R8).
     #[error("Runbook notes are disabled in Shellune settings")]
     NotesDisabled,
@@ -162,6 +165,7 @@ impl McpBackendError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::RequestCancelled => "request_cancelled",
             Self::NotesDisabled => "notes_disabled",
             Self::SessionNotFound { .. } => "session_not_found",
             Self::SessionClosed { .. } => "session_closed",

@@ -286,6 +286,8 @@ pub struct ReadableTerminalOutput {
 /// Preflight snapshot for a live terminal pane before presenting an approval prompt (R8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalSessionPreflight {
+    /// Incremented for accepted terminal input, including unsubmitted drafts.
+    pub input_revision: u64,
     /// Identity of the live transport instance. This is internal and not serialized.
     pub session_tag: Option<shellune_core::EventTag>,
     /// Human-readable session label shown in the approval banner.
@@ -611,7 +613,7 @@ pub struct ExecuteCommandResult {
     /// Whether [`Self::output`] was truncated to stay within byte limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_truncated: Option<bool>,
-    /// How completion was detected: `"command_block"`, `"output_idle"`, `"unverified"`, or `"timed_out"`.
+    /// How completion was detected: `"command_block"`, `"output_idle"`, `"unverified"`, `"wait_cancelled"`, or `"timed_out"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_source: Option<String>,
     /// Whether the wait window timed out before completion was observed.
@@ -632,6 +634,8 @@ pub enum CommandStatus {
     Submitted,
     /// The wait ended before a result was available.
     TimedOut,
+    /// The client stopped waiting after submission, without stopping the shell command.
+    WaitCancelled,
     /// No exit code is available, for example after output became idle.
     Unknown,
     /// Confirmed exit code zero.
@@ -646,6 +650,8 @@ impl ExecuteCommandResult {
     pub fn command_status(&self) -> CommandStatus {
         if !self.submitted {
             CommandStatus::Failed
+        } else if self.completion_source.as_deref() == Some("wait_cancelled") {
+            CommandStatus::WaitCancelled
         } else if self.timed_out == Some(true)
             || self.completion_source.as_deref() == Some("timed_out")
         {
@@ -906,6 +912,7 @@ pub trait McpBackend: Send + Sync + 'static {
         Box::pin(async move {
             let label = self.preflight_terminal_session(session_id).await?;
             Ok(TerminalSessionPreflight {
+                input_revision: 0,
                 session_tag: None,
                 label,
                 is_alternate_screen: false,
@@ -1037,6 +1044,7 @@ pub trait McpBackend: Send + Sync + 'static {
             self.preflight_sftp_session(session_id)
                 .await
                 .map(|label| TerminalSessionPreflight {
+                    input_revision: 0,
                     session_tag: None,
                     label,
                     is_alternate_screen: false,

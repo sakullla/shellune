@@ -3389,6 +3389,15 @@ impl TerminalCore {
         self.blocks.recent(limit)
     }
 
+    /// A shell may also populate its input buffer without a local key event.
+    /// If an input marker exists, never append Enter to an ambiguous editor.
+    #[must_use]
+    pub fn has_unsubmitted_input(&self) -> bool {
+        self.blocks.in_input()
+            && !matches!(self.completion_echo, CompletionEcho::NextPrompt)
+            && self.completion_prefix().is_none_or(|line| !line.is_empty())
+    }
+
     /// The first command block that can belong to a new submission.
     /// Supply the previous reservation to keep adjacent submissions distinct
     /// while their shell integration markers are still in flight.
@@ -6037,6 +6046,21 @@ mod tests {
         assert_eq!(blocks[1].status, BlockStatus::Exited(2));
         assert!(!blocks[1].status.is_success());
         assert_eq!(blocks[1].output, "again");
+    }
+
+    #[test]
+    fn a_remote_draft_is_detected_even_when_the_cursor_is_at_the_start() {
+        let mut terminal = TerminalCore::new(80, 8, 100);
+        terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(!terminal.has_unsubmitted_input());
+        terminal.feed(b"echo \x1b[5D");
+        assert!(terminal.has_unsubmitted_input());
+        terminal.feed(b"\x1b[K");
+        assert!(!terminal.has_unsubmitted_input());
+        terminal.feed(b"echo ");
+        assert!(terminal.has_unsubmitted_input());
+        terminal.note_command_input(b"\r");
+        assert!(!terminal.has_unsubmitted_input());
     }
 
     #[test]

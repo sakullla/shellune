@@ -57,7 +57,7 @@ pub struct SharedMcpState {
     /// Running loopback `127.0.0.1` MCP Server and its dedicated Tokio runtime.
     pub handle: Option<McpServerHandle>,
     /// Backend RPC queue active while the server is running.
-    pub backend_queue: Option<Arc<McpAsyncQueue<McpBackendCall>>>,
+    pub backend_queue: Option<Arc<McpAsyncQueue<crate::app::mcp::QueuedMcpCall>>>,
     /// App-level GPUI task serving [`McpBackendCall`] requests across all open windows.
     pub backend_task: Option<gpui::Task<()>>,
     /// App-level GPUI task receiving [`PendingApproval`] requests from the approval channel.

@@ -2437,9 +2437,23 @@ pub struct TerminalProgress {
     pub output_generation: u64,
 }
 
+#[derive(Debug)]
+pub enum ReviewedInputError {
+    Draft,
+    Refused,
+}
+
+/// Only metadata is retained, never keystrokes or credentials.
+#[derive(Default)]
+struct TerminalInputState {
+    revision: u64,
+    draft: bool,
+    reserved: Option<CommandBlockId>,
+    uncertain: bool,
+}
+
 struct ProgressTracker {
-    /// Highest block reserved by accepted AI/MCP commands in this process.
-    submitted_block: Option<CommandBlockId>,
+    input: TerminalInputState,
     tx: tokio::sync::watch::Sender<TerminalProgress>,
     last_output_at: Option<std::time::Instant>,
 }
@@ -2449,7 +2463,7 @@ impl Default for ProgressTracker {
         let (tx, _rx) = tokio::sync::watch::channel(TerminalProgress::default());
         Self {
             tx,
-            submitted_block: None,
+            input: TerminalInputState::default(),
             last_output_at: None,
         }
     }
@@ -4600,7 +4614,7 @@ impl TerminalPane {
     pub fn retag(&mut self, tag: EventTag) {
         debug_assert_eq!(tag.session, self.tag.session, "a pane keeps its session");
         self.tag = tag;
-        self.progress.submitted_block = None;
+        self.progress.input = TerminalInputState::default();
     }
 
     /// What the shell behind this pane is doing.
@@ -6018,8 +6032,11 @@ impl TerminalPane {
         let bytes = text.expose().as_bytes();
         let Some(serial) = self.serial.as_ref() else {
             let accepted = self.write(bytes, cx);
-            if accepted && !secret {
-                self.core.note_command_input(bytes);
+            if accepted {
+                self.record_accepted_input(bytes);
+                if !secret {
+                    self.core.note_command_input(bytes);
+                }
             }
             return accepted;
         };
@@ -6030,6 +6047,9 @@ impl TerminalPane {
             return true;
         }
         let accepted = self.write(&outgoing, cx);
+        if accepted {
+            self.record_accepted_input(bytes);
+        }
         if accepted && echo {
             self.echo(&format.echo(&outgoing), cx);
         }
@@ -6296,6 +6316,7 @@ impl TerminalPane {
         let Some(serial) = self.serial.as_ref() else {
             let accepted = self.write(bytes, cx);
             if accepted {
+                self.record_accepted_input(bytes);
                 self.core.note_command_input(bytes);
             }
             return accepted;
@@ -6307,6 +6328,9 @@ impl TerminalPane {
             return false;
         }
         let accepted = self.write(&outgoing, cx);
+        if accepted {
+            self.record_accepted_input(bytes);
+        }
         if accepted && echo {
             self.echo(&format.echo(&outgoing), cx);
         }
@@ -7239,27 +7263,56 @@ impl TerminalPane {
         SnippetOffer::Written
     }
 
+    fn record_accepted_input(&mut self, bytes: &[u8]) {
+        let input = &mut self.progress.input;
+        input.revision = input.revision.wrapping_add(1);
+        input.draft = !matches!(bytes.last(), Some(b'\r' | b'\n' | 3));
+        let submitted = bytes.iter().filter(|b| matches!(b, b'\r' | b'\n')).count();
+        if submitted > 0 {
+            let first = self.core.submission_block_id(input.reserved);
+            input.reserved = Some(first.after(submitted - 1));
+            // Arbitrary input can submit several lines or be consumed by a
+            // running program. Never infer ownership until the shell catches up.
+            input.uncertain = true;
+        }
+    }
+
+    pub fn input_revision(&self) -> u64 {
+        self.progress.input.revision
+    }
+
+    pub fn has_unsubmitted_input(&self) -> bool {
+        self.progress.input.draft || self.core.has_unsubmitted_input()
+    }
+
     /// Queue a reviewed draft without submitting it to the shell.
     #[must_use]
     pub fn insert_reviewed_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         !text.is_empty() && self.write_paste(text, cx)
     }
 
-    /// Reserve a distinct shell block only when the input queue accepted the
-    /// complete submission. A caller must still verify the command and generation.
-    #[must_use]
+    /// Only an unambiguous, single-line submission can own a block. A
+    /// successful write without such a block must never return shell output.
     pub fn submit_reviewed_command(
         &mut self,
         text: &str,
         cx: &mut Context<Self>,
-    ) -> Option<CommandBlockId> {
-        let trimmed = crate::app::snippets::body_for_terminal(text);
-        let block = self.core.submission_block_id(self.progress.submitted_block);
-        if trimmed.trim().is_empty() || !self.write_snippet(trimmed, true, cx) {
-            return None;
+    ) -> Result<Option<CommandBlockId>, ReviewedInputError> {
+        if self.has_unsubmitted_input() {
+            return Err(ReviewedInputError::Draft);
         }
-        self.progress.submitted_block = Some(block);
-        Some(block)
+        let trimmed = crate::app::snippets::body_for_terminal(text);
+        let input = &self.progress.input;
+        let certain = !trimmed.contains(['\r', '\n'])
+            && (!input.uncertain
+                || input
+                    .reserved
+                    .is_none_or(|last| self.core.submission_block_id(None).get() > last.get()));
+        if trimmed.trim().is_empty() || !self.write_snippet(trimmed, true, cx) {
+            return Err(ReviewedInputError::Refused);
+        }
+        self.progress.input.uncertain = !certain;
+        Ok(self.progress.input.reserved.filter(|_| certain))
     }
 
     /// Writes the held paste into this pane only.

@@ -1398,14 +1398,19 @@ fn mcp_correlates_waits_and_exits_and_never_marks_refused_input_submitted(cx: &m
     let cancel = spawn_mcp_post(port, Some(token.clone()), None, Some(sid.clone()),
         serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8}}).to_string());
     assert_eq!(pump_until_mcp_reply(cx, &cancel).unwrap().status, 202);
+    let response = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(!response.body.contains("approval_cancelled"));
+    let data: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    let result = &data["result"]["structuredContent"];
+    assert_eq!(result["submitted"], true);
+    assert_eq!(result["completion_source"], "wait_cancelled");
     assert!(
-        pump_until_mcp_reply(cx, &rx)
+        result["hint"]
+            .as_str()
             .unwrap()
-            .body
-            .contains("approval_cancelled")
+            .contains("may still be running")
     );
-    assert_eq!(audit(cx, cancelled), McpAuditOutcome::Cancelled);
-    poll(cx);
+    assert_eq!(audit(cx, cancelled), McpAuditOutcome::CommandWaitCancelled);
     assert!(running(cx).is_empty());
 }
 
@@ -1454,5 +1459,208 @@ fn both_reviews_show_the_local_account_for_identically_named_connections(cx: &mu
         assert_eq!(ai, mcp);
         assert!(cx.debug_bounds("mcp.approval.full_target").is_some());
         click(cx, "mcp.approval.deny");
+    }
+}
+
+fn type_terminal_input(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    session: SessionId,
+    text: &str,
+) {
+    cx.update(|_, app| {
+        let pane = view.read(app).pane_for_test(session).unwrap().clone();
+        pane.update(app, |pane, cx| {
+            pane.receive_broadcast(&crate::app::terminal::BroadcastInput::Text(text.into()), cx);
+        });
+    });
+}
+
+#[gpui::test]
+fn ai_does_not_submit_a_line_edited_during_approval(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-ai-edit-during-approval");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, session) = assistant_with_live_terminal(cx, &dir, &secrets, &server, None);
+    server.enqueue(tool_call_reply(
+        "draft",
+        "execute_terminal_command",
+        execute_call("pwd"),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Stopped."],
+    ));
+    send(cx, &view, "Run pwd");
+    wait_for_pending_here(cx, &view, "execute_terminal_command");
+    type_terminal_input(cx, &view, session, "echo ");
+    let draft = sent_bytes(cx, &view, session);
+    assert!(draft.ends_with(b"echo "));
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(sent_bytes(cx, &view, session), draft);
+    assert_eq!(tool_records(cx, &view).last().unwrap().status, "error");
+}
+
+#[gpui::test]
+fn mcp_cancellation_before_dispatch_and_existing_drafts_prevent_writes(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    cx.update(|_, app| view.update(app, |v, cx| v.set_mcp_enabled(true, cx)));
+    cx.run_until_parked();
+    let (port, token) = cx.update(|_, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().unwrap(),
+            v.mcp_token_for_test().unwrap(),
+        )
+    });
+    let sid = mcp_initialize_session(cx, port, &token);
+    let post = |id: i32, name: &str, args: serde_json::Value| {
+        spawn_mcp_post(
+            port,
+            Some(token.clone()),
+            None,
+            Some(sid.clone()),
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name, "arguments":args}
+            })
+            .to_string(),
+        )
+    };
+    let insert = |id| {
+        post(
+            id,
+            "insert_terminal_text",
+            serde_json::json!({"session_id":session.to_string(),"text":"echo "}),
+        )
+    };
+    let before = sent_bytes(cx, &view, session);
+    let rx = insert(2);
+    wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+    // Hold the UI thread between approval and dispatch. Cancellation on the
+    // protocol runtime must disarm the queued insert even before UI resumes.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| v.mcp_approve_current_for_test(cx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !view.read(app).mcp_call_queued_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let cancel = mcp_http_post_blocking(port, Some(&token), None, Some(&sid),
+            &serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}).to_string()).unwrap();
+        assert_eq!(cancel.status, 202);
+        let reply = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        assert!(reply.body.contains("request_cancelled"), "{}", reply.body);
+    });
+    cx.run_until_parked();
+    assert_eq!(sent_bytes(cx, &view, session), before);
+    let rx = insert(3);
+    wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+    click(cx, "mcp.approval.approve");
+    assert!(
+        pump_until_mcp_reply(cx, &rx)
+            .unwrap()
+            .body
+            .contains("inserted_bytes")
+    );
+    let draft = sent_bytes(cx, &view, session);
+    assert!(draft.ends_with(b"echo "));
+    let rx = post(
+        4,
+        "execute_terminal_command",
+        serde_json::json!({"session_id":session.to_string(), "command":"pwd"}),
+    );
+    wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+    click(cx, "mcp.approval.approve");
+    let reply = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(reply.body.contains("approval_denied"), "{}", reply.body);
+    assert_eq!(sent_bytes(cx, &view, session), draft);
+    // Even if an approval bypasses the UI check, the final writer must
+    // preserve the line and reject the automatic Enter.
+    let rx = post(
+        5,
+        "execute_terminal_command",
+        serde_json::json!({"session_id":session.to_string(), "command":"pwd"}),
+    );
+    wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+    cx.update(|_, app| view.update(app, |v, cx| v.mcp_approve_current_for_test(cx)));
+    let reply = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(reply.body.contains("invalid_input"), "{}", reply.body);
+    assert_eq!(sent_bytes(cx, &view, session), draft);
+}
+
+#[gpui::test]
+fn queued_multiline_and_manual_input_never_supply_another_requests_output(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    cx.update(|_, app| view.update(app, |v, cx| v.set_mcp_enabled(true, cx)));
+    cx.run_until_parked();
+    let (port, token) = cx.update(|_, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().unwrap(),
+            v.mcp_token_for_test().unwrap(),
+        )
+    });
+    let sid = mcp_initialize_session(cx, port, &token);
+    let run = |cx: &mut VisualTestContext, id, command: &str, wait: bool| {
+        let rx = spawn_mcp_post(
+            port,
+            Some(token.clone()),
+            None,
+            Some(sid.clone()),
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"execute_terminal_command","arguments":{
+                "session_id":session.to_string(),"command":command,"wait_for_completion":wait
+            }}})
+            .to_string(),
+        );
+        wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+        click(cx, "mcp.approval.approve");
+        rx
+    };
+    feed_session(cx, &view, session, b"\x1b[?2004l");
+    let first = run(cx, 2, "echo first\npwd", false);
+    assert!(
+        pump_until_mcp_reply(cx, &first)
+            .unwrap()
+            .body
+            .contains("submitted")
+    );
+    assert!(sent_bytes(cx, &view, session).ends_with(b"echo first\rpwd\r"));
+    for id in [3, 4] {
+        if id == 4 {
+            feed_session(cx, &view, session, &block_bytes("sleep", "", ""));
+            type_terminal_input(cx, &view, session, "pwd\r");
+        }
+        let rx = run(cx, id, "pwd", true);
+        let reply = pump_until_mcp_reply(cx, &rx).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        let result = &data["result"]["structuredContent"];
+        assert_eq!(result["completion_source"], "unverified", "{result}");
+        assert!(result["exit_code"].is_null() && result["output"].is_null());
+        if id == 3 {
+            feed_session(
+                cx,
+                &view,
+                session,
+                &block_bytes("echo first", "first", "133;D;0"),
+            );
+        } else {
+            feed_session(cx, &view, session, &osc_bytes("133;D;0"));
+        }
+        feed_session(
+            cx,
+            &view,
+            session,
+            &block_bytes("pwd", "private earlier command", "133;D;7"),
+        );
+        feed_session(
+            cx,
+            &view,
+            session,
+            &block_bytes("pwd", "actual result", "133;D;0"),
+        );
     }
 }

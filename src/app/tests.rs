@@ -45908,6 +45908,17 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
         "draft text inserted without trailing Enter: {sent_after_insert:?}"
     );
 
+    // The user cancels the draft before approving a separate command.
+    cx.update(|_, app| {
+        let pane = view.read(app).pane_for_test(session_id).unwrap().clone();
+        pane.update(app, |pane, cx| {
+            pane.receive_broadcast(
+                &crate::app::terminal::BroadcastInput::Text("\x03".into()),
+                cx,
+            );
+        });
+    });
+
     // 3. Approve `execute_terminal_command`: submits with `\r`.
     let rx_exec = spawn_mcp_post(
         port,

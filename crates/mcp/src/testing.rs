@@ -54,6 +54,11 @@ pub struct MockBackendState {
     pub notes_enabled: bool,
     /// Host IDs opened via approved `connect_host`.
     pub connected_host_ids: Vec<String>,
+    #[cfg(test)]
+    pub(crate) pending_delete: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 impl Default for MockBackendState {
@@ -65,6 +70,8 @@ impl Default for MockBackendState {
             snippets: SnippetBook::new(),
             notes_enabled: true,
             connected_host_ids: Vec::new(),
+            #[cfg(test)]
+            pending_delete: None,
         }
     }
 }
@@ -508,6 +515,7 @@ impl McpBackend for MockMcpBackend {
                 return Err(McpBackendError::SessionClosed { session_id });
             }
             Ok(TerminalSessionPreflight {
+                input_revision: 0,
                 session_tag: None,
                 label: session.summary.title.clone(),
                 is_alternate_screen: session.summary.is_alternate_screen,
@@ -958,6 +966,17 @@ impl McpBackend for MockMcpBackend {
     ) -> BoxFuture<'_, Result<McpSftpDeleteResult, McpBackendError>> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
+            #[cfg(test)]
+            {
+                let pending = self.state().pending_delete.take();
+                if let Some((queued, ready)) = pending {
+                    let _ = queued.send(());
+                    let _ = ready.await;
+                }
+            }
+            if let Some(request) = crate::McpWriteRequest::current() {
+                request.begin()?;
+            }
             let mut guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

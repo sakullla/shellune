@@ -5896,6 +5896,7 @@ fn reviewed_targets_do_not_follow_reconnects_or_changed_host_details() {
     let session = shellune_core::SessionId::new();
     let reviewed = shellune_core::EventTag::new(session, 4);
     let mut live = TerminalSessionPreflight {
+        input_revision: 0,
         label: "web".to_owned(),
         is_alternate_screen: false,
         session_tag: Some(reviewed),
@@ -5966,4 +5967,78 @@ fn command_status_requires_a_confirmed_exit_and_preserves_timeout() {
     assert_eq!(result.command_status(), CommandStatus::Failed);
     result.exit_code = Some(0);
     assert_eq!(result.command_status(), CommandStatus::Succeeded);
+}
+
+#[test]
+fn cancellation_after_approval_disarms_delete_while_transport_is_pending() {
+    block_on(async {
+        let backend = build_fixture_backend();
+        let (queued, pending) = tokio::sync::oneshot::channel();
+        let (resume, ready) = tokio::sync::oneshot::channel();
+        backend.state().pending_delete = Some((queued, ready));
+        let (gate, mut approvals) = approval_channel();
+        let token = generate_token().unwrap();
+        let server = McpServer::start(
+            McpServerConfig::localhost(0),
+            token.clone(),
+            backend.clone(),
+            Arc::new(gate),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let sid = initialize_session(addr, token.expose()).await;
+        let session = sid.clone();
+        let auth = token.clone();
+        let deletion = tokio::spawn(async move {
+            post_json(
+                addr,
+                auth.expose(),
+                Some(&session),
+                None,
+                &json!({
+                    "jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"sftp_delete_path","arguments":{
+                        "session_id":"sess-live-1","path":"/srv/app/readme.txt"
+                    }}
+                }),
+            )
+            .await
+        });
+        assert!(recv_approval(&mut approvals).await.approve());
+        tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        let cancel = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}
+            }),
+        )
+        .await;
+        assert_eq!(cancel.status, 202);
+        let response = tokio::time::timeout(Duration::from_secs(2), deletion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.body.contains("request_cancelled"),
+            "{}",
+            response.body
+        );
+        assert!(
+            resume.send(()).is_err(),
+            "the pending transport must have been dropped"
+        );
+        assert!(
+            backend.state().sessions["sess-live-1"]
+                .sftp_files
+                .contains_key("/srv/app/readme.txt")
+        );
+        server.shutdown().await;
+    });
 }

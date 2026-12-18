@@ -3929,13 +3929,14 @@ impl ShelluneView {
             copy::ai_for(self.workspace.locale()).approval_deny_reason_placeholder;
         let deny_reason = cx.new(|cx| TextField::new(deny_placeholder, cx));
 
-        let session_tag = operation.session_id().and_then(|id| {
-            self.internal_tool_preflight_terminal(id, cx)
-                .ok()?
-                .session_tag
-        });
+        let preflight = operation
+            .session_id()
+            .and_then(|id| self.internal_tool_preflight_terminal(id, cx).ok());
+        let session_tag = preflight.as_ref().and_then(|info| info.session_tag);
+        let input_revision = preflight.map(|info| info.input_revision);
         if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
             stream.current_approval = Some(AiPendingToolApproval {
+                input_revision,
                 session_tag,
                 review_focus: cx.focus_handle().tab_stop(false),
                 deny_focus: cx.focus_handle().tab_stop(true),
@@ -4247,6 +4248,19 @@ impl ShelluneView {
                 self.ai_reject_pending_tool(conv_id, id, Some(words.approval_stale), cx);
                 return;
             };
+            if matches!(
+                pending.operation,
+                AiPendingOperation::Write(ApprovalOperation::ExecuteTerminalCommand { .. })
+            ) && (pending.input_revision != Some(current.input_revision)
+                || current
+                    .session_tag
+                    .and_then(|tag| self.pane_for(tag.session))
+                    .is_some_and(|pane| pane.read(cx).has_unsubmitted_input()))
+            {
+                self.toast(Tone::Warning, words.terminal_draft_conflict, None, cx);
+                self.ai_reject_pending_tool(conv_id, id, Some(words.terminal_draft_conflict), cx);
+                return;
+            }
             context.is_alternate_screen = current.is_alternate_screen;
         }
         let final_op = match &pending.operation {
@@ -4586,6 +4600,7 @@ impl ShelluneView {
                             CommandStatus::Failed => "error",
                             CommandStatus::Unknown => "command_unknown",
                             CommandStatus::TimedOut => "command_timed_out",
+                            CommandStatus::WaitCancelled => "command_wait_cancelled",
                         };
                         ai_serialized_tool_result(serde_json::to_string(&val), status)
                     },
@@ -7615,6 +7630,7 @@ impl ShelluneView {
             "submitted" => (words.submitted, Tone::Info),
             "command_unknown" => (words.command_unknown, Tone::Warning),
             "command_timed_out" => (words.command_timed_out, Tone::Warning),
+            "command_wait_cancelled" => (words.command_wait_cancelled, Tone::Warning),
             "ok" => (strings.tool_status_ok, Tone::Positive),
             "denied" => (strings.tool_status_denied, Tone::Warning),
             "cancelled" => (strings.tool_status_cancelled, Tone::Warning),

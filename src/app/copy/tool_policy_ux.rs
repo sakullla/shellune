@@ -65,6 +65,8 @@ locale_table! {
         policy_submitted: "Auto-submitted · result pending", "已自动提交，结果待确认";
         command_running: "Running · waiting for exit", "执行中，等待结果";
         command_timed_out: "Wait timed out · may still be running", "等待超时，命令可能仍在运行";
+        terminal_draft_conflict: "Terminal input changed or contains a draft. Clear the line before requesting a new command.", "终端输入已变化或有未提交的草稿。请清空输入行后重新发起命令。";
+        command_wait_cancelled: "Submitted · wait cancelled, command may still be running", "命令已提交，已停止等待，命令可能仍在运行";
         command_unknown: "Exit status unknown", "退出状态未知";
         command_succeeded: "Command succeeded", "执行成功";
         policy_command_succeeded: "Auto-approved · command succeeded", "自动放行，执行成功";

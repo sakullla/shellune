@@ -13,8 +13,8 @@
 //! Explicitly excluded (R10, R11): zero Vault/credential read tools and zero
 //! auto-run or skip-approval bypass parameters.
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1278,7 +1278,11 @@ impl ToolDispatchResult {
         Self {
             outcome: ToolCallOutcome::Result(tool_backend_error(error)),
             target_summary,
-            audit_outcome: McpAuditOutcome::Failed,
+            audit_outcome: if matches!(error, McpBackendError::RequestCancelled) {
+                McpAuditOutcome::Cancelled
+            } else {
+                McpAuditOutcome::Failed
+            },
             error_summary: Some(error.to_string()),
             high_risk,
         }
@@ -1418,6 +1422,13 @@ async fn dispatch_tool_call_inner(
     request_cancelled_rx: &mut watch::Receiver<bool>,
     token_epoch_rx: &mut watch::Receiver<u64>,
 ) -> ToolDispatchResult {
+    let request = McpWriteRequest {
+        shutdown: shutdown_rx.clone(),
+        closed: session_closed_rx.clone(),
+        cancelled: request_cancelled_rx.clone(),
+        token: token_epoch_rx.clone(),
+        claimed: Arc::default(),
+    };
     // Read tools never reach an approval prompt, so their capability is checked
     // here; write tools are checked with their full payload in `await_approval`.
     if let Some(reason) = read_policy_refusal(policy.handle, tool_name) {
@@ -1787,8 +1798,8 @@ async fn dispatch_tool_call_inner(
                 (args.text, initial_high_risk)
             };
 
-            match backend
-                .insert_reviewed_text(args.session_id, final_text, preflight)
+            match request
+                .run(backend.insert_reviewed_text(args.session_id, final_text, preflight))
                 .await
             {
                 Ok(result) => ToolDispatchResult::approved_ok(
@@ -1892,30 +1903,16 @@ async fn dispatch_tool_call_inner(
                 wait_timeout_secs: wait_for_completion
                     .then_some(wait_timeout_secs.unwrap_or(DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS)),
             };
-            let execution = backend.execute_reviewed_command(
-                args.session_id,
-                final_command,
-                options,
-                preflight,
-                policy.request_id,
-            );
-            let Some(exec_res) = while_request_active(
-                execution,
-                shutdown_rx,
-                session_closed_rx,
-                request_cancelled_rx,
-                token_epoch_rx,
-            )
-            .await
-            else {
-                return ToolDispatchResult::approval_err(
-                    &ApprovalError::Cancelled.into(),
-                    target,
-                    final_high_risk,
-                );
-            };
-
-            match exec_res {
+            match request
+                .run(backend.execute_reviewed_command(
+                    args.session_id,
+                    final_command,
+                    options,
+                    preflight,
+                    policy.request_id,
+                ))
+                .await
+            {
                 Ok(mut result) => {
                     if let Some(ref output) = result.output {
                         let token = current_active_token(active_token);
@@ -1931,6 +1928,7 @@ async fn dispatch_tool_call_inner(
                     dispatch.audit_outcome = match result.command_status() {
                         CommandStatus::Submitted => McpAuditOutcome::Submitted,
                         CommandStatus::TimedOut => McpAuditOutcome::CommandTimedOut,
+                        CommandStatus::WaitCancelled => McpAuditOutcome::CommandWaitCancelled,
                         CommandStatus::Unknown => McpAuditOutcome::CommandUnknown,
                         CommandStatus::Succeeded => McpAuditOutcome::CommandSucceeded,
                         CommandStatus::Failed => {
@@ -2034,7 +2032,7 @@ async fn dispatch_tool_call_inner(
                 }
             };
 
-            match backend.create_note(input).await {
+            match request.run(backend.create_note(input)).await {
                 Ok(detail) => {
                     ToolDispatchResult::approved_ok(tool_ok_serialize(&detail), target, false)
                 }
@@ -2131,7 +2129,7 @@ async fn dispatch_tool_call_inner(
                 }
             };
 
-            match backend.update_note(input).await {
+            match request.run(backend.update_note(input)).await {
                 Ok(detail) => {
                     ToolDispatchResult::approved_ok(tool_ok_serialize(&detail), target, false)
                 }
@@ -2208,7 +2206,10 @@ async fn dispatch_tool_call_inner(
                 args.addition
             };
 
-            match backend.append_note(args.note_id, final_addition).await {
+            match request
+                .run(backend.append_note(args.note_id, final_addition))
+                .await
+            {
                 Ok(result) => {
                     ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target, false)
                 }
@@ -2301,13 +2302,13 @@ async fn dispatch_tool_call_inner(
                 args.content
             };
 
-            match backend
-                .sftp_write_file(
+            match request
+                .run(backend.sftp_write_file(
                     args.session_id,
                     preflight.session_tag,
                     args.path,
                     final_content,
-                )
+                ))
                 .await
             {
                 Ok(result) => {
@@ -2368,13 +2369,13 @@ async fn dispatch_tool_call_inner(
             {
                 return ToolDispatchResult::approval_err(&error, target, high_risk);
             }
-            match backend
-                .sftp_upload_file(
+            match request
+                .run(backend.sftp_upload_file(
                     args.session_id,
                     preflight.session_tag,
                     args.local_path,
                     args.remote_path,
-                )
+                ))
                 .await
             {
                 Ok(result) => {
@@ -2433,13 +2434,13 @@ async fn dispatch_tool_call_inner(
             {
                 return ToolDispatchResult::approval_err(&error, target, false);
             }
-            match backend
-                .sftp_download_file(
+            match request
+                .run(backend.sftp_download_file(
                     args.session_id,
                     preflight.session_tag,
                     args.remote_path,
                     args.local_path,
-                )
+                ))
                 .await
             {
                 Ok(result) => {
@@ -2498,8 +2499,13 @@ async fn dispatch_tool_call_inner(
             {
                 return ToolDispatchResult::approval_err(&error, target, high_risk);
             }
-            match backend
-                .sftp_delete_path(args.session_id, preflight.session_tag, args.path, recursive)
+            match request
+                .run(backend.sftp_delete_path(
+                    args.session_id,
+                    preflight.session_tag,
+                    args.path,
+                    recursive,
+                ))
                 .await
             {
                 Ok(result) => {
@@ -2560,13 +2566,13 @@ async fn dispatch_tool_call_inner(
             {
                 return ToolDispatchResult::approval_err(&error, target, high_risk);
             }
-            match backend
-                .sftp_rename_path(
+            match request
+                .run(backend.sftp_rename_path(
                     args.session_id,
                     preflight.session_tag,
                     args.from_path,
                     args.to_path,
-                )
+                ))
                 .await
             {
                 Ok(result) => {
@@ -2608,7 +2614,7 @@ async fn dispatch_tool_call_inner(
             {
                 return ToolDispatchResult::approval_err(&error, target, false);
             }
-            match backend.connect_host(host_summary).await {
+            match request.run(backend.connect_host(host_summary)).await {
                 Ok(session) => {
                     ToolDispatchResult::approved_ok(tool_ok_serialize(&session), target, false)
                 }
@@ -2672,6 +2678,85 @@ fn validate_note_addition(addition: &str) -> Result<(), String> {
         return Err(problem.to_string());
     }
     Ok(())
+}
+
+tokio::task_local! {
+    static WRITE_REQUEST: McpWriteRequest;
+}
+
+/// Cancellation follows a write across the protocol runtime, GPUI queue and
+/// SFTP channel setup. The request and the first irreversible step race for
+/// the same claim. Once started, the backend must report the actual outcome.
+#[derive(Clone)]
+pub struct McpWriteRequest {
+    shutdown: watch::Receiver<bool>,
+    closed: watch::Receiver<bool>,
+    cancelled: watch::Receiver<bool>,
+    token: watch::Receiver<u64>,
+    claimed: Arc<AtomicBool>,
+}
+
+impl McpWriteRequest {
+    /// Capture the current write before crossing an executor boundary.
+    /// Internal AI operations and read-only MCP calls have no such request.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        WRITE_REQUEST.try_with(Clone::clone).ok()
+    }
+
+    /// Whether the request was withdrawn, including by token rotation.
+    #[must_use]
+    pub fn cancelled(&self) -> bool {
+        *self.shutdown.borrow()
+            || *self.closed.borrow()
+            || *self.cancelled.borrow()
+            || self.token.has_changed().unwrap_or(true)
+            || self.shutdown.has_changed().is_err()
+            || self.closed.has_changed().is_err()
+            || self.cancelled.has_changed().is_err()
+    }
+
+    /// Claim this request immediately before the first mutation.
+    ///
+    /// # Errors
+    /// A cancelled or already claimed request must never execute.
+    pub fn begin(&self) -> Result<(), McpBackendError> {
+        if self.cancelled() || self.claimed.swap(true, Ordering::AcqRel) {
+            return Err(McpBackendError::RequestCancelled);
+        }
+        Ok(())
+    }
+
+    /// Race an interruptible wait against the original request signals. This
+    /// also wakes the UI when the shell produces no output.
+    pub async fn while_active<T>(&self, wait: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut signals = self.clone();
+        while_request_active(
+            wait,
+            &mut signals.shutdown,
+            &mut signals.closed,
+            &mut signals.cancelled,
+            &mut signals.token,
+        )
+        .await
+    }
+
+    async fn run<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, McpBackendError>>,
+    ) -> Result<T, McpBackendError> {
+        let mut operation = std::pin::pin!(WRITE_REQUEST.scope(self.clone(), operation));
+        if let Some(result) = self.while_active(operation.as_mut()).await {
+            return result;
+        }
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            // The backend won the race. A submitted shell command can stop
+            // waiting, but its bytes cannot be recalled.
+            operation.await
+        } else {
+            Err(McpBackendError::RequestCancelled)
+        }
+    }
 }
 
 /// Cancel approval or the wait for a submitted command if the requesting

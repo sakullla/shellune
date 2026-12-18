@@ -60,6 +60,8 @@ pub enum McpAuditOutcome {
     PolicySubmitted,
     /// The wait for command completion expired. The process may still be running.
     CommandTimedOut,
+    /// The command was submitted. Cancelling the wait did not stop the process.
+    CommandWaitCancelled,
     /// Output settled without a verifiable exit result.
     CommandUnknown,
     /// The shell reported a successful exit code.

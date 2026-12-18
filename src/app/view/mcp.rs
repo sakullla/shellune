@@ -347,6 +347,7 @@ fn mcp_audit_outcome_style(
         McpAuditOutcome::Submitted => (words.submitted, Tone::Info),
         McpAuditOutcome::PolicySubmitted => (words.policy_submitted, Tone::Info),
         McpAuditOutcome::CommandTimedOut => (words.command_timed_out, Tone::Warning),
+        McpAuditOutcome::CommandWaitCancelled => (words.command_wait_cancelled, Tone::Warning),
         McpAuditOutcome::CommandUnknown => (words.command_unknown, Tone::Warning),
         McpAuditOutcome::CommandSucceeded => (words.command_succeeded, Tone::Positive),
         McpAuditOutcome::PolicyCommandSucceeded => (words.policy_command_succeeded, Tone::Positive),
@@ -460,6 +461,7 @@ fn notify_mcp_command_outcome(
                 | McpAuditOutcome::Failed
                 | McpAuditOutcome::CommandUnknown
                 | McpAuditOutcome::CommandTimedOut
+                | McpAuditOutcome::CommandWaitCancelled
         )
     {
         return;
@@ -983,7 +985,10 @@ impl ShelluneView {
                 let backend_root = data_root.clone();
                 let fallback_view = cx.entity().downgrade();
                 let backend_task = cx.spawn(async move |_this, cx| {
-                    while let Some(call) = backend_queue.next().await {
+                    while let Some(queued) = backend_queue.next().await {
+                        let Some(call) = queued.into_active_call() else {
+                            continue;
+                        };
                         let handled = cx
                             .update(|app| {
                                 if AppHub::window_count_for_root(&backend_root, app) > 0 {
@@ -2016,30 +2021,35 @@ impl ShelluneView {
     }
 
     /// Check a terminal even if the approval is being shown in a different window.
-    fn mcp_approval_target_is_current(
+    fn mcp_validate_approval_target(
         &self,
         sid: &str,
         instance: shellune_core::EventTag,
         alternate: Option<bool>,
+        submitting: bool,
         cx: &gpui::App,
-    ) -> bool {
-        let Some(id) = parse_session_id(sid) else {
-            return false;
-        };
-        let matches = |view: &Self, app: &gpui::App| {
-            view.pane_for(id).is_some_and(|pane| {
-                pane.read(app).tag() == instance
-                    && pane.read(app).is_live()
-                    && alternate
-                        .is_none_or(|expected| pane.read(app).is_alternate_screen() == expected)
-            })
+    ) -> Result<(), &'static str> {
+        let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
+        let id = parse_session_id(sid).ok_or(words.approval_stale)?;
+        let validate = |view: &Self, app: &gpui::App| {
+            let pane = view.pane_for(id).ok_or(words.approval_stale)?.read(app);
+            if pane.tag() != instance
+                || !pane.is_live()
+                || alternate.is_some_and(|expected| pane.is_alternate_screen() != expected)
+            {
+                return Err(words.approval_stale);
+            }
+            if submitting && pane.has_unsubmitted_input() {
+                return Err(words.terminal_draft_conflict);
+            }
+            Ok(())
         };
         if self.pane_for(id).is_some() {
-            return matches(self, cx);
+            return validate(self, cx);
         }
         AppHub::find_session_owner_for_root(self.window_id, self.store.root(), sid, cx)
-            .and_then(|(_, window)| window.read_with(cx, matches).ok())
-            .unwrap_or(false)
+            .and_then(|(_, window)| window.read_with(cx, validate).ok())
+            .unwrap_or(Err(words.approval_stale))
     }
 
     fn mcp_decide(&mut self, request_id: Uuid, approve: bool, cx: &mut Context<Self>) -> bool {
@@ -2110,15 +2120,17 @@ impl ShelluneView {
                 .as_ref()
                 .map(|handle| handle.tool_policy().snapshot())
                 .unwrap_or_else(|| self.tool_policy());
-            let current = op.session_id().zip(instance).is_none_or(|(sid, instance)| {
-                self.mcp_approval_target_is_current(
+            if let Some((sid, instance)) = op.session_id().zip(instance)
+                && let Err(reason) = self.mcp_validate_approval_target(
                     sid,
                     instance,
                     op.terminal_input().map(|_| context.is_alternate_screen),
+                    matches!(op, ApprovalOperation::ExecuteTerminalCommand { .. }),
                     cx,
                 )
-            });
-            if !current || !self.approval_host_is_current(&op) {
+            {
+                blocked = Some(reason);
+            } else if !self.approval_host_is_current(&op) {
                 blocked = Some(words.approval_stale);
             } else if matches!(
                 policy.decide(op.tool_name(), op.terminal_input(), risk.is_high()),
@@ -2362,12 +2374,26 @@ impl ShelluneView {
         input: &ReviewedTerminalInput,
         cx: &Context<Self>,
     ) -> Result<(), McpBackendError> {
+        if input
+            .request
+            .as_ref()
+            .is_some_and(shellune_mcp::McpWriteRequest::cancelled)
+        {
+            return Err(McpBackendError::RequestCancelled);
+        }
         let live = self.mcp_preflight_terminal_session_info(session_id, cx)?;
         if live.session_tag != input.preflight.session_tag
             || live.is_alternate_screen != input.preflight.is_alternate_screen
         {
             return Err(McpBackendError::SessionClosed {
                 session_id: session_id.to_owned(),
+            });
+        }
+        if input.request_id.is_some() && live.input_revision != input.preflight.input_revision {
+            return Err(McpBackendError::InvalidInput {
+                reason: copy::tool_policy_ux::tool_policy_for(self.workspace.locale())
+                    .terminal_draft_conflict
+                    .to_owned(),
             });
         }
         Ok(())
@@ -2399,7 +2425,7 @@ impl ShelluneView {
             session_id,
             &command.text,
             options,
-            command.request_id,
+            Some(command),
             reply,
             cx,
         );
@@ -2887,6 +2913,7 @@ impl ShelluneView {
         let (_, pane, label) = self.resolve_live_terminal(session_id, cx)?;
         let is_alternate_screen = pane.read(cx).is_alternate_screen();
         Ok(TerminalSessionPreflight {
+            input_revision: pane.read(cx).input_revision(),
             session_tag: Some(pane.read(cx).tag()),
             label,
             is_alternate_screen,
@@ -2946,7 +2973,7 @@ impl ShelluneView {
         session_id: &str,
         command: &str,
         options: ExecuteCommandOptions,
-        request_id: Option<Uuid>,
+        request: Option<&ReviewedTerminalInput>,
         reply: oneshot::Sender<Result<ExecuteCommandResult, McpBackendError>>,
         cx: &mut Context<Self>,
     ) {
@@ -2962,10 +2989,21 @@ impl ShelluneView {
         };
         let tag = pane.read(cx).tag();
         let prev_progress = pane.read(cx).terminal_progress();
-        let Some(expected) = pane.update(cx, |pane, cx| pane.submit_reviewed_command(command, cx))
-        else {
-            let _ = reply.send(Err(input_refused()));
-            return;
+        let expected = match pane.update(cx, |pane, cx| pane.submit_reviewed_command(command, cx)) {
+            Ok(block) => block,
+            Err(crate::app::terminal::ReviewedInputError::Refused) => {
+                let _ = reply.send(Err(input_refused()));
+                return;
+            }
+            Err(crate::app::terminal::ReviewedInputError::Draft) => {
+                let reason = copy::tool_policy_ux::tool_policy_for(self.workspace.locale())
+                    .terminal_draft_conflict;
+                self.toast(Tone::Warning, reason, None, cx);
+                let _ = reply.send(Err(McpBackendError::InvalidInput {
+                    reason: reason.to_owned(),
+                }));
+                return;
+            }
         };
         let mut result = ExecuteCommandResult::submitted(
             session_id,
@@ -2977,6 +3015,15 @@ impl ShelluneView {
             return;
         }
 
+        let Some(expected) = expected else {
+            result.completed = Some(false);
+            result.completion_source = Some("unverified".to_owned());
+            result.hint = "Command submitted. Multiline or queued input prevents attributing a shell exit to this request.".to_owned();
+            let _ = reply.send(Ok(result));
+            return;
+        };
+        let request_id = request.and_then(|request| request.request_id);
+        let cancellation = request.and_then(|request| request.request.clone());
         // Built-in AI tracks its own pending tool. External requests keep their
         // approval ID across the wait, including when the owning window changes.
         if let Some(id) = request_id {
@@ -3005,7 +3052,16 @@ impl ShelluneView {
             result.completion_source = Some("unverified".to_owned());
             result.hint = "Could not associate a shell exit with this submission.".to_owned();
             while !reply.is_canceled() {
-                cx.background_executor().timer(EXEC_WAIT_POLL_STEP).await;
+                let timer = cx.background_executor().timer(EXEC_WAIT_POLL_STEP);
+                if let Some(request) = &cancellation {
+                    if request.while_active(timer).await.is_none() {
+                        result.completion_source = Some("wait_cancelled".to_owned());
+                        result.hint = "Command submitted. Waiting was cancelled. The command may still be running.".to_owned();
+                        break;
+                    }
+                } else {
+                    timer.await;
+                }
                 let now = cx.background_executor().now();
                 let elapsed = now.saturating_duration_since(started);
                 let state = cx
@@ -3213,6 +3269,7 @@ impl ShelluneView {
         Ok((
             transport,
             TerminalSessionPreflight {
+                input_revision: pane.read(cx).input_revision(),
                 session_tag: Some(pane.read(cx).tag()),
                 label,
                 is_alternate_screen: pane.read(cx).is_alternate_screen(),
@@ -8118,6 +8175,7 @@ impl ShelluneView {
                 Some(McpAuditOutcome::CommandSucceeded),
                 Some(McpAuditOutcome::PolicyCommandSucceeded),
                 Some(McpAuditOutcome::CommandTimedOut),
+                Some(McpAuditOutcome::CommandWaitCancelled),
                 Some(McpAuditOutcome::CommandUnknown),
                 Some(McpAuditOutcome::Denied),
                 Some(McpAuditOutcome::Cancelled),
@@ -8640,6 +8698,17 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn mcp_pending_approval_count_for_test(&self) -> usize {
         self.mcp.pending_approval_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mcp_call_queued_for_test(&self) -> bool {
+        self.mcp
+            .shared
+            .borrow()
+            .backend_queue
+            .as_ref()
+            .unwrap()
+            .has_pending_for_test()
     }
 
     #[cfg(test)]

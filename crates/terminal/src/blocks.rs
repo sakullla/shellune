@@ -21,6 +21,12 @@ use crate::core::{Matcher, SearchFailure, SearchOptions};
 pub struct CommandBlockId(u64);
 
 impl CommandBlockId {
+    /// Reserve space for additional submissions before their markers arrive.
+    #[must_use]
+    pub fn after(self, additional: usize) -> Self {
+        Self(self.0.saturating_add(additional as u64))
+    }
+
     /// The raw id, for labels and tests.
     #[must_use]
     pub const fn get(self) -> u64 {

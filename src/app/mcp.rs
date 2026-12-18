@@ -35,8 +35,9 @@ use shellune_mcp::{
     McpCommandBlocksResponse, McpHostSummary, McpNoteDetail, McpNoteSearchResponse,
     McpSessionSummary, McpSftpDeleteResult, McpSftpEntry, McpSftpListDirResult,
     McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult, McpSftpWriteFileResult,
-    McpSnippetListResponse, PendingApproval, ReadableTerminalOutput, SearchNotesQuery,
-    TerminalSessionPreflight, TokenEmbedMode, UpdateNoteInput, redact_sensitive_text_with_secret,
+    McpSnippetListResponse, McpWriteRequest, PendingApproval, ReadableTerminalOutput,
+    SearchNotesQuery, TerminalSessionPreflight, TokenEmbedMode, UpdateNoteInput,
+    redact_sensitive_text_with_secret,
 };
 use shellune_ssh::SharedSshTransport;
 use shellune_storage::{
@@ -116,6 +117,11 @@ impl<T> McpAsyncQueue<T> {
         }
     }
 
+    #[cfg(test)]
+    pub fn has_pending_for_test(&self) -> bool {
+        !self.state.lock().unwrap().items.is_empty()
+    }
+
     /// Awaits the next queued item, returning `None` once the queue is closed.
     pub async fn next(&self) -> Option<T> {
         loop {
@@ -142,8 +148,33 @@ impl<T> McpAsyncQueue<T> {
 /// Only the backend can attach a preflight. Never trust a client-supplied pane identity.
 pub struct ReviewedTerminalInput {
     pub request_id: Option<Uuid>,
+    pub request: Option<McpWriteRequest>,
     pub text: String,
     pub preflight: TerminalSessionPreflight,
+}
+
+/// A write may be cancelled while the main thread is busy. Check before
+/// routing to either a registered window or the fallback view.
+pub struct QueuedMcpCall {
+    call: McpBackendCall,
+    request: Option<McpWriteRequest>,
+}
+
+impl QueuedMcpCall {
+    pub fn into_active_call(self) -> Option<McpBackendCall> {
+        if let Some(request) = self.request {
+            // Resolving a handle does not start a file operation. Keep it
+            // cancellable through SFTP channel setup.
+            if matches!(self.call, McpBackendCall::ResolveSftpTransport { .. }) {
+                if request.cancelled() {
+                    return None;
+                }
+            } else {
+                request.begin().ok()?;
+            }
+        }
+        Some(self.call)
+    }
 }
 
 /// One backend RPC dispatched from the Tokio MCP server onto the GPUI window.
@@ -425,6 +456,9 @@ pub async fn exec_sftp_write_file(
         .open_sftp()
         .await
         .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    if let Some(request) = McpWriteRequest::current() {
+        request.begin()?;
+    }
     let written = client
         .write_text_file(&path, &content)
         .await
@@ -449,6 +483,9 @@ pub async fn exec_sftp_upload_file(
         .await
         .map_err(|err| map_sftp_failure(&session_id, Some(&remote_path), err))?;
     let local = PathBuf::from(&local_path);
+    if let Some(request) = McpWriteRequest::current() {
+        request.begin()?;
+    }
     let transferred = client
         .upload_file(&local, &remote_path, true)
         .await
@@ -473,6 +510,9 @@ pub async fn exec_sftp_download_file(
         .await
         .map_err(|err| map_sftp_failure(&session_id, Some(&remote_path), err))?;
     let local = PathBuf::from(&local_path);
+    if let Some(request) = McpWriteRequest::current() {
+        request.begin()?;
+    }
     let transferred = client
         .download_file(&remote_path, &local, true)
         .await
@@ -496,6 +536,9 @@ pub async fn exec_sftp_delete_path(
         .open_sftp()
         .await
         .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    if let Some(request) = McpWriteRequest::current() {
+        request.begin()?;
+    }
     let deleted = client
         .delete_path(&path, recursive)
         .await
@@ -519,6 +562,9 @@ pub async fn exec_sftp_rename_path(
         .open_sftp()
         .await
         .map_err(|err| map_sftp_failure(&session_id, Some(&from_path), err))?;
+    if let Some(request) = McpWriteRequest::current() {
+        request.begin()?;
+    }
     let renamed = client
         .rename_path(&from_path, &to_path, true)
         .await
@@ -536,27 +582,34 @@ pub async fn exec_sftp_rename_path(
 /// [`SharedSshTransport::open_sftp`] without ever accessing Vault credentials
 /// or touching `FileViews` UI state (R7, R8, R11).
 pub struct GpuiMcpBackend {
-    queue: Arc<McpAsyncQueue<McpBackendCall>>,
+    queue: Arc<McpAsyncQueue<QueuedMcpCall>>,
 }
 
 impl GpuiMcpBackend {
     /// Creates a new backend bound to `queue`.
     #[must_use]
-    pub fn new(queue: Arc<McpAsyncQueue<McpBackendCall>>) -> Self {
+    pub fn new(queue: Arc<McpAsyncQueue<QueuedMcpCall>>) -> Self {
         Self { queue }
     }
 
     async fn call<T>(
-        queue: Arc<McpAsyncQueue<McpBackendCall>>,
+        queue: Arc<McpAsyncQueue<QueuedMcpCall>>,
         build: impl FnOnce(oneshot::Sender<Result<T, McpBackendError>>) -> McpBackendCall,
     ) -> Result<T, McpBackendError> {
         let (reply, rx) = oneshot::channel();
-        if !queue.push(build(reply)) {
+        let request = McpWriteRequest::current();
+        if !queue.push(QueuedMcpCall {
+            call: build(reply),
+            request: request.clone(),
+        }) {
             return Err(McpBackendError::Internal {
                 reason: "Shellune MCP backend is stopped".to_owned(),
             });
         }
         rx.await.unwrap_or_else(|_| {
+            if request.is_some_and(|request| request.cancelled()) {
+                return Err(McpBackendError::RequestCancelled);
+            }
             Err(McpBackendError::Internal {
                 reason: "Shellune window closed before answering the MCP request".to_owned(),
             })
@@ -564,7 +617,7 @@ impl GpuiMcpBackend {
     }
 
     async fn resolve_sftp_transport(
-        queue: Arc<McpAsyncQueue<McpBackendCall>>,
+        queue: Arc<McpAsyncQueue<QueuedMcpCall>>,
         session_id: String,
     ) -> Result<(SharedSshTransport, TerminalSessionPreflight), McpBackendError> {
         Self::call(queue, |reply| McpBackendCall::ResolveSftpTransport {
@@ -576,11 +629,14 @@ impl GpuiMcpBackend {
 
     /// Validate the generation that supplied this exact transport before opening SFTP.
     async fn resolve_reviewed_sftp_transport(
-        queue: Arc<McpAsyncQueue<McpBackendCall>>,
+        queue: Arc<McpAsyncQueue<QueuedMcpCall>>,
         session_id: &str,
         reviewed: Option<shellune_core::EventTag>,
     ) -> Result<SharedSshTransport, McpBackendError> {
         let (transport, live) = Self::resolve_sftp_transport(queue, session_id.to_owned()).await?;
+        if McpWriteRequest::current().is_some_and(|request| request.cancelled()) {
+            return Err(McpBackendError::RequestCancelled);
+        }
         live.validate_reviewed_session(session_id, reviewed)?;
         Ok(transport)
     }
@@ -685,7 +741,10 @@ impl McpBackend for GpuiMcpBackend {
         let queue = Arc::clone(&self.queue);
         Box::pin(async move {
             let (reply, rx) = oneshot::channel();
-            if !queue.push(McpBackendCall::IsNotesEnabled { reply }) {
+            if !queue.push(QueuedMcpCall {
+                call: McpBackendCall::IsNotesEnabled { reply },
+                request: None,
+            }) {
                 return false;
             }
             rx.await.unwrap_or(false)
@@ -789,6 +848,7 @@ impl McpBackend for GpuiMcpBackend {
                     text,
                     preflight,
                     request_id: None,
+                    request: McpWriteRequest::current(),
                 },
                 reply,
             }
@@ -836,6 +896,7 @@ impl McpBackend for GpuiMcpBackend {
                 session_id,
                 command: ReviewedTerminalInput {
                     request_id: Some(request_id),
+                    request: McpWriteRequest::current(),
                     text: command,
                     preflight,
                 },
@@ -1043,6 +1104,7 @@ pub fn audit_event_to_record(event: &McpAuditEvent) -> McpAuditRecord {
         McpAuditOutcome::Submitted => McpAuditRecordOutcome::Submitted,
         McpAuditOutcome::PolicySubmitted => McpAuditRecordOutcome::PolicySubmitted,
         McpAuditOutcome::CommandTimedOut => McpAuditRecordOutcome::CommandTimedOut,
+        McpAuditOutcome::CommandWaitCancelled => McpAuditRecordOutcome::CommandWaitCancelled,
         McpAuditOutcome::CommandUnknown => McpAuditRecordOutcome::CommandUnknown,
         McpAuditOutcome::CommandSucceeded => McpAuditRecordOutcome::CommandSucceeded,
         McpAuditOutcome::PolicyCommandSucceeded => McpAuditRecordOutcome::PolicyCommandSucceeded,
@@ -1074,6 +1136,7 @@ pub fn audit_record_to_event(record: &McpAuditRecord) -> McpAuditEvent {
         McpAuditRecordOutcome::Submitted => McpAuditOutcome::Submitted,
         McpAuditRecordOutcome::PolicySubmitted => McpAuditOutcome::PolicySubmitted,
         McpAuditRecordOutcome::CommandTimedOut => McpAuditOutcome::CommandTimedOut,
+        McpAuditRecordOutcome::CommandWaitCancelled => McpAuditOutcome::CommandWaitCancelled,
         McpAuditRecordOutcome::CommandUnknown => McpAuditOutcome::CommandUnknown,
         McpAuditRecordOutcome::CommandSucceeded => McpAuditOutcome::CommandSucceeded,
         McpAuditRecordOutcome::PolicyCommandSucceeded => McpAuditOutcome::PolicyCommandSucceeded,
@@ -1144,6 +1207,7 @@ pub(super) fn outcome_wire_str(outcome: McpAuditOutcome) -> &'static str {
         McpAuditOutcome::Submitted => "submitted",
         McpAuditOutcome::PolicySubmitted => "policy_submitted",
         McpAuditOutcome::CommandTimedOut => "command_timed_out",
+        McpAuditOutcome::CommandWaitCancelled => "command_wait_cancelled",
         McpAuditOutcome::CommandUnknown => "command_unknown",
         McpAuditOutcome::CommandSucceeded => "command_succeeded",
         McpAuditOutcome::PolicyCommandSucceeded => "policy_command_succeeded",
@@ -2132,6 +2196,7 @@ mod tests {
             McpAuditOutcome::Submitted,
             McpAuditOutcome::PolicySubmitted,
             McpAuditOutcome::CommandTimedOut,
+            McpAuditOutcome::CommandWaitCancelled,
             McpAuditOutcome::CommandUnknown,
             McpAuditOutcome::CommandSucceeded,
             McpAuditOutcome::PolicyCommandSucceeded,
