@@ -1017,10 +1017,6 @@ pub struct ShelluneView {
     batch_history_search: Entity<TextField>,
     /// Search field for hosts in the active batch run.
     batch_run_search: Entity<TextField>,
-    /// Search field for the snippet picker inside the batch step editor.
-    batch_snippet_search: Entity<TextField>,
-    /// Step index currently showing the "Insert from snippet" picker.
-    batch_snippet_picker: Option<usize>,
     /// Whether the batch output pane is expanded for easier reading.
     batch_output_expanded: bool,
     /// Virtualized scroll handles for batch lists.
@@ -3891,8 +3887,6 @@ impl ShelluneView {
             field.set_clearable(true, cx);
             field.set_bubbles_vertical_arrows(true);
             field.set_leading_icon(Icon::Search, cx);
-            field.set_clearable(true, cx);
-            field.set_bubbles_vertical_arrows(true);
             field
         });
         let batch_library_search = cx.new(|cx| {
@@ -3913,11 +3907,6 @@ impl ShelluneView {
             let mut field = TextField::new(ux_init.batch_run_search, cx);
             field.set_clearable(true, cx);
             field.set_bubbles_vertical_arrows(true);
-            field.set_leading_icon(Icon::Search, cx);
-            field
-        });
-        let batch_snippet_search = cx.new(|cx| {
-            let mut field = TextField::new(ux_init.batch_snippet_search, cx);
             field.set_leading_icon(Icon::Search, cx);
             field
         });
@@ -4065,8 +4054,6 @@ impl ShelluneView {
             batch_library_search,
             batch_history_search,
             batch_run_search,
-            batch_snippet_search,
-            batch_snippet_picker: None,
             batch_output_expanded: false,
             batch_library_scroll: gpui::UniformListScrollHandle::new(),
             batch_history_scroll: gpui::UniformListScrollHandle::new(),
@@ -7416,10 +7403,6 @@ impl ShelluneView {
             (
                 &self.batch_run_search,
                 copy::ux_for(self.workspace.locale()).batch_run_search,
-            ),
-            (
-                &self.batch_snippet_search,
-                copy::ux_for(self.workspace.locale()).batch_snippet_search,
             ),
         ];
         for (field, label) in labels {
@@ -14152,9 +14135,8 @@ impl ShelluneView {
     /// through-host control as the stop before the first of them (ADR-7).
     fn bind_forward_fields(&mut self, cx: &mut Context<Self>) {
         self.bind_batch_search(cx);
-        for search in [&self.forward_search, &self.batch_snippet_search] {
-            cx.observe(search, |_view, _field, cx| cx.notify()).detach();
-        }
+        cx.observe(&self.forward_search, |_view, _field, cx| cx.notify())
+            .detach();
         let candidates = [
             self.forward_label.clone(),
             self.forward_listen_host.clone(),
@@ -21311,15 +21293,21 @@ impl ShelluneView {
             self.resolve_sync_conflict(shellune_sync::Resolution::Cancel, cx);
             return true;
         }
+        // The fill-in form and the chooser of shortcut commands each close on their own
+        // (R2).
+        if self.snippet_fill_open() {
+            self.close_snippet_fill(cx);
+            return true;
+        }
+        if self.snippet_picker_open() {
+            self.close_snippet_picker(cx);
+            return true;
+        }
         // A batch preview or a list is a question, so Escape is "not now". A run that
         // has not ended keeps its page even so: closing it would leave a run nobody can
         // see, while the commands it started go on, and the page's own background
         // action is what leaves it (R19, R13).
         if self.batch.view().is_open() {
-            if self.batch_snippet_picker.take().is_some() {
-                cx.notify();
-                return true;
-            }
             self.dismiss_batch(cx);
             return true;
         }
@@ -21457,16 +21445,6 @@ impl ShelluneView {
         }
         if self.tool == Some(shell::Tool::Transfers) && self.close_transfer_detail(None, window, cx)
         {
-            return true;
-        }
-        // The fill-in form and the chooser of shortcut commands each close on their own
-        // (R2).
-        if self.snippet_fill_open() {
-            self.close_snippet_fill(cx);
-            return true;
-        }
-        if self.snippet_picker_open() {
-            self.close_snippet_picker(cx);
             return true;
         }
         // Parameter-fill dialog and custom template manager close before the notes surface beneath (R2, R5, R6).

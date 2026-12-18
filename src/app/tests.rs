@@ -19020,11 +19020,14 @@ async fn inserting_a_command_does_not_submit_it_and_running_submits_it_once(
             pane.stage_snippet("make deploy\n\n", true, cx)
         })
     });
-    assert_eq!(
-        offer,
-        SnippetOffer::Written,
-        "running a single line writes it and asks nothing"
-    );
+    assert_eq!(offer, SnippetOffer::Waiting);
+    assert_eq!(cx.update(|_, app| pane.read(app).sent().to_vec()), before);
+    cx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            assert!(pane.confirm_paste(cx));
+            assert!(!pane.confirm_paste(cx));
+        })
+    });
     assert_eq!(
         String::from_utf8_lossy(&cx.update(|_window, app| pane.read(app).sent().to_vec())),
         "make deploymake deploy\r",
@@ -21613,13 +21616,12 @@ async fn a_keyboard_mark_never_lands_on_a_row_the_list_did_not_draw(cx: &mut Tes
     seed(&dir.store(), batch_hosts());
     let batch = shellune_storage::BatchStore::at(dir.store().root());
 
-    // Sixty-five saved tasks and sixty-five stored runs: both lists draw sixty rows and
-    // count the rest in a sentence, so the keyboard has to stop at the sixtieth.
+    // Exercise both virtual lists well beyond the old preview cut-off.
     let mut book = batch.load_tasks_upgrading().expect("a readable book");
-    for index in 0..65 {
-        let command = format!("run {index:02}");
+    for index in 0..320 {
+        let command = format!("run {index:03}");
         let mut task = saved_task(&[command.as_str()], &["build-01"]);
-        task.set_name(Some(format!("task {index:02}")));
+        task.set_name(Some(format!("task {index:03}")));
         book.insert(task);
     }
     batch
@@ -21628,7 +21630,7 @@ async fn a_keyboard_mark_never_lands_on_a_row_the_list_did_not_draw(cx: &mut Tes
     let confirmed = saved_task(&["uptime"], &["build-01"])
         .confirm(1_700_000_000)
         .expect("a confirmable task");
-    for index in 0..65 {
+    for index in 0..320 {
         let run = shellune_core::BatchRun::planned(
             &confirmed,
             shellune_core::BatchRunId::new(),
@@ -21677,17 +21679,17 @@ async fn a_keyboard_mark_never_lands_on_a_row_the_list_did_not_draw(cx: &mut Tes
         "the keyboard opened the marked task beyond row 60"
     );
 
-    // Search narrows the library to task 64.
+    // Search narrows the library to task 319.
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.capture_batch_library(cx);
-            view.set_batch_library_search_for_test("task 64", cx);
+            view.set_batch_library_search_for_test("task 319", cx);
         });
     });
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("batch.library.row.0").is_some(),
-        "searching for task 64 shows it as row 0"
+        "searching for task 319 shows it as row 0"
     );
     assert_eq!(
         cx.update(|_window, app| view.read(app).batch_library_visible_count_for_test(app)),
@@ -21695,7 +21697,7 @@ async fn a_keyboard_mark_never_lands_on_a_row_the_list_did_not_draw(cx: &mut Tes
         "only the matching task is shown"
     );
 
-    // The same rule on the stored runs: all 65 are reachable without hard truncation.
+    // The same rule on the stored runs: all 320 are reachable without hard truncation.
     cx.update(|_window, app| {
         view.update(app, |view, cx| view.capture_batch_history(cx));
     });
@@ -37536,7 +37538,7 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
         );
     }
 
-    // Immediate typing filters to "check mem", and Ctrl/Cmd+Enter executes & closes & returns focus!
+    // Immediate typing filters to "check mem", and Ctrl/Cmd+Enter offers a run for confirmation.
     cx.simulate_input("mem");
     cx.run_until_parked();
     assert_eq!(
@@ -37551,10 +37553,13 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
     let run_stroke = format!("{}-enter", Platform::current().keystroke_modifier());
     cx.simulate_keystrokes(&run_stroke);
     cx.run_until_parked();
+    assert!(cx.update(|_, app| view.read(app).paste_prompt_open_for_test(app)));
+    assert!(snippet_sent(cx, &view, session).is_empty());
+    click(cx, "terminal.paste.confirm");
     assert_eq!(
         String::from_utf8_lossy(&snippet_sent(cx, &view, session)),
         "free -m\r",
-        "Ctrl/Cmd+Enter runs the filtered snippet once"
+        "confirming runs the filtered snippet once"
     );
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
@@ -41144,12 +41149,12 @@ async fn t5_batch_virtualized_run_search_progress_expand_cancelling_trust_and_sn
     // Step editor: open "From snippet" picker and insert saved snippet into step 0.
     click(cx, "batch.step.snippet.0");
     assert!(
-        cx.debug_bounds("batch.snippet.picker").is_some(),
-        "snippet picker opens inside step editor"
+        cx.debug_bounds("snippet.picker").is_some(),
+        "snippet picker opens over step editor"
     );
-    click(cx, "batch.snippet.option.0");
+    click(cx, "snippet.picker.row.0");
     assert!(
-        !cx.update(|_window, app| view.read(app).batch_snippet_picker_open_for_test()),
+        !cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()),
         "snippet picker closes after inserting"
     );
     let commands = cx.update(|_window, app| view.read(app).batch_panel().commands(app));
@@ -41284,7 +41289,7 @@ async fn t5_relabel_fields_and_snippet_picker_escape(cx: &mut TestAppContext) {
     seed(&dir.store(), batch_hosts());
     let (view, cx) = hosts_view(cx, dir.store());
 
-    // Switching locale updates placeholders on all 6 persistent T5 fields.
+    // Switching locale updates placeholders on all 5 persistent T5 fields.
     let en = crate::app::copy::ux_for(Locale::English);
     let zh = crate::app::copy::ux_for(Locale::Chinese);
     cx.update(|_window, app| {
@@ -41299,7 +41304,6 @@ async fn t5_relabel_fields_and_snippet_picker_escape(cx: &mut TestAppContext) {
             en.batch_library_search.to_owned(),
             en.batch_history_search.to_owned(),
             en.batch_run_search.to_owned(),
-            en.batch_snippet_search.to_owned(),
         ]
     );
     cx.update(|_window, app| {
@@ -41314,18 +41318,22 @@ async fn t5_relabel_fields_and_snippet_picker_escape(cx: &mut TestAppContext) {
             zh.batch_library_search.to_owned(),
             zh.batch_history_search.to_owned(),
             zh.batch_run_search.to_owned(),
-            zh.batch_snippet_search.to_owned(),
         ]
     );
 
     // Escape closes the snippet picker first without dismissing the batch editor.
     preview_batch(cx, &view, 2);
     click(cx, "batch.step.snippet.0");
-    assert!(cx.update(|_window, app| view.read(app).batch_snippet_picker_open_for_test()));
+    assert!(cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()));
+    let search = cx.update(|_, app| view.read(app).snippet_picker_search_for_test().unwrap());
+    assert_eq!(
+        cx.update(|_, app| search.read(app).placeholder().to_owned()),
+        crate::app::copy::snippet_vars_for(Locale::Chinese).picker_search
+    );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(
-        !cx.update(|_window, app| view.read(app).batch_snippet_picker_open_for_test()),
+        !cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()),
         "Escape closes the open snippet picker first"
     );
     assert!(
@@ -62271,9 +62279,9 @@ async fn a_filled_in_command_reaches_a_batch_task_from_the_keyboard(cx: &mut Tes
     // The batch editor's own picker fills a command in the same way: no `{{service}}`
     // reaches the hosts as typed.
     click(cx, "batch.step.snippet.0");
-    click(cx, "batch.snippet.option.0");
+    click(cx, "snippet.picker.row.0");
     assert!(
-        !cx.update(|_window, app| view.read(app).batch_snippet_picker_open_for_test()),
+        !cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()),
         "the picker gives way to the form"
     );
     assert_eq!(
@@ -68180,3 +68188,80 @@ mod tabs_panes_ux;
 mod terminal_linkage_ux;
 mod terminal_pane_ux;
 mod tool_policy_ux;
+
+#[gpui::test]
+async fn batch_picker_searches_the_entire_library_and_edits_only_its_source_step(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("batch-command-workspace");
+    seed(&dir.store(), batch_hosts());
+    let mut book = shellune_core::SnippetBook::new();
+    for i in 0..320 {
+        book.create(format!("inspect {i:03}"), format!("echo {i}"))
+            .unwrap();
+    }
+    let id = book
+        .create("发布服务", "./copy_image.sh {{service}}:{{tag:stable}}")
+        .unwrap();
+    book.set_labels(
+        id,
+        ["docker"],
+        Some(shellune_core::GroupPath::parse("运维/发布").unwrap()),
+    )
+    .unwrap();
+    seed_snippet_book(&dir, &book);
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_batch(cx, &view, 2);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.capture_batch_commands(&["pwd", "uptime"], cx).unwrap();
+        })
+    });
+    cx.run_until_parked();
+    let commands =
+        |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).batch_panel().commands(app));
+    click(cx, "batch.step.snippet.1");
+    cx.simulate_input("unmatched-xyz");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(commands(cx), ["pwd", "uptime"]);
+    assert!(cx.debug_bounds("snippet.picker.empty").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.update(|window, app| {
+        view.read(app).batch_panel().steps()[1]
+            .read(app)
+            .focus_handle()
+            .is_focused(window)
+    }));
+    click(cx, "batch.step.snippet.1");
+    cx.simulate_input("运维 docker");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).snippet_picker_names_for_test()),
+        ["发布服务"]
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(fill_focus(cx, &view), Some(0));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(commands(cx), ["pwd", "uptime"]);
+    assert!(cx.update(|_, app| view.read(app).batch_panel().view().is_editor()));
+    click(cx, "batch.step.snippet.1");
+    cx.simulate_input("运维 docker");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_input("api");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(fill_focus(cx, &view), Some(1));
+    assert_eq!(commands(cx), ["pwd", "uptime"]);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        commands(cx),
+        ["pwd", "uptime && ./copy_image.sh api:stable"]
+    );
+    assert!(cx.update(|_, app| view.read(app).batch_panel().active_run().is_none()));
+}

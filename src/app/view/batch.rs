@@ -60,8 +60,6 @@ const CONCURRENCY_WIDTH: f32 = 72.0;
 const NAME_MIN_WIDTH: f32 = 160.0;
 /// The least width of the history search field before it wraps.
 const HISTORY_SEARCH_MIN_WIDTH: f32 = 180.0;
-/// The tallest the inline snippet picker grows before its list scrolls.
-const SNIPPET_PICKER_MAX_HEIGHT: f32 = 160.0;
 /// The least width of the running hosts column before the output moves under it.
 const RUN_HOSTS_MIN_WIDTH: f32 = 320.0;
 /// The tallest the running hosts column grows before it scrolls.
@@ -181,6 +179,15 @@ pub(crate) fn batch_diagnostics(run: &shellune_core::BatchRun) -> String {
         }
     }
     redact_batch_text(&text)
+}
+
+/// Batch steps use one line. The preview and both insertion paths must agree.
+pub(super) fn command_for_step(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" && ")
 }
 
 impl ShelluneView {
@@ -2068,11 +2075,12 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let wide = window.viewport_size().width >= metrics.scale(900.0);
+        let inline_tabs = window.viewport_size().width >= metrics.scale(700.0);
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             ux.batch_title.to_owned(),
             None,
-            wide.then(|| self.batch_surface_switch(cx).into_any_element()),
+            inline_tabs.then(|| self.batch_surface_switch(cx).into_any_element()),
             "batch.dialog.close",
             cx,
             |this, cx| this.dismiss_batch(cx),
@@ -2123,7 +2131,7 @@ impl ShelluneView {
             .pt(metrics.scale(spacing::TIGHT))
             .pb(metrics.scale(spacing::LOOSE))
             .gap(metrics.scale(spacing::SNUG))
-            .when(!wide, |el| el.child(self.batch_surface_switch(cx)))
+            .when(!inline_tabs, |el| el.child(self.batch_surface_switch(cx)))
             .child(
                 div()
                     .flex()
@@ -2288,7 +2296,6 @@ impl ShelluneView {
                             .when(index > 0, |button| {
                                 button.cursor_pointer().on_click(cx.listener(
                                     move |this, _event, _window, cx| {
-                                        this.batch_snippet_picker = None;
                                         let _ = this.batch.move_step_up(index);
                                         cx.notify();
                                     },
@@ -2304,7 +2311,6 @@ impl ShelluneView {
                             .when(index + 1 < count, |button| {
                                 button.cursor_pointer().on_click(cx.listener(
                                     move |this, _event, _window, cx| {
-                                        this.batch_snippet_picker = None;
                                         let _ = this.batch.move_step_down(index);
                                         cx.notify();
                                     },
@@ -2321,13 +2327,7 @@ impl ShelluneView {
                         .debug_selector(move || format!("batch.step.snippet.{index}"))
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| {
-                                if this.batch_snippet_picker == Some(index) {
-                                    this.batch_snippet_picker = None;
-                                } else {
-                                    this.batch_snippet_search
-                                        .update(cx, |field, cx| field.set_text("", cx));
-                                    this.batch_snippet_picker = Some(index);
-                                }
+                                this.open_batch_command_picker(index, cx);
                                 cx.notify();
                             },
                         )),
@@ -2347,16 +2347,12 @@ impl ShelluneView {
                         .tooltip(components::tooltip(ux.batch_step_remove))
                         .when(count > 1, |button| {
                             button.on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.batch_snippet_picker = None;
                                 let _ = this.batch.remove_step(index);
                                 cx.notify();
                             }))
                         }),
                     ),
             );
-            if self.batch_snippet_picker == Some(index) {
-                fields = fields.child(self.batch_snippet_picker_card(index, cx));
-            }
         }
         div()
             .flex()
@@ -2398,135 +2394,13 @@ impl ShelluneView {
             )
     }
 
-    /// Inline snippet picker opened from a batch step row to insert a saved command.
-    fn batch_snippet_picker_card(&self, step_index: usize, cx: &mut Context<Self>) -> Div {
-        let ux = copy::ux();
-        let metrics = self.metrics();
-        let query = self
-            .batch_snippet_search
-            .read(cx)
-            .text()
-            .trim()
-            .to_lowercase();
-        let matching: Vec<_> = self
-            .snippets
-            .snippets()
-            .iter()
-            .filter(|snippet| {
-                query.is_empty()
-                    || snippet.name().to_lowercase().contains(&query)
-                    || snippet.body().to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect();
-        let mut list = div()
-            .id("batch.snippet.options")
-            .flex()
-            .flex_col()
-            .max_h(metrics.scale(SNIPPET_PICKER_MAX_HEIGHT))
-            .overflow_y_scroll()
-            .gap(metrics.scale(spacing::HAIRLINE));
-        if matching.is_empty() {
-            list = list.child(
-                div()
-                    .debug_selector(|| "batch.snippet.empty".to_owned())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::TIGHT))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(if self.snippets.snippets().is_empty() {
-                        ux.batch_snippet_empty
-                    } else {
-                        ux.batch_filtered_empty
-                    }),
-            );
-        } else {
-            let hover = theme::swatch(palette::SURFACE_HOVER);
-            for (s_index, snippet) in matching.into_iter().enumerate() {
-                let name = snippet.name().to_owned();
-                let preview = crate::app::snippets::body_preview(snippet.body(), 64);
-                let id = snippet.id();
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "batch.snippet.option.{s_index}"
-                        )))
-                        .debug_selector(move || format!("batch.snippet.option.{s_index}"))
-                        .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HALF))
-                        .rounded(px(radius::SMALL))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(metrics.label_size())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .truncate()
-                                .child(SharedString::from(name)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(crate::app::terminal::monospace_family())
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .truncate()
-                                .child(SharedString::from(preview)),
-                        )
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            // A command with variables is filled in first, as it is for a
-                            // terminal (R2).
-                            this.use_snippet_in_batch_step(step_index, id, cx);
-                        })),
-                );
-            }
-        }
-        components::menu_card("batch.snippet.picker", metrics)
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .debug_selector(|| "batch.snippet.search".to_owned())
-                            .child(self.batch_snippet_search.clone()),
-                    )
-                    .child(
-                        components::icon_button("×", metrics)
-                            .id("batch.snippet.close")
-                            .debug_selector(|| "batch.snippet.close".to_owned())
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.batch_snippet_picker = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(list)
-    }
-
     pub(super) fn insert_snippet_into_batch_step(
         &mut self,
         step_index: usize,
         snippet_body: &str,
         cx: &mut Context<Self>,
     ) {
-        let command = snippet_body
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" && ");
+        let command = command_for_step(snippet_body);
         if let Some(field) = self.batch.steps().get(step_index).cloned() {
             field.update(cx, |field, cx| {
                 let existing = field.text().trim().to_owned();
@@ -2540,7 +2414,6 @@ impl ShelluneView {
                 field.set_text(next, cx);
             });
         }
-        self.batch_snippet_picker = None;
         cx.notify();
     }
 
@@ -4021,12 +3894,6 @@ impl ShelluneView {
         self.batch_output_expanded
     }
 
-    /// Whether the batch step snippet picker is currently open, for a test.
-    #[cfg(test)]
-    pub fn batch_snippet_picker_open_for_test(&self) -> bool {
-        self.batch_snippet_picker.is_some()
-    }
-
     /// Number of batch library tasks matching the current search query, for a test.
     #[cfg(test)]
     pub fn batch_library_visible_count_for_test(&self, cx: &gpui::App) -> usize {
@@ -4034,16 +3901,15 @@ impl ShelluneView {
         self.batch.library_filtered(&query).len()
     }
 
-    /// Current placeholder text of the 6 persistent forwarding/batch fields, for locale switch tests.
+    /// Current placeholder text of the 5 persistent forwarding/batch fields, for locale switch tests.
     #[cfg(test)]
-    pub fn t5_field_placeholders_for_test(&self, cx: &gpui::App) -> [String; 6] {
+    pub fn t5_field_placeholders_for_test(&self, cx: &gpui::App) -> [String; 5] {
         [
             self.forward_label.read(cx).placeholder().to_owned(),
             self.forward_search.read(cx).placeholder().to_owned(),
             self.batch_library_search.read(cx).placeholder().to_owned(),
             self.batch_history_search.read(cx).placeholder().to_owned(),
             self.batch_run_search.read(cx).placeholder().to_owned(),
-            self.batch_snippet_search.read(cx).placeholder().to_owned(),
         ]
     }
 

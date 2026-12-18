@@ -19,7 +19,6 @@ impl ShelluneView {
         self.batch_target_scroll = gpui::UniformListScrollHandle::new();
         self.batch_target_cursor = 0;
         self.batch_targets_expanded = false;
-        self.batch_snippet_picker = None;
     }
 
     /// Save the home results and the wider SSH book once. A saved definition

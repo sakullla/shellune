@@ -3588,7 +3588,7 @@ pub struct UxStrings {
     pub batch_scope_label: &'static str,
     /// Note above the selected hosts that could not be included
     pub batch_targets_refused: &'static str,
-    /// How many target rows the preview does not list, with the number filled in
+    /// How many selected hosts are hidden by the current filter
     pub batch_targets_more: &'static str,
     /// Section label: the commands, in order
     pub batch_steps_section: &'static str,
@@ -4002,10 +4002,6 @@ pub struct UxStrings {
     pub batch_output_collapse: &'static str,
     /// Insert command from saved snippet in batch step editor
     pub batch_step_from_snippet: &'static str,
-    /// Search placeholder in batch snippet picker
-    pub batch_snippet_search: &'static str,
-    /// Empty message in batch snippet picker
-    pub batch_snippet_empty: &'static str,
     /// Placeholder for shortcut command search box
     pub snippet_search_placeholder: &'static str,
     /// Empty state when shortcut command search matches nothing
@@ -4734,8 +4730,6 @@ impl UxStrings {
             self.batch_output_expand,
             self.batch_output_collapse,
             self.batch_step_from_snippet,
-            self.batch_snippet_search,
-            self.batch_snippet_empty,
             self.snippet_search_placeholder,
             self.snippet_search_empty,
             self.snippet_keys_hint,
@@ -5210,7 +5204,7 @@ included",
     batch_targets_count: "{count} hosts will run these commands",
     batch_scope_label: "Targets from",
     batch_targets_refused: "Not included",
-    batch_targets_more: "and {count} more, not listed",
+    batch_targets_more: "{count} other selected hosts hidden by this filter",
     batch_steps_section: "Commands, in order",
     batch_step_add: "Add step",
     batch_step_remove: "Remove step",
@@ -5259,7 +5253,7 @@ included",
     batch_switch_library: "Saved tasks",
     batch_switch_run: "This run",
     batch_switch_history: "History",
-    batch_switch_editor: "Being edited",
+    batch_switch_editor: "Editor",
     batch_center_open: "Batch tasks",
     batch_center_open_hint: "Edit a task, watch the run this window is driving, or read past runs",
     batch_library_title: "Saved tasks",
@@ -5415,9 +5409,7 @@ included",
     batch_clear_filters: "Clear filters",
     batch_output_expand: "Expand",
     batch_output_collapse: "Collapse",
-    batch_step_from_snippet: "From snippet",
-    batch_snippet_search: "Search snippets\u{2026}",
-    batch_snippet_empty: "No saved snippets yet.",
+    batch_step_from_snippet: "Insert command",
     snippet_search_placeholder: "Filter shortcut commands\u{2026}",
     snippet_search_empty: "No matching shortcut commands.",
     snippet_keys_hint: "↑↓ select · Enter fill in · {run_key} run · {new_key} new · F2 edit · Esc close",
@@ -5887,7 +5879,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_targets_count: "将在 {count} 台主机上执行这些命令",
     batch_scope_label: "目标来源",
     batch_targets_refused: "未纳入",
-    batch_targets_more: "还有 {count} 台未列出",
+    batch_targets_more: "另有 {count} 台已选主机被筛选隐藏",
     batch_steps_section: "命令步骤（按顺序执行）",
     batch_step_add: "添加步骤",
     batch_step_remove: "删除步骤",
@@ -6092,9 +6084,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_clear_filters: "清除筛选",
     batch_output_expand: "展开",
     batch_output_collapse: "收起",
-    batch_step_from_snippet: "从片段插入",
-    batch_snippet_search: "搜索代码片段\u{2026}",
-    batch_snippet_empty: "暂无已保存的代码片段。",
+    batch_step_from_snippet: "插入快捷命令",
     snippet_search_placeholder: "搜索快捷命令\u{2026}",
     snippet_search_empty: "没有匹配的快捷命令。",
     snippet_keys_hint: "↑↓ 选择 · Enter 填入 · {run_key} 执行 · {new_key} 新建 · F2 编辑 · Esc 关闭",
@@ -7581,6 +7571,8 @@ snippet_var_strings! {
     toolbar: "Shortcut commands", "快捷命令";
     /// Title of the picker
     picker_title: "Insert a shortcut command", "插入快捷命令";
+    /// The batch picker can only insert into the draft.
+    picker_step_hint: "↑↓ Select   ·   Enter Add to step   ·   Esc Back", "↑↓ 选择   ·   Enter 加入步骤   ·   Esc 返回";
     /// Under the title of the picker
     picker_hint: "↑↓ Select   ·   Enter Fill in   ·   {run_key} Run",
         "↑↓ 选择   ·   Enter 填入   ·   {run_key} 执行";

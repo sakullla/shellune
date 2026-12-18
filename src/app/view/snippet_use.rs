@@ -42,7 +42,7 @@ const PICKER_LIST_MAX_HEIGHT: f32 = 324.0;
 /// The tallest the preview of the filled-in command grows before it scrolls.
 const PREVIEW_MAX_HEIGHT: f32 = 140.0;
 
-/// The searchable chooser of shortcut commands a terminal's bar opens (R2).
+/// The same chooser serves a terminal and an individual batch step.
 pub(crate) struct SnippetPicker {
     /// The search field, which holds the keyboard while the chooser is open.
     search: Entity<TextField>,
@@ -51,7 +51,15 @@ pub(crate) struct SnippetPicker {
     /// The row the keyboard is on, among the rows that match.
     cursor: usize,
     scroll: UniformListScrollHandle,
-    session: Option<shellune_core::SessionId>,
+    destination: PickerDestination,
+}
+
+/// The target is captured when search opens. A different draft may reuse
+/// the same step index, so check the text field identity as well.
+#[derive(Clone, Copy)]
+enum PickerDestination {
+    Terminal(Option<shellune_core::SessionId>),
+    Step { index: usize, field: gpui::EntityId },
 }
 
 /// Where a filled-in command goes (R2).
@@ -228,7 +236,6 @@ impl ShelluneView {
             self.insert_snippet_into_batch_step(step_index, snippet.body(), cx);
             return;
         }
-        self.batch_snippet_picker = None;
         self.open_snippet_fill(
             id,
             snippet.name().to_owned(),
@@ -467,12 +474,7 @@ impl ShelluneView {
             // A finished run was put back on screen; the command needs the editor.
             self.open_batch_preview(cx);
         }
-        let command = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" && ");
+        let command = super::batch::command_for_step(text);
         if let Some(field) = self.batch.steps().first().cloned() {
             field.update(cx, |field, cx| field.set_text(command, cx));
         }
@@ -677,12 +679,9 @@ impl ShelluneView {
             FillTarget::Terminal { .. } => {
                 crate::app::snippets::body_for_terminal(&preview).to_owned()
             }
-            FillTarget::BatchDraft | FillTarget::BatchStep(_) => preview
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" && "),
+            FillTarget::BatchDraft | FillTarget::BatchStep(_) => {
+                super::batch::command_for_step(&preview)
+            }
         };
         let mut preview_box = div()
             .id("snippet.fill.preview")
@@ -862,6 +861,22 @@ impl ShelluneView {
     /// Opens the searchable chooser of shortcut commands over the terminal on screen
     /// (R2). The search field takes the keyboard.
     pub(crate) fn open_snippet_picker(&mut self, cx: &mut Context<Self>) {
+        self.open_command_picker(PickerDestination::Terminal(self.active), cx);
+    }
+
+    pub(super) fn open_batch_command_picker(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(field) = self.batch.steps().get(index) {
+            self.open_command_picker(
+                PickerDestination::Step {
+                    index,
+                    field: field.entity_id(),
+                },
+                cx,
+            );
+        }
+    }
+
+    fn open_command_picker(&mut self, destination: PickerDestination, cx: &mut Context<Self>) {
         self.session_more = None;
         self.session_menu = None;
         self.tab_menu = None;
@@ -892,16 +907,22 @@ impl ShelluneView {
             query: String::new(),
             cursor: 0,
             scroll: UniformListScrollHandle::new(),
-            session: self.active,
+            destination,
         });
         cx.notify();
     }
 
-    /// Closes the chooser and gives the keyboard back to the terminal.
+    /// Return focus to the control that opened search.
     pub(super) fn close_snippet_picker(&mut self, cx: &mut Context<Self>) {
-        if self.snippet_picker.take().is_some() {
-            if self.shows_terminal(self.workspace.destination()) {
-                self.pane_focus_pending = self.active;
+        if let Some(picker) = self.snippet_picker.take() {
+            match picker.destination {
+                PickerDestination::Step { index, .. } => self.focus_batch_step(index, cx),
+                PickerDestination::Terminal(_)
+                    if self.shows_terminal(self.workspace.destination()) =>
+                {
+                    self.pane_focus_pending = self.active;
+                }
+                _ => {}
             }
             cx.notify();
         }
@@ -930,18 +951,32 @@ impl ShelluneView {
         let Some(picker) = self.snippet_picker.as_ref() else {
             return;
         };
-        let changed = picker.session != self.active;
+        let destination = picker.destination;
         self.close_snippet_picker(cx);
-        if changed {
-            self.toast(
-                Tone::Warning,
-                copy::snippet_vars_for(self.workspace.locale()).target_changed,
-                None,
-                cx,
-            );
-            return;
-        }
-        self.use_snippet(id, execute, cx);
+        match destination {
+            PickerDestination::Terminal(session) if self.active == session => {
+                self.use_snippet(id, execute, cx);
+            }
+            PickerDestination::Step { index, field }
+                if self.batch.view().is_editor()
+                    && self
+                        .batch
+                        .steps()
+                        .get(index)
+                        .is_some_and(|step| step.entity_id() == field) =>
+            {
+                // Even the terminal run shortcut can only update this draft.
+                self.use_snippet_in_batch_step(index, id, cx);
+            }
+            _ => {
+                self.toast(
+                    Tone::Warning,
+                    copy::snippet_vars_for(self.workspace.locale()).target_changed,
+                    None,
+                    cx,
+                );
+            }
+        };
     }
 
     /// The keys of the chooser: the arrows walk the rows, Enter fills the command in,
@@ -994,9 +1029,26 @@ impl ShelluneView {
             &format!("{}-enter", platform.keystroke_modifier()),
             platform,
         );
+        let step = match picker.destination {
+            PickerDestination::Step { index, .. } => Some(index),
+            PickerDestination::Terminal(_) => None,
+        };
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Play),
-            strings.picker_title.to_owned(),
+            Some(if step.is_some() {
+                Icon::Layers
+            } else {
+                Icon::Play
+            }),
+            step.map_or_else(
+                || strings.picker_title.to_owned(),
+                |i| {
+                    format!(
+                        "{}  ·  {}",
+                        strings.picker_title,
+                        copy::fill(strings.step_destination, &[("count", &(i + 1).to_string())])
+                    )
+                },
+            ),
             None,
             "snippet.picker.close",
             cx,
@@ -1101,29 +1153,43 @@ impl ShelluneView {
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .child(SharedString::from(copy::fill(
-                        strings.picker_hint,
+                        if step.is_some() {
+                            strings.picker_step_hint
+                        } else {
+                            strings.picker_hint
+                        },
                         &[("run_key", &run_key)],
                     ))),
             )
-            .child(self.text_button(
-                SharedString::from("snippet.picker.manage"),
-                strings.picker_manage,
-                Variant::Ghost,
-                cx,
-                |this, cx| {
-                    let picker = this.snippet_picker.take();
-                    this.open_snippets(false, cx);
-                    if let Some(picker) = picker {
-                        if let Some(search) = this.snippet_panel.search_field() {
-                            search.update(cx, |field, cx| field.set_text(&picker.query, cx));
+            .child(if step.is_some() {
+                self.text_button(
+                    "snippet.picker.cancel".into(),
+                    strings.fill_cancel,
+                    Variant::Ghost,
+                    cx,
+                    Self::close_snippet_picker,
+                )
+            } else {
+                self.text_button(
+                    SharedString::from("snippet.picker.manage"),
+                    strings.picker_manage,
+                    Variant::Ghost,
+                    cx,
+                    |this, cx| {
+                        let picker = this.snippet_picker.take();
+                        this.open_snippets(false, cx);
+                        if let Some(picker) = picker {
+                            if let Some(search) = this.snippet_panel.search_field() {
+                                search.update(cx, |field, cx| field.set_text(&picker.query, cx));
+                            }
+                            this.snippet_panel.set_query(picker.query);
+                            let count = this.snippet_panel.results(&this.snippets).len();
+                            this.snippet_panel.select(picker.cursor, count);
+                            this.snippet_panel.scroll_to_selected();
                         }
-                        this.snippet_panel.set_query(picker.query);
-                        let count = this.snippet_panel.results(&this.snippets).len();
-                        this.snippet_panel.select(picker.cursor, count);
-                        this.snippet_panel.scroll_to_selected();
-                    }
-                },
-            ));
+                    },
+                )
+            });
         let dismiss = cx.listener(|this, _event, _window, cx| this.close_snippet_picker(cx));
         Some(self.modal_with(
             window,

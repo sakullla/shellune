@@ -7098,7 +7098,7 @@ impl TerminalPane {
     /// one break, so the command reaches the shell once rather than once per stored line
     /// ending.
     ///
-    /// A multi-line or otherwise risky body is held and confirmed the way a paste is —
+    /// Every run, and any multi-line or risky insertion, is confirmed like a paste —
     /// the same prompt, the same pane, the same rule that cancelling writes nothing.
     ///
     /// The answer says whether the bytes are in this pane now: the window reports a
@@ -7114,7 +7114,7 @@ impl TerminalPane {
         // A saved command the user inserts is input like a paste: while this pane
         // broadcasts it goes to the whole group, behind one confirmation (R1).
         let broadcast = self.broadcasting;
-        self.stage_command(body, execute, false, broadcast, cx)
+        self.stage_command(body, execute, execute, broadcast, cx)
     }
 
     /// Stages a command into this terminal with optional mandatory confirmation (R3, R6).
