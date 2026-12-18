@@ -296,6 +296,18 @@ pub enum McpAuditRecordOutcome {
     /// Approval-gated tool ran without a prompt because the user's tool policy
     /// allowed it (capability set to always, or an allow-list hit), and succeeded.
     PolicyApproved,
+    /// The command was submitted without waiting for an exit result.
+    Submitted,
+    /// The policy allowed submission without waiting for an exit result.
+    PolicySubmitted,
+    /// The wait for command completion expired. The process may still be running.
+    CommandTimedOut,
+    /// Output settled without a verifiable exit result.
+    CommandUnknown,
+    /// The shell reported a successful exit code.
+    CommandSucceeded,
+    /// The policy allowed the command and the shell reported a successful exit code.
+    PolicyCommandSucceeded,
 }
 
 /// One redacted, bounded MCP audit event persisted in device-local `mcp_audit.json` (R9).
