@@ -844,6 +844,55 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn unfavoriting_a_snippet_cancels_its_delete_question_before_showing_another(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::{ShelluneView, workspace::Workspace};
+        use shellune_storage::{HostStore, TrustStore};
+        let root = scratch("favorite-delete");
+        let store = SnippetStore::at(&root);
+        let mut library = SnippetLibrary::load(store.clone());
+        let first = library.create("deploy", "echo A").unwrap();
+        let second = library.create("deploy", "echo B").unwrap();
+        library.toggle_favorite(first).unwrap();
+        library.toggle_favorite(second).unwrap();
+        let hosts = HostStore::at(&root);
+        let trust = TrustStore::at(&root);
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            ShelluneView::with_store_and_trust(cx, Workspace::new(), hosts, trust)
+        });
+        cx.update(|_, app| view.update(app, |v, cx| v.open_snippets(false, cx)));
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "snippets.favorites");
+        click(cx, "snippet.delete.0");
+        assert!(cx.debug_bounds("snippet.delete.question").is_some());
+        click(cx, "snippet.favorite.0");
+        assert!(cx.debug_bounds("snippet.insert.1").is_some());
+        // GPUI retains old selector bounds. Inspect the current selection
+        // and confirmation state as well as the newly visible B action.
+        cx.update(|_, app| {
+            let view = view.read(app);
+            let panel = view.snippet_panel();
+            assert_eq!(panel.pending_delete(), None);
+            assert_eq!(panel.results(view.snippets()), [1]);
+        });
+        assert_eq!(store.load().unwrap().len(), 2);
+        click(cx, "snippet.delete.1");
+        click(cx, "snippet.delete.yes");
+        let remaining = store.load().unwrap();
+        assert!(remaining.get(first).is_some());
+        assert!(remaining.get(second).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[gpui::test]
     async fn snippet_detail_starts_only_a_draft_and_fills_parameters_before_handoff(
         cx: &mut gpui::TestAppContext,
     ) {

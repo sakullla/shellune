@@ -42,6 +42,8 @@ impl ShelluneView {
     }
 
     fn toggle_command_favorite(&mut self, id: SnippetId, cx: &mut Context<Self>) {
+        // Removing a favorite may replace the visible command at the same index.
+        self.snippet_panel.keep();
         match self.snippets.toggle_favorite(id) {
             Ok(()) if self.snippet_panel.favorites_only && !self.snippets.favorite(id) => {
                 let count = self.snippet_panel.results(&self.snippets).len();
@@ -742,7 +744,7 @@ impl ShelluneView {
             )
             .child(preview)
             .children(args)
-            .child(self.snippet_delete_question(cx).unwrap_or(actions))
+            .child(self.snippet_delete_question(id, cx).unwrap_or(actions))
             .child(destination)
     }
 

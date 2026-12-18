@@ -3354,11 +3354,21 @@ impl ShelluneView {
     }
 
     /// Deletes the command the question was asked about.
-    fn confirm_snippet_delete(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.snippet_panel.pending_delete() else {
+    fn confirm_snippet_delete(&mut self, id: SnippetId, cx: &mut Context<Self>) {
+        if self.snippet_panel.pending_delete() != Some(id) {
             return;
-        };
+        }
         self.snippet_panel.keep();
+        // A redraw or library refresh can move another command under the pointer.
+        // Recheck the identity captured by the confirmation before touching disk.
+        let results = self.snippet_panel.results(&self.snippets);
+        if results
+            .get(self.snippet_panel.selected())
+            .is_none_or(|&index| self.snippets.snippets()[index].id() != id)
+        {
+            cx.notify();
+            return;
+        }
         let locale = self.workspace.locale();
         match self.snippets.remove(id) {
             Ok(true) => {
@@ -4121,8 +4131,10 @@ impl ShelluneView {
     }
 
     /// The question that stands between a command and its deletion.
-    fn snippet_delete_question(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let id = self.snippet_panel.pending_delete()?;
+    fn snippet_delete_question(&self, id: SnippetId, cx: &mut Context<Self>) -> Option<Div> {
+        if self.snippet_panel.pending_delete() != Some(id) {
+            return None;
+        }
         let snippet = self.snippets.get(id)?;
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -4175,7 +4187,7 @@ impl ShelluneView {
                             ux.snippet_delete_yes,
                             Variant::Danger,
                             cx,
-                            |this, cx| this.confirm_snippet_delete(cx),
+                            move |this, cx| this.confirm_snippet_delete(id, cx),
                         )),
                 ),
         )
