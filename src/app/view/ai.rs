@@ -11968,6 +11968,7 @@ impl ShelluneView {
         let focus = self.ai_rule_entry_focus(index, cx);
         let reveal = self.ai_rule_reveal.clone();
         let scroll = self.settings_scroll.clone();
+        let inset = self.metrics().scale(spacing::TIGHT);
         button
             .track_focus(&focus)
             .focus(super::files_focus_ring)
@@ -11976,7 +11977,7 @@ impl ShelluneView {
                     && reveal.replace(false)
                     && let Some(label) = bounds.first()
                 {
-                    reveal_settings_row(&scroll, label.dilate(px(8.0)));
+                    reveal_settings_row(&scroll, label.dilate(inset));
                     window.request_animation_frame();
                 }
             })
