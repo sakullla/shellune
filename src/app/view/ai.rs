@@ -11983,6 +11983,18 @@ impl ShelluneView {
     }
 
     fn return_to_rule_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        // Orphaned rules survive host deletion. With an empty address book
+        // there is no Add Host Rule button, so return to the first rule.
+        let index =
+            if index == 1 && self.book.hosts().is_empty() && self.book.connections().is_empty() {
+                if self.ai_providers.book().host_system_prompts().is_empty() {
+                    2
+                } else {
+                    3
+                }
+            } else {
+                index
+            };
         self.ai_inline_focus_pending = Some(self.ai_rule_entry_focus(index, cx));
         self.ai_rule_reveal.set(true);
         self.settings_pending_reveal.set(false);

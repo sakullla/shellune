@@ -3945,6 +3945,12 @@ fn workspace_ux_provider_return_to_name_reveals_the_field(cx: &mut TestAppContex
         })
     });
     redraw(cx);
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.advanced");
+    click(cx, "settings.ai.advanced");
+    redraw(cx);
+    assert!(cx.debug_bounds("settings.ai.editor.models").is_some());
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.editor.row.0");
+    click(cx, "settings.ai.editor.row.0");
     type_here(cx, "changed");
     for action in ["escape", "keep"] {
         press_key(cx, "escape");
@@ -3953,6 +3959,10 @@ fn workspace_ux_provider_return_to_name_reveals_the_field(cx: &mut TestAppContex
         assert!(
             bounds_of(cx, "settings.scroll")
                 .contains(&bounds_of(cx, "settings.ai.editor.keep").center())
+        );
+        assert!(
+            bounds_of(cx, "settings.ai.editor.row.0").bottom()
+                < bounds_of(cx, "settings.scroll").top()
         );
         if action == "escape" {
             press_key(cx, "escape");
@@ -3969,5 +3979,59 @@ fn workspace_ux_provider_return_to_name_reveals_the_field(cx: &mut TestAppContex
         let row = bounds_of(cx, "settings.ai.editor.row.0");
         let clip = bounds_of(cx, "settings.scroll");
         assert!(clip.contains(&row.center()), "{action} {row:?} {clip:?}");
+    }
+}
+
+#[gpui::test]
+fn workspace_ux_orphan_rule_keeps_keyboard_navigation_after_cancel_and_save(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-orphan");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let mut book = shellune_core::AiProviderBook::new();
+    let id = shellune_core::HostId::new();
+    book.set_host_system_prompt(id, "retained").unwrap();
+    shellune_storage::AiProviderStore::at(dir.path())
+        .save(&book)
+        .unwrap();
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(narrow_window());
+    cx.update(|window, app| window.focus(view.read(app).destination_focus(Destination::Settings)));
+    redraw(cx);
+    press_key(cx, "secondary-f");
+    type_here(cx, "slash");
+    settings_enter(cx);
+    press_key(cx, "tab");
+    for key in ["shift-tab", "tab"] {
+        settings_enter(cx);
+        press_key(cx, "secondary-a");
+        type_here(cx, "updated");
+        press_key(cx, key);
+        settings_enter(cx);
+        redraw(cx);
+        let expected = if key == "tab" { "updated" } else { "retained" };
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .ai_providers_book_for_test()
+                .host_system_prompt(id)
+                .map(str::to_owned))
+                .as_deref(),
+            Some(expected)
+        );
+        assert!(
+            bounds_of(cx, "settings.scroll")
+                .contains(&bounds_of(cx, "settings.ai.host_rule.edit.0").center())
+        );
+        press_key(cx, "tab");
+        settings_enter(cx);
+        assert_eq!(
+            cx.update(|_, app| view.read(app).ai_slash_cmd_for_test(app))
+                .as_deref(),
+            Some("")
+        );
+        press_key(cx, "shift-tab");
+        settings_enter(cx);
+        press_key(cx, "shift-tab");
     }
 }
