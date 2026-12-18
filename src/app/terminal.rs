@@ -5110,7 +5110,6 @@ impl TerminalPane {
     }
 
     /// Whether this pane is a serial session.
-    #[cfg(any(test, feature = "ui-capture"))]
     #[must_use]
     pub fn is_serial(&self) -> bool {
         self.serial.is_some()
