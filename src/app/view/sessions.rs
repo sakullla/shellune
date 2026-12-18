@@ -456,6 +456,9 @@ impl ShelluneView {
             }
         }
         let has_terminal = self.pane_for(id).is_some() || self.desktop_for(id).is_some();
+        if self.pane_for(id).is_some() {
+            rows.push(MoreRow::Action(MoreAction::Bar(BarControl::Snippets)));
+        }
         if has_terminal && self.workspace.layout().active_pane().is_some() {
             rows.push(MoreRow::Action(MoreAction::SplitRight));
             rows.push(MoreRow::Action(MoreAction::SplitDown));
@@ -699,8 +702,7 @@ impl ShelluneView {
                     }
                 }
                 BarControl::Snippets => self.open_snippet_picker_for(id, cx),
-                BarControl::Notes => self.toggle_notes_side_panel(cx),
-                BarControl::Ai => self.toggle_ai_side_panel(cx),
+                BarControl::Sidebar => self.toggle_session_sidebar(cx),
             },
             MoreAction::FilesMode => self.files_toggle_focus(cx),
             MoreAction::SplitRight => self.split_active(SplitAxis::LeftRight, window, cx),
@@ -1234,16 +1236,10 @@ impl ShelluneView {
                 "session.more.bar_snippets",
                 Icon::Play,
             ),
-            BarControl::Notes => (
-                crate::app::copy::notes_for(self.workspace.locale()).title,
-                "session.more.notes",
-                Icon::File,
-            ),
-            BarControl::Ai => (
-                crate::app::copy::ai_for(self.workspace.locale()).panel_title,
-                "session.more.ai",
-                Icon::Sparkle,
-            ),
+            BarControl::Sidebar => {
+                let (label, icon) = self.session_sidebar_label();
+                (label, "session.more.sidebar", icon)
+            }
         }
     }
 

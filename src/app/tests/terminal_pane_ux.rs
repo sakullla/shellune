@@ -718,15 +718,19 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
         );
     }
     assert_bar_controls_inside(cx, &drawn_bar_controls(true));
-    let side_panel_btn = bounds_of(cx, "session.ai");
-    let notes_btn = bounds_of(cx, "session.notes");
+    for old in ["session.ai", "session.notes", "session.snippets"] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "{old} should no longer be on the bar"
+        );
+    }
+    let side_panel_btn = bounds_of(cx, "session.sidebar");
     let search = bounds_of(cx, "terminal.search");
     let more = bounds_of(cx, "session.more");
     assert!(
-        side_panel_btn.right() <= notes_btn.left() + px(0.5)
-            && notes_btn.right() <= search.left() + px(0.5)
+        side_panel_btn.right() <= search.left() + px(0.5)
             && search.right() <= more.left() + px(0.5),
-        "the bar reads AI, Notes, search, more: {side_panel_btn:?} {notes_btn:?} {search:?} {more:?}"
+        "the bar reads sidebar, search, more: {side_panel_btn:?} {search:?} {more:?}"
     );
     if let Some(files) = cx.debug_bounds("session.files") {
         assert!(

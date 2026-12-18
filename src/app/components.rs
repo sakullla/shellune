@@ -3001,10 +3001,8 @@ pub enum TriggerShrink {
     /// The value and its detail give way together, each in proportion to its width.
     #[default]
     Together,
-    /// The value gives way first, down to nothing, and the detail keeps its whole width
-    /// until the value is gone: for a detail that is the part a reader needs whole (the
-    /// composer's model under its provider).
-    LabelFirst,
+    /// Keep the primary label readable when space for the secondary text runs out.
+    DetailFirst,
 }
 
 /// How a [`select_trigger`] is drawn beyond its value and state.
@@ -3033,8 +3031,8 @@ pub struct TriggerShape {
 ///
 /// Its [`TriggerShape`] says the rest. A `quiet` trigger lies flat like a ghost button - no fill and no edge - until the pointer is on it
 /// or its list is open, for a value that sits inside a card of its own (the composer's
-/// model). The value and the detail give way together unless the shape asks the value
-/// to give way first ([`TriggerShrink::LabelFirst`]).
+/// model). The value and the detail give way together unless the shape asks the detail
+/// to give way first ([`TriggerShrink::DetailFirst`]).
 pub fn select_trigger(
     label: impl Into<SharedString>,
     sublabel: Option<SharedString>,
@@ -3070,32 +3068,8 @@ pub fn select_trigger(
         palette::DISABLED_TEXT
     });
     let gap = metrics.scale(spacing::NARROW);
-    let label_first = shrink == TriggerShrink::LabelFirst;
-    let label = label.into();
-    let label = if label_first {
-        // The value starts from no width and only grows into what the detail leaves, so
-        // a short row takes its room from the value alone. It does not clip, because a
-        // clipping box counts only its basis toward the trigger's width and the value
-        // would never be drawn; the text inside cuts itself. The gap after it is its
-        // margin, which a value that gave way entirely lets overflow unseen, so no hole
-        // is left before the detail.
-        div()
-            .flex()
-            .flex_grow()
-            .flex_shrink()
-            .flex_basis(px(0.0))
-            .min_w_0()
-            .child(
-                div()
-                    .flex_shrink()
-                    .min_w_0()
-                    .mr(gap)
-                    .truncate()
-                    .child(label),
-            )
-    } else {
-        div().flex_shrink().min_w_0().truncate().child(label)
-    };
+    let primary = shrink == TriggerShrink::DetailFirst;
+    let label = div().flex_shrink().min_w_0().truncate().child(label.into());
     painted(
         div()
             .flex()
@@ -3104,7 +3078,7 @@ pub fn select_trigger(
             .min_w_0()
             .max_w_full()
             .h(metrics.compact_control_height())
-            .when(!label_first, |trigger| trigger.gap(gap))
+            .gap(gap)
             .pl(metrics.scale(spacing::TIGHT))
             .pr(metrics.scale(spacing::NARROW))
             .rounded(px(radius::MEDIUM))
@@ -3123,17 +3097,27 @@ pub fn select_trigger(
         label.debug_selector(move || format!("{parts}.label"))
     }))
     .children(sublabel.map(|sublabel| {
-        div()
+        let detail = div()
             .flex_shrink()
             .min_w_0()
             .truncate()
             .text_size(metrics.caption_size())
             .text_color(muted)
-            .when(label_first, |detail| detail.mr(gap))
             .when_some(parts, |detail, parts| {
                 detail.debug_selector(move || format!("{parts}.detail"))
             })
-            .child(sublabel)
+            .child(sublabel);
+        if primary {
+            div()
+                .flex()
+                .flex_grow()
+                .flex_shrink()
+                .flex_basis(px(0.0))
+                .min_w_0()
+                .child(detail)
+        } else {
+            detail
+        }
     }))
     .child(icons::icon(
         if open {

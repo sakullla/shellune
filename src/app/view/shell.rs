@@ -55,12 +55,6 @@ const NOTICE_BADGE_RIM: f32 = 1.5;
 /// The edge of the app's mark at the start of the top bar, before zoom.
 const BRAND_MARK_SIZE: f32 = 22.0;
 
-/// The height of a segment of the files/terminal view switch, before zoom.
-const VIEW_SEGMENT_HEIGHT: f32 = 20.0;
-
-/// The padding of the files/terminal view switch's track, before zoom.
-const VIEW_TRACK_PADDING: f32 = 1.0;
-
 /// The height of the small actions on a session's card (save the host, close).
 const SESSION_ACTION_HEIGHT: f32 = 22.0;
 
@@ -112,10 +106,8 @@ pub enum BarControl {
     Files,
     /// Open the searchable chooser of shortcut commands for the terminal (R2).
     Snippets,
-    /// Toggle the Runbook notes session side panel (R1, R2).
-    Notes,
-    /// Toggle the Built-in AI Assistant session side panel (R1, R5).
-    Ai,
+    /// The shared AI and notes panel.
+    Sidebar,
 }
 
 /// The session's half of the bar, before it is handed to the bar that draws it.
@@ -297,11 +289,8 @@ impl ShelluneView {
         // raised pill inside the head and no longer reaches it (ADR-7). Over the hosts
         // home there is none: the head, the sidebar and the frame around the page's
         // card are one chrome surface there, and the card's own edge is the line.
-        // The sessions, settings, and full-screen AI/Notes sit on the same inset sheet,
-        // so the head is open above them too; only a page without its sheet closes the head.
         let destination = self.workspace.destination();
         let open_below = self.home_page_shown()
-            || (self.shows_terminal(destination) && self.session_sheet_shown())
             || matches!(
                 destination,
                 Destination::Settings | Destination::Ai | Destination::Notes
@@ -778,15 +767,40 @@ impl ShelluneView {
             .min_w_0()
             .overflow_hidden()
             .debug_selector(|| "session.context".to_owned())
-            .child(components::status_dot(tone, metrics))
-            // What the session is, before where it is: the bar under a server and the
-            // bar under this computer's shell read alike, and only the target's shape
-            // told them apart. The words are the tab list's and the palette's.
             .child({
-                let (label, remote, word) =
+                let (label, _, word) =
                     super::overlays::kind_badge_parts(super::PaneKind::of(session.kind()), strings);
-                components::kind_badge(label, remote, metrics)
-                    .debug_selector(move || format!("session.kind.{word}"))
+                let tip = format!("{label} · {state_label} · {target}");
+                div()
+                    .id("session.status")
+                    .debug_selector(|| "session.status".to_owned())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .cursor_pointer()
+                    .rounded(px(radius::SMALL))
+                    .px(metrics.scale(spacing::HALF))
+                    .h(metrics.compact_control_height())
+                    .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                    .tooltip(components::tooltip(SharedString::from(tip)))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.security_popover_open = !view.security_popover_open;
+                        cx.notify();
+                    }))
+                    .child(components::status_dot(tone, metrics))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .debug_selector(move || format!("session.kind.{word}"))
+                            .child(label),
+                    )
+                    .child(icons::icon(
+                        Icon::ChevronUp,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_MUTED),
+                    ))
             })
             .child(
                 self.copyable_text(
@@ -872,91 +886,54 @@ impl ShelluneView {
                     })
             }));
 
-        // Terminal and files are two views of one connection: a small switch, icons
-        // named by their tooltips.
         let files_button = browsable.then(|| {
-            let view_segment =
-                move |selector: &'static str, icon: Icon, label: &'static str, selected: bool| {
-                    let color = theme::swatch(if selected {
-                        palette::TEXT_PRIMARY
-                    } else {
-                        palette::TEXT_SECONDARY
-                    });
-                    components::segment("", selected, metrics)
-                        .h(metrics.scale(VIEW_SEGMENT_HEIGHT))
-                        .px(metrics.scale(spacing::HAIRLINE + 2.0))
-                        .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(icons::icon(icon, metrics.small_icon_size(), color))
-                        .child(label)
-                        .id(selector)
-                        .debug_selector(move || selector.to_owned())
-                };
-            components::segmented(metrics)
-                .flex_none()
-                .flex_nowrap()
-                // The track keeps the width of its segments rather than the bar's: a
-                // track capped to a narrow group would let its last segment run past
-                // it, under the session's menu, while the bar measured it as fitting.
-                // Measured whole, a switch the group has no room for is left out whole
-                // and the session's menu offers it, focus and dock included (R3, R9).
-                .max_w(gpui::Length::Auto)
-                .p(metrics.scale(VIEW_TRACK_PADDING))
-                .child(
-                    view_segment(
-                        "files.close",
-                        Icon::Terminal,
-                        ux.settings_terminal,
-                        !files_open,
-                    )
-                    // The way back to the terminal is a stop of the file view's keyboard
-                    // walk, so it can be reached with Tab and pressed with Enter (R4).
-                    .track_focus(&self.files_close_focus)
-                    .focus(files_focus_ring)
-                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                        if view.files_key(id, FileSource::Remote, event, window, cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .on_click(cx.listener(move |view, _event, window, cx| {
-                        if view.files.is_open(id) {
-                            view.toggle_files(id, cx);
-                            view.reclaim_focus(window, cx);
-                        }
-                    })),
-                )
-                .child(
-                    view_segment(
-                        "session.files",
-                        Icon::Folder,
-                        strings.files_open,
-                        files_open,
-                    )
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        if !view.files.is_open(id) {
-                            view.toggle_files(id, cx);
-                        }
-                    })),
-                )
-                // A window with room to dock can share its width with the terminal or
-                // give it all to the files; the switch says what the next press gives,
-                // and it lives in this bar so that neither arrangement moves the listing
-                // (R14). A narrower window is not offered it: there the files already
-                // have the terminal's place, so the press would change nothing but its
-                // own label.
-                .children((files_open && self.files_dock_capable()).then(|| {
-                    let (selector, icon, label) = if self.files_focused() {
-                        ("files.mode.dock", Icon::Terminal, strings.files_mode_dock)
-                    } else {
-                        ("files.mode.focus", Icon::Maximize, strings.files_mode_focus)
-                    };
-                    view_segment(selector, icon, label, self.files_focused()).on_click(cx.listener(
-                        move |view, _event, _window, cx| {
-                            view.files_toggle_focus(cx);
-                        },
-                    ))
-                }))
+            let back = files_open && !self.files_docked();
+            let key = if files_open {
+                "files.close"
+            } else {
+                "session.files"
+            };
+            let label = if back {
+                ux.settings_terminal
+            } else {
+                strings.files_open
+            };
+            let tip = if files_open {
+                ux.settings_terminal
+            } else {
+                strings.files_open
+            };
+            let icon = if back { Icon::Terminal } else { Icon::Folder };
+            components::icon_label_button_sized(
+                icon,
+                label,
+                Variant::Ghost,
+                components::ButtonSize::Compact,
+                metrics,
+            )
+            .id(key)
+            .debug_selector(move || key.to_owned())
+            .h(metrics.hit_target())
+            .flex_none()
+            .when(files_open, |button| {
+                button.bg(theme::swatch(palette::SURFACE_SELECTED))
+            })
+            .tooltip(components::tooltip(tip))
+            .track_focus(&self.files_close_focus)
+            .focus(files_focus_ring)
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if view.files.is_open(id)
+                    && view.files_key(id, FileSource::Remote, event, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.toggle_files(id, cx);
+                if files_open {
+                    view.reclaim_focus(window, cx);
+                }
+            }))
         });
 
         // The right half is a list of separate controls rather than one row: the bar
@@ -1023,53 +1000,25 @@ impl ShelluneView {
         if let Some(button) = files_button {
             right.push(button.into_any_element());
         }
-        // The saved commands, one press from the terminal they are typed into (R2). Like
-        // every control here it gives way whole in a narrow pane, and the session's menu
-        // then offers it.
-        if kinds.contains(&BarControl::Snippets) {
-            let tooltip = copy::snippet_vars_for(self.workspace.locale())
-                .toolbar
-                .to_owned();
+        if kinds.contains(&BarControl::Sidebar) {
+            let (label, icon) = self.session_sidebar_label();
+            let pending = self.sidebar_approval().is_some();
+            let active = self
+                .session_side_panel
+                .is_some_and(|tab| self.side_panel_tab_drawn(tab));
             right.push(
-                self.bar_icon(
-                    "session.snippets",
-                    Icon::Play,
-                    tooltip,
-                    self.snippet_picker_open(),
-                )
-                .size(metrics.hit_target())
-                .flex_none()
-                .on_click(cx.listener(move |view, _event, _window, cx| {
-                    view.open_snippet_picker_for(id, cx);
-                }))
-                .into_any_element(),
-            );
-        }
-        // Direct side-panel controls on the session bar: both AI Assistant and Runbook
-        // Notes get their own button whenever both modules are enabled (ADR-1, R1).
-        if self.ai_enabled {
-            let ai_active = self.session_side_panel == Some(super::SessionSidePanel::Ai);
-            let tooltip = copy::ai_for(self.workspace.locale()).panel_title.to_owned();
-            right.push(
-                self.bar_icon("session.ai", Icon::Sparkle, tooltip, ai_active)
+                self.bar_icon("session.sidebar", icon, label.to_owned(), active)
                     .size(metrics.hit_target())
                     .flex_none()
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.toggle_ai_side_panel(cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
-        if self.notes_enabled {
-            let notes_active = self.session_side_panel == Some(super::SessionSidePanel::Notes);
-            let tooltip = copy::notes_for(self.workspace.locale()).title.to_owned();
-            right.push(
-                self.bar_icon("session.notes", Icon::File, tooltip, notes_active)
-                    .size(metrics.hit_target())
-                    .flex_none()
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.toggle_notes_side_panel(cx);
-                    }))
+                    .relative()
+                    .when(pending, |button| {
+                        button.child(notice_badge(
+                            Tone::Warning,
+                            "session.sidebar.pending",
+                            metrics,
+                        ))
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_session_sidebar(cx)))
                     .into_any_element(),
             );
         }
@@ -1112,6 +1061,59 @@ impl ShelluneView {
         })
     }
 
+    pub(super) fn session_sidebar_label(&self) -> (&'static str, Icon) {
+        let locale = self.workspace.locale();
+        match (self.ai_enabled, self.notes_enabled) {
+            (true, true) => (
+                if locale == copy::Locale::Chinese {
+                    "AI 助手与笔记"
+                } else {
+                    "AI assistant and notes"
+                },
+                Icon::Sidebar,
+            ),
+            (true, false) => (copy::ai_for(locale).panel_title, Icon::Sparkle),
+            _ => (copy::notes_for(locale).title, Icon::File),
+        }
+    }
+
+    fn sidebar_approval(&self) -> Option<String> {
+        if !self.ai_enabled || self.ai_panel.streams.is_empty() {
+            return None;
+        }
+        let scope = self.ai_scope_key();
+        let current = self.ai_conversation_id();
+        self.ai_panel
+            .streams
+            .iter()
+            .filter(|(_, stream)| stream.scope == scope && stream.current_approval.is_some())
+            .map(|(id, _)| id)
+            .min_by_key(|id| (*id != &current, *id))
+            .cloned()
+    }
+
+    pub(super) fn toggle_session_sidebar(&mut self, cx: &mut Context<Self>) {
+        use super::SessionSidePanel::{Ai, Notes};
+        if let Some(id) = self.sidebar_approval()
+            && (!self.side_panel_tab_drawn(Ai) || id != self.ai_conversation_id())
+        {
+            self.ai_select_thread(id, cx);
+            self.open_ai_panel(cx);
+            return;
+        }
+        if let Some(tab) = self
+            .session_side_panel
+            .filter(|tab| self.side_panel_tab_drawn(*tab))
+        {
+            self.last_side_panel = tab;
+            self.close_side_panel(cx);
+        } else if self.notes_enabled && (!self.ai_enabled || self.last_side_panel == Notes) {
+            self.toggle_notes_side_panel(cx);
+        } else if self.ai_enabled {
+            self.toggle_ai_side_panel(cx);
+        }
+    }
+
     /// The session the bar under the terminal speaks for.
     pub(super) fn bar_session(&self) -> Option<SessionId> {
         if self.workspace.layout().active_tab().is_some() {
@@ -1151,14 +1153,8 @@ impl ShelluneView {
         if browsable {
             controls.push(BarControl::Files);
         }
-        if self.pane_for(id).is_some() {
-            controls.push(BarControl::Snippets);
-        }
-        if self.ai_enabled {
-            controls.push(BarControl::Ai);
-        }
-        if self.notes_enabled {
-            controls.push(BarControl::Notes);
+        if self.ai_enabled || self.notes_enabled {
+            controls.push(BarControl::Sidebar);
         }
         controls
     }
@@ -1193,8 +1189,7 @@ impl ShelluneView {
                 BarControl::Close => "session.close",
                 BarControl::Files => "session.files",
                 BarControl::Snippets => "session.snippets",
-                BarControl::Notes => "session.notes",
-                BarControl::Ai => "session.ai",
+                BarControl::Sidebar => "session.sidebar",
             })
             .collect()
     }
@@ -4325,6 +4320,7 @@ pub(crate) struct PickerItem {
     pub enabled: bool,
     /// Optional section heading drawn above the first visible item of a group.
     pub group: Option<SharedString>,
+    search_alias: Option<SharedString>,
     /// Optional tooltip shown on hover (for disabled explanations or extra context).
     pub tooltip: Option<SharedString>,
 }
@@ -4343,6 +4339,7 @@ impl PickerItem {
             chosen: false,
             enabled: true,
             group: None,
+            search_alias: None,
             tooltip: None,
         }
     }
@@ -4389,6 +4386,13 @@ impl PickerItem {
         self
     }
 
+    /// Additional searchable text that need not be repeated in the list.
+    #[must_use]
+    pub fn search_alias(mut self, alias: impl Into<SharedString>) -> Self {
+        self.search_alias = Some(alias.into());
+        self
+    }
+
     /// Attaches a hover tooltip explaining this choice (or why it is disabled).
     #[must_use]
     pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
@@ -4410,6 +4414,10 @@ pub(crate) fn picker_matches(items: &[PickerItem], query: &str) -> Vec<usize> {
                 return true;
             }
             let mut haystack = item.label.to_lowercase();
+            if let Some(alias) = &item.search_alias {
+                haystack.push(' ');
+                haystack.push_str(&alias.to_lowercase());
+            }
             if let Some(detail) = &item.detail {
                 haystack.push(' ');
                 haystack.push_str(&detail.to_lowercase());
@@ -4566,9 +4574,14 @@ impl ShelluneView {
             Some(previous) => previous.return_focus,
             None => window.focused(cx),
         };
-        let placeholder = copy::shared_for(self.workspace.locale()).picker_search;
+        let placeholder = match (kind, self.workspace.locale()) {
+            (PickerKind::AiProvider, copy::Locale::Chinese) => "搜索模型或供应商",
+            (PickerKind::AiProvider, _) => "Search models or providers",
+            (_, locale) => copy::shared_for(locale).picker_search,
+        };
         let query = cx.new(|cx| {
             let mut field = TextField::new(placeholder, cx);
+            field.set_clearable(kind == PickerKind::AiProvider, cx);
             field.set_leading_icon(Icon::Search, cx);
             field
         });
@@ -4800,13 +4813,18 @@ impl ShelluneView {
         let marked = picker_resolve_highlight(&items, &visible, picker.highlight);
         let row_height = metrics.compact_control_height();
 
+        let is_model = kind == PickerKind::AiProvider;
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
         let mut list = div()
             .id("picker.options")
             .debug_selector(|| "picker.options".to_owned())
             .flex()
             .flex_col()
             .gap(px(components::HAIRLINE_WIDTH))
-            .max_h(row_height * PICKER_ROWS + px(components::HAIRLINE_WIDTH) * (PICKER_ROWS - 1.0))
+            .max_h(
+                (row_height * PICKER_ROWS + px(components::HAIRLINE_WIDTH) * (PICKER_ROWS - 1.0))
+                    .min((self.viewport_height - row_height * 5.0).max(row_height)),
+            )
             .overflow_y_scroll()
             .track_scroll(&picker.scroll);
         let mut last_group: Option<&SharedString> = None;
@@ -4892,7 +4910,7 @@ impl ShelluneView {
                         .text_color(theme::swatch(palette::TEXT_MUTED))
                         .child(detail)
                 }))
-                .child(div().flex_1())
+                .when(item.detail.is_none(), |entry| entry.child(div().flex_1()))
                 .children(
                     item.badge
                         .clone()
@@ -4936,11 +4954,43 @@ impl ShelluneView {
             .id("picker.card")
             .track_focus(&picker.focus)
             .occlude()
-            .w(metrics.scale(PICKER_WIDTH))
+            .w(metrics
+                .scale(if is_model { 340.0 } else { PICKER_WIDTH })
+                .min(self.viewport_width - metrics.scale(spacing::BASE)))
             .gap(metrics.scale(spacing::HAIRLINE))
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 this.picker_key(event, &keys_items, &keys_pick, window, cx);
             }))
+            .when(is_model, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(metrics.scale(spacing::TIGHT))
+                        .debug_selector(|| "ai.model.heading".to_owned())
+                        .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(if zh { "切换模型" } else { "Switch model" })
+                        .child(
+                            components::compact_button(
+                                if zh { "管理模型" } else { "Manage models" },
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id("ai.model.manage")
+                            .debug_selector(|| "ai.model.manage".to_owned())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_picker(window, cx);
+                                    this.open_ai_provider_settings(cx);
+                                },
+                            )),
+                        ),
+                )
+            })
             .when(searchable, |card| {
                 card.child(
                     div()

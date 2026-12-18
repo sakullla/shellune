@@ -1070,16 +1070,10 @@ impl ShelluneView {
         })
     }
 
-    /// Whether the "connect to …" row is on screen now, for a key that has no list.
-    pub(super) fn home_direct_row_shown(&self) -> bool {
-        self.home_direct_target().is_some()
-    }
-
     /// Starts an unsaved connection without changing the current list or its
     /// query. A failed connection leaves the original text available for edits.
     pub(super) fn connect_home_direct(
         &mut self,
-        from_field: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1088,10 +1082,7 @@ impl ShelluneView {
         };
         self.connect_quick_target(&target, window, cx);
         cx.notify();
-        // The page asks whether Enter was handled. The input instead asks
-        // whether to clear its contents. An address can never fall through
-        // to a saved match (home_enter_target).
-        !from_field
+        true
     }
 
     /// Gives the keyboard to the page's search, with what it holds kept.

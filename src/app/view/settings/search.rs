@@ -72,8 +72,10 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 (Item::Policy, Locale::English) => {
                     "keepalive timeout reconnect ssh security profile"
                 }
-                (Item::AiProviders, Locale::Chinese) => "ai 模型 提供方 api key 规则 提示词",
-                (Item::AiProviders, Locale::English) => "ai model provider api key rules prompt",
+                (Item::AiProviders, Locale::Chinese) => "ai 模型 提供方 api key",
+                (Item::AiRules, Locale::Chinese) => "ai 规则 提示词 快捷指令 斜杠",
+                (Item::AiProviders, Locale::English) => "ai model provider api key",
+                (Item::AiRules, Locale::English) => "ai rules prompt slash shortcuts",
                 (Item::ToolPermissions, Locale::Chinese) => {
                     "权限 授权 审批 允许 拒绝 命令 列表 ai mcp 工具"
                 }
@@ -323,6 +325,7 @@ impl ShelluneView {
             Item::ImportBackup => control(self, "settings.backup.import"),
             Item::Modules => control(self, "settings.module.notes"),
             Item::AiProviders => control(self, "settings.ai.add"),
+            Item::AiRules => control(self, "settings.ai.global_rule.edit"),
             Item::ToolPermissions => {
                 control(self, super::super::tool_policy::TOOL_POLICY_FIRST_CONTROL)
             }

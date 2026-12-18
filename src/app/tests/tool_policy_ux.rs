@@ -284,6 +284,7 @@ async fn the_permissions_page_sets_grants_edits_the_lists_and_resets(cx: &mut Te
     });
     cx.run_until_parked();
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.tool-permissions");
 
     // Never for executing commands (the first segment).
     scroll_fully_into_view(
@@ -356,7 +357,9 @@ async fn the_permissions_page_fits_the_minimum_window_in_both_languages(cx: &mut
                 cx.notify();
             });
         });
-        click(cx, "settings.category.workspace");
+        click_settings_category_in_bar(cx, "settings.category.workspace");
+        scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.nav.tool-permissions");
+        click(cx, "settings.ai.nav.tool-permissions");
         redraw(cx);
         let window = cx.update(|window, _app| window.viewport_size());
         for selector in [
@@ -773,6 +776,7 @@ fn a_grant_changed_on_the_permissions_page_reaches_the_running_mcp_server(cx: &m
     // Never for executing commands, set on the page while the server runs.
     click(cx, "nav.settings");
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.tool-permissions");
     scroll_fully_into_view(
         cx,
         "settings.scroll",
@@ -1827,4 +1831,81 @@ fn a_continuation_cannot_complete_a_different_reviewed_command(cx: &mut TestAppC
     assert!(submit(cx, "pwd").is_err());
     feed_session(cx, &view, session, b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
     assert!(submit(cx, "pwd").is_ok());
+}
+
+#[gpui::test]
+fn a_host_recording_survives_model_switch_and_single_approval(cx: &mut TestAppContext) {
+    let dir = TempDir::new("workspace-host-log-approval");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed(
+        &dir.store(),
+        vec![stored_host("staging", "10.0.0.5", 22, "deploy", None)],
+    );
+    let providers = seed_plain_ai_providers(&dir, &["First", "Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    type_into(cx, "hosts.search", "staging");
+    let session = live_remote(cx, &view);
+    let log_action = |cx: &mut VisualTestContext, selector| {
+        right_click(cx, "terminal.viewport");
+        click(cx, "terminal.menu.more");
+        if selector == "terminal.menu.log_start" {
+            hover(cx, selector);
+            let _ = crate::app::components::take_shown_tooltip();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(800));
+            cx.run_until_parked();
+            redraw(cx);
+            let tip = crate::app::components::take_shown_tooltip().unwrap();
+            assert!(tip.contains("secrets") || tip.contains("敏感"));
+        }
+        click(cx, selector);
+    };
+    log_action(cx, "terminal.menu.log_start");
+    assert!(cx.debug_bounds("terminal.log.indicator").is_some());
+    feed_session(cx, &view, session, b"staging-output-only\r\n");
+    click(cx, "session.sidebar");
+    click(cx, "ai.provider.trigger");
+    click(cx, "ai.provider.pick.1");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_active_provider_for_test()),
+        Some(providers[1])
+    );
+    cx.update(|_, app| view.update(app, |v, cx| v.ai_set_assistant_mode(true, cx)));
+    server.enqueue(tool_call_reply(
+        "inspect",
+        "execute_terminal_command",
+        execute_call("pwd"),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Submitted."],
+    ));
+    send(cx, &view, "Check the working directory");
+    wait_for_pending_here(cx, &view, "execute_terminal_command");
+    assert!(!sent_contains(&sent_bytes(cx, &view, session), "pwd"));
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    assert!(sent_contains(&sent_bytes(cx, &view, session), "pwd"));
+    click(cx, "session.sidebar");
+    log_action(cx, "terminal.menu.log_stop");
+    log_action(cx, "terminal.menu.log_history");
+    type_into(cx, "logs.search", "10.0.0.5");
+    press_key(cx, "enter");
+    let text = cx.update(|_, app| {
+        view.read(app)
+            .session_logs_for_test()
+            .unwrap()
+            .1
+            .unwrap()
+            .to_owned()
+    });
+    assert!(text.contains("staging-output-only"));
+    assert!(!text.contains("remote ready"));
+    assert!(
+        !text.contains("pwd"),
+        "unacknowledged keystrokes are not output"
+    );
 }

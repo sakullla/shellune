@@ -1328,8 +1328,6 @@ impl ShelluneView {
             model.trim().to_owned()
         };
         let conv_id = self.ai_conversation_id();
-        self.ai_panel.selected_provider = Some(provider_id);
-        self.ai_panel.selected_model = Some(effective_model.clone());
         self.ai_panel
             .draft_models
             .insert(conv_id.clone(), (provider_id, effective_model.clone()));
@@ -1358,10 +1356,7 @@ impl ShelluneView {
             {
                 (conv.provider_id, conv.model.clone())
             } else {
-                (
-                    self.ai_panel.selected_provider,
-                    self.ai_panel.selected_model.clone(),
-                )
+                (None, None)
             };
 
         if let Some(pid) = preferred_pid {
@@ -1517,7 +1512,6 @@ impl ShelluneView {
     /// thread to `ai_history.json` until the first message is actually sent (R4).
     pub fn ai_new_thread(&mut self, cx: &mut Context<Self>) -> String {
         let prev_conv = self.ai_conversation_id();
-        let prev_model = self.ai_resolve_model_for(&prev_conv);
         let prev_mode = self.ai_assistant_mode_for(&prev_conv);
         let scope = self.ai_scope_key();
         let mut thread_id = new_draft_thread_id();
@@ -1532,11 +1526,6 @@ impl ShelluneView {
             .insert(scope, thread_id.clone());
         if self.workspace.destination() == Destination::Ai {
             self.ai_panel.fullscreen_thread_override = Some(thread_id.clone());
-        }
-        if let Some(resolved) = prev_model {
-            self.ai_panel
-                .draft_models
-                .insert(thread_id.clone(), (resolved.provider.id(), resolved.model));
         }
         self.ai_panel
             .draft_assistant_modes
@@ -1843,8 +1832,7 @@ impl ShelluneView {
                 self.ai_history
                     .get(&conv_id)
                     .and_then(|conv| conv.provider_id)
-            })
-            .or(self.ai_panel.selected_provider);
+            });
         preferred_id
             .and_then(|id| self.ai_providers.get(id))
             .or_else(|| self.ai_providers.default_provider())
@@ -5741,14 +5729,32 @@ impl ShelluneView {
             .and_then(|r| r.fallback_notice.clone())
         {
             banners.push(
-                components::callout_frame(Tone::Info, "ai.model_fallback", metrics).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(metrics.caption_size())
-                        .whitespace_normal()
-                        .child(SharedString::from(notice)),
-                ),
+                components::callout_frame(Tone::Info, "ai.model_fallback", metrics)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(metrics.caption_size())
+                            .whitespace_normal()
+                            .child(SharedString::from(notice)),
+                    )
+                    .child(
+                        components::compact_button(
+                            if self.workspace.locale() == copy::Locale::Chinese {
+                                "切换模型"
+                            } else {
+                                "Switch model"
+                            },
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id("ai.fallback.switch")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.ai_open_model_picker(window, cx)
+                            }),
+                        ),
+                    ),
             );
         }
 
@@ -7015,30 +7021,37 @@ impl ShelluneView {
             let resolved = self.ai_resolve_model_for(conversation);
             let selected_pid = resolved.as_ref().map(|r| r.provider.id());
             let selected_model = resolved.as_ref().map(|r| r.model.clone());
-            let label = resolved.as_ref().map_or_else(
-                || copy::shared_for(locale).select_placeholder.to_owned(),
-                |r| r.provider.name().to_owned(),
-            );
-            let model_detail = selected_model.clone().map(SharedString::from);
-            // A short row cuts the provider before the model, so the tooltip names both
-            // whole.
+            let label = selected_model
+                .as_deref()
+                .unwrap_or(copy::shared_for(locale).select_placeholder)
+                .to_owned();
+            let multiple = self.ai_providers.providers().len() > 1;
+            let model_detail = resolved
+                .as_ref()
+                .filter(|_| multiple)
+                .map(|r| SharedString::from(r.provider.name().to_owned()));
             let model_tooltip = resolved.as_ref().map(|r| SharedString::from(r.full_name()));
 
             let mut items: Vec<PickerItem> = Vec::new();
             let mut targets: Vec<(AiProviderId, String)> = Vec::new();
             for provider in self.ai_providers.providers() {
                 let all_models = provider.all_models();
-                let proto = ai_protocol_label(provider.protocol(), locale);
+
                 for (m_idx, model_name) in all_models.into_iter().enumerate() {
                     let pick_idx = targets.len();
                     let is_chosen = selected_pid == Some(provider.id())
                         && selected_model.as_deref() == Some(model_name.as_str());
                     let mut item =
                         PickerItem::new(format!("ai.provider.pick.{pick_idx}"), model_name.clone())
-                            .group(provider.name().to_owned())
-                            .detail(proto)
+                            .tooltip(format!("{} · {}", model_name, provider.name()))
                             .chosen(is_chosen);
-                    if m_idx == 0 {
+                    if multiple {
+                        item = item.detail(provider.name().to_owned());
+                    } else {
+                        item = item.search_alias(provider.name().to_owned());
+                    }
+                    if m_idx == 0 && self.ai_providers.default_provider_id() == Some(provider.id())
+                    {
                         item = item.badge(strings.model_default_badge, Tone::Neutral);
                     }
                     items.push(item);
@@ -7058,7 +7071,7 @@ impl ShelluneView {
                         true,
                         components::TriggerShape {
                             quiet: true,
-                            shrink: components::TriggerShrink::LabelFirst,
+                            shrink: components::TriggerShrink::DetailFirst,
                             parts: None,
                         },
                         model_tooltip,
@@ -10747,6 +10760,7 @@ impl ShelluneView {
             name_problem: None,
             base_url_problem: None,
             model_problem: None,
+            advanced: false,
             max_output_problem: None,
             problem: None,
             test_state: None,
@@ -10846,6 +10860,7 @@ impl ShelluneView {
             name_problem: None,
             base_url_problem: None,
             model_problem: None,
+            advanced: false,
             max_output_problem: None,
             problem: None,
             test_state: None,
@@ -11511,9 +11526,6 @@ impl ShelluneView {
                 if removed.has_api_key() {
                     self.ai_secret_queue(id, None, cx);
                 }
-                if self.ai_panel.selected_provider == Some(id) {
-                    self.ai_panel.selected_provider = None;
-                }
                 self.ai_provider_delete = None;
                 self.note_data_changed(cx);
                 self.toast(
@@ -11538,7 +11550,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
 
-        let mut card = self
+        let card = self
             .settings_surface_card("ai-providers")
             .p(px(0.0))
             .gap(px(0.0))
@@ -11553,7 +11565,7 @@ impl ShelluneView {
             .px(metrics.scale(spacing::BASE))
             .py(metrics.scale(spacing::SNUG));
 
-        // Top action row: Add provider + Clear all local history.
+        // Keep destructive controls behind an explicit management action.
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -11580,7 +11592,28 @@ impl ShelluneView {
                     }
                 })),
             );
-        if !self.ai_history.is_empty() {
+        let manage = self.ai_panel.manage_providers;
+        if !self.ai_providers.providers().is_empty() || !self.ai_history.is_empty() {
+            let zh = self.workspace.locale() == copy::Locale::Chinese;
+            let label = match (zh, manage) {
+                (true, false) => "管理…",
+                (true, true) => "完成",
+                (false, false) => "Manage…",
+                (false, true) => "Done",
+            };
+            actions = actions.child(
+                components::compact_button(label, Variant::Ghost, metrics)
+                    .id("settings.ai.manage")
+                    .debug_selector(|| "settings.ai.manage".to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ai_panel.manage_providers = !this.ai_panel.manage_providers;
+                        this.ai_panel.pending_clear_all = false;
+                        this.ai_provider_delete = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        if manage && !self.ai_history.is_empty() {
             actions = actions.child(
                 components::compact_button(strings.clear_all_history, Variant::Ghost, metrics)
                     .id("settings.ai.clear_history")
@@ -11743,7 +11776,7 @@ impl ShelluneView {
                                     cx.notify();
                                 })),
                         );
-                } else {
+                } else if manage {
                     btn_row = btn_row.child(
                         components::compact_button(
                             strings.delete_provider,
@@ -11851,15 +11884,15 @@ impl ShelluneView {
             providers_section = providers_section.child(list);
         }
 
-        card = card.child(providers_section);
+        card.child(providers_section)
+    }
 
-        // System rules (Global + Per-host) section (R2).
-        card = card.child(self.settings_ai_rules_section(cx));
-
-        // Custom slash command templates section (R2).
-        card = card.child(self.settings_ai_slash_section(cx));
-
-        card
+    pub(super) fn settings_ai_rules_page(&self, cx: &mut Context<Self>) -> Div {
+        self.settings_surface_card("ai-rules")
+            .p(px(0.0))
+            .gap(px(0.0))
+            .child(self.settings_ai_rules_section(cx))
+            .child(self.settings_ai_slash_section(cx))
     }
 
     /// Settings sub-section for Global and Per-host operational system rules (R2, R13).
@@ -13238,17 +13271,13 @@ impl ShelluneView {
             );
         }
 
+        let expanded = editor.advanced || editor.max_output_problem.is_some();
         let mut form = div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
-            .p(metrics.scale(spacing::BASE))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER_STRONG))
-            .bg(theme::swatch(palette::SURFACE))
             .debug_selector(|| "settings.ai.editor".to_owned())
             .child(components::field_row(strings.field_preset, metrics).child(preset_row))
             .child(components::field_row(strings.field_name, metrics).child(name_control))
@@ -13257,7 +13286,14 @@ impl ShelluneView {
                 editor.name_problem.as_deref(),
                 metrics,
             ))
-            .child(components::field_row(strings.field_protocol, metrics).child(protocol_row))
+            .when(
+                editor.preset == AiProviderPreset::Custom || expanded,
+                |form| {
+                    form.child(
+                        components::field_row(strings.field_protocol, metrics).child(protocol_row),
+                    )
+                },
+            )
             .child(components::field_row(strings.field_base_url, metrics).child(base_url_control))
             .children(ai_inline_problem(
                 "settings.ai.editor.base_url.problem",
@@ -13271,20 +13307,6 @@ impl ShelluneView {
                 editor.model_problem.as_deref(),
                 metrics,
             ))
-            .child(
-                components::field_row(strings.field_models_extra, metrics)
-                    .child(extra_models_section),
-            )
-            .child(
-                components::field_row(strings.field_max_output, metrics)
-                    .child(editor.max_output_limit.clone()),
-            )
-            .children(ai_inline_problem(
-                "settings.ai.editor.max_output.problem",
-                editor.max_output_problem.as_deref(),
-                metrics,
-            ))
-            .child(components::field_row(strings.field_reasoning_effort, metrics).child(effort_row))
             .child(components::field_row(strings.field_api_key, metrics).child(api_key_control));
 
         form = form
@@ -13307,6 +13329,44 @@ impl ShelluneView {
                 )
             });
 
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
+        let label = match (zh, expanded) {
+            (true, false) => "展开高级选项",
+            (true, true) => "收起高级选项",
+            (false, false) => "Show advanced options",
+            (false, true) => "Hide advanced options",
+        };
+        form = form.child(
+            components::compact_button(label, Variant::Ghost, metrics)
+                .id("settings.ai.advanced")
+                .debug_selector(|| "settings.ai.advanced".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(editor) = this.ai_provider_editor.as_mut() {
+                        editor.advanced = !editor.advanced;
+                        cx.notify();
+                    }
+                })),
+        );
+        if expanded {
+            form = form
+                .child(
+                    components::field_row(strings.field_models_extra, metrics)
+                        .child(extra_models_section),
+                )
+                .child(
+                    components::field_row(strings.field_max_output, metrics)
+                        .child(editor.max_output_limit.clone()),
+                )
+                .children(ai_inline_problem(
+                    "settings.ai.editor.max_output.problem",
+                    editor.max_output_problem.as_deref(),
+                    metrics,
+                ))
+                .child(
+                    components::field_row(strings.field_reasoning_effort, metrics)
+                        .child(effort_row),
+                );
+        }
         if is_editing_with_key {
             let checked = editor.clear_api_key;
             form = form.child(
@@ -14849,15 +14909,6 @@ fn ai_preset_label(preset: AiProviderPreset, locale: copy::Locale) -> &'static s
         AiProviderPreset::Gemini => strings.preset_gemini,
         AiProviderPreset::Ollama => strings.preset_ollama,
         AiProviderPreset::Custom => strings.preset_custom,
-    }
-}
-
-fn ai_protocol_label(protocol: AiProtocol, locale: copy::Locale) -> &'static str {
-    let strings = copy::ai_for(locale);
-    match protocol {
-        AiProtocol::OpenAiCompatible => strings.protocol_openai,
-        AiProtocol::OpenAiResponses => strings.protocol_openai_responses,
-        AiProtocol::Anthropic => strings.protocol_anthropic,
     }
 }
 

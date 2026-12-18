@@ -2135,7 +2135,11 @@ impl ShelluneView {
             .overflow_y_scroll()
             .child(
                 item(
-                    strings.remote_connect,
+                    if self.record_is_open(id) {
+                        copy::redesign_ux::redesign_ux_for(self.workspace.locale()).host_session_new
+                    } else {
+                        strings.remote_connect
+                    },
                     "host.menu.connect",
                     Icon::Plug,
                     false,

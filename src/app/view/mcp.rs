@@ -9025,16 +9025,25 @@ mod unit_tests {
         });
         cx.run_until_parked();
         let ai_card = assert_fits_width(cx, "settings.card.ai-providers");
-        for selector in ["settings.ai.add", "settings.ai.rules", "settings.ai.slash"] {
+        let add = assert_fits_width(cx, "settings.ai.add");
+        assert!(add.left() >= ai_card.left() && add.right() <= ai_card.right() + px(0.5));
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.settings_nav
+                    .select_item(super::super::settings::Item::AiRules);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let rules = assert_fits_width(cx, "settings.card.ai-rules");
+        for selector in ["settings.ai.rules", "settings.ai.slash"] {
             let b = assert_fits_width(cx, selector);
-            assert!(
-                b.origin.x >= ai_card.origin.x - px(0.5)
-                    && b.origin.x + b.size.width <= ai_card.origin.x + ai_card.size.width + px(0.5),
-                "{selector} leaves ai-providers card: {b:?} in {ai_card:?}"
-            );
+            assert!(b.left() >= rules.left() && b.right() <= rules.right() + px(0.5));
         }
         cx.update(|_, app| {
             view.update(app, |v, cx| {
+                v.settings_nav
+                    .select_item(super::super::settings::Item::AiProviders);
                 v.open_new_ai_provider(cx);
             });
         });
@@ -9046,6 +9055,8 @@ mod unit_tests {
         // (R3), so the setting is turned on in memory: nothing is saved or started.
         cx.update(|_, app| {
             view.update(app, |v, cx| {
+                v.settings_nav
+                    .select_item(super::super::settings::Item::McpServer);
                 v.mcp_set_enabled_in_memory_for_test(true, cx);
                 v.mcp.tools_open = true;
                 v.mcp.audit_open = true;

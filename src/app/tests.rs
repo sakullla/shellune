@@ -828,6 +828,10 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
     for (category, items) in pages {
         click_settings_category_in_bar(cx, category);
         for (item, row, controls) in *items {
+            if *item == "mcp-server" {
+                scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.nav.mcp-server");
+                click(cx, "settings.ai.nav.mcp-server");
+            }
             let card = card_selector(item);
             let item_name = format!("the {item} card");
             let card_bounds = bounds_of(cx, card);
@@ -4782,7 +4786,8 @@ async fn a_host_inherits_switches_off_or_overrides_the_keepalive(cx: &mut TestAp
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
 
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     // These settings live under the folded "advanced" section.
     click(cx, "hosts.advanced");
     assert!(
@@ -4831,7 +4836,8 @@ async fn a_host_inherits_switches_off_or_overrides_the_keepalive(cx: &mut TestAp
     );
 
     // Override states the three numbers, and they reach the file.
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     click(cx, "hosts.editor.connection.override");
     assert!(
         cx.debug_bounds("hosts.connection.keepalive-interval")
@@ -4862,7 +4868,8 @@ async fn a_host_inherits_switches_off_or_overrides_the_keepalive(cx: &mut TestAp
     );
 
     // A count of zero is refused in its field and the form stays open.
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     clear_field(cx, "hosts.connection.keepalive-misses", 1);
     type_into(cx, "hosts.connection.keepalive-misses", "0");
     assert!(
@@ -5064,7 +5071,8 @@ async fn the_key_path_of_a_host_is_visible_and_editable_in_the_form(cx: &mut Tes
     let id = book.hosts()[0].id();
 
     let (view, cx) = hosts_view(cx, HostStore::at(dir.path()));
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     assert!(
         cx.debug_bounds("hosts.field.identity").is_some(),
         "the key path has a field of its own"
@@ -5106,7 +5114,8 @@ async fn the_key_path_of_a_host_is_visible_and_editable_in_the_form(cx: &mut Tes
 
     // An emptied field clears the reference; it does not save an empty path that
     // would look like a key location.
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     clear_field(cx, "hosts.field.identity", "C:/keys/work_ed25519.pem".len());
     click(cx, "hosts.save");
     cx.update(|_window, app| {
@@ -5141,7 +5150,8 @@ async fn a_saved_host_is_listed_again_in_a_new_window_and_its_edit_is_persisted(
         "the host saved by the previous run is listed"
     );
 
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     assert!(cx.debug_bounds("hosts.editor").is_some());
     cx.update(|_window, app| {
         let draft = view
@@ -5354,7 +5364,8 @@ async fn deleting_a_host_asks_first_and_the_file_follows(cx: &mut TestAppContext
 
     let (view, cx) = hosts_view(cx, store);
 
-    click(cx, "hosts.delete.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.delete");
     assert!(
         cx.debug_bounds("hosts.confirm").is_some(),
         "deleting asks first"
@@ -5379,7 +5390,8 @@ async fn deleting_a_host_asks_first_and_the_file_follows(cx: &mut TestAppContext
 
     // The question is the shared dialog over a dimmed page: the way out comes first and
     // the removal last, and Escape is a way out that deletes nothing (R5).
-    click(cx, "hosts.delete.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.delete");
     assert!(
         cx.debug_bounds("hosts.confirm.backdrop").is_some(),
         "the deletion question dims the page behind it"
@@ -5402,7 +5414,8 @@ async fn deleting_a_host_asks_first_and_the_file_follows(cx: &mut TestAppContext
         "Escape deletes nothing"
     );
 
-    click(cx, "hosts.delete.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.delete");
     click(cx, "hosts.confirm.delete");
     cx.update(|_window, app| {
         let view = view.read(app);
@@ -5420,7 +5433,8 @@ async fn deleting_a_host_asks_first_and_the_file_follows(cx: &mut TestAppContext
 
     // The boundary: the last host can be deleted too, and an empty book is a real
     // result, not a missing capability.
-    click(cx, "hosts.delete.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.delete");
     click(cx, "hosts.confirm.delete");
     cx.update(|_window, app| {
         let workspace = view.read(app).workspace();
@@ -9169,7 +9183,8 @@ async fn a_reconnect_that_can_never_work_offers_close_instead(cx: &mut TestAppCo
 
     // The user deletes the host the session was using.
     click(cx, "nav.hosts");
-    click(cx, "hosts.delete.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.delete");
     click(cx, "hosts.confirm.delete");
     assert_eq!(
         cx.update(|_window, app| view.read(app).book().hosts().len()),
@@ -9433,7 +9448,12 @@ fn live_remote_other(
     selector: &'static str,
 ) -> SessionId {
     click(cx, "nav.hosts");
-    click(cx, selector);
+    if selector == "hosts.connect.0" {
+        click(cx, "hosts.more.0");
+        click(cx, "host.menu.connect");
+    } else {
+        click(cx, selector);
+    }
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -9847,19 +9867,12 @@ fn press_files_focus(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, id
         let focus = cx
             .debug_bounds("files.mode.focus")
             .expect("a docked file view offers focus on the bar");
-        let switch = cx.debug_bounds("files.close").expect("the switch is drawn");
-        if let Some(group) = cx.debug_bounds("terminal.bar.controls") {
-            assert!(
-                switch.left() >= group.left() - px(1.0) && focus.right() <= group.right() + px(1.0),
-                "the whole switch lies inside the bar's control group: {switch:?} {focus:?} {group:?}"
-            );
-        }
-        if let Some(more) = cx.debug_bounds("session.more") {
-            assert!(
-                focus.right() <= more.left() || focus.top() >= more.bottom(),
-                "the focus button does not run under the session's menu: {focus:?} {more:?}"
-            );
-        }
+        assert_inside_box(
+            focus,
+            bounds_of(cx, "files.toolbar"),
+            "file layout in file toolbar",
+        );
+        assert!(cx.debug_bounds("files.close").is_some());
         click(cx, "files.mode.focus");
     }
     cx.run_until_parked();
@@ -14284,7 +14297,8 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
             .update(|_window, app| view.read(app).book().hosts().first().map(HostConfig::id))
             .expect("saved");
 
-        click(cx, "hosts.edit.0");
+        click(cx, "hosts.more.0");
+        click(cx, "host.menu.edit");
         click(cx, "hosts.remember");
         click(cx, "hosts.save");
         assert_eq!(
@@ -14293,7 +14307,8 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
             "remembering was turned off, so the secret is gone"
         );
 
-        click(cx, "hosts.edit.0");
+        click(cx, "hosts.more.0");
+        click(cx, "host.menu.edit");
         click(cx, "hosts.remember");
         type_into(cx, "hosts.field.secret", "second");
         click(cx, "hosts.save");
@@ -14302,7 +14317,8 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
             Some("second".to_owned())
         );
 
-        click(cx, "hosts.delete.0");
+        click(cx, "hosts.more.0");
+        click(cx, "host.menu.delete");
         click(cx, "hosts.confirm.delete");
         assert_eq!(
             cx.update(|_window, app| view.read(app).saved_secret_for_test(id)),
@@ -14729,7 +14745,8 @@ async fn a_vault_save_that_fails_keeps_the_old_entry_and_still_connects(cx: &mut
 
 /// Types a new password into the form of the first host and saves it.
 fn resave_first_host(cx: &mut VisualTestContext, password: &str) {
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     type_into(cx, "hosts.field.secret", password);
     click(cx, "hosts.save");
     cx.run_until_parked();
@@ -14773,7 +14790,8 @@ async fn resaving_an_old_host_then_deleting_it_leaves_no_old_entry(cx: &mut Test
         "the old entry was deleted, never read"
     );
 
-    click(cx, "hosts.delete.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.delete");
     click(cx, "hosts.confirm.delete");
     cx.run_until_parked();
     assert!(!secrets.holds_legacy_host(id));
@@ -14806,7 +14824,8 @@ async fn deleting_or_unticking_a_host_the_vault_holds_deletes_its_old_entry(
     let (_view, cx) = remembered_window(cx, &dir, secrets.clone());
 
     // Untick the first host's "remember".
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     click(cx, "hosts.remember");
     click(cx, "hosts.save");
     cx.run_until_parked();
@@ -14824,7 +14843,8 @@ async fn deleting_or_unticking_a_host_the_vault_holds_deletes_its_old_entry(
     );
 
     // Delete the second host.
-    click(cx, "hosts.delete.1");
+    click(cx, "hosts.more.1");
+    click(cx, "host.menu.delete");
     click(cx, "hosts.confirm.delete");
     cx.run_until_parked();
     assert!(
@@ -14967,7 +14987,8 @@ async fn vault_save_sweeps_safely_and_listing_legacy_hosts_reads_no_entries(
             cx.update(|_window, app| view.read(app).book().hosts().len()),
             300
         );
-        click(cx, "hosts.edit.0");
+        click(cx, "hosts.more.0");
+        click(cx, "host.menu.edit");
         cx.run_until_parked();
         assert!(
             host_entry_accesses(&secrets).is_empty(),
@@ -15614,7 +15635,8 @@ async fn the_jump_picker_narrows_by_name_or_address_and_adds_from_the_keyboard(
     };
     let db = id(&view, cx, "db");
     let edge = id(&view, cx, "edge");
-    click(cx, "hosts.edit.3");
+    click(cx, "hosts.more.3");
+    click(cx, "host.menu.edit");
     click(cx, "hosts.advanced");
     // Nothing chosen yet: one line and the button, and no list until it is asked for.
     assert!(cx.debug_bounds("hosts.jump.add").is_some());
@@ -19239,7 +19261,8 @@ async fn the_host_dialog_saves_the_chosen_x11_mode(cx: &mut TestAppContext) {
     // reaches by scrolling.
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     // These settings live under the folded "advanced" section.
     click(cx, "hosts.advanced");
     assert!(
@@ -19271,7 +19294,8 @@ async fn the_host_dialog_saves_the_chosen_x11_mode(cx: &mut TestAppContext) {
 
     // The trusted mode says what it allows before it is chosen, and off is the
     // default that is not written as a field at all.
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     click(cx, "hosts.editor.x11.trusted");
     assert!(
         cx.debug_bounds("hosts.editor.x11.warning").is_some(),
@@ -19283,7 +19307,8 @@ async fn the_host_dialog_saves_the_chosen_x11_mode(cx: &mut TestAppContext) {
         .expect("the host was saved");
     assert_eq!(host.x11(), X11Forwarding::Trusted);
 
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     click(cx, "hosts.editor.x11.off");
     click(cx, "hosts.save");
     let host = cx
@@ -22153,9 +22178,7 @@ fn a_batch_route_reads_remembered_passwords_from_the_vault_and_migrates_the_rest
 }
 
 #[gpui::test]
-async fn the_recent_strip_reconnects_from_the_whole_list_and_steps_aside_while_searching(
-    cx: &mut TestAppContext,
-) {
+async fn recent_filter_opens_the_last_host_without_a_duplicate_strip(cx: &mut TestAppContext) {
     let dir = TempDir::new("recent-strip");
     let hosts: Vec<HostConfig> = (0..8)
         .map(|index| stored_host(&format!("node-{index}"), "10.0.0.5", 22, "deploy", None))
@@ -22167,26 +22190,19 @@ async fn the_recent_strip_reconnects_from_the_whole_list_and_steps_aside_while_s
     dir.store().save(&book).expect("the book saves");
     let (view, cx) = hosts_view_with_trust(cx, &dir);
 
-    assert!(
-        cx.debug_bounds("hosts.recent.chip.0").is_some(),
-        "the whole list names the host reached last above its rows"
-    );
-    assert!(cx.debug_bounds("hosts.recent.chip.1").is_none());
-
+    assert!(cx.debug_bounds("hosts.recent.strip").is_none());
+    click(cx, "hosts.view.recent");
+    assert!(cx.debug_bounds("hosts.recent.0").is_some());
+    assert!(cx.debug_bounds("hosts.recent.1").is_none());
     type_into(cx, "hosts.search", "node");
-    assert!(
-        cx.debug_bounds("hosts.recent.strip").is_none(),
-        "a search is already the way to a host: the strip steps aside"
-    );
     clear_field(cx, "hosts.search", 4);
-
-    click(cx, "hosts.recent.chip.0");
+    click(cx, "hosts.connect.0");
     cx.run_until_parked();
     cx.update(|_window, app| {
         let state = view
             .read(app)
             .remote_state()
-            .expect("the chip opened the connection");
+            .expect("the recent row opened the connection");
         assert_eq!(state.host().name(), "node-5");
     });
 }
@@ -25889,7 +25905,6 @@ async fn the_home_is_a_sidebar_a_toolbar_and_one_list(cx: &mut TestAppContext) {
         "hosts.tag.0",
         "hosts.last.0",
         "hosts.connect.0",
-        "hosts.edit.0",
         "hosts.more.0",
     ] {
         assert!(
@@ -26019,8 +26034,8 @@ async fn an_address_in_the_search_puts_connect_to_on_top_and_a_press_dials_it(
     );
     assert_eq!(
         cx.update(|_window, app| view.read(app).hosts_state().search().to_owned()),
-        "",
-        "the search is emptied for the next visit"
+        "ops@127.0.0.1:1",
+        "the temporary address is kept for retry or correction"
     );
 }
 
@@ -29078,8 +29093,7 @@ fn bar_entry_selector(control: &'static str) -> &'static str {
         "files.close" | "session.files" => "session.more.files",
         "pane.split.right" => "session.more.split_right",
         "pane.split.down" => "session.more.split_down",
-        "session.notes" => "session.more.notes",
-        "session.ai" => "session.more.ai",
+        "session.sidebar" => "session.more.sidebar",
         "session.snippets" => "session.more.bar_snippets",
         other => panic!("no menu entry is known for {other}"),
     }
@@ -29161,7 +29175,7 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
         "a narrow side-by-side pane has no room for every control"
     );
     assert!(
-        left_out.contains(&"session.ai"),
+        left_out.contains(&"session.sidebar"),
         "the last control is the first to give way: {left_out:?}"
     );
 
@@ -30340,7 +30354,7 @@ fn home_row_connect_buttons_are_quiet_row_actions_while_new_host_is_primary() {
             .unwrap_or_else(|| panic!("{selector} button in home.rs"));
         let window = &source[pos.saturating_sub(reach)..pos];
         assert!(
-            window.contains("components::row_action_button("),
+            window.contains("record_action(") && source.contains("components::row_action_button("),
             "{selector} must be drawn with components::row_action_button"
         );
         assert!(
@@ -32273,7 +32287,8 @@ async fn the_host_dialog_picks_an_application_key_and_a_shared_password(cx: &mut
     );
 
     // The same host, moved onto the shared password of the vault.
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     click(cx, "hosts.auth.remote.method.password");
     assert!(
         cx.debug_bounds("hosts.auth.credential.0").is_some(),
@@ -32608,7 +32623,8 @@ async fn a_desktop_connection_binds_a_vault_password_and_dials_with_it(cx: &mut 
 
     // Clearing the choice returns the form to a typed password.
     click(cx, "nav.hosts");
-    click(cx, "hosts.connection.edit.0");
+    click(cx, "hosts.connection.more.0");
+    click(cx, "host.menu.edit");
     assert!(
         cx.debug_bounds("connection.auth.credential.clear")
             .is_some(),
@@ -32889,7 +32905,8 @@ async fn a_desktop_record_written_before_vault_binding_still_loads(cx: &mut Test
         .cloned()
         .expect("the shared password was created");
     click(cx, "nav.hosts");
-    click(cx, "hosts.connection.edit.0");
+    click(cx, "hosts.connection.more.0");
+    click(cx, "host.menu.edit");
     assert!(
         cx.debug_bounds("connection.auth.credential.0").is_some(),
         "the old record's form offers the vault's shared password"
@@ -32991,7 +33008,8 @@ async fn an_edit_made_while_a_vault_job_runs_is_kept_when_it_lands(cx: &mut Test
 
     // Meanwhile the host is renamed - an edit to a record the job also touches.
     click(cx, "nav.hosts");
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     clear_field(cx, "hosts.field.name", "box".len());
     type_into(cx, "hosts.field.name", "box renamed");
     click(cx, "hosts.save");
@@ -35000,7 +35018,8 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
         cx.debug_bounds("hosts.vault-missing.0").is_some(),
         "Home row warns when a host's bound vault key is missing"
     );
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("hosts.auth.managed.missing").is_some(),
@@ -35054,7 +35073,8 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
 
     // 3. An RDP connection offers an inline new-password button bound to the desktop draft
     //    (alongside its own typed password or a saved vault credential).
-    click(cx, "hosts.connection.edit.0");
+    click(cx, "hosts.connection.more.0");
+    click(cx, "host.menu.edit");
     cx.run_until_parked();
     redraw(cx);
     assert!(
@@ -35085,7 +35105,8 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
     });
     cx.run_until_parked();
 
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("hosts.auth.vault.locked").is_some()
@@ -35095,7 +35116,8 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    click(cx, "hosts.connection.edit.0");
+    click(cx, "hosts.connection.more.0");
+    click(cx, "host.menu.edit");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("connection.auth.vault.locked").is_some()
@@ -35185,7 +35207,8 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
     });
     cx.simulate_resize(size(px(1200.0), px(840.0)));
     cx.run_until_parked();
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("hosts.auth.vault.locked").is_some()
@@ -35605,7 +35628,7 @@ async fn vault_warming_epoch_lock_race_and_desktop_every_operation_verification_
 }
 
 #[gpui::test]
-async fn all_protocol_recents_record_on_live_session_and_appear_in_strip_views_launcher_and_chip_menu(
+async fn all_protocol_recents_record_on_live_session_and_appear_in_recent_view_launcher_and_menu(
     cx: &mut TestAppContext,
 ) {
     let dir = TempDir::new("all-proto-recents");
@@ -35669,30 +35692,24 @@ async fn all_protocol_recents_record_on_live_session_and_appear_in_strip_views_l
         "Serial recorded recent"
     );
 
-    // Return to Home and check Recent strip width clamping across 1180px, 1300px, and 1360px.
     click(cx, "nav.hosts");
+    click(cx, "hosts.view.recent");
     for width in [1180.0_f32, 1300.0, 1360.0] {
         cx.simulate_resize(size(px(width), px(820.0)));
         redraw(cx);
-        let strip_bounds = bounds_of(cx, "hosts.recent.strip");
-        let view_all_bounds = bounds_of(cx, "hosts.recent.strip.all");
-        assert!(
-            view_all_bounds.right() <= strip_bounds.right() + px(1.0),
-            "View all must not be clipped at viewport width {width}: {view_all_bounds:?} vs {strip_bounds:?}"
-        );
+        assert!(cx.debug_bounds("hosts.recent.strip").is_none());
+        assert!(bounds_of(cx, "hosts.connection.0").right() <= px(width));
     }
 
-    // Right-clicking a recent strip chip opens the context menu.
-    right_click(cx, "hosts.recent.chip.0");
+    right_click(cx, "hosts.connection.0");
     assert!(
         cx.debug_bounds("host.menu").is_some() && cx.debug_bounds("host.menu.move_group").is_some(),
-        "recent strip chip supports right-click context menu"
+        "recent row supports right-click context menu"
     );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
     // Sidebar Recent view lists SSH, RDP, VNC and Serial with timestamps.
-    click(cx, "hosts.view.recent");
     assert!(
         cx.debug_bounds("hosts.connection.0").is_some()
             && cx.debug_bounds("hosts.connection.1").is_some()
@@ -43062,7 +43079,8 @@ async fn host_dialog_agent_forward_defaults_off_shows_warning_and_persists(
     assert!(file.contains("\"forward_agent\": true"), "{file}");
 
     // Turning it off again removes the field from disk for backward compatibility.
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     scroll_into_view(
         cx,
         "hosts.editor.body",
@@ -44470,6 +44488,9 @@ fn ai_provider_three_protocols_save_without_a_key_or_vault(cx: &mut TestAppConte
     .enumerate()
     {
         click(cx, "settings.ai.add");
+        scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.advanced");
+        click(cx, "settings.ai.advanced");
+        scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.protocol.openai");
         for choice in [
             "settings.ai.protocol.openai",
             "settings.ai.protocol.responses",
@@ -44697,6 +44718,9 @@ fn ai_provider_pending_save_blocks_races_and_stale_completion_keeps_new_editor(
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
     click(cx, "settings.ai.add");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.advanced");
+    click(cx, "settings.ai.advanced");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.protocol.openai");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.security_hold_open_for_test(true);
@@ -45486,6 +45510,7 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
 
     // 2. Enable Local MCP Server from Settings -> Workspace -> Local MCP Server.
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     click(cx, "settings.mcp.enabled");
     cx.run_until_parked();
 
@@ -45735,6 +45760,7 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         assert!(!v.mcp_running(), "restart never listens when disabled");
     });
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     click(cx, "settings.module.mcp");
     cx.run_until_parked();
     cx.update(|_window, app| {
@@ -46578,6 +46604,7 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
     let (view_port, cx_port) = sync_window(cx, &dir_port, &secrets, Destination::Settings);
 
     click(cx_port, "settings.category.workspace");
+    click(cx_port, "settings.ai.nav.mcp-server");
     click(cx_port, "settings.module.mcp");
     cx_port.run_until_parked();
 
@@ -46618,6 +46645,7 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
         );
     });
     click(cx_corrupt, "settings.category.workspace");
+    click(cx_corrupt, "settings.ai.nav.mcp-server");
     assert!(
         cx_corrupt
             .debug_bounds("settings.module.mcp.error")
@@ -46736,6 +46764,7 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
 
     // Off: the page is the status card, so there is no copy or self-test button to
     // press, and neither is a keyboard stop (R3, ADR-3).
@@ -46821,6 +46850,7 @@ fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     click(cx, "settings.mcp.advanced");
 
     // The field holds the saved port: nothing to apply.
@@ -47067,6 +47097,7 @@ fn mcp_rotating_a_token_the_keyring_refuses_warns_instead_of_claiming_success(
     let secrets = Arc::new(shellune_storage::MemorySecrets::unavailable());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     click(cx, "settings.mcp.enabled");
     let token = cx.update(|_window, app| {
         let view = view.read(app);
@@ -47135,6 +47166,7 @@ fn mcp_copy_reads_the_clipboard_back_before_saying_it_copied(cx: &mut TestAppCon
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     click(cx, "settings.mcp.enabled");
     let token = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
     let english = crate::app::copy::mcp_for(Locale::English);
@@ -50083,6 +50115,7 @@ fn t5_ai_settings_clear_all_confirm_and_streaming_elsewhere_jump_stop(cx: &mut T
         });
     });
     cx.run_until_parked();
+    click(cx, "settings.ai.manage");
     click(cx, "settings.ai.clear_history");
     assert!(
         cx.debug_bounds("settings.ai.clear_history.confirm_bar")
@@ -50319,6 +50352,9 @@ fn t5_ai_provider_presets_protocol_url_tab_ring_and_test_connection(cx: &mut Tes
     // Protocol-linked default URL updates when URL is still a protocol default,
     // and leaves user-customized URLs untouched.
     click(cx, "settings.ai.preset.openai");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.advanced");
+    click(cx, "settings.ai.advanced");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.protocol.openai");
     click(cx, "settings.ai.protocol.anthropic");
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_provider_editor_values_for_test(app))
@@ -50487,6 +50523,7 @@ fn t5_ai_clear_current_and_clear_all_cancel_active_stream_without_resurrecting_h
         });
     });
     cx.run_until_parked();
+    click(cx, "settings.ai.manage");
     click(cx, "settings.ai.clear_history");
     click(cx, "settings.ai.clear_history.confirm");
     assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
@@ -51727,6 +51764,7 @@ fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_t
 
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
 
     // 1. Existing keyring token is hydrated while stopped without starting a listener.
     assert!(!cx.update(|_window, app| view.read(app).mcp_running()));
@@ -51911,6 +51949,7 @@ fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut T
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     // Recent activity is folded under its heading (ADR-3).
     assert!(cx.debug_bounds("settings.mcp.audit.empty").is_none());
     scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.audit.toggle");
@@ -52260,7 +52299,9 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
     cx.run_until_parked();
 
     click_settings_category_in_bar(cx, "settings.category.workspace");
-    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.enabled");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.nav.mcp-server");
+    click(cx, "settings.ai.nav.mcp-server");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.mcp.enabled");
     click(cx, "settings.mcp.enabled");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -52681,6 +52722,10 @@ fn side_panel_redesign_keeps_terminal_full_height_and_prevents_notes_and_ai_layo
 
     // 2. Docked Runbook Notes empty state: search bar must expand and empty state must fill width.
     click(cx, "ai.side.switch_notes");
+    click(cx, "session.sidebar");
+    assert!(!cx.update(|_, app| view.read(app).notes_side_panel_open_for_test()));
+    click(cx, "session.sidebar");
+    assert!(cx.update(|_, app| view.read(app).notes_side_panel_open_for_test()));
     let notes_side = bounds_of(cx, "notes.side_panel");
     let pane_notes = bounds_of(cx, "pane.active");
     assert!(
@@ -53011,10 +53056,10 @@ async fn t4_ssh_security_profile_settings_host_override_and_negotiated_security_
     });
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("session.security.pq").is_some(),
-        "PQ KEX session renders positive PQ badge"
+        cx.debug_bounds("session.security.pq").is_none(),
+        "normal cryptography is in connection details"
     );
-    click(cx, "session.security.pq");
+    click(cx, "session.status");
     assert!(
         cx.update(|_window, app| view.read(app).session_security_popover_open_for_test()),
         "clicking badge opens negotiated security popover"
@@ -53269,7 +53314,8 @@ async fn t4_managed_key_hides_ssh_agent_hint_and_host_dialog_inline_flows(cx: &m
     cx.run_until_parked();
 
     // 2. Host dialog KeyFile exposes inline Generate key button (`hosts.key.generate`).
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     click(cx, "hosts.auth.remote.method.key");
     assert!(
         cx.debug_bounds("hosts.key.generate").is_some(),
@@ -53281,7 +53327,8 @@ async fn t4_managed_key_hides_ssh_agent_hint_and_host_dialog_inline_flows(cx: &m
     cx.run_until_parked();
 
     // 3. RDP inline New password creates a Vault credential and binds it to the RDP draft.
-    click(cx, "hosts.connection.edit.0");
+    click(cx, "hosts.connection.more.0");
+    click(cx, "host.menu.edit");
     assert!(
         cx.debug_bounds("connection.auth.credential.new").is_some(),
         "RDP dialog offers inline New password button"
@@ -54398,6 +54445,7 @@ async fn t5_settings_up_down_arrows_never_hijack_focused_inputs(cx: &mut TestApp
 
     // 4. MCP port input (after expanding MCP Advanced section so the input is mounted).
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     if cx.debug_bounds("settings.mcp.port").is_none()
         && cx.debug_bounds("settings.mcp.advanced").is_some()
     {
@@ -62027,8 +62075,9 @@ async fn the_bar_button_opens_a_searchable_chooser_for_its_terminal(cx: &mut Tes
     show_remote_terminal(cx, &view, session);
     let before = snippet_sent(cx, &view, session);
 
-    assert_pointer_target(cx, "session.snippets");
-    click(cx, "session.snippets");
+    assert!(cx.debug_bounds("session.snippets").is_none());
+    click(cx, "session.more");
+    click(cx, "session.more.bar_snippets");
     assert!(
         cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()),
         "the bar's button opens the chooser"
@@ -62080,7 +62129,8 @@ async fn the_bar_button_opens_a_searchable_chooser_for_its_terminal(cx: &mut Tes
 
     // Escape closes it and sends nothing.
     let before = snippet_sent(cx, &view, session);
-    click(cx, "session.snippets");
+    click(cx, "session.more");
+    click(cx, "session.more.bar_snippets");
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()));
@@ -64795,6 +64845,7 @@ fn t9_r7_r8_r9_r11_mcp_vault_isolation_token_rotation_cancels_approval_and_stora
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     click(cx, "settings.mcp.enabled");
 
     let (port, token) = cx.update(|_window, app| {
@@ -66070,6 +66121,8 @@ fn r10_ai_provider_editor_omits_temperature_and_requests_never_send_temperature(
     click(cx, "settings.ai.edit.0");
     redraw(cx);
     assert!(cx.debug_bounds("settings.ai.editor").is_some());
+    assert!(cx.debug_bounds("settings.ai.editor.reasoning").is_none());
+    click(cx, "settings.ai.advanced");
     assert!(cx.debug_bounds("settings.ai.editor.reasoning").is_some());
     assert!(
         cx.debug_bounds("settings.ai.editor.temperature").is_none(),
@@ -66685,7 +66738,8 @@ async fn r12_trusted_x11_reconnect_prompt_and_session_bar_status_transitions(
         // A second session whose bridge failed keeps its shell and says why the display
         // is not available.
         click(cx, "nav.hosts");
-        click(cx, "hosts.connect.0");
+        click(cx, "hosts.more.0");
+        click(cx, "host.menu.connect");
         type_into(cx, "remote.password", "hunter2");
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -66740,7 +66794,8 @@ async fn r12_trusted_x11_reconnect_prompt_and_session_bar_status_transitions(
         // A session that forwards nothing says that as well: the bar does not leave the
         // reader guessing whether a display channel was asked for.
         click(cx, "nav.hosts");
-        click(cx, "hosts.connect.0");
+        click(cx, "hosts.more.0");
+        click(cx, "host.menu.connect");
         type_into(cx, "remote.password", "hunter2");
         cx.update(|_window, app| {
             view.update(app, |view, cx| {

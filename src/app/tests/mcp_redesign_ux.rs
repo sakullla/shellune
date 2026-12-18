@@ -40,6 +40,7 @@ fn running_mcp_settings<'a>(
     cx.simulate_resize(design_window());
     cx.run_until_parked();
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     cx.update(|_window, app| view.update(app, |view, cx| view.mcp_use_auto_port(cx)));
     scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.enabled");
     click(cx, "settings.mcp.enabled");
@@ -478,6 +479,7 @@ fn while_off_the_page_is_the_status_card_with_folded_advanced_and_activity(
     cx.simulate_resize(design_window());
     cx.run_until_parked();
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     assert!(!cx.update(|_window, app| view.read(app).mcp_enabled()));
 
     // Off: the status card and its note, then Advanced and Recent activity, folded.

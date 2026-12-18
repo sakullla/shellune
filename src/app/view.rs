@@ -1267,6 +1267,7 @@ pub struct ShelluneView {
     ai_provider_delete: Option<shellune_core::AiProviderId>,
     /// Currently open session right-side context panel (Notes or AI).
     session_side_panel: Option<SessionSidePanel>,
+    last_side_panel: SessionSidePanel,
     /// Device-local loopback MCP Server controller and approval queue (R1, R7, R8, R11).
     mcp: McpController,
     /// The field of the command editor that takes the keyboard on the next draw.
@@ -2391,7 +2392,7 @@ impl ShelluneView {
     /// The pane is the terminal the application really draws; it only has nothing
     /// behind it. That is what lets a capture show terminal text, a session bar and the
     /// tab strip without starting a shell: no PTY, no SSH, no user command (R2).
-    #[cfg(feature = "ui-capture")]
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn attach_capture_session(
         &mut self,
         shell: LocalShell,
@@ -4185,6 +4186,7 @@ impl ShelluneView {
             next_ai_provider_test_id: 1,
             ai_provider_delete: None,
             session_side_panel: None,
+            last_side_panel: SessionSidePanel::Ai,
             mcp: mcp_controller,
             snippet_focus_pending: None,
             field_focus_pending: None,
@@ -5896,11 +5898,11 @@ impl ShelluneView {
             }
             "enter" if page_focused => {
                 if let Some(id) = self.active_hosts_cursor() {
-                    self.connect_saved_connection(id, cx);
+                    self.open_home_record(id, window, cx);
                     true
                 } else {
                     // With no row chosen, the "connect to …" row is the one Enter means.
-                    self.home_direct_row_shown() && self.connect_home_direct(false, window, cx)
+                    self.connect_home_direct(window, cx)
                 }
             }
             // Space toggles selection on any saved record row (SSH/RDP/VNC/Serial, R11);
@@ -6215,14 +6217,6 @@ impl ShelluneView {
             self.pending_open_files
                 .insert(requested, session.generation());
         }
-    }
-
-    /// Opens the editor filled with a saved host, by identifier.
-    pub(super) fn edit_saved_host(&mut self, id: HostId, cx: &mut Context<Self>) {
-        let Some(host) = self.book.host(id).cloned() else {
-            return;
-        };
-        self.open_edit_host(&host, cx);
     }
 
     /// Opens or closes one group of the list.
@@ -11784,18 +11778,13 @@ impl ShelluneView {
             field.on_submit(move |_text, window, app| {
                 view.update(app, |view, cx| {
                     if let Some(id) = view.active_hosts_cursor() {
-                        view.connect_saved_connection(id, cx);
-                        false
-                    } else if view.connect_home_direct(true, window, cx) {
-                        // The search was emptied with the field's own text: the field
-                        // clears itself when told the press was used.
-                        true
-                    } else {
-                        if let Some(id) = view.first_searched_host() {
-                            view.connect_saved_connection(id, cx);
-                        }
-                        false
+                        view.open_home_record(id, window, cx);
+                    } else if !view.connect_home_direct(window, cx)
+                        && let Some(id) = view.first_searched_host()
+                    {
+                        view.open_home_record(id, window, cx);
                     }
+                    false
                 })
                 .unwrap_or(false)
             });
@@ -22927,16 +22916,12 @@ impl ShelluneView {
     /// (deleting a host) and keys unanswered there, so a press on Delete did nothing.
     pub(super) fn home_shown(&self) -> bool {
         let destination = self.workspace.destination();
-        destination != Destination::Settings && !self.shows_terminal(destination)
-    }
-
-    /// Whether the sessions sit on the inset sheet: not in full screen or focus mode,
-    /// and not in a small window, where split panes are already narrow and the frame's
-    /// room would come out of their tools.
-    pub(super) fn session_sheet_shown(&self) -> bool {
-        self.desktop_fullscreen.is_none()
-            && !self.focus_mode
-            && self.viewport_width >= self.metrics().scale(SESSION_SHEET_FROM_WIDTH)
+        match destination {
+            Destination::Settings => false,
+            Destination::Ai if self.ai_enabled => false,
+            Destination::Notes if self.notes_enabled => false,
+            _ => !self.shows_terminal(destination),
+        }
     }
 
     fn destination_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -22992,51 +22977,17 @@ impl ShelluneView {
                 .child(self.notes_fullscreen_page(window, cx));
         }
         if self.shows_terminal(destination) {
-            // The sessions sit on the same inset sheet as the hosts page: the chrome
-            // frames them on three sides, so switching between the home and a session
-            // keeps one shape instead of jumping from a card to a full bleed. Full
-            // screen and focus mode give the session every pixel.
-            let metrics = self.metrics();
-            // A small window keeps every column for the session: split panes there are
-            // already narrow, and the frame's room would come out of their tools.
-            let inset = self.session_sheet_shown();
-            let gutter = metrics.scale(SESSION_SHEET_GUTTER);
-            let sheet = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .debug_selector(|| "content.sheet".to_owned())
-                .when(inset, |sheet| {
-                    sheet
-                        .rounded(px(radius::XLARGE))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .elevation(theme::Elevation::Raised)
-                        .overflow_hidden()
-                        .relative()
-                })
-                .child(self.terminal_panel(window, cx))
-                // Laid over everything the session draws, so a terminal, a banner or a
-                // split never paints a square corner past the sheet's curve.
-                .when(inset, |sheet| sheet.child(sheet_corners()));
             return div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
                 .id("content.scroll")
                 .debug_selector(|| "content".to_owned())
                 .track_focus(self.destination_focus(destination))
-                .when(inset, |frame| {
-                    frame
-                        .bg(theme::swatch(palette::CHROME))
-                        .px(gutter)
-                        .pb(gutter)
-                })
-                .child(sheet);
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(self.terminal_panel(window, cx));
         }
         self.home_page(window, cx)
     }
@@ -23278,7 +23229,21 @@ impl ShelluneView {
                 .children(switch)
                 .children(other_side)
                 .child(div().flex_1())
-                .child(layout_toggle),
+                .child(layout_toggle)
+                .when(self.files_dock_capable(), |toolbar| {
+                    let (key, label, icon) = if self.files_focused() {
+                        ("files.mode.dock", strings.files_mode_dock, Icon::Terminal)
+                    } else {
+                        ("files.mode.focus", strings.files_mode_focus, Icon::Maximize)
+                    };
+                    toolbar.child(
+                        components::icon_only_button(icon, metrics)
+                            .id(key)
+                            .debug_selector(move || key.to_owned())
+                            .tooltip(components::tooltip(label))
+                            .on_click(cx.listener(|view, _, _, cx| view.files_toggle_focus(cx))),
+                    )
+                }),
         );
         let remote_edit_bar = self.files_remote_edit_bar(id, cx);
 
@@ -23718,6 +23683,7 @@ impl ShelluneView {
             self.markdown_selection.clear();
             self.drop_ai_pickers();
         }
+        self.last_side_panel = tab;
         self.session_side_panel = Some(tab);
         match tab {
             SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
@@ -23805,6 +23771,7 @@ impl ShelluneView {
         {
             self.toggle_files(session_id, cx);
         }
+        self.last_side_panel = tab;
         self.session_side_panel = Some(tab);
         match tab {
             SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
@@ -32448,24 +32415,21 @@ impl ShelluneView {
             .iter()
             .any(shellune_ssh::NegotiatedSecurity::has_weak_crypto);
         let all_pq = hops.iter().all(|hop| hop.post_quantum_kex);
+        // Normal negotiated details are available from the connection status.
         let (label, tone, selector) = if any_weak {
             (
                 strings.session_security_weak_badge,
                 Tone::Danger,
                 "session.security.weak",
             )
-        } else if all_pq {
-            (
-                strings.session_security_pq_badge,
-                Tone::Positive,
-                "session.security.pq",
-            )
-        } else {
+        } else if !all_pq {
             (
                 strings.session_security_classic_badge,
                 Tone::Warning,
                 "session.security.classic",
             )
+        } else {
+            return None;
         };
         let summary = hops
             .iter()
@@ -32494,11 +32458,14 @@ impl ShelluneView {
         if !self.security_popover_open {
             return None;
         }
-        let active = self.active?;
-        let hops = self.session_security.get(&active)?;
-        if hops.is_empty() {
-            return None;
-        }
+        let active = self.bar_session()?;
+        let session = self.workspace.session(active)?;
+        let hops = self
+            .session_security
+            .get(&active)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let (kind, _, _) = overlays::kind_badge_parts(PaneKind::of(session.kind()), self.strings());
         let strings = self.security_strings();
         let metrics = self.metrics();
         let viewport = window.viewport_size();
@@ -32513,6 +32480,8 @@ impl ShelluneView {
             .id("session.security.popover")
             .debug_selector(|| "session.security.popover".to_owned())
             .w(card_width)
+            .max_h(viewport.height - metrics.header_height() - edge * 3.0)
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(metrics.scale(spacing::TIGHT))
@@ -32534,7 +32503,11 @@ impl ShelluneView {
                             .text_size(metrics.label_size())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.session_security_title),
+                            .child(if self.workspace.locale() == Locale::Chinese {
+                                "连接详情"
+                            } else {
+                                "Connection details"
+                            }),
                     )
                     .child(
                         components::icon_only_button(Icon::Close, metrics)
@@ -32547,6 +32520,16 @@ impl ShelluneView {
                     ),
             );
 
+        card = card
+            .child(self.session_security_kv(kind, &self.target_of(session), metrics))
+            .when(!hops.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(strings.session_security_title),
+                )
+            });
         for (index, hop) in hops.iter().enumerate() {
             let hop_tone = if hop.has_weak_crypto() {
                 Tone::Danger
@@ -32561,6 +32544,7 @@ impl ShelluneView {
                 strings.session_security_pq_inactive
             };
             let mut hop_box = div()
+                .flex_none()
                 .flex()
                 .flex_col()
                 .gap(metrics.scale(spacing::HAIRLINE))
@@ -32639,7 +32623,7 @@ impl ShelluneView {
             card = card.child(hop_box);
         }
 
-        let top = metrics.header_height() + metrics.scale(spacing::BASE);
+        let bottom = metrics.header_height() + edge;
         Some(
             div()
                 .absolute()
@@ -32656,7 +32640,7 @@ impl ShelluneView {
                             cx.notify();
                         })),
                 )
-                .child(div().absolute().top(top).left(edge).child(card)),
+                .child(div().absolute().bottom(bottom).left(edge).child(card)),
         )
     }
 
@@ -34666,9 +34650,6 @@ pub(super) fn workspace_inset_sheet(
 
 /// The band of chrome around the session sheet, on its left, right and bottom.
 const SESSION_SHEET_GUTTER: f32 = 8.0;
-
-/// The narrowest window, before zoom, whose sessions sit on an inset sheet.
-const SESSION_SHEET_FROM_WIDTH: f32 = 800.0;
 
 /// How much of its own hue a host tile is washed with on light paper.
 const AVATAR_WASH_LIGHT: f32 = 0.12;

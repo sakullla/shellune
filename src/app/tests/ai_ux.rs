@@ -263,12 +263,30 @@ fn many_providers_share_one_drop_down_and_clearing_the_chat_asks_first(cx: &mut 
         "a long model name leaves attach and Send their room"
     );
     click(cx, "ai.provider.trigger");
+    assert!(cx.debug_bounds("ai.model.heading").is_some());
+    assert!(cx.debug_bounds("ai.model.manage").is_some());
+    assert!(cx.debug_bounds("ai.provider.pick.3.detail").is_some());
     click(cx, "ai.provider.pick.3");
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_active_provider_for_test()),
         Some(ids[3])
     );
     assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+
+    click(cx, "ai.provider.trigger");
+    type_into(cx, "picker.search", "bravo");
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_active_provider_for_test()),
+        Some(ids[3])
+    );
+    click(cx, "ai.provider.trigger");
+    type_into(cx, "picker.search", "bravo");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_active_provider_for_test()),
+        Some(ids[1])
+    );
 
     // An empty conversation offers examples that fill the composer.
     assert!(cx.debug_bounds("ai.empty_chat").is_some());
@@ -1258,6 +1276,7 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
 
     // MCP settings: the page scrolls down, so only its sides are measured.
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     check_every_theme_and_text_size(
         &view,
         cx,
@@ -2404,7 +2423,7 @@ fn the_side_panel_model_trigger_cuts_the_provider_before_the_model(cx: &mut Test
             "Fixture Anthropic",
             shellune_core::AiProtocol::Anthropic,
             "https://api.anthropic.example.invalid",
-            "claude-fixture",
+            "gpt-fixture",
         ),
     ] {
         book.create(name, protocol, url, model, false, false)
@@ -2438,8 +2457,8 @@ fn the_side_panel_model_trigger_cuts_the_provider_before_the_model(cx: &mut Test
         });
         cx.run_until_parked();
         let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
-        let model = natural_text_width(cx, "gpt-fixture", metrics.caption_size());
-        let provider = natural_text_width(cx, "Fixture OpenAI", metrics.label_size());
+        let model = natural_text_width(cx, "gpt-fixture", metrics.label_size());
+        let provider = natural_text_width(cx, "Fixture OpenAI", metrics.caption_size());
         let mut provider_cut_model_whole = false;
         let mut both_whole = false;
         let mut width = crate::app::view::SIDE_PANEL_MIN_WIDTH;
@@ -2454,8 +2473,8 @@ fn the_side_panel_model_trigger_cuts_the_provider_before_the_model(cx: &mut Test
             let panel = bounds_of(cx, "ai.side_panel");
             let toolbar = bounds_of(cx, "ai.toolbar");
             let trigger = bounds_of(cx, "ai.provider.trigger");
-            let label = bounds_of(cx, "ai.provider.trigger.label");
-            let detail = bounds_of(cx, "ai.provider.trigger.detail");
+            let model_bounds = bounds_of(cx, "ai.provider.trigger.label");
+            let provider_bounds = bounds_of(cx, "ai.provider.trigger.detail");
             assert_inside_horizontally(trigger, panel, &format!("{what}: the trigger"));
             assert_inside_horizontally(bounds_of(cx, "ai.send"), panel, &format!("{what}: Send"));
             assert!(
@@ -2463,20 +2482,18 @@ fn the_side_panel_model_trigger_cuts_the_provider_before_the_model(cx: &mut Test
                 "{what}: the composer's row is one line: {toolbar:?}"
             );
             assert!(
-                detail.right() <= trigger.right() + px(0.5),
-                "{what}: the model stays inside its trigger: {detail:?} in {trigger:?}"
+                model_bounds.right() <= trigger.right() + px(0.5),
+                "{what}: the model stays inside its trigger: {model_bounds:?} in {trigger:?}"
             );
-            let model_whole = detail.size.width + px(0.5) >= model;
-            if label.size.width > px(0.5) {
+            let model_whole = model_bounds.size.width + px(0.5) >= model;
+            if provider_bounds.size.width > px(0.5) {
                 assert!(
                     model_whole,
                     "{what}: the model is cut only after the provider is gone: \
-                     provider {label:?}, model {detail:?} for {model:?}"
+                     provider {provider_bounds:?}, model {model_bounds:?} for {model:?}"
                 );
             }
-            // The label carries the gap after it, so a whole provider is its text and
-            // that gap.
-            let provider_whole = label.size.width + px(0.5) >= provider;
+            let provider_whole = provider_bounds.size.width + px(0.5) >= provider;
             provider_cut_model_whole |= model_whole && !provider_whole;
             both_whole |= model_whole && provider_whole;
             width += 10.0;
@@ -2494,6 +2511,42 @@ fn the_side_panel_model_trigger_cuts_the_provider_before_the_model(cx: &mut Test
             .as_deref(),
         Some("Fixture OpenAI \u{00B7} gpt-fixture")
     );
+
+    // Two providers may offer the very same model name. The query must
+    // select the provider shown while keeping the saved global default.
+    let original = cx.update(|_, app| {
+        view.read(app)
+            .ai_providers_book_for_test()
+            .default_provider_id()
+    });
+    click(cx, "ai.provider.trigger");
+    type_into(cx, "picker.search", "anthropic gpt-fixture");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_model_tooltip_for_test())
+            .as_deref(),
+        Some("Fixture Anthropic · gpt-fixture")
+    );
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .ai_providers_book_for_test()
+            .default_provider_id()),
+        original
+    );
+    // A new conversation must never inherit a one-off provider choice.
+    // Returning to the original thread restores its own provider.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let previous = view.ai_conversation_id_for_test();
+            let selected = view.ai_active_provider_for_test();
+            assert_ne!(selected, original);
+            view.ai_new_thread(cx);
+            assert_eq!(view.ai_active_provider_for_test(), original);
+            view.ai_select_thread(previous, cx);
+            assert_eq!(view.ai_active_provider_for_test(), selected);
+        });
+    });
 }
 
 /// A question and the reply to it that read the same relative time say it once: the

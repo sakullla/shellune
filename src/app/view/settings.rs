@@ -384,6 +384,7 @@ pub(crate) enum Item {
     Sync,
     Modules,
     AiProviders,
+    AiRules,
     /// How the assistant works with terminals: the failure hint and redaction (R2, R5).
     TerminalLinkage,
     /// What the built-in assistant and MCP clients may do without asking (R4).
@@ -416,11 +417,18 @@ const TERMINAL: [Item; 12] = [
     Item::ExternalEditor,
 ];
 const CONNECTION: [Item; 2] = [Item::Policy, Item::Triggers];
-const WORKSPACE: [Item; 5] = [
+const AI_PAGES: [Item; 4] = [
+    Item::AiProviders,
+    Item::ToolPermissions,
+    Item::AiRules,
+    Item::McpServer,
+];
+const WORKSPACE: [Item; 6] = [
     Item::Modules,
     Item::AiProviders,
-    Item::McpServer,
     Item::ToolPermissions,
+    Item::AiRules,
+    Item::McpServer,
     Item::TerminalLinkage,
 ];
 const KEYS: [Item; 1] = [Item::Shortcuts];
@@ -563,6 +571,7 @@ impl Item {
             Self::Policy | Self::Triggers => Category::Connection,
             Self::Modules
             | Self::AiProviders
+            | Self::AiRules
             | Self::ToolPermissions
             | Self::TerminalLinkage
             | Self::McpServer => Category::Workspace,
@@ -586,6 +595,7 @@ impl Item {
                 | Self::Sync
                 | Self::Modules
                 | Self::AiProviders
+                | Self::AiRules
                 | Self::ToolPermissions
                 | Self::TerminalLinkage
                 | Self::McpServer
@@ -633,6 +643,7 @@ impl Item {
             Self::Sync => "sync",
             Self::Modules => "modules",
             Self::AiProviders => "ai-providers",
+            Self::AiRules => "ai-rules",
             Self::ToolPermissions => "tool-permissions",
             Self::TerminalLinkage => "terminal-linkage",
             Self::McpServer => "mcp-server",
@@ -681,12 +692,31 @@ impl Item {
             Self::ImportBackup => copy::backup_for(locale).settings_import,
             Self::Sync => copy::sync_for(locale).settings_title,
             Self::Modules => copy::ai_for(locale).settings_modules,
-            Self::AiProviders => copy::ai_for(locale).settings_providers,
+            Self::AiProviders => {
+                if locale == Locale::Chinese {
+                    "模型与连接"
+                } else {
+                    "Models & connections"
+                }
+            }
+            Self::AiRules => {
+                if locale == Locale::Chinese {
+                    "规则与快捷指令"
+                } else {
+                    "Rules & shortcuts"
+                }
+            }
             Self::ToolPermissions => copy::tool_policy_ux::tool_policy_for(locale).settings_item,
             Self::TerminalLinkage => {
                 copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_linkage_item
             }
-            Self::McpServer => copy::mcp_for(locale).settings_item,
+            Self::McpServer => {
+                if locale == Locale::Chinese {
+                    "外部接入 MCP"
+                } else {
+                    "External MCP"
+                }
+            }
             Self::Version => ux.settings_version,
             Self::Update => copy::update_for(locale).page_title,
         }
@@ -735,6 +765,13 @@ impl Item {
             Self::Sync => copy::sync_for(locale).settings_hint,
             Self::Modules => copy::ai_for(locale).settings_modules_hint,
             Self::AiProviders => copy::ai_for(locale).settings_providers_hint,
+            Self::AiRules => {
+                if locale == Locale::Chinese {
+                    "为全部对话或指定主机设置规则，管理可复用的斜杠指令。"
+                } else {
+                    "Set global or per-host instructions and manage reusable slash commands."
+                }
+            }
             Self::ToolPermissions => copy::tool_policy_ux::tool_policy_for(locale).settings_hint,
             Self::TerminalLinkage => {
                 copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_linkage_hint
@@ -812,7 +849,16 @@ impl SettingsNav {
 
     /// Whether `item` is currently rendered live in the focused single-category Settings page.
     pub(super) fn shows_item(&self, item: Item) -> bool {
-        self.category == item.category()
+        self.category == item.category() && (!AI_PAGES.contains(&item) || self.ai_page() == item)
+    }
+
+    fn ai_page(&self) -> Item {
+        let selected = self.current();
+        if AI_PAGES.contains(&selected) {
+            selected
+        } else {
+            Item::AiProviders
+        }
     }
 
     /// Leaves category-column keyboard mode when focus enters an inner page control.
@@ -1230,7 +1276,12 @@ impl ShelluneView {
         if let Some(item) = self.settings_pending_reveal_item.get() {
             let content_y = self.settings_item_offsets.borrow().get(&item).copied();
             if let Some(y) = content_y {
-                let pad = self.metrics().scale(spacing::BASE);
+                let pad = if AI_PAGES.contains(&item) {
+                    self.metrics().compact_control_height() * 2.0
+                        + self.metrics().scale(spacing::LOOSE)
+                } else {
+                    self.metrics().scale(spacing::BASE)
+                };
                 let target = (y - pad).max(px(0.0));
                 self.settings_scroll
                     .set_offset(gpui::point(px(0.0), -target));
@@ -1543,12 +1594,56 @@ impl ShelluneView {
         }
 
         for &item in category.items() {
-            if !item.own_page() || self.settings_item_hidden(item) {
+            if item == Item::AiProviders {
+                let mut pages = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .debug_selector(|| "settings.ai.navigation".to_owned());
+                for page in AI_PAGES {
+                    let idx = category
+                        .items()
+                        .iter()
+                        .position(|i| *i == page)
+                        .expect("workspace page");
+                    let selected = self.settings_nav.ai_page() == page;
+                    let key = format!("settings.ai.nav.{}", page.id());
+                    pages = pages.child(
+                        components::compact_button(
+                            page.label(locale),
+                            components::Variant::Ghost,
+                            metrics,
+                        )
+                        .id(SharedString::from(key.clone()))
+                        .debug_selector(move || key.clone())
+                        .when(selected, |button| {
+                            button
+                                .bg(theme::swatch(palette::ACCENT_TINT))
+                                .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.remember_ai_provider_editor_focus(window, cx);
+                                this.settings_select_item(category, idx, cx);
+                            },
+                        )),
+                    );
+                }
+                section = section.child(pages);
+            }
+            if !item.own_page()
+                || self.settings_item_hidden(item)
+                || !self.settings_nav.shows_item(item)
+            {
                 continue;
             }
             let is_highlighted = highlighted == Some(item);
             let selector = format!("settings.page.{}", item.id());
-            let named = !Self::single_named_item(category, locale);
+            let named = !AI_PAGES.contains(&item) && !Self::single_named_item(category, locale);
             let hint = item.hint(locale);
             section = section.child(
                 div()
@@ -1864,6 +1959,7 @@ impl ShelluneView {
             Item::Sync => self.sync_settings_page(cx),
             Item::Modules => self.settings_modules_page(cx),
             Item::AiProviders => self.settings_ai_providers_page(cx),
+            Item::AiRules => self.settings_ai_rules_page(cx),
             Item::ToolPermissions => self.settings_tool_permissions_page(cx),
             Item::TerminalLinkage => self.settings_terminal_linkage_page(cx),
             Item::McpServer => self.settings_mcp_server_page(cx),
@@ -2154,6 +2250,7 @@ impl ShelluneView {
             | Item::Sync
             | Item::Modules
             | Item::AiProviders
+            | Item::AiRules
             | Item::ToolPermissions
             | Item::TerminalLinkage
             | Item::McpServer
@@ -2217,8 +2314,34 @@ impl ShelluneView {
         let mcp_strings = copy::mcp_for(self.workspace.locale());
         // One flat group of three switches: the rows are the card's own, never boxed a
         // second time inside it (ADR-9).
+        let metrics = self.metrics();
+        let module_row =
+            |id: &'static str, label: &'static str, hint: &'static str, control: Div| {
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::BASE))
+                    .px(metrics.scale(spacing::BASE))
+                    .py(metrics.scale(spacing::TIGHT))
+                    .debug_selector(move || format!("settings.row.{id}"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(label),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.settings_hint_line(format!("settings.row.{id}.hint"), hint),
+                        ),
+                    )
+                    .child(control.flex_none())
+            };
         let mut rows = vec![
-            self.settings_row(
+            module_row(
                 "module-notes",
                 strings.module_notes_label,
                 strings.module_notes_hint,
@@ -2229,7 +2352,7 @@ impl ShelluneView {
                     |view, on, cx| view.set_notes_enabled(on, cx),
                 )),
             ),
-            self.settings_row(
+            module_row(
                 "module-ai",
                 strings.module_ai_label,
                 strings.module_ai_hint,
@@ -2240,7 +2363,7 @@ impl ShelluneView {
                     |view, on, cx| view.set_ai_enabled(on, cx),
                 )),
             ),
-            self.settings_row(
+            module_row(
                 "module-mcp",
                 mcp_strings.module_label,
                 mcp_strings.module_hint,
@@ -6651,14 +6774,18 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // Choosing Workspace from the single-level sidebar makes Modules, AiProviders, and
-        // McpServer all live on screen, so `shows_item` is true for every sibling item.
         click(cx, "settings.category.workspace");
         cx.update(|_, app| {
             let v = view.read(app);
             assert!(v.settings_nav.shows_item(Item::Modules));
             assert!(v.settings_nav.shows_item(Item::AiProviders));
+            assert!(!v.settings_nav.shows_item(Item::McpServer));
+        });
+        click(cx, "settings.ai.nav.mcp-server");
+        cx.update(|_, app| {
+            let v = view.read(app);
             assert!(v.settings_nav.shows_item(Item::McpServer));
+            assert!(!v.settings_nav.shows_item(Item::AiProviders));
         });
 
         // Choosing Security after visiting HostTrust keeps `is_security_keys_surface_visible()` true.

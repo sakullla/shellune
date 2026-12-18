@@ -3829,12 +3829,6 @@ pub struct UxStrings {
     pub home_quick_enter: &'static str,
     /// Tooltip of the keycap on the search's first match: what Enter does there
     pub home_enter_first_hint: &'static str,
-    /// Label of the strip of recently reached hosts above the whole list
-    pub home_recent_strip: &'static str,
-    /// Tooltip of one host in that strip: connect, with when it was last reached
-    pub home_recent_strip_hint: &'static str,
-    /// The strip's link to the full recent view
-    pub home_recent_strip_all: &'static str,
     /// The heading over the starting points a small book offers under its list.
     pub home_more_ways: &'static str,
     /// What an import from the SSH config does, under its tile.
@@ -4644,9 +4638,6 @@ impl UxStrings {
             self.home_quick_temporary_hint,
             self.home_quick_enter,
             self.home_enter_first_hint,
-            self.home_recent_strip,
-            self.home_recent_strip_hint,
-            self.home_recent_strip_all,
             self.home_more_ways,
             self.home_more_import_hint,
             self.home_more_restore_hint,
@@ -4979,7 +4970,7 @@ included",
     settings_sub_appearance: "Theme, language, text size, motion, and host system icons.",
     settings_sub_terminal: "Color scheme, installed fonts, typography, cursor, scrollback, and default shell.",
     settings_sub_connection: "SSH security profile, automatic reconnect, keepalive defaults, and global triggers.",
-    settings_sub_workspace: "Workspace modules, built-in AI providers, and the local MCP server.",
+    settings_sub_workspace: "Choose modules, connect a model, and review tool permissions.",
     settings_sub_keys: "Inspect, rebind, or restore every keyboard shortcut across the app.",
     settings_sub_notices: "Background tab indicators and desktop alerts for bells and long commands.",
     settings_sub_security: "Vault keys and passwords, SSH host trust, and lock policy.",
@@ -5324,9 +5315,6 @@ included",
     home_quick_temporary_hint: "Not saved · opens the sign-in",
     home_quick_enter: "Enter",
     home_enter_first_hint: "Enter connects to this host · ↑↓ to choose another",
-    home_recent_strip: "Recent",
-    home_recent_strip_hint: "Connect to {target} · {when}",
-    home_recent_strip_all: "View all",
     home_more_ways: "More ways to start",
     home_more_import_hint: "Bring in the hosts of ~/.ssh/config",
     home_more_restore_hint: "Hosts, keys and settings from a backup file",
@@ -5654,7 +5642,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     settings_sub_appearance: "界面主题、语言、文字缩放、动效与主机系统图标。",
     settings_sub_terminal: "终端配色、已安装字体、排版、光标、回滚缓冲与默认 Shell。",
     settings_sub_connection: "SSH 安全策略、断线自动重连、默认保活超时与全局触发器。",
-    settings_sub_workspace: "工作区模块开关、内置 AI 模型提供方与本地 MCP 服务。",
+    settings_sub_workspace: "选择工作区模块，连接模型并管理工具权限。",
     settings_sub_keys: "查看、修改、解绑或恢复应用内全部键盘快捷键。",
     settings_sub_notices: "后台标签页提醒与响铃、长命令完成的系统桌面通知。",
     settings_sub_security: "保险库密钥与密码、SSH 主机信任指纹与锁定策略。",
@@ -5999,9 +5987,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     home_quick_temporary_hint: "不保存 · 打开登录",
     home_quick_enter: "回车",
     home_enter_first_hint: "按回车连接这台主机 · ↑↓ 选择其他主机",
-    home_recent_strip: "最近",
-    home_recent_strip_hint: "连接到 {target} · {when}",
-    home_recent_strip_all: "查看全部",
     home_more_ways: "更多开始方式",
     home_more_import_hint: "导入 ~/.ssh/config 中的主机",
     home_more_restore_hint: "从备份文件恢复主机、密钥和设置",
@@ -9597,27 +9582,27 @@ macro_rules! ai_strings {
 
 ai_strings! {
     /// Settings category label
-    settings_category: "Workspace", "工作区扩展";
+    settings_category: "AI & workspace", "AI 与工作区";
     /// Settings item: module toggles (R1)
     settings_modules: "Feature modules", "功能模块开关";
     /// Settings item hint: module toggles
-    settings_modules_hint: "Independently enable or disable Runbook notes, the built-in AI assistant, and the local MCP server. Turning a module off stops active work and preserves all saved data.",
-        "独立启停运维笔记、内置 AI 助手与本地 MCP Server；关闭后中止活跃请求/监听并保留所有已保存数据。";
+    settings_modules_hint: "Turning off a module stops its activity and keeps saved data.",
+        "关闭模块会停止相关任务，已保存的数据会保留。";
     /// Toggle row: Runbook Notes
     module_notes_label: "Runbook notes", "运维笔记";
     /// Toggle row hint: Runbook Notes
-    module_notes_hint: "Markdown operational notes linked to hosts and groups with confirm-to-run command blocks. Saved notes are kept when turned off.",
-        "关联主机与分组的 Markdown 运维笔记及确认执行代码块；关闭后保留已存笔记。";
+    module_notes_hint: "Link notes to hosts and groups.",
+        "把 Markdown 笔记关联到主机或分组。";
     /// Toggle row: Built-in AI Assistant
     module_ai_label: "Built-in AI assistant", "内置 AI 助手";
     /// Toggle row hint: Built-in AI Assistant
-    module_ai_hint: "Explicit-context streaming AI assistant for terminal troubleshooting. Turning off cancels active requests and keeps providers, Vault keys, and local history.",
-        "按需附带上下文的流式终端排障助手；关闭后立即中止活跃请求，并保留提供商配置、密码库密钥与本机历史。";
+    module_ai_hint: "Share context for troubleshooting.",
+        "选择要发送的内容，让 AI 协助排障。";
     /// Settings item: AI providers (R5)
     settings_providers: "AI providers", "AI 模型提供商";
     /// Settings item hint: AI providers
-    settings_providers_hint: "Configure OpenAI Chat Completions, OpenAI Responses, and Anthropic endpoints. API keys are stored encrypted in the Vault; chat history stays local to this device.",
-        "配置 OpenAI Chat Completions、OpenAI Responses 与 Anthropic 模型端点。API Key 加密存入密码库，对话历史仅留本机。";
+    settings_providers_hint: "Add a provider, test the connection, then select a default model. Keys are encrypted in the vault.",
+        "添加提供商，测试连接后选择默认模型。密钥加密保存在密码库中。";
     /// Add provider button
     add_provider: "Add provider", "新增提供商";
     /// Edit provider button
@@ -10426,8 +10411,8 @@ mcp_strings! {
     /// R1 toggle row label in Feature Modules and MCP settings
     module_label: "Local MCP Server", "本地 MCP Server";
     /// R1 toggle row hint
-    module_hint: "Off by default. Turning it off immediately stops listening on 127.0.0.1, disconnects clients, and cancels pending approvals while preserving your port and Bearer Token.",
-        "默认关闭。关闭后立即停止 127.0.0.1 监听、断开已有客户端并取消待处理审批，同时保留端口与认证令牌配置。";
+    module_hint: "Off by default. Disabling disconnects clients and cancels requests.",
+        "默认关闭。关闭后停止本机监听、断开客户端并取消待审批请求。";
     /// Status row label
     status_label: "Listener status", "监听状态";
     /// Status badge: running

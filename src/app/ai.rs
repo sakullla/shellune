@@ -780,6 +780,8 @@ pub struct AiProviderEditor {
     pub model_problem: Option<String>,
     /// Validation beside the max output limit field.
     pub max_output_problem: Option<String>,
+    /// Shows additional models and generation settings.
+    pub advanced: bool,
     /// Inline persistence error, or a validation error with no single field.
     pub problem: Option<String>,
     /// Transient connection test result or running probe handle (never affects `is_dirty`).
@@ -1240,10 +1242,6 @@ const SCROLL_MOVED: f32 = 0.5;
 
 /// Interactive state of the Built-in AI Assistant panel & full-screen workspace (R1–R4, R10).
 pub struct AiPanelState {
-    /// Fallback user-selected provider override (per-conversation binding takes precedence).
-    pub selected_provider: Option<AiProviderId>,
-    /// Fallback user-selected model override.
-    pub selected_model: Option<String>,
     /// Per-conversation `(provider_id, model)` selection, including unpersisted drafts (R2).
     pub draft_models: HashMap<String, (AiProviderId, String)>,
     /// Per-conversation assistant mode (`true` = Troubleshooting Assistant, `false` = Pure Chat) (R3).
@@ -1274,6 +1272,8 @@ pub struct AiPanelState {
     pub pending_delete_thread: Option<String>,
     /// Whether Settings "Clear all local history" is awaiting inline confirmation (R4).
     pub pending_clear_all: bool,
+    /// Exposes history and provider removal controls only on demand.
+    pub manage_providers: bool,
     /// User message being edited for Edit & Resend: `(conversation_id, message_index)` (R4).
     pub editing_turn: Option<(String, usize)>,
     /// Snapshot of `(text, context)` saved before entering Edit & Resend, restored on cancel (R4).
@@ -1372,8 +1372,6 @@ impl AiPanelState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            selected_provider: None,
-            selected_model: None,
             draft_models: HashMap::new(),
             draft_assistant_modes: HashMap::new(),
             draft_threads: HashSet::new(),
@@ -1389,6 +1387,7 @@ impl AiPanelState {
             renaming_thread: None,
             pending_delete_thread: None,
             pending_clear_all: false,
+            manage_providers: false,
             editing_turn: None,
             edit_snapshot: None,
             drafts: HashMap::new(),

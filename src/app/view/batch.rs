@@ -3830,7 +3830,7 @@ impl ShelluneView {
     /// # Errors
     ///
     /// Returns the model's refusal when a step cannot be added, such as the step limit.
-    #[cfg(feature = "ui-capture")]
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn capture_batch_commands(
         &mut self,
         commands: &[&str],

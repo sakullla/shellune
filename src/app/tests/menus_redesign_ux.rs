@@ -320,7 +320,7 @@ async fn the_terminal_menu_keeps_its_rare_commands_under_more(cx: &mut TestAppCo
         "terminal.menu.more",
     );
     assert!(cx.debug_bounds("terminal.menu.trzsz_upload").is_none());
-    assert!(cx.debug_bounds("terminal.menu.log_plain").is_none());
+    assert!(cx.debug_bounds("terminal.menu.log_start").is_none());
 
     // The pointer resting on More opens it beside the menu.
     hover(cx, "terminal.menu.more");
@@ -332,8 +332,8 @@ async fn the_terminal_menu_keeps_its_rare_commands_under_more(cx: &mut TestAppCo
     );
     for item in [
         "terminal.menu.trzsz_upload",
-        "terminal.menu.log_plain",
-        "terminal.menu.log_raw",
+        "terminal.menu.log_start",
+        "terminal.menu.log_history",
     ] {
         assert_inside_box(bounds_of(cx, item), sub, item);
     }

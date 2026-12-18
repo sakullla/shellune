@@ -534,7 +534,8 @@ async fn the_host_form_saves_the_remote_integration_switch(cx: &mut TestAppConte
     let (_view, cx, dir) = dialog_view(cx, vec![host]);
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     click(cx, "hosts.advanced");
     scroll_into_view(cx, "hosts.editor.body", "hosts.editor.shell_integration.on");
     assert!(
