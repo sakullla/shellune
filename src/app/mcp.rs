@@ -139,6 +139,12 @@ impl<T> McpAsyncQueue<T> {
     }
 }
 
+/// Only the backend can attach a preflight. Never trust a client-supplied pane identity.
+pub struct ReviewedTerminalInput {
+    pub text: String,
+    pub preflight: TerminalSessionPreflight,
+}
+
 /// One backend RPC dispatched from the Tokio MCP server onto the GPUI window.
 pub enum McpBackendCall {
     ListHosts {
@@ -196,12 +202,12 @@ pub enum McpBackendCall {
     },
     InsertTerminalText {
         session_id: String,
-        text: String,
+        text: ReviewedTerminalInput,
         reply: oneshot::Sender<Result<InsertTerminalResult, McpBackendError>>,
     },
     ExecuteTerminalCommand {
         session_id: String,
-        command: String,
+        command: ReviewedTerminalInput,
         options: ExecuteCommandOptions,
         reply: oneshot::Sender<Result<ExecuteCommandResult, McpBackendError>>,
     },
@@ -220,7 +226,9 @@ pub enum McpBackendCall {
     },
     ResolveSftpTransport {
         session_id: String,
-        reply: oneshot::Sender<Result<(SharedSshTransport, String), McpBackendError>>,
+        reply: oneshot::Sender<
+            Result<(SharedSshTransport, TerminalSessionPreflight), McpBackendError>,
+        >,
     },
     PreflightConnectHost {
         host_id: String,
@@ -557,7 +565,7 @@ impl GpuiMcpBackend {
     async fn resolve_sftp_transport(
         queue: Arc<McpAsyncQueue<McpBackendCall>>,
         session_id: String,
-    ) -> Result<(SharedSshTransport, String), McpBackendError> {
+    ) -> Result<(SharedSshTransport, TerminalSessionPreflight), McpBackendError> {
         Self::call(queue, |reply| McpBackendCall::ResolveSftpTransport {
             session_id,
             reply,
@@ -747,11 +755,25 @@ impl McpBackend for GpuiMcpBackend {
         session_id: String,
         text: String,
     ) -> BoxFuture<'_, Result<InsertTerminalResult, McpBackendError>> {
+        Box::pin(async move {
+            let preflight = self
+                .preflight_terminal_session_info(session_id.clone())
+                .await?;
+            self.insert_reviewed_text(session_id, text, preflight).await
+        })
+    }
+
+    fn insert_reviewed_text(
+        &self,
+        session_id: String,
+        text: String,
+        preflight: TerminalSessionPreflight,
+    ) -> BoxFuture<'_, Result<InsertTerminalResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(Self::call(queue, |reply| {
             McpBackendCall::InsertTerminalText {
                 session_id,
-                text,
+                text: ReviewedTerminalInput { text, preflight },
                 reply,
             }
         }))
@@ -775,11 +797,30 @@ impl McpBackend for GpuiMcpBackend {
         command: String,
         options: ExecuteCommandOptions,
     ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
+        Box::pin(async move {
+            let preflight = self
+                .preflight_terminal_session_info(session_id.clone())
+                .await?;
+            self.execute_reviewed_command(session_id, command, options, preflight)
+                .await
+        })
+    }
+
+    fn execute_reviewed_command(
+        &self,
+        session_id: String,
+        command: String,
+        options: ExecuteCommandOptions,
+        preflight: TerminalSessionPreflight,
+    ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(Self::call(queue, move |reply| {
             McpBackendCall::ExecuteTerminalCommand {
                 session_id,
-                command,
+                command: ReviewedTerminalInput {
+                    text: command,
+                    preflight,
+                },
                 options,
                 reply,
             }
@@ -825,10 +866,17 @@ impl McpBackend for GpuiMcpBackend {
         &self,
         session_id: String,
     ) -> BoxFuture<'_, Result<String, McpBackendError>> {
+        Box::pin(async move { Ok(self.preflight_sftp_target(session_id).await?.label) })
+    }
+
+    fn preflight_sftp_target(
+        &self,
+        session_id: String,
+    ) -> BoxFuture<'_, Result<TerminalSessionPreflight, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(async move {
-            let (_transport, label) = Self::resolve_sftp_transport(queue, session_id).await?;
-            Ok(label)
+            let (_, target) = Self::resolve_sftp_transport(queue, session_id).await?;
+            Ok(target)
         })
     }
 
@@ -1268,6 +1316,8 @@ pub enum McpStop {
     ApprovalNext,
     /// Clickable target session jump or note preview toggle in the banner.
     ApprovalTarget,
+    /// Collapse the prompt to its title without resolving the request.
+    ApprovalToggle,
     /// Toggle inline payload editing in the approval banner.
     ApprovalEdit,
     /// Copy the approval payload content.
@@ -1276,6 +1326,10 @@ pub enum McpStop {
     ApprovalExpand,
     /// Inline payload editor text area in the approval banner.
     ApprovalEditInput,
+    /// Disclose additional grant options, navigate to permissions, or explicitly grant.
+    ApprovalGrants,
+    ApprovalManage,
+    ApprovalAlways,
     /// Optional rejection reason text field in the approval banner.
     ApprovalDenyReason,
     /// The "▾" beside Reject: its menu holds "Reject with a reason…" and, with more
@@ -1305,10 +1359,14 @@ impl McpStop {
             Self::ApprovalPrev
                 | Self::ApprovalNext
                 | Self::ApprovalTarget
+                | Self::ApprovalToggle
                 | Self::ApprovalEdit
                 | Self::ApprovalCopy
                 | Self::ApprovalExpand
                 | Self::ApprovalEditInput
+                | Self::ApprovalGrants
+                | Self::ApprovalManage
+                | Self::ApprovalAlways
                 | Self::ApprovalDenyReason
                 | Self::ApprovalDenyMenu
                 | Self::ApprovalDeny
@@ -1321,10 +1379,14 @@ impl McpStop {
         Self::ApprovalPrev,
         Self::ApprovalNext,
         Self::ApprovalTarget,
+        Self::ApprovalToggle,
         Self::ApprovalEdit,
         Self::ApprovalCopy,
         Self::ApprovalExpand,
         Self::ApprovalEditInput,
+        Self::ApprovalGrants,
+        Self::ApprovalManage,
+        Self::ApprovalAlways,
         Self::ApprovalDenyReason,
         Self::ApprovalDenyMenu,
         Self::ApprovalDeny,
@@ -1366,10 +1428,14 @@ impl McpStop {
         Self::ApprovalPrev,
         Self::ApprovalNext,
         Self::ApprovalTarget,
+        Self::ApprovalToggle,
         Self::ApprovalEdit,
         Self::ApprovalCopy,
         Self::ApprovalExpand,
         Self::ApprovalEditInput,
+        Self::ApprovalGrants,
+        Self::ApprovalManage,
+        Self::ApprovalAlways,
         Self::ApprovalDenyReason,
         Self::ApprovalDenyMenu,
         Self::ApprovalDeny,
@@ -1439,6 +1505,10 @@ pub struct McpController {
     pub approval_edit_request: Option<Uuid>,
     /// Request whose edited text is currently loaded into [`Self::approval_edit_area`].
     pub approval_edited_for: Option<Uuid>,
+    /// Short-lived disclosure and confirmation are bound to the concrete request.
+    pub approval_minimized: Option<Uuid>,
+    pub approval_grants_open: Option<Uuid>,
+    pub approval_recheck: Option<(Uuid, String)>,
     /// Multi-line inline payload editor for approval-gated operations (R8).
     pub approval_edit_area: Entity<TextArea>,
     /// Optional rejection reason text field in the approval banner (R8).
@@ -1565,6 +1635,9 @@ impl McpController {
             approval_expanded: None,
             approval_edit_request: None,
             approval_edited_for: None,
+            approval_minimized: None,
+            approval_grants_open: None,
+            approval_recheck: None,
             approval_edit_area,
             approval_deny_reason_field,
             #[cfg(feature = "ui-capture")]
@@ -1828,6 +1901,19 @@ impl McpController {
         }
         if self.approval_edit_request.is_some_and(|id| !has(id)) {
             self.approval_edit_request = None;
+        }
+        if self.approval_minimized.is_some_and(|id| !has(id)) {
+            self.approval_minimized = None;
+        }
+        if self.approval_grants_open.is_some_and(|id| !has(id)) {
+            self.approval_grants_open = None;
+        }
+        if self
+            .approval_recheck
+            .as_ref()
+            .is_some_and(|(id, _)| !has(*id))
+        {
+            self.approval_recheck = None;
         }
         if self.approval_edited_for.is_some_and(|id| !has(id)) {
             self.approval_edited_for = None;

@@ -1727,7 +1727,7 @@ async fn dispatch_tool_call_inner(
 
             let operation = ApprovalOperation::InsertTerminalText {
                 session_id: args.session_id.clone(),
-                session_label: preflight.label,
+                session_label: preflight.label.clone(),
                 text: args.text.clone(),
             };
             let target = Some(operation.target_label());
@@ -1739,6 +1739,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation.clone(),
                 context,
+                preflight.session_tag,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -1782,7 +1783,7 @@ async fn dispatch_tool_call_inner(
             };
 
             match backend
-                .insert_terminal_text(args.session_id, final_text)
+                .insert_reviewed_text(args.session_id, final_text, preflight)
                 .await
             {
                 Ok(result) => ToolDispatchResult::approved_ok(
@@ -1826,7 +1827,7 @@ async fn dispatch_tool_call_inner(
 
             let operation = ApprovalOperation::ExecuteTerminalCommand {
                 session_id: args.session_id.clone(),
-                session_label: preflight.label,
+                session_label: preflight.label.clone(),
                 command: args.command.clone(),
             };
             let target = Some(operation.target_label());
@@ -1838,6 +1839,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation.clone(),
                 context,
+                preflight.session_tag,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -1880,24 +1882,14 @@ async fn dispatch_tool_call_inner(
                 (args.command, initial_high_risk)
             };
 
-            let exec_res = if wait_for_completion {
-                backend
-                    .execute_terminal_command_with_options(
-                        args.session_id,
-                        final_command,
-                        ExecuteCommandOptions {
-                            wait_for_completion: true,
-                            wait_timeout_secs: Some(
-                                wait_timeout_secs.unwrap_or(DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS),
-                            ),
-                        },
-                    )
-                    .await
-            } else {
-                backend
-                    .execute_terminal_command(args.session_id, final_command)
-                    .await
+            let options = ExecuteCommandOptions {
+                wait_for_completion,
+                wait_timeout_secs: wait_for_completion
+                    .then_some(wait_timeout_secs.unwrap_or(DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS)),
             };
+            let exec_res = backend
+                .execute_reviewed_command(args.session_id, final_command, options, preflight)
+                .await;
 
             match exec_res {
                 Ok(mut result) => {
@@ -1951,6 +1943,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
+                None,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2043,6 +2036,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
+                None,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2136,6 +2130,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
+                None,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2200,10 +2195,7 @@ async fn dispatch_tool_call_inner(
                     "content exceeds the {MAX_SFTP_WRITE_BYTES}-byte limit"
                 ));
             }
-            let session_label = match backend
-                .preflight_sftp_session(args.session_id.clone())
-                .await
-            {
+            let preflight = match backend.preflight_sftp_target(args.session_id.clone()).await {
                 Ok(label) => label,
                 Err(error) => {
                     return ToolDispatchResult::backend_err(
@@ -2215,7 +2207,7 @@ async fn dispatch_tool_call_inner(
             };
             let operation = ApprovalOperation::SftpWriteFile {
                 session_id: args.session_id.clone(),
-                session_label,
+                session_label: preflight.label,
                 remote_path: args.path.clone(),
                 content: args.content.clone(),
             };
@@ -2227,6 +2219,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
+                preflight.session_tag,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2296,10 +2289,7 @@ async fn dispatch_tool_call_inner(
             if let Err(msg) = validate_non_empty_path("remote_path", &args.remote_path) {
                 return ToolDispatchResult::invalid_params(msg);
             }
-            let session_label = match backend
-                .preflight_sftp_session(args.session_id.clone())
-                .await
-            {
+            let preflight = match backend.preflight_sftp_target(args.session_id.clone()).await {
                 Ok(label) => label,
                 Err(error) => {
                     return ToolDispatchResult::backend_err(
@@ -2311,7 +2301,7 @@ async fn dispatch_tool_call_inner(
             };
             let operation = ApprovalOperation::SftpUploadFile {
                 session_id: args.session_id.clone(),
-                session_label,
+                session_label: preflight.label,
                 local_path: args.local_path.clone(),
                 remote_path: args.remote_path.clone(),
             };
@@ -2323,6 +2313,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation,
                 ApprovalContext::default(),
+                preflight.session_tag,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2360,10 +2351,7 @@ async fn dispatch_tool_call_inner(
             if let Err(msg) = validate_non_empty_path("local_path", &args.local_path) {
                 return ToolDispatchResult::invalid_params(msg);
             }
-            let session_label = match backend
-                .preflight_sftp_session(args.session_id.clone())
-                .await
-            {
+            let preflight = match backend.preflight_sftp_target(args.session_id.clone()).await {
                 Ok(label) => label,
                 Err(error) => {
                     return ToolDispatchResult::backend_err(
@@ -2375,7 +2363,7 @@ async fn dispatch_tool_call_inner(
             };
             let operation = ApprovalOperation::SftpDownloadFile {
                 session_id: args.session_id.clone(),
-                session_label,
+                session_label: preflight.label,
                 remote_path: args.remote_path.clone(),
                 local_path: args.local_path.clone(),
             };
@@ -2385,6 +2373,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation,
                 ApprovalContext::default(),
+                preflight.session_tag,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2420,10 +2409,7 @@ async fn dispatch_tool_call_inner(
                 return ToolDispatchResult::invalid_params(msg);
             }
             let recursive = args.recursive.unwrap_or(false);
-            let session_label = match backend
-                .preflight_sftp_session(args.session_id.clone())
-                .await
-            {
+            let preflight = match backend.preflight_sftp_target(args.session_id.clone()).await {
                 Ok(label) => label,
                 Err(error) => {
                     return ToolDispatchResult::backend_err(
@@ -2435,7 +2421,7 @@ async fn dispatch_tool_call_inner(
             };
             let operation = ApprovalOperation::SftpDeletePath {
                 session_id: args.session_id.clone(),
-                session_label,
+                session_label: preflight.label,
                 remote_path: args.path.clone(),
                 recursive,
             };
@@ -2447,6 +2433,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation,
                 ApprovalContext::default(),
+                preflight.session_tag,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2484,10 +2471,7 @@ async fn dispatch_tool_call_inner(
             if let Err(msg) = validate_non_empty_path("to_path", &args.to_path) {
                 return ToolDispatchResult::invalid_params(msg);
             }
-            let session_label = match backend
-                .preflight_sftp_session(args.session_id.clone())
-                .await
-            {
+            let preflight = match backend.preflight_sftp_target(args.session_id.clone()).await {
                 Ok(label) => label,
                 Err(error) => {
                     return ToolDispatchResult::backend_err(
@@ -2499,7 +2483,7 @@ async fn dispatch_tool_call_inner(
             };
             let operation = ApprovalOperation::SftpRenamePath {
                 session_id: args.session_id.clone(),
-                session_label,
+                session_label: preflight.label,
                 from_path: args.from_path.clone(),
                 to_path: args.to_path.clone(),
             };
@@ -2511,6 +2495,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation,
                 ApprovalContext::default(),
+                preflight.session_tag,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2560,6 +2545,7 @@ async fn dispatch_tool_call_inner(
                 caller,
                 operation,
                 ApprovalContext::default(),
+                None,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2582,7 +2568,7 @@ async fn dispatch_tool_call_inner(
     }
 }
 
-fn validate_terminal_draft_text(text: &str) -> Result<(), String> {
+pub(crate) fn validate_terminal_draft_text(text: &str) -> Result<(), String> {
     if text.is_empty() {
         return Err("text must not be empty".to_owned());
     }
@@ -2597,7 +2583,7 @@ fn validate_terminal_draft_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_terminal_command(command: &str) -> Result<(), String> {
+pub(crate) fn validate_terminal_command(command: &str) -> Result<(), String> {
     if command.trim().is_empty() {
         return Err("command must not be empty".to_owned());
     }
@@ -2643,6 +2629,7 @@ async fn await_approval(
     caller: McpCallerInfo,
     operation: ApprovalOperation,
     context: ApprovalContext,
+    session_tag: Option<shellune_core::EventTag>,
     approval_gate: &dyn ApprovalGate,
     timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -2654,11 +2641,7 @@ async fn await_approval(
         return Err(ApprovalError::Cancelled.into());
     }
 
-    let command = match &operation {
-        ApprovalOperation::ExecuteTerminalCommand { command, .. } => Some(command.as_str()),
-        ApprovalOperation::InsertTerminalText { text, .. } => Some(text.as_str()),
-        _ => None,
-    };
+    let command = operation.terminal_input();
     let high_risk = assess_approval_risk_with_context(&operation, context).is_high();
     match policy
         .handle
@@ -2677,7 +2660,7 @@ async fn await_approval(
     let request = ApprovalRequest {
         request_id: Uuid::new_v4(),
         caller,
-        operation,
+        operation: operation.clone(),
         timeout_secs,
     };
 
@@ -2688,7 +2671,7 @@ async fn await_approval(
         let mut request_cancelled_fut = std::pin::pin!(request_cancelled_rx.changed());
         let mut token_epoch_fut = std::pin::pin!(token_epoch_rx.changed());
         let mut sleep_fut = std::pin::pin!(tokio::time::sleep(timeout));
-        let mut approval_fut = approval_gate.request_approval_with_context(request, context);
+        let mut approval_fut = approval_gate.request_for_session(request, context, session_tag);
 
         enum WaitOutcome {
             Cancelled,
@@ -2721,11 +2704,29 @@ async fn await_approval(
         }
     };
 
-    match decision {
-        ApprovalDecision::Approved => Ok(None),
-        ApprovalDecision::ApprovedWithEdit(payload) => Ok(Some(payload)),
-        ApprovalDecision::Denied { reason } => Err(ApprovalError::Denied { reason }.into()),
+    let edit = match decision {
+        ApprovalDecision::Approved => None,
+        ApprovalDecision::ApprovedWithEdit(payload) => Some(payload),
+        ApprovalDecision::Denied { reason } => return Err(ApprovalError::Denied { reason }.into()),
+    };
+    // A human can change the command and the policy can change while the
+    // prompt is open. Neither path can override an explicit denial.
+    let final_op = match &edit {
+        Some(payload) => operation
+            .apply_edit(payload)
+            .map_err(|reason| ApprovalError::Denied {
+                reason: Some(reason),
+            })?,
+        None => operation,
+    };
+    if let PolicyDecision::Deny(reason) = policy.handle.snapshot().decide(
+        final_op.tool_name(),
+        final_op.terminal_input(),
+        assess_approval_risk_with_context(&final_op, context).is_high(),
+    ) {
+        return Err(GateError::Policy(reason));
     }
+    Ok(edit)
 }
 
 /// The tool policy in force for one tool call, and whether it let the call run

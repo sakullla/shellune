@@ -42,6 +42,7 @@ use shellune_terminal::{BlockStatus, CommandBlockId};
 use super::ShelluneView;
 use super::notes::AI_MODAL_WIDTH;
 use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
+use crate::app::ai::ai_read_approval_risk;
 use crate::app::ai::{
     AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState, AiFailureKind, AiLastRequest,
     AiModelsFetchState, AiPendingOperation, AiPendingToolApproval, AiProviderEditor,
@@ -51,7 +52,6 @@ use crate::app::ai::{
     estimate_tokens, filter_model_candidates, format_compact_tokens, format_conversation_markdown,
     is_protocol_default_base_url, new_draft_thread_id, parse_optional_output_limit,
 };
-use crate::app::ai::{ai_policy_command, ai_read_approval_risk};
 use crate::app::components::{self, ButtonSize, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
@@ -134,6 +134,13 @@ const AI_MODEL_SHARE: f32 = 0.7;
 /// Minimum interval between intermediate streaming UI repaints (~30 fps).
 /// First token and stream completion always paint immediately with zero delay.
 const AI_STREAM_PAINT_INTERVAL: Duration = Duration::from_millis(33);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalScope {
+    Once,
+    Chat,
+    Always,
+}
 
 /// How `ai_dispatch` records the user turn in device-local history (R4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3781,6 +3788,21 @@ impl ShelluneView {
             }
         };
 
+        if let Err(reason) = operation.validate_terminal_input() {
+            self.ai_finish_tool_call(
+                conv_id,
+                call,
+                Some(ai_operation_target_label(&operation)),
+                "error",
+                input_summary,
+                reason,
+                false,
+                true,
+                0,
+                cx,
+            );
+            return;
+        }
         let risk = assess_approval_risk_with_context(&operation, approval_ctx);
         let requires_explicit = ai_approval_requires_explicit_gate(&risk);
         let tool_category = operation.tool_name().to_owned();
@@ -3789,7 +3811,7 @@ impl ShelluneView {
         // call it allows runs; high risk always comes back as Ask (R4).
         match self.tool_policy().decide(
             &tool_category,
-            ai_policy_command(&operation),
+            operation.terminal_input(),
             requires_explicit,
         ) {
             PolicyDecision::Deny(reason) => {
@@ -3841,8 +3863,19 @@ impl ShelluneView {
                 let updated_text = area.read(cx).text().to_owned();
                 if let Some(stream) = this.ai_panel.streams.get_mut(&conv_for_obs)
                     && let Some(pending) = stream.current_approval.as_mut()
+                    && pending
+                        .payload_editor
+                        .as_ref()
+                        .is_some_and(|current| current.entity_id() == area.entity_id())
                     && let AiPendingOperation::Write(operation) = &pending.operation
                 {
+                    if pending
+                        .recheck
+                        .as_ref()
+                        .is_some_and(|text| text != &updated_text)
+                    {
+                        pending.recheck = None;
+                    }
                     let preview_op = ai_apply_edited_payload(operation, &updated_text);
                     pending.risk = assess_approval_risk_with_context(&preview_op, pending.context);
                     cx.notify();
@@ -3880,8 +3913,20 @@ impl ShelluneView {
             copy::ai_for(self.workspace.locale()).approval_deny_reason_placeholder;
         let deny_reason = cx.new(|cx| TextField::new(deny_placeholder, cx));
 
+        let session_tag = operation.session_id().and_then(|id| {
+            self.internal_tool_preflight_terminal(id, cx)
+                .ok()?
+                .session_tag
+        });
         if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
             stream.current_approval = Some(AiPendingToolApproval {
+                session_tag,
+                deny_focus: cx.focus_handle().tab_stop(true),
+                editing: false,
+                options_open: false,
+                expanded: false,
+                reason_open: false,
+                recheck: None,
                 call,
                 operation,
                 context,
@@ -4144,15 +4189,106 @@ impl ShelluneView {
         }
     }
 
-    /// Approves the currently pending inline tool call for `conv_id`, applying any
-    /// edited payload and optionally granting per-session allow ONLY if the final
-    /// edited operation is NOT high-risk (R3, R11).
-    pub fn ai_approve_pending_tool(
+    /// Every button is bound to this card's unique entity. A late click for a
+    /// previous tool in the same chat must never answer the next request.
+    fn ai_pending_card_mut(
         &mut self,
         conv_id: &str,
-        allow_for_session: bool,
+        id: gpui::EntityId,
+    ) -> Option<&mut AiPendingToolApproval> {
+        self.ai_panel
+            .streams
+            .get_mut(conv_id)?
+            .current_approval
+            .as_mut()
+            .filter(|p| p.deny_reason.entity_id() == id)
+    }
+
+    fn ai_approve_pending_tool(
+        &mut self,
+        conv_id: &str,
+        id: gpui::EntityId,
+        scope: ApprovalScope,
         cx: &mut Context<Self>,
     ) {
+        let Some(pending) = self
+            .ai_panel
+            .streams
+            .get(conv_id)
+            .and_then(|s| s.current_approval.as_ref())
+            .filter(|p| p.deny_reason.entity_id() == id)
+        else {
+            return;
+        };
+        let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
+        if scope != ApprovalScope::Once && !pending.options_open {
+            return;
+        }
+        let mut context = pending.context;
+        if let Some(sid) = pending.operation.session_id() {
+            let current = self
+                .internal_tool_preflight_terminal(sid, cx)
+                .ok()
+                .filter(|info| {
+                    info.session_tag.is_some() && info.session_tag == pending.session_tag
+                });
+            let Some(current) = current else {
+                self.toast(Tone::Warning, words.approval_stale, None, cx);
+                self.ai_reject_pending_tool(conv_id, id, Some(words.approval_stale), cx);
+                return;
+            };
+            context.is_alternate_screen = current.is_alternate_screen;
+        }
+        let final_op = match &pending.operation {
+            AiPendingOperation::Read { .. } => None,
+            AiPendingOperation::Write(operation) => {
+                let updated = match &pending.payload_editor {
+                    Some(editor) => ai_apply_edited_payload(operation, editor.read(cx).text()),
+                    None => operation.clone(),
+                };
+                if let Err(reason) = updated.validate_terminal_input() {
+                    self.toast(Tone::Warning, words.approval_invalid, Some(reason), cx);
+                    return;
+                }
+                if !self.approval_host_is_current(&updated) {
+                    self.toast(Tone::Warning, words.approval_stale, None, cx);
+                    self.ai_reject_pending_tool(conv_id, id, Some(words.approval_stale), cx);
+                    return;
+                }
+                Some(updated)
+            }
+        };
+        let tool = pending.operation.tool_name().to_owned();
+        let risk = final_op
+            .as_ref()
+            .map(|op| assess_approval_risk_with_context(op, context));
+        let decision = self.tool_policy().decide(
+            &tool,
+            final_op
+                .as_ref()
+                .and_then(ApprovalOperation::terminal_input),
+            risk.as_ref().is_some_and(|risk| risk.is_high()),
+        );
+        if !matches!(decision, PolicyDecision::Deny(_))
+            && let (Some(updated), Some(risk), AiPendingOperation::Write(original)) =
+                (&final_op, risk, &pending.operation)
+            && risk.is_high()
+            && (scope != ApprovalScope::Once
+                || ((updated != original || context != pending.context)
+                    && pending.recheck.as_deref() != Some(updated.full_content())))
+        {
+            if let Some(card) = self.ai_pending_card_mut(conv_id, id) {
+                card.context = context;
+                card.risk = risk;
+                card.recheck = Some(updated.full_content().to_owned());
+                card.expanded = true;
+                card.options_open = false;
+                card.editing = false;
+            }
+            self.toast(Tone::Warning, words.approval_changed, None, cx);
+            cx.notify();
+            return;
+        }
         let Some(pending) = self
             .ai_panel
             .streams
@@ -4161,75 +4297,64 @@ impl ShelluneView {
         else {
             return;
         };
-        let operation = match pending.operation {
-            AiPendingOperation::Write(operation) => operation,
-            AiPendingOperation::Read {
-                tool_name,
-                session_id,
-                mut args,
-                ..
-            } => {
-                // The read goes to the session the card named, even when the model
-                // left it out and another session became active meanwhile. A read
-                // changes nothing, so it carries no risk to re-check.
-                if let Some(object) = args.as_object_mut() {
-                    object.insert(
-                        "session_id".to_owned(),
-                        serde_json::Value::String(session_id),
-                    );
-                }
-                if allow_for_session {
-                    self.ai_panel.allow_tool_in_session(conv_id, &tool_name);
-                }
-                self.ai_execute_read_only_tool(conv_id, pending.call, args, cx);
-                return;
-            }
-        };
-        let final_op = match pending.payload_editor.as_ref() {
-            Some(editor) => {
-                let edited = editor.read(cx).text().to_owned();
-                ai_apply_edited_payload(&operation, &edited)
-            }
-            None => operation,
-        };
-        // Re-evaluate risk on the FINAL payload before honoring session allow (R3, R11).
-        let final_risk = assess_approval_risk_with_context(&final_op, pending.context);
-        if allow_for_session && !ai_approval_requires_explicit_gate(&final_risk) {
-            self.ai_panel
-                .allow_tool_in_session(conv_id, final_op.tool_name());
-        }
-        self.ai_execute_approved_operation(
-            conv_id,
-            pending.call,
-            final_op,
-            pending.execute_options,
-            pending.started_at,
-            cx,
-        );
-    }
-
-    /// Approves the pending call and sets its capability to always allow, so later
-    /// calls of that kind run without a card unless they are high risk (R4). The
-    /// card offers this only for a call that is not high risk; Settings › AI action
-    /// permissions takes it back.
-    pub fn ai_approve_pending_always(&mut self, conv_id: &str, cx: &mut Context<Self>) {
-        let capability = self
-            .ai_panel
-            .streams
-            .get(conv_id)
-            .and_then(|stream| stream.current_approval.as_ref())
-            .filter(|pending| !ai_approval_requires_explicit_gate(&pending.risk))
-            .and_then(|pending| Capability::for_tool(pending.operation.tool_name()));
-        let Some(capability) = capability else {
+        if let PolicyDecision::Deny(reason) = decision {
+            let target = Some(ai_pending_target_label(&pending.operation));
+            let summary = self.ai_redacted_summary(
+                final_op
+                    .as_ref()
+                    .and_then(ApprovalOperation::terminal_input)
+                    .unwrap_or(&pending.call.arguments),
+            );
+            self.ai_refuse_by_policy(conv_id, pending.call, target, summary, &reason, cx);
+            self.toast(Tone::Warning, words.tool_status_policy_denied, None, cx);
             return;
-        };
-        self.always_allow_capability(capability, cx);
-        self.ai_approve_pending_tool(conv_id, false, cx);
+        }
+        match scope {
+            ApprovalScope::Once => {}
+            ApprovalScope::Chat => self.ai_panel.allow_tool_in_session(conv_id, &tool),
+            ApprovalScope::Always => {
+                if let Some(capability) = Capability::for_tool(&tool) {
+                    self.always_allow_capability(capability, cx);
+                }
+            }
+        }
+        if let Some(operation) = final_op {
+            self.ai_execute_approved_operation(
+                conv_id,
+                pending.call,
+                operation,
+                pending.execute_options,
+                pending.started_at,
+                cx,
+            );
+        } else if let AiPendingOperation::Read {
+            session_id,
+            mut args,
+            ..
+        } = pending.operation
+        {
+            if let Some(object) = args.as_object_mut() {
+                object.insert(
+                    "session_id".to_owned(),
+                    serde_json::Value::String(session_id),
+                );
+            }
+            self.ai_execute_read_only_tool(conv_id, pending.call, args, cx);
+        }
     }
 
-    /// Denies the currently pending inline tool call for `conv_id`, passing the optional
-    /// user deny reason back to the model so it can adjust its plan (R3).
-    pub fn ai_deny_pending_tool(&mut self, conv_id: &str, cx: &mut Context<Self>) {
+    /// Only an explicit rejection shares the reason field with the model. A
+    /// failed preflight reports the failure and leaves any draft reason private.
+    fn ai_reject_pending_tool(
+        &mut self,
+        conv_id: &str,
+        id: gpui::EntityId,
+        failure: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_pending_card_mut(conv_id, id).is_none() {
+            return;
+        }
         let Some(pending) = self
             .ai_panel
             .streams
@@ -4241,7 +4366,9 @@ impl ShelluneView {
         let reason = pending.deny_reason.read(cx).text().trim().to_owned();
         let target = Some(ai_pending_target_label(&pending.operation));
         let input_summary = self.ai_redacted_summary(&pending.call.arguments);
-        let feedback = if reason.is_empty() {
+        let feedback = if let Some(failure) = failure {
+            failure.to_owned()
+        } else if reason.is_empty() {
             "User denied this tool request.".to_owned()
         } else {
             format!("User denied this tool request. Reason: {reason}")
@@ -4251,7 +4378,7 @@ impl ShelluneView {
             conv_id,
             pending.call,
             target,
-            "denied",
+            if failure.is_some() { "error" } else { "denied" },
             input_summary,
             feedback,
             false,
@@ -5517,8 +5644,28 @@ impl ShelluneView {
             .min_w_0()
             .when(!fullscreen, |d| d.gap(metrics.scale(spacing::TIGHT)))
             .when(fills, |d| d.h_full().min_h_0())
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let m = &event.keystroke.modifiers;
+                // Enter the review on its safe answer. Receiving a request must
+                // never move typing focus away from the terminal or composer.
+                if event.keystroke.key == "tab"
+                    && m.shift
+                    && m.number_of_modifiers() == 1
+                    && this
+                        .ai_panel
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|area| area.read(cx).focus_handle().is_focused(window))
+                    && let Some(pending) = this
+                        .ai_panel
+                        .streams
+                        .get(&this.ai_conversation_id())
+                        .and_then(|s| s.current_approval.as_ref())
+                {
+                    cx.stop_propagation();
+                    window.focus(&pending.deny_focus);
+                    return;
+                }
                 if event.keystroke.key == "f" && m.number_of_modifiers() == 1 && m.secondary() {
                     cx.stop_propagation();
                     this.ai_open_in_chat_find(cx);
@@ -7632,244 +7779,457 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let high_risk = ai_approval_requires_explicit_gate(&pending.risk);
-        let target_text = copy::fill(
-            strings.approval_target,
-            &[("target", &ai_pending_target_label(&pending.operation))],
-        );
-        // "Always allow" sets the call's capability; a high-risk call never offers it,
-        // because high risk asks whatever the grant says (R4).
-        let always_capability = (!high_risk)
-            .then(|| Capability::for_tool(pending.operation.tool_name()))
-            .flatten();
-        let conv_always = conv_id.to_owned();
-        let border_col = if high_risk {
-            theme::swatch(palette::DANGER)
-        } else {
-            theme::swatch(palette::WARNING)
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let shared = copy::mcp_for(locale);
+        let words = copy::tool_policy_ux::tool_policy_for(locale);
+        let id = pending.deny_reason.entity_id();
+        let high = pending.risk.is_high();
+        let capability = Capability::for_tool(pending.operation.tool_name());
+        let action = match &pending.operation {
+            AiPendingOperation::Read { .. } => words.capability_read_terminal,
+            AiPendingOperation::Write(op) => super::mcp::mcp_operation_label(shared, op),
         };
-        let bg_col = if high_risk {
-            theme::swatch(palette::DANGER_TINT)
-        } else {
-            theme::swatch(palette::RAISED)
+        let mut target = ai_pending_target_label(&pending.operation);
+        if let Some(sid) = pending.operation.session_id() {
+            target.push_str(" · ");
+            target.extend(sid.chars().take(8));
+        }
+        let target = copy::fill(strings.approval_target, &[("target", &target)]);
+        let payload = match &pending.operation {
+            AiPendingOperation::Read { .. } => None,
+            AiPendingOperation::Write(operation) => Some(match &pending.payload_editor {
+                Some(editor) => editor.read(cx).text().to_owned(),
+                None => ai_operation_payload_preview(operation),
+            }),
         };
-        let conv_approve = conv_id.to_owned();
-        let conv_allow = conv_id.to_owned();
-        let conv_deny = conv_id.to_owned();
-
-        let header = div()
+        let risk_text = if high {
+            pending
+                .risk
+                .reasons
+                .iter()
+                .map(|reason| super::mcp::mcp_risk_reason_label(shared, *reason))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            words.approval_standard.to_owned()
+        };
+        let caption = |text: String| {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(SharedString::from(text))
+        };
+        let button = |key: &'static str, button: Div| {
+            button
+                .id(SharedString::from(format!("{key}.{id}")))
+                .debug_selector(move || key.to_owned())
+                .tab_stop(true)
+                .focusable()
+                .focus(|s| s.border_color(theme::swatch(palette::ACCENT)))
+        };
+        let accent = if high {
+            palette::DANGER
+        } else {
+            palette::ACCENT
+        };
+        let mut header = div()
             .flex()
-            .flex_none()
-            .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
-            .w_full()
+            .flex_none()
             .min_w_0()
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::faded(border_col, 0.35))
+            .w_full()
+            .gap(metrics.scale(spacing::TIGHT))
             .child(icons::icon(
-                if high_risk {
+                if high {
                     Icon::AlertTriangle
                 } else {
-                    Icon::Terminal
+                    Icon::Sparkle
                 },
                 metrics.small_icon_size(),
-                if high_risk {
-                    theme::swatch(palette::DANGER)
-                } else {
-                    theme::swatch(palette::WARNING)
-                },
+                theme::swatch(accent),
             ))
             .child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(metrics.caption_size())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(strings.approval_title),
-            )
-            .child(components::tag(
-                pending.operation.tool_name().to_owned(),
-                metrics,
-            ))
-            .when(high_risk, |row| {
-                row.child(
-                    components::chip(strings.approval_high_risk, Tone::Danger, metrics)
-                        .debug_selector(|| "ai.approval.high_risk".to_owned()),
+                    .child(SharedString::from(format!(
+                        "{} · {action}",
+                        words.source_ai
+                    ))),
+            );
+        if high {
+            header = header.child(
+                components::chip(shared.approval_high_risk, Tone::Danger, metrics)
+                    .id("ai.approval.high_risk")
+                    .tooltip(components::tooltip(strings.approval_high_risk))
+                    .debug_selector(|| "ai.approval.high_risk".to_owned()),
+            );
+        }
+        if let Some(editor) = &pending.payload_editor {
+            let editor = editor.clone();
+            let conv = conv_id.to_owned();
+            let icon = if pending.editing {
+                Icon::Check
+            } else {
+                Icon::Pencil
+            };
+            header = header.child(
+                button(
+                    "ai.approval.edit",
+                    components::icon_only_button(icon, metrics),
                 )
-            });
-
+                .tooltip(components::tooltip(if pending.editing {
+                    shared.approval_edit_done
+                } else {
+                    strings.approval_edit_label
+                }))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if let Some(card) = view.ai_pending_card_mut(&conv, id) {
+                        card.editing = !card.editing;
+                        card.expanded = true;
+                        card.options_open = false;
+                        if card.editing {
+                            window.focus(editor.read(cx).focus_handle());
+                        }
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        let long = payload
+            .as_deref()
+            .is_some_and(super::mcp::approval_content_is_long);
+        if long && !pending.editing {
+            let conv = conv_id.to_owned();
+            let (icon, label) = if pending.expanded {
+                (Icon::ChevronUp, shared.approval_collapse)
+            } else {
+                (Icon::ChevronDown, shared.approval_expand)
+            };
+            header = header.child(
+                button(
+                    "ai.approval.expand",
+                    components::icon_only_button(icon, metrics),
+                )
+                .tooltip(components::tooltip(label))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(card) = view.ai_pending_card_mut(&conv, id) {
+                        card.expanded = !card.expanded;
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        if let Some(text) = payload.clone() {
+            let key = format!("ai.approval.copy.{id}");
+            let (icon, hint) = if self.is_copied_feedback(&key) {
+                (Icon::Check, shared.toast_approval_content_copied)
+            } else {
+                (Icon::Copy, shared.approval_copy)
+            };
+            header = header.child(
+                button(
+                    "ai.approval.copy",
+                    components::icon_only_button(icon, metrics),
+                )
+                .tooltip(components::tooltip(hint))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.copy_approval_content(&key, text.clone(), cx);
+                })),
+            );
+        }
         let mut body = div()
-            .id("ai.approval.body")
+            .id(SharedString::from(format!(
+                "ai.approval.body.{id}.{}",
+                pending.options_open
+            )))
             .debug_selector(|| "ai.approval.body".to_owned())
             .flex()
             .flex_col()
             .flex_shrink()
+            .min_h_0()
             .w_full()
             .min_w_0()
             .max_h(metrics.scale(AI_APPROVAL_BODY_MAX_HEIGHT))
             .overflow_y_scroll()
-            .gap(metrics.scale(spacing::HALF))
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .whitespace_normal()
-                    .child(SharedString::from(target_text)),
-            );
-
-        if pending.context.is_alternate_screen {
-            body = body.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "ai.approval.tui_warning".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(strings.approval_tui_warning),
-                    ),
-            );
-        }
-
-        if let Some(editor) = pending.payload_editor.as_ref() {
-            body = body
-                .child(
+            .gap(metrics.scale(spacing::HALF));
+        body = body.child(
+            caption(target)
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .debug_selector(|| "ai.approval.target".to_owned()),
+        );
+        if pending.options_open {
+            let conv = conv_id.to_owned();
+            body =
+                body.child(
                     div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(strings.approval_edit_label),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .debug_selector(|| "ai.approval.payload_editor".to_owned())
-                        .child(editor.clone()),
+                        .flex()
+                        .flex_none()
+                        .flex_wrap()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(
+                            button(
+                                "ai.approval.reason",
+                                components::compact_button(
+                                    words.approval_reason,
+                                    Variant::Ghost,
+                                    metrics,
+                                ),
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    if let Some(card) = view.ai_pending_card_mut(&conv, id) {
+                                        card.reason_open = true;
+                                        card.options_open = false;
+                                        window.focus(card.deny_reason.read(cx).focus_handle());
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            button(
+                                "ai.approval.manage",
+                                components::compact_button(
+                                    words.approval_manage,
+                                    Variant::Ghost,
+                                    metrics,
+                                ),
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| view.open_tool_permissions(window, cx),
+                            )),
+                        ),
                 );
-        } else if let AiPendingOperation::Read { .. } = &pending.operation {
-            body = body.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .whitespace_normal()
-                    .debug_selector(|| "ai.approval.read_note".to_owned())
-                    .child(
-                        copy::tool_policy_ux::tool_policy_for(self.workspace.locale())
-                            .approval_read_note,
-                    ),
-            );
-        } else if let AiPendingOperation::Write(operation) = &pending.operation {
-            let preview = ai_operation_payload_preview(operation);
-            if !preview.is_empty() {
-                body = body.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .p(metrics.scale(spacing::HALF))
-                        .rounded(px(radius::SMALL))
-                        .bg(theme::swatch(palette::CANVAS))
-                        .font_family(crate::app::terminal::monospace_family())
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .whitespace_normal()
-                        .child(SharedString::from(preview)),
+            if !high && let Some(capability) = capability {
+                let conv = conv_id.to_owned();
+                let permanent = conv_id.to_owned();
+                let chat = copy::fill(words.approval_grant_chat, &[("tool", action)]);
+                let all = copy::fill(
+                    words.approval_grant_all,
+                    &[(
+                        "capability",
+                        super::tool_policy::capability_label(words, capability),
+                    )],
                 );
+                body = body
+                    .child(caption(chat))
+                    .child(
+                        button(
+                            "ai.approval.allow_session",
+                            components::compact_button(
+                                words.approval_chat,
+                                Variant::Secondary,
+                                metrics,
+                            ),
+                        )
+                        .flex_none()
+                        .tooltip(components::tooltip(strings.approval_allow_session))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.ai_approve_pending_tool(&conv, id, ApprovalScope::Chat, cx)
+                        })),
+                    )
+                    .child(caption(all))
+                    .child(
+                        button(
+                            "ai.approval.always_allow",
+                            components::compact_button(
+                                words.approval_always_allow,
+                                Variant::Secondary,
+                                metrics,
+                            ),
+                        )
+                        .flex_none()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.ai_approve_pending_tool(&permanent, id, ApprovalScope::Always, cx)
+                        })),
+                    );
             }
         }
-
+        if pending.reason_open {
+            body = body.child(
+                div()
+                    .flex_none()
+                    .min_w_0()
+                    .w_full()
+                    .debug_selector(|| "ai.approval.deny_reason".to_owned())
+                    .child(pending.deny_reason.clone()),
+            );
+        }
+        if pending.recheck.is_some() {
+            body = body.child(
+                caption(words.approval_changed.to_owned())
+                    .text_color(theme::swatch(palette::DANGER))
+                    .debug_selector(|| "ai.approval.recheck".to_owned()),
+            );
+        }
+        if pending.context.is_alternate_screen {
+            body = body.child(
+                caption(strings.approval_tui_warning.to_owned())
+                    .text_color(theme::swatch(palette::DANGER))
+                    .debug_selector(|| "ai.approval.tui_warning".to_owned()),
+            );
+        }
         body = body.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .debug_selector(|| "ai.approval.deny_reason".to_owned())
-                .child(pending.deny_reason.clone()),
+            caption(risk_text)
+                .when(high, |line| line.text_color(theme::swatch(palette::DANGER)))
+                .debug_selector(|| "ai.approval.risk".to_owned()),
         );
-
-        let mut actions = div()
+        if pending.editing
+            && let Some(editor) = &pending.payload_editor
+        {
+            body = body.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .debug_selector(|| "ai.approval.payload_editor".to_owned())
+                    .child(editor.clone()),
+            );
+        } else if let Some(text) = payload {
+            let visible = if long && !pending.expanded {
+                super::mcp::folded_approval_content(&text)
+            } else {
+                text
+            };
+            body = body.child(
+                caption(visible)
+                    .font_family(crate::app::terminal::monospace_family())
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .bg(theme::swatch(palette::CANVAS))
+                    .p(metrics.scale(spacing::HALF))
+                    .rounded(px(radius::SMALL))
+                    .debug_selector(|| "ai.approval.payload".to_owned()),
+            );
+        } else {
+            body = body.child(
+                caption(words.approval_read_note.to_owned())
+                    .debug_selector(|| "ai.approval.read_note".to_owned()),
+            );
+        }
+        let conv_options = conv_id.to_owned();
+        let conv_deny = conv_id.to_owned();
+        let conv_approve = conv_id.to_owned();
+        let label = match &pending.operation {
+            AiPendingOperation::Read { .. } => words.approval_read_once,
+            AiPendingOperation::Write(op)
+                if high
+                    && pending.recheck.is_none()
+                    && pending
+                        .payload_editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.read(cx).text() != op.full_content()) =>
+            {
+                words.approval_review
+            }
+            AiPendingOperation::Write(ApprovalOperation::ExecuteTerminalCommand { .. }) => {
+                words.approval_execute_once
+            }
+            _ => words.approval_allow_once,
+        };
+        let actions = div()
             .flex()
             .flex_none()
-            .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
             .w_full()
             .min_w_0()
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .border_t_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+            .gap(metrics.scale(spacing::TIGHT))
             .child(
-                components::compact_button(
-                    strings.approval_approve,
-                    if high_risk {
-                        Variant::Danger
-                    } else {
-                        Variant::Primary
-                    },
-                    metrics,
+                button(
+                    "ai.approval.grants",
+                    components::icon_only_button(
+                        if pending.options_open {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::More
+                        },
+                        metrics,
+                    ),
                 )
-                .id("ai.approval.approve")
-                .debug_selector(|| "ai.approval.approve".to_owned())
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.ai_approve_pending_tool(&conv_approve, false, cx);
+                .tooltip(components::tooltip(words.approval_more))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(card) = view.ai_pending_card_mut(&conv_options, id) {
+                        card.options_open = !card.options_open;
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                button(
+                    "ai.approval.deny",
+                    components::compact_button(strings.approval_deny, Variant::Secondary, metrics),
+                )
+                .track_focus(&pending.deny_focus)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.ai_reject_pending_tool(&conv_deny, id, None, cx)
+                })),
+            )
+            .child(
+                button(
+                    "ai.approval.approve",
+                    components::compact_button(
+                        label,
+                        if high {
+                            Variant::Danger
+                        } else {
+                            Variant::Primary
+                        },
+                        metrics,
+                    ),
+                )
+                .tooltip(components::tooltip(strings.approval_approve))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.ai_approve_pending_tool(&conv_approve, id, ApprovalScope::Once, cx)
                 })),
             );
-        // High-risk and alternate-screen TUI commands MUST NEVER offer session allow (R3, R11).
-        if !high_risk {
-            actions = actions.child(
-                components::compact_button(
-                    strings.approval_allow_session,
-                    Variant::Secondary,
-                    metrics,
-                )
-                .id("ai.approval.allow_session")
-                .debug_selector(|| "ai.approval.allow_session".to_owned())
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.ai_approve_pending_tool(&conv_allow, true, cx);
-                })),
-            );
-        }
-        if always_capability.is_some() {
-            actions = actions.child(
-                components::compact_button(
-                    copy::tool_policy_ux::tool_policy_for(self.workspace.locale())
-                        .approval_always_allow,
-                    Variant::Ghost,
-                    metrics,
-                )
-                .id("ai.approval.always_allow")
-                .debug_selector(|| "ai.approval.always_allow".to_owned())
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.ai_approve_pending_always(&conv_always, cx);
-                })),
-            );
-        }
-        actions = actions.child(
-            components::compact_button(strings.approval_deny, Variant::Ghost, metrics)
-                .id("ai.approval.deny")
-                .debug_selector(|| "ai.approval.deny".to_owned())
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.ai_deny_pending_tool(&conv_deny, cx);
-                })),
-        );
-
         div()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
             .min_w_0()
-            .rounded(px(radius::LARGE))
+            .gap(metrics.scale(spacing::HALF))
+            .p(metrics.scale(spacing::SNUG))
+            .rounded(px(radius::MEDIUM))
             .border_1()
-            .border_color(border_col)
-            .bg(bg_col)
-            .elevation(Elevation::Raised)
+            .border_color(theme::faded(theme::swatch(accent), 0.45))
+            .bg(theme::swatch(palette::RAISED))
             .overflow_hidden()
+            .tab_group()
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let m = &event.keystroke.modifiers;
+                if m.control || m.alt || m.platform {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "tab" => {
+                        cx.stop_propagation();
+                        if m.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                    }
+                    "escape" => {
+                        if let Some(area) = view.ai_panel.prompt.as_ref() {
+                            cx.stop_propagation();
+                            window.focus(area.read(cx).focus_handle());
+                        }
+                    }
+                    _ => {}
+                }
+            }))
             .debug_selector(|| "ai.approval.card".to_owned())
             .child(header)
             .child(body)
@@ -14321,15 +14681,7 @@ fn ai_operation_target_label(op: &ApprovalOperation) -> String {
         ApprovalOperation::CreateNote { title, scope, .. } => format!("{title} ({scope})"),
         ApprovalOperation::UpdateNote { note_title, .. }
         | ApprovalOperation::AppendNote { note_title, .. } => note_title.clone(),
-        ApprovalOperation::ConnectHost {
-            host_name,
-            protocol,
-            address,
-            ..
-        } => match address.as_deref() {
-            Some(addr) => format!("{host_name} ({protocol} · {addr})"),
-            None => format!("{host_name} ({protocol})"),
-        },
+        ApprovalOperation::ConnectHost { .. } => op.target_label(),
         ApprovalOperation::SftpWriteFile {
             session_label,
             remote_path,

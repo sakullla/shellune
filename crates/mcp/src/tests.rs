@@ -5495,6 +5495,51 @@ fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
             "no shaped command may run without approval"
         );
 
+        // Approval is for the final text under the current policy. Even a
+        // non-UI approval gate cannot bypass a denial by editing the command or
+        // answering a prompt that was opened before a permission was revoked.
+        for edited in [true, false] {
+            shared.set(ToolPolicy {
+                deny: vec!["git push".into()],
+                ..ToolPolicy::default()
+            });
+            let tok = token.expose().to_owned();
+            let session = sid.clone();
+            let task = tokio::spawn(async move {
+                call_tool(
+                    addr,
+                    &tok,
+                    &session,
+                    "execute_terminal_command",
+                    json!({ "session_id": "sess-live-1", "command": "pwd" }),
+                )
+                .await
+            });
+            let pending = recv_approval(&mut rx).await;
+            if edited {
+                assert!(
+                    pending.approve_with_edit(crate::EditedApprovalPayload::TerminalCommand {
+                        command: "git push".into(),
+                    })
+                );
+            } else {
+                let mut revoked = ToolPolicy::default();
+                revoked.set_grant(Capability::ExecuteCommand, Grant::Never);
+                shared.set(revoked);
+                assert!(pending.approve());
+            }
+            let reply = task.await.expect("join");
+            assert_eq!(
+                reply["result"]["structuredContent"]["error"]["code"],
+                POLICY_DENIED_CODE
+            );
+            assert_eq!(last_event().outcome, McpAuditOutcome::Denied);
+            assert_eq!(
+                backend.state().sessions["sess-live-1"].executed_commands,
+                vec!["git status --short".to_owned()]
+            );
+        }
+
         // 3. Always, set through the server: a high-risk command still waits for
         // the user, and the approval is not marked as a policy decision.
         let mut always = ToolPolicy::default();

@@ -253,6 +253,48 @@ impl ApprovalOperation {
         }
     }
 
+    /// The terminal associated with a request, if any. Never infer this from focus.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::ExecuteTerminalCommand { session_id, .. }
+            | Self::InsertTerminalText { session_id, .. }
+            | Self::SftpWriteFile { session_id, .. }
+            | Self::SftpUploadFile { session_id, .. }
+            | Self::SftpDownloadFile { session_id, .. }
+            | Self::SftpDeletePath { session_id, .. }
+            | Self::SftpRenamePath { session_id, .. } => Some(session_id),
+            _ => None,
+        }
+    }
+
+    /// Text that the policy evaluates, including any edits from the reviewer.
+    #[must_use]
+    pub fn terminal_input(&self) -> Option<&str> {
+        match self {
+            Self::ExecuteTerminalCommand { command, .. } => Some(command),
+            Self::InsertTerminalText { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Check terminal input again after edits, before saving any grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation error used at tool dispatch.
+    pub fn validate_terminal_input(&self) -> Result<(), String> {
+        match self {
+            Self::ExecuteTerminalCommand { command, .. } => {
+                crate::tools::validate_terminal_command(command)
+            }
+            Self::InsertTerminalText { text, .. } => {
+                crate::tools::validate_terminal_draft_text(text)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Short human-readable target summary (session label, host, path, or note title).
     #[must_use]
     pub fn target_label(&self) -> String {
@@ -502,6 +544,16 @@ pub trait ApprovalGate: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
         self.request_approval(request)
     }
+
+    /// Bind a request to the process generation reviewed by the user.
+    fn request_for_session(
+        &self,
+        request: ApprovalRequest,
+        context: ApprovalContext,
+        _session_tag: Option<shellune_core::EventTag>,
+    ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
+        self.request_approval_with_context(request, context)
+    }
 }
 
 /// One live approval prompt waiting for a decision from the Shellune UI.
@@ -513,10 +565,17 @@ pub trait ApprovalGate: Send + Sync + 'static {
 pub struct PendingApproval {
     request: ApprovalRequest,
     context: ApprovalContext,
+    session_tag: Option<shellune_core::EventTag>,
     responder: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
 impl PendingApproval {
+    /// Backend-private process tag. Never supplied by the MCP client.
+    #[must_use]
+    pub const fn session_tag(&self) -> Option<shellune_core::EventTag> {
+        self.session_tag
+    }
+
     /// The approval prompt details to render in the Shellune window.
     #[must_use]
     pub fn request(&self) -> &ApprovalRequest {
@@ -629,11 +688,21 @@ impl ApprovalGate for ChannelApprovalGate {
         request: ApprovalRequest,
         context: ApprovalContext,
     ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
+        self.request_for_session(request, context, None)
+    }
+
+    fn request_for_session(
+        &self,
+        request: ApprovalRequest,
+        context: ApprovalContext,
+        session_tag: Option<shellune_core::EventTag>,
+    ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
         let tx = self.tx.clone();
         Box::pin(async move {
             let (responder, rx) = oneshot::channel();
             let pending = PendingApproval {
                 request,
+                session_tag,
                 context,
                 responder: Some(responder),
             };

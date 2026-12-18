@@ -227,6 +227,8 @@ pub struct ReadableTerminalOutput {
 /// Preflight snapshot for a live terminal pane before presenting an approval prompt (R8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalSessionPreflight {
+    /// Identity of the live transport instance. This is internal and not serialized.
+    pub session_tag: Option<shellune_core::EventTag>,
     /// Human-readable session label shown in the approval banner.
     pub label: String,
     /// Whether the pane is currently in alternate-screen TUI mode.
@@ -791,6 +793,7 @@ pub trait McpBackend: Send + Sync + 'static {
         Box::pin(async move {
             let label = self.preflight_terminal_session(session_id).await?;
             Ok(TerminalSessionPreflight {
+                session_tag: None,
                 label,
                 is_alternate_screen: false,
             })
@@ -845,6 +848,28 @@ pub trait McpBackend: Send + Sync + 'static {
         self.execute_terminal_command(session_id, command)
     }
 
+    /// Insert into the same terminal instance the user reviewed. A backend with
+    /// reconnectable sessions must check the preflight at the point of input.
+    fn insert_reviewed_text(
+        &self,
+        session_id: String,
+        text: String,
+        _preflight: TerminalSessionPreflight,
+    ) -> BoxFuture<'_, Result<InsertTerminalResult, McpBackendError>> {
+        self.insert_terminal_text(session_id, text)
+    }
+
+    /// Execute in the same terminal instance the user reviewed.
+    fn execute_reviewed_command(
+        &self,
+        session_id: String,
+        command: String,
+        options: ExecuteCommandOptions,
+        _preflight: TerminalSessionPreflight,
+    ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
+        self.execute_terminal_command_with_options(session_id, command, options)
+    }
+
     /// Creates and persists a new Runbook note.
     /// Called only AFTER interactive user approval succeeds.
     fn create_note(
@@ -885,6 +910,23 @@ pub trait McpBackend: Send + Sync + 'static {
                 session_id,
                 reason: "SFTP backend is not wired yet".to_owned(),
             })
+        })
+    }
+
+    /// Bind the approval to an SSH pane instance when the backend can distinguish
+    /// reconnects that reuse a session ID.
+    fn preflight_sftp_target(
+        &self,
+        session_id: String,
+    ) -> BoxFuture<'_, Result<TerminalSessionPreflight, McpBackendError>> {
+        Box::pin(async move {
+            self.preflight_sftp_session(session_id)
+                .await
+                .map(|label| TerminalSessionPreflight {
+                    session_tag: None,
+                    label,
+                    is_alternate_screen: false,
+                })
         })
     }
 

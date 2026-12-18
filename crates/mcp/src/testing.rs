@@ -494,6 +494,7 @@ impl McpBackend for MockMcpBackend {
                 return Err(McpBackendError::SessionClosed { session_id });
             }
             Ok(TerminalSessionPreflight {
+                session_tag: None,
                 label: session.summary.title.clone(),
                 is_alternate_screen: session.summary.is_alternate_screen,
             })

@@ -46,9 +46,9 @@ use crate::app::icons::{self, Icon};
 use crate::app::layout::{Leaf, Node};
 use crate::app::mcp::{
     GpuiMcpBackend, McpAsyncQueue, McpAuditFilter, McpBackendCall, McpProbeState, McpStop,
-    audit_event_to_record, exec_sftp_delete_path, exec_sftp_download_file, exec_sftp_list_dir,
-    exec_sftp_read_file, exec_sftp_rename_path, exec_sftp_upload_file, exec_sftp_write_file,
-    format_audit_events_csv, format_audit_events_json, masked_token_preview,
+    ReviewedTerminalInput, audit_event_to_record, exec_sftp_delete_path, exec_sftp_download_file,
+    exec_sftp_list_dir, exec_sftp_read_file, exec_sftp_rename_path, exec_sftp_upload_file,
+    exec_sftp_write_file, format_audit_events_csv, format_audit_events_json, masked_token_preview,
     resolve_stdio_binary_path, spawn_sftp_operation,
 };
 use crate::app::notes::NoteSaveError;
@@ -76,6 +76,9 @@ const MCP_AUDIT_FILTER_MIN_WIDTH: f32 = 180.0;
 /// Share of the window column the approval banner may take; its details scroll inside
 /// it so the decision footer always stays on screen.
 const MCP_APPROVAL_MAX_SHARE: f32 = 0.6;
+
+/// Minimum readable width for grant scope text before wrapping the action.
+const MCP_GRANT_DESCRIPTION_MIN_WIDTH: f32 = 180.0;
 
 /// Narrowest the approval footer's timeout sentence gets before the buttons wrap
 /// under it, before zoom.
@@ -149,13 +152,13 @@ const APPROVAL_FOLD_CHARS: usize = 400;
 const APPROVAL_URGENT_SECS: u64 = 10;
 
 /// Whether approval content is long enough to start folded in the banner.
-fn approval_content_is_long(content: &str) -> bool {
+pub(super) fn approval_content_is_long(content: &str) -> bool {
     content.lines().count() > APPROVAL_FOLD_LINES || content.chars().count() > APPROVAL_FOLD_CHARS
 }
 
 /// The head of long approval content as the folded banner shows it: at most the fold's
 /// lines and characters, with an ellipsis that says more follows.
-fn folded_approval_content(content: &str) -> String {
+pub(super) fn folded_approval_content(content: &str) -> String {
     let head: String = content
         .lines()
         .take(APPROVAL_FOLD_LINES)
@@ -194,7 +197,10 @@ fn mcp_tool_description(strings: &copy::McpStrings, name: &str) -> &'static str 
 }
 
 /// Localized label for one [`ApprovalOperation`] shown in banners and notifications.
-fn mcp_operation_label(strings: &copy::McpStrings, op: &ApprovalOperation) -> &'static str {
+pub(super) fn mcp_operation_label(
+    strings: &copy::McpStrings,
+    op: &ApprovalOperation,
+) -> &'static str {
     match op {
         ApprovalOperation::InsertTerminalText { .. } => strings.op_insert_terminal,
         ApprovalOperation::ExecuteTerminalCommand { .. } => strings.op_execute_terminal,
@@ -270,7 +276,10 @@ fn build_edited_payload(
 }
 
 /// Localized explanation for one deterministic [`ApprovalRiskReason`].
-fn mcp_risk_reason_label(strings: &copy::McpStrings, reason: ApprovalRiskReason) -> &'static str {
+pub(super) fn mcp_risk_reason_label(
+    strings: &copy::McpStrings,
+    reason: ApprovalRiskReason,
+) -> &'static str {
     match reason {
         ApprovalRiskReason::PrivilegeEscalation => strings.risk_privilege_escalation,
         ApprovalRiskReason::DestructiveFilesystem => strings.risk_destructive_filesystem,
@@ -1444,6 +1453,14 @@ impl ShelluneView {
         detail: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let copied = self.write_verified_clipboard(text, cx);
+        if copied {
+            self.toast(Tone::Positive, success, detail, cx);
+        }
+        copied
+    }
+
+    fn write_verified_clipboard(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
         let read_back = cx.read_from_clipboard().and_then(|item| item.text());
         #[cfg(test)]
@@ -1453,7 +1470,6 @@ impl ShelluneView {
         };
         let strings = copy::mcp_for(self.workspace.locale());
         if clipboard_holds(&text, read_back.as_deref()) {
-            self.toast(Tone::Positive, success, detail, cx);
             true
         } else {
             self.toast(Tone::Danger, strings.toast_copy_failed, None, cx);
@@ -1832,22 +1848,160 @@ impl ShelluneView {
         self.mcp_decide(request_id, false, cx);
     }
 
-    /// Answers exactly `request_id`, once. Returns whether the answer reached a live
-    /// request.
-    ///
-    /// When `approve` is true and the user edited the payload inline in the approval
-    /// banner, delivers [`shellune_mcp::ApprovalDecision::ApprovedWithEdit`]. When
-    /// `approve` is false, delivers the user's optional rejection reason if entered.
-    ///
-    /// The ID is remembered whatever happens, so a double press, a stale closure from an
-    /// earlier frame, or a press after the request ended is answered by at most one
-    /// toast in all; it never moves on to the next queued request.
+    /// A saved connection may have been edited while its approval was open.
+    pub(super) fn approval_host_is_current(&self, op: &ApprovalOperation) -> bool {
+        let ApprovalOperation::ConnectHost {
+            host_id,
+            host_name,
+            protocol,
+            address,
+            port,
+            group,
+        } = op
+        else {
+            return true;
+        };
+        self.mcp_preflight_connect_host(host_id).is_ok_and(|live| {
+            live.name == *host_name
+                && live.protocol == *protocol
+                && live.address == *address
+                && live.port == *port
+                && live.group == *group
+        })
+    }
+
+    /// Check a terminal even if the approval is being shown in a different window.
+    fn mcp_approval_target_is_current(
+        &self,
+        sid: &str,
+        instance: shellune_core::EventTag,
+        alternate: Option<bool>,
+        cx: &gpui::App,
+    ) -> bool {
+        let Some(id) = parse_session_id(sid) else {
+            return false;
+        };
+        let matches = |view: &Self, app: &gpui::App| {
+            view.pane_for(id).is_some_and(|pane| {
+                pane.read(app).tag() == instance
+                    && pane.read(app).is_live()
+                    && alternate
+                        .is_none_or(|expected| pane.read(app).is_alternate_screen() == expected)
+            })
+        };
+        if self.pane_for(id).is_some() {
+            return matches(self, cx);
+        }
+        AppHub::find_session_owner_for_root(self.window_id, self.store.root(), sid, cx)
+            .and_then(|(_, window)| window.read_with(cx, matches).ok())
+            .unwrap_or(false)
+    }
+
     fn mcp_decide(&mut self, request_id: Uuid, approve: bool, cx: &mut Context<Self>) -> bool {
+        self.mcp_decide_with_scope(request_id, approve, false, cx)
+    }
+
+    fn mcp_decide_with_scope(
+        &mut self,
+        request_id: Uuid,
+        approve: bool,
+        permanent: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let strings = copy::mcp_for(self.workspace.locale());
-        if self.mcp.was_settled(request_id) {
+        let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
+        if self.mcp.approval_minimized == Some(request_id)
+            || self.mcp.was_settled(request_id)
+            || self.mcp.displayed_approval_id() != Some(request_id)
+        {
             self.mcp_prune_and_report(cx);
             cx.notify();
             return false;
+        }
+        let Some((request, context, instance, cancelled)) =
+            self.mcp.with_displayed_approval(|_, pending, _| {
+                (
+                    pending.request().clone(),
+                    pending.context(),
+                    pending.session_tag(),
+                    pending.is_cancelled(),
+                )
+            })
+        else {
+            return false;
+        };
+        let edited_payload = if approve && self.mcp.approval_edited_for == Some(request_id) {
+            build_edited_payload(
+                &request.operation,
+                self.mcp.approval_edit_area.read(cx).text(),
+            )
+        } else {
+            None
+        };
+        let mut blocked = None;
+        if cancelled || self.mcp_approval_seconds_left(request_id, request.timeout_secs, cx) == 0 {
+            blocked = Some(strings.toast_approval_expired);
+        } else if approve {
+            let op = match &edited_payload {
+                Some(payload) => match request.operation.apply_edit(payload) {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        self.toast(Tone::Warning, words.approval_invalid, Some(reason), cx);
+                        return false;
+                    }
+                },
+                None => request.operation,
+            };
+            if let Err(reason) = op.validate_terminal_input() {
+                self.toast(Tone::Warning, words.approval_invalid, Some(reason), cx);
+                return false;
+            }
+            let risk = assess_approval_risk_with_context(&op, context);
+            let policy = self
+                .mcp
+                .shared
+                .borrow()
+                .handle
+                .as_ref()
+                .map(|handle| handle.tool_policy().snapshot())
+                .unwrap_or_else(|| self.tool_policy());
+            let current = op.session_id().zip(instance).is_none_or(|(sid, instance)| {
+                self.mcp_approval_target_is_current(
+                    sid,
+                    instance,
+                    op.terminal_input().map(|_| context.is_alternate_screen),
+                    cx,
+                )
+            });
+            if !current || !self.approval_host_is_current(&op) {
+                blocked = Some(words.approval_stale);
+            } else if matches!(
+                policy.decide(op.tool_name(), op.terminal_input(), risk.is_high()),
+                shellune_core::tool_policy::PolicyDecision::Deny(_)
+            ) {
+                blocked = Some(words.tool_status_policy_denied);
+            } else if risk.is_high()
+                && (permanent
+                    || (edited_payload.is_some()
+                        && !self
+                            .mcp
+                            .approval_recheck
+                            .as_ref()
+                            .is_some_and(|(id, text)| {
+                                *id == request_id && text == op.full_content()
+                            })))
+            {
+                self.mcp.approval_recheck = Some((request_id, op.full_content().to_owned()));
+                self.mcp.approval_grants_open = None;
+                self.mcp.approval_edit_request = None;
+                self.mcp.approval_expanded = Some(request_id);
+                self.mcp
+                    .approval_body_scroll
+                    .set_offset(gpui::point(px(0.), px(0.)));
+                self.toast(Tone::Warning, words.approval_changed, None, cx);
+                cx.notify();
+                return false;
+            }
         }
         let pending = {
             let mut shared = self.mcp.shared.borrow_mut();
@@ -1864,12 +2018,14 @@ impl ShelluneView {
             cx.notify();
             return false;
         };
-        let edited_payload = if approve && self.mcp.approval_edited_for == Some(request_id) {
-            let text = self.mcp.approval_edit_area.read(cx).text().to_owned();
-            build_edited_payload(&pending.request().operation, &text)
-        } else {
-            None
-        };
+        if let Some(reason) = blocked {
+            pending.deny(Some(reason.to_owned()));
+            self.mcp_reset_approval_draft_fields(request_id, cx);
+            self.toast(Tone::Warning, reason, None, cx);
+            self.broadcast_hub(HubBroadcast::McpUpdated, cx);
+            cx.notify();
+            return false;
+        }
         let custom_deny_reason = if !approve {
             let raw = self
                 .mcp
@@ -1913,6 +2069,8 @@ impl ShelluneView {
 
     /// Clears transient edit and deny-reason inputs after a request is decided or switched.
     fn mcp_reset_approval_draft_fields(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
+        self.mcp.approval_grants_open = None;
+        self.mcp.approval_recheck = None;
         if self.mcp.approval_edit_request == Some(request_id) {
             self.mcp.approval_edit_request = None;
         }
@@ -1939,6 +2097,8 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mcp.approval_grants_open = None;
+        self.mcp.approval_recheck = None;
         if self.mcp.approval_edit_request == Some(request_id) {
             self.mcp.approval_edit_request = None;
         } else {
@@ -2048,31 +2208,55 @@ impl ShelluneView {
         self.mcp_preflight_terminal_session_info(session_id, cx)
     }
 
+    /// Re-check synchronously on the window thread, immediately before writing.
+    /// Reconnect preserves the session UUID but starts a new process generation.
+    fn mcp_validate_input_target(
+        &self,
+        session_id: &str,
+        input: &ReviewedTerminalInput,
+        cx: &Context<Self>,
+    ) -> Result<(), McpBackendError> {
+        let live = self.mcp_preflight_terminal_session_info(session_id, cx)?;
+        if live.session_tag != input.preflight.session_tag
+            || live.is_alternate_screen != input.preflight.is_alternate_screen
+        {
+            return Err(McpBackendError::SessionClosed {
+                session_id: session_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn mcp_insert_terminal_text_for_hub(
         &mut self,
         session_id: &str,
-        text: &str,
+        text: &ReviewedTerminalInput,
         cx: &mut Context<Self>,
     ) -> Result<InsertTerminalResult, McpBackendError> {
-        self.mcp_insert_terminal_text(session_id, text, cx)
+        self.mcp_validate_input_target(session_id, text, cx)?;
+        self.mcp_insert_terminal_text(session_id, &text.text, cx)
     }
 
     pub(crate) fn mcp_execute_terminal_command_for_hub(
         &mut self,
         session_id: &str,
-        command: &str,
+        command: &ReviewedTerminalInput,
         options: ExecuteCommandOptions,
         reply: oneshot::Sender<Result<ExecuteCommandResult, McpBackendError>>,
         cx: &mut Context<Self>,
     ) {
-        self.mcp_execute_terminal_command_async(session_id, command, options, reply, cx);
+        if let Err(err) = self.mcp_validate_input_target(session_id, command, cx) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+        self.mcp_execute_terminal_command_async(session_id, &command.text, options, reply, cx);
     }
 
     pub(crate) fn mcp_resolve_sftp_transport_for_hub(
         &self,
         session_id: &str,
         cx: &Context<Self>,
-    ) -> Result<(SharedSshTransport, String), McpBackendError> {
+    ) -> Result<(SharedSshTransport, TerminalSessionPreflight), McpBackendError> {
         self.mcp_resolve_sftp_transport(session_id, cx)
     }
 
@@ -2161,7 +2345,7 @@ impl ShelluneView {
                 text,
                 reply,
             } => {
-                let _ = reply.send(self.mcp_insert_terminal_text(&session_id, &text, cx));
+                let _ = reply.send(self.mcp_insert_terminal_text_for_hub(&session_id, &text, cx));
             }
             McpBackendCall::ExecuteTerminalCommand {
                 session_id,
@@ -2169,7 +2353,13 @@ impl ShelluneView {
                 options,
                 reply,
             } => {
-                self.mcp_execute_terminal_command_async(&session_id, &command, options, reply, cx);
+                self.mcp_execute_terminal_command_for_hub(
+                    &session_id,
+                    &command,
+                    options,
+                    reply,
+                    cx,
+                );
             }
             McpBackendCall::CreateNote { input, reply } => {
                 let _ = reply.send(self.mcp_create_note(input, cx));
@@ -2536,6 +2726,7 @@ impl ShelluneView {
         let (_, pane, label) = self.resolve_live_terminal(session_id, cx)?;
         let is_alternate_screen = pane.read(cx).is_alternate_screen();
         Ok(TerminalSessionPreflight {
+            session_tag: Some(pane.read(cx).tag()),
             label,
             is_alternate_screen,
         })
@@ -2957,7 +3148,7 @@ impl ShelluneView {
         &self,
         session_id: &str,
         cx: &Context<Self>,
-    ) -> Result<(SharedSshTransport, String), McpBackendError> {
+    ) -> Result<(SharedSshTransport, TerminalSessionPreflight), McpBackendError> {
         let (_, pane, label) = self.resolve_live_terminal(session_id, cx)?;
         let Some(transport) = pane.read(cx).shared_ssh_transport() else {
             return Err(McpBackendError::SftpUnavailable {
@@ -2971,7 +3162,14 @@ impl ShelluneView {
                 reason: "SSH transport is no longer connected".to_owned(),
             });
         }
-        Ok((transport, label))
+        Ok((
+            transport,
+            TerminalSessionPreflight {
+                session_tag: Some(pane.read(cx).tag()),
+                label,
+                is_alternate_screen: pane.read(cx).is_alternate_screen(),
+            },
+        ))
     }
 
     /// Preflights a saved host for `connect_host`, returning only desensitized metadata (R7, R11).
@@ -3301,7 +3499,7 @@ impl ShelluneView {
         cx: &Context<Self>,
     ) -> Result<String, McpBackendError> {
         self.mcp_resolve_sftp_transport(session_id, cx)
-            .map(|(_, label)| label)
+            .map(|(_, target)| target.label)
     }
 
     /// Preflights a saved host for AI `connect_host` approval cards (R3, R11).
@@ -4004,6 +4202,8 @@ impl ShelluneView {
                     .approval_deny_reason_field
                     .update(cx, |field, cx| field.set_text("", cx));
             }
+            self.mcp.approval_grants_open = None;
+            self.mcp.approval_recheck = None;
             self.mcp.selected_approval = Some(next_id);
             if self.mcp.approval_key_front.is_some() {
                 self.mcp.approval_key_front = Some(next_id);
@@ -4057,11 +4257,15 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Copies the full payload of the displayed approval request with checkmark feedback (R8).
-    fn mcp_copy_approval_content(&mut self, content: String, cx: &mut Context<Self>) {
-        let strings = copy::mcp_for(self.workspace.locale());
-        if self.mcp_copy_verified(content, strings.toast_approval_content_copied, None, cx) {
-            self.mark_copied_feedback("mcp.approval.copy", cx);
+    /// Report success in place so copying does not cover a pending decision or a note draft.
+    pub(super) fn copy_approval_content(
+        &mut self,
+        key: &str,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.write_verified_clipboard(content, cx) {
+            self.mark_copied_feedback(key.to_owned(), cx);
         }
     }
 
@@ -4323,6 +4527,10 @@ impl ShelluneView {
         if has_clickable_target {
             stops.push(McpStop::ApprovalTarget);
         }
+        stops.push(McpStop::ApprovalToggle);
+        if self.mcp.approval_minimized == Some(request_id) {
+            return stops;
+        }
         if editable {
             stops.push(McpStop::ApprovalEdit);
         }
@@ -4332,6 +4540,26 @@ impl ShelluneView {
         }
         if editing {
             stops.push(McpStop::ApprovalEditInput);
+        }
+        stops.push(McpStop::ApprovalGrants);
+        if self.mcp.approval_grants_open == Some(request_id) {
+            stops.push(McpStop::ApprovalManage);
+            if self.mcp.with_displayed_approval(|_, pending, _| {
+                let op = &pending.request().operation;
+                let updated = (self.mcp.approval_edited_for == Some(request_id))
+                    .then(|| build_edited_payload(op, self.mcp.approval_edit_area.read(cx).text()))
+                    .flatten()
+                    .and_then(|e| op.apply_edit(&e).ok());
+                !assess_approval_risk_with_context(
+                    updated.as_ref().unwrap_or(op),
+                    pending.context(),
+                )
+                .is_high()
+                    && shellune_core::tool_policy::Capability::for_tool(op.tool_name()).is_some()
+            }) == Some(true)
+            {
+                stops.push(McpStop::ApprovalAlways);
+            }
         }
         if self.mcp.approval_deny_reason_open == Some(request_id) {
             stops.push(McpStop::ApprovalDenyReason);
@@ -4440,6 +4668,7 @@ impl ShelluneView {
         if self.mcp_focused_banner_stop_with_cx(window, cx).is_none() {
             self.mcp.banner_return = window.focused(cx);
         }
+        self.mcp.approval_minimized = None;
         self.mcp.approval_key_front = Some(request_id);
         let deny = self.mcp_focus_handle(McpStop::ApprovalDeny, cx);
         window.focus(&deny);
@@ -4507,7 +4736,9 @@ impl ShelluneView {
         capability: shellune_core::tool_policy::Capability,
         cx: &mut Context<Self>,
     ) {
-        if self.mcp_decide(request_id, true, cx) {
+        if self.mcp.approval_grants_open == Some(request_id)
+            && self.mcp_decide_with_scope(request_id, true, true, cx)
+        {
             self.always_allow_capability(capability, cx);
         }
     }
@@ -4757,10 +4988,10 @@ impl ShelluneView {
                 | ApprovalOperation::SftpDeletePath { .. }
         );
         let risk = assess_approval_risk_with_context(&effective_operation, context);
-        let tone = if is_exec || risk.is_high() {
+        let tone = if risk.is_high() {
             Tone::Danger
         } else {
-            Tone::Warning
+            Tone::Info
         };
         let op_icon = match effective_operation {
             ApprovalOperation::InsertTerminalText { .. }
@@ -4809,7 +5040,20 @@ impl ShelluneView {
             None => strings.approval_keyboard_hint.to_owned(),
         };
 
-        let approve_label = if is_edited && !is_exec {
+        let words = copy::tool_policy_ux::tool_policy_for(locale);
+        let reviewed = self
+            .mcp
+            .approval_recheck
+            .as_ref()
+            .is_some_and(|(id, text)| *id == request_id && text == full_content);
+        let approve_label = if is_edited && risk.is_high() && !reviewed {
+            words.approval_review
+        } else if is_exec {
+            words.approval_execute_once
+        } else {
+            words.approval_allow_once
+        };
+        let approve_tip = if is_edited {
             strings.approval_approve_edited
         } else if is_exec {
             strings.approval_approve_exec
@@ -5031,6 +5275,36 @@ impl ShelluneView {
                     ),
                 ),
         );
+        let minimized = self.mcp.approval_minimized == Some(request_id);
+        let (toggle_icon, toggle_label) = if minimized {
+            (Icon::ChevronDown, words.approval_restore)
+        } else {
+            (Icon::ChevronUp, words.approval_minimize)
+        };
+        queue_and_time = queue_and_time.child(
+            self.mcp_control(
+                McpStop::ApprovalToggle,
+                components::icon_only_button(toggle_icon, metrics)
+                    .id(SharedString::from(format!(
+                        "mcp.approval.toggle.{request_id}"
+                    )))
+                    .debug_selector(|| "mcp.approval.toggle".to_owned())
+                    .tooltip(components::tooltip(toggle_label)),
+                move |view, _, window, cx| {
+                    if view.mcp.displayed_approval_id() != Some(request_id) {
+                        return;
+                    }
+                    if minimized {
+                        view.mcp_focus_banner(window, cx);
+                    } else {
+                        view.mcp.approval_minimized = Some(request_id);
+                        view.mcp.approval_grants_open = None;
+                        view.mcp_leave_banner(window, cx);
+                    }
+                },
+                cx,
+            ),
+        );
         let head = div()
             .flex()
             .flex_none()
@@ -5132,7 +5406,8 @@ impl ShelluneView {
 
         // 2. The exact content in a read-only, selectable well; Edit, Reset (when
         //    edited), Copy and Show all / Collapse above its right edge.
-        let content_copied = self.is_copied_feedback("mcp.approval.copy");
+        let copy_key = format!("mcp.approval.copy.{request_id}");
+        let content_copied = self.is_copied_feedback(&copy_key);
         let copy_btn = if content_copied {
             components::icon_only_button(Icon::Check, metrics)
                 .text_color(theme::swatch(palette::POSITIVE))
@@ -5206,7 +5481,7 @@ impl ShelluneView {
                     .debug_selector(|| "mcp.approval.copy".to_owned())
                     .tooltip(components::tooltip(redesign.approval_copy_tip)),
                 move |view, _by_key, _window, cx| {
-                    view.mcp_copy_approval_content(full_content_copy.clone(), cx);
+                    view.copy_approval_content(&copy_key, full_content_copy.clone(), cx);
                 },
                 cx,
             ),
@@ -5315,6 +5590,98 @@ impl ShelluneView {
                 .child(self.mcp.approval_deny_reason_field.clone())
         });
 
+        let grants_open = self.mcp.approval_grants_open == Some(request_id);
+        let grant_button = self.mcp_control(
+            McpStop::ApprovalGrants,
+            components::compact_button(words.approval_grants, Variant::Ghost, metrics)
+                .id(SharedString::from(format!(
+                    "mcp.approval.grants.{request_id}"
+                )))
+                .debug_selector(|| "mcp.approval.grants".to_owned()),
+            move |view, _, _, cx| {
+                if view.mcp.displayed_approval_id() == Some(request_id) {
+                    view.mcp.approval_grants_open = (!grants_open).then_some(request_id);
+                    view.mcp
+                        .approval_body_scroll
+                        .set_offset(gpui::point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            },
+            cx,
+        );
+        let grant_options = grants_open.then(|| {
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::TIGHT))
+                .child(
+                    self.mcp_control(
+                        McpStop::ApprovalManage,
+                        components::compact_button(words.approval_manage, Variant::Ghost, metrics)
+                            .id("mcp.approval.manage")
+                            .debug_selector(|| "mcp.approval.manage".to_owned()),
+                        |view, _, window, cx| view.open_tool_permissions(window, cx),
+                        cx,
+                    ),
+                );
+            if !risk.is_high()
+                && let Some(capability) = shellune_core::tool_policy::Capability::for_tool(
+                    effective_operation.tool_name(),
+                )
+            {
+                let hint = copy::fill(
+                    words.approval_grant_all,
+                    &[(
+                        "capability",
+                        super::tool_policy::capability_label(words, capability),
+                    )],
+                );
+                row = row
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(metrics.scale(MCP_GRANT_DESCRIPTION_MIN_WIDTH))
+                            .text_size(metrics.caption_size())
+                            .whitespace_normal()
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(hint)),
+                    )
+                    .child(
+                        self.mcp_control(
+                            McpStop::ApprovalAlways,
+                            components::compact_button(
+                                words.approval_always_allow,
+                                Variant::Secondary,
+                                metrics,
+                            )
+                            .id(SharedString::from(format!(
+                                "mcp.approval.always_allow.{request_id}"
+                            )))
+                            .debug_selector(|| "mcp.approval.always_allow".to_owned()),
+                            move |view, by_key, window, cx| {
+                                if by_key && view.mcp.approval_key_front != Some(request_id) {
+                                    view.mcp_focus_banner(window, cx);
+                                    return;
+                                }
+                                view.mcp_approve_always(request_id, capability, cx);
+                                if by_key {
+                                    if view.mcp.has_pending_approvals() {
+                                        view.mcp_focus_banner(window, cx);
+                                    } else {
+                                        view.mcp_leave_banner(window, cx);
+                                    }
+                                }
+                            },
+                            cx,
+                        ),
+                    );
+            }
+            row
+        });
         let body = div()
             .id("mcp.approval.body")
             .debug_selector(|| "mcp.approval.body".to_owned())
@@ -5326,8 +5693,26 @@ impl ShelluneView {
             .w_full()
             .overflow_y_scroll()
             .gap(metrics.scale(spacing::HALF))
+            .children(grant_options)
             .children(tags_row)
             .children(note_preview)
+            .when(reviewed, |body| {
+                body.child(Self::mcp_notice(
+                    Tone::Danger,
+                    words.approval_changed.to_owned(),
+                    "mcp.approval.recheck",
+                    metrics,
+                ))
+            })
+            .when(!risk.is_high(), |body| {
+                body.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(|| "mcp.approval.standard".to_owned())
+                        .child(words.approval_standard),
+                )
+            })
             .children(risk_callout)
             .child(content_head)
             .child(content_box)
@@ -5349,35 +5734,12 @@ impl ShelluneView {
         } else {
             components::compact_button(approve_label, approve_variant, metrics)
         };
-        // "Always allow" approves this request and stops asking for its capability;
-        // a high-risk request never offers it, because high risk always asks (R4).
-        let always_allow = (!risk.is_high())
-            .then(|| {
-                shellune_core::tool_policy::Capability::for_tool(effective_operation.tool_name())
-            })
-            .flatten()
-            .map(|capability| {
-                // An icon keeps the footer on one row in a narrow window; the tooltip
-                // names the action (R4).
-                components::icon_only_button(Icon::Unlock, metrics)
-                    .flex_none()
-                    .id(SharedString::from(format!(
-                        "mcp.approval.always_allow.{request_id}"
-                    )))
-                    .debug_selector(|| "mcp.approval.always_allow".to_owned())
-                    .tooltip(components::tooltip(
-                        copy::tool_policy_ux::tool_policy_for(locale).approval_always_allow,
-                    ))
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.mcp_approve_always(request_id, capability, cx);
-                    }))
-            });
         let action_buttons = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
-            .children(always_allow)
+            .child(grant_button)
             .child(
                 div()
                     .flex()
@@ -5406,6 +5768,7 @@ impl ShelluneView {
                     McpStop::ApprovalApprove,
                     approve_button
                         .id(approve_id)
+                        .tooltip(components::tooltip(approve_tip))
                         .debug_selector(|| "mcp.approval.approve".to_owned()),
                     move |view, by_key, window, cx| {
                         view.mcp_banner_answer(request_id, true, by_key, window, cx);
@@ -5486,8 +5849,7 @@ impl ShelluneView {
                     .bg(tone.text()),
             )
             .child(head)
-            .child(body)
-            .child(footer);
+            .when(!minimized, |card| card.child(body).child(footer));
 
         if floating {
             // Non-blocking top-anchored overlay above modal.scrim and modal dialogs:

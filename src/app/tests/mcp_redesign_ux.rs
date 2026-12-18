@@ -591,3 +591,52 @@ fn escape_closes_the_reject_menu_opened_by_the_pointer_with_focus_elsewhere(
     assert!(mcp_injected_decision(&mut first_call).is_none());
     assert!(cx.debug_bounds("mcp.approval.banner").is_some());
 }
+
+#[gpui::test]
+fn minimizing_a_review_returns_to_the_terminal_without_approving(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    let session = live_remote(cx, &view);
+    let (pending, mut call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: session.to_string(),
+            session_label: "web".into(),
+            command: "pwd".into(),
+        },
+        120,
+    );
+    cx.update(|window, app| {
+        let handle = view
+            .read(app)
+            .pane_for_test(session)
+            .unwrap()
+            .read(app)
+            .focus_handle()
+            .clone();
+        window.focus(&handle);
+        view.update(app, |v, cx| v.mcp_push_approval_for_test(pending, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "mcp.approval.toggle");
+    assert!(cx.debug_bounds("mcp.approval.approve").is_none());
+    assert!(cx.debug_bounds("mcp.approval.countdown").is_some());
+    assert!(cx.update(|window, app| {
+        view.read(app)
+            .pane_for_test(session)
+            .unwrap()
+            .read(app)
+            .focus_handle()
+            .is_focused(window)
+    }));
+    cx.simulate_keystrokes("x enter");
+    assert!(mcp_injected_decision(&mut call).is_none());
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalDeny));
+    assert!(mcp_injected_decision(&mut call).is_none());
+    click(cx, "mcp.approval.deny");
+    assert!(matches!(
+        mcp_injected_decision(&mut call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+}

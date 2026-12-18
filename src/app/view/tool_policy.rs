@@ -95,6 +95,24 @@ fn normalize_entry(raw: &str) -> Option<String> {
 }
 
 impl ShelluneView {
+    /// Open this exact section without discarding a pending review.
+    pub(super) fn open_tool_permissions(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item = super::settings::Item::ToolPermissions;
+        let category = item.category();
+        if let Some(index) = category
+            .items()
+            .iter()
+            .position(|candidate| *candidate == item)
+        {
+            self.select(crate::app::nav::Destination::Settings, window, cx);
+            self.settings_select_item(category, index, cx);
+        }
+    }
+
     /// The tool policy in force (R4).
     pub(super) fn tool_policy(&self) -> ToolPolicy {
         self.linkage.tool_policy.clone().unwrap_or_default()

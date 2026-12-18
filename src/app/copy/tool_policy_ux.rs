@@ -26,11 +26,11 @@ locale_table! {
         /// Capability: connecting to a saved host.
         capability_connect_host: "Connect to hosts", "连接主机";
         /// Grant segment: refuse.
-        grant_never: "Never", "从不";
+        grant_never: "Block", "禁止";
         /// Grant segment: ask each time.
-        grant_ask: "Ask", "询问";
+        grant_ask: "Ask each time", "每次询问";
         /// Grant segment: run without asking.
-        grant_always: "Always", "总是";
+        grant_always: "Allow", "允许";
         /// Shown when reading terminal content is set to ask.
         read_ask_note:
             "External MCP clients will be refused when they read; the built-in assistant asks for approval.",
@@ -59,6 +59,25 @@ locale_table! {
         list_empty: "None yet", "暂无";
         /// Page: puts every grant and list back to the defaults.
         reset_defaults: "Restore defaults", "恢复默认";
+        /// User-facing approval actions and disclosures shared across AI and MCP.
+        source_ai: "Built-in AI", "内置 AI";
+        approval_standard: "Standard risk · permission required", "普通风险 · 权限要求确认";
+        approval_execute_once: "Run once", "仅执行这次";
+        approval_read_once: "Read once", "允许本次读取";
+        approval_allow_once: "Allow once", "仅允许这次";
+        approval_review: "Review changes", "复核修改";
+        approval_changed: "Risk increased. Review the final command and confirm again.", "风险已升高，请复核最终命令并再次确认。";
+        approval_stale: "The target changed, closed or reconnected. Request a new review.", "目标已变更、关闭或重新连接，请重新发起请求。";
+        approval_invalid: "Check the input before approving.", "请检查修改后的内容再批准。";
+        approval_minimize: "Collapse review and return to work", "收起审批，返回当前操作";
+        approval_restore: "Review this request", "展开待审批请求";
+        approval_more: "Options", "更多选项";
+        approval_reason: "Add reason for rejection", "填写拒绝理由";
+        approval_grants: "Permissions", "授权选项";
+        approval_chat: "Allow in this chat", "在本对话放行";
+        approval_grant_chat: "Allow {tool} on all targets in this chat. Reset from the chat notice.", "本对话中所有目标均放行「{tool}」。可在对话提示中撤销。";
+        approval_grant_all: "Allow “{capability}” for AI and all MCP clients until revoked in Permissions. High risk still asks.", "内置 AI 和所有 MCP 客户端将持续获准「{capability}」，可在操作权限中撤销。高风险仍须逐次确认。";
+        approval_manage: "Manage permissions", "管理操作权限";
         /// Approval card and MCP banner: approve and stop asking for this capability.
         approval_always_allow: "Always allow this capability", "对该能力始终允许";
         /// Toast after "always allow": what changed and where to take it back.

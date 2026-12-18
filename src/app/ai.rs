@@ -852,19 +852,27 @@ pub fn ai_read_approval_risk() -> ApprovalRiskAssessment {
     }
 }
 
-/// The shell text a write operation would run or type, for the tool policy's
-/// command lists (R4).
-#[must_use]
-pub fn ai_policy_command(operation: &ApprovalOperation) -> Option<&str> {
-    match operation {
-        ApprovalOperation::ExecuteTerminalCommand { command, .. } => Some(command.as_str()),
-        ApprovalOperation::InsertTerminalText { text, .. } => Some(text.as_str()),
-        _ => None,
+impl AiPendingOperation {
+    /// Always use the session captured at preflight, even after switching tabs.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Read { session_id, .. } => Some(session_id),
+            Self::Write(op) => op.session_id(),
+        }
     }
 }
 
 /// One tool call awaiting inline human approval inside a Chat turn (R3, R4).
 pub struct AiPendingToolApproval {
+    /// A session ID survives reconnect, but its process generation changes.
+    pub session_tag: Option<shellune_core::EventTag>,
+    pub deny_focus: FocusHandle,
+    pub editing: bool,
+    pub options_open: bool,
+    pub expanded: bool,
+    pub reason_open: bool,
+    /// Exact high-risk edit that was displayed for a second review.
+    pub recheck: Option<String>,
     /// Original tool call requested by the model.
     pub call: AiToolCall,
     /// Structured operation details shown to the user.

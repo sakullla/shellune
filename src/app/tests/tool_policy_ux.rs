@@ -253,6 +253,9 @@ fn the_default_policy_still_asks_and_always_allow_on_the_card_saves_the_grant(
     wait_for_pending(cx, &view, "create_note");
     assert_eq!(note_count(cx, &view), before);
 
+    assert!(cx.debug_bounds("ai.approval.always_allow").is_none());
+    click(cx, "ai.approval.grants");
+    scroll_fully_into_view(cx, "ai.approval.body", "ai.approval.always_allow");
     click(cx, "ai.approval.always_allow");
     wait_for_ai_stream(cx, &view);
     assert_eq!(note_count(cx, &view), before + 1, "the card's call ran");
@@ -393,6 +396,8 @@ fn always_allow_on_the_mcp_banner_approves_and_saves_the_grant(cx: &mut TestAppC
         view.update(app, |view, cx| view.mcp_push_approval_for_test(pending, cx));
     });
     cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp.approval.always_allow").is_none());
+    click(cx, "mcp.approval.grants");
     click(cx, "mcp.approval.always_allow");
 
     assert!(matches!(
@@ -802,4 +807,277 @@ fn a_grant_changed_on_the_permissions_page_reaches_the_running_mcp_server(cx: &m
         "a refused call never asks"
     );
     assert!(!sent_contains(&sent_bytes(cx, &view, session), "uname -a"));
+}
+
+fn edit_reviewed_command(cx: &mut VisualTestContext, selector: &'static str, text: &str) {
+    click(cx, selector);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    cx.simulate_input(text);
+    redraw(cx);
+}
+
+#[gpui::test]
+fn a_riskier_ai_edit_needs_a_fresh_single_approval(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-review-ai-risk");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, session) = assistant_with_live_terminal(cx, &dir, &secrets, &server, None);
+    server.enqueue(tool_call_reply(
+        "inspect",
+        "execute_terminal_command",
+        execute_call("pwd"),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Done."],
+    ));
+    send(cx, &view, "Run it");
+    wait_for_pending_here(cx, &view, "execute_terminal_command");
+    assert!(cx.debug_bounds("ai.approval.payload").is_some());
+    assert!(cx.debug_bounds("ai.approval.deny_reason").is_none());
+    edit_reviewed_command(cx, "ai.approval.edit", "sudo whoami");
+    assert!(cx.debug_bounds("ai.approval.high_risk").is_some());
+    click(cx, "ai.approval.approve");
+    assert!(cx.debug_bounds("ai.approval.recheck").is_some());
+    assert!(!sent_contains(
+        &sent_bytes(cx, &view, session),
+        "sudo whoami"
+    ));
+    click(cx, "ai.approval.grants");
+    assert!(cx.debug_bounds("ai.approval.always_allow").is_none());
+    assert!(cx.debug_bounds("ai.approval.allow_session").is_none());
+    click(cx, "ai.approval.grants");
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    assert!(sent_contains(
+        &sent_bytes(cx, &view, session),
+        "sudo whoami\r"
+    ));
+    assert!(!sent_contains(&sent_bytes(cx, &view, session), "pwd\r"));
+}
+
+#[gpui::test]
+fn editing_into_a_blocked_command_cannot_persist_a_grant(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-review-ai-deny");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let policy = ToolPolicy {
+        deny: vec!["git push".into()],
+        ..ToolPolicy::default()
+    };
+    let (view, cx, session) =
+        assistant_with_live_terminal(cx, &dir, &secrets, &server, Some(policy));
+    server.enqueue(tool_call_reply(
+        "inspect",
+        "execute_terminal_command",
+        execute_call("pwd"),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Stopped."],
+    ));
+    send(cx, &view, "Run it");
+    wait_for_pending_here(cx, &view, "execute_terminal_command");
+    edit_reviewed_command(cx, "ai.approval.edit", "git push");
+    click(cx, "ai.approval.grants");
+    scroll_fully_into_view(cx, "ai.approval.body", "ai.approval.always_allow");
+    click(cx, "ai.approval.always_allow");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(
+        tool_records(cx, &view).last().unwrap().status,
+        "policy_denied"
+    );
+    assert!(!sent_contains(&sent_bytes(cx, &view, session), "git push"));
+    let saved = cx.update(|_, app| {
+        view.read(app)
+            .current_preferences_for_test()
+            .tool_policy
+            .unwrap()
+    });
+    assert_eq!(saved.grant(Capability::ExecuteCommand), Grant::Ask);
+}
+
+#[gpui::test]
+fn an_edited_mcp_command_is_rechecked_before_approval(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    let (pending, mut call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: session.to_string(),
+            session_label: "web".into(),
+            command: "pwd".into(),
+        },
+        120,
+    );
+    cx.update(|_, app| view.update(app, |v, cx| v.mcp_push_approval_for_test(pending, cx)));
+    cx.run_until_parked();
+    edit_reviewed_command(cx, "mcp.approval.edit", "sudo whoami");
+    assert!(cx.debug_bounds("mcp.approval.high_risk").is_some());
+    click(cx, "mcp.approval.approve");
+    assert!(mcp_injected_decision(&mut call).is_none());
+    assert!(cx.debug_bounds("mcp.approval.recheck").is_some());
+    click(cx, "mcp.approval.approve");
+    assert!(
+        matches!(mcp_injected_decision(&mut call), Some(Ok(shellune_mcp::ApprovalDecision::ApprovedWithEdit(shellune_mcp::EditedApprovalPayload::TerminalCommand{command}))) if command == "sudo whoami")
+    );
+}
+
+#[gpui::test]
+fn an_mcp_approval_cannot_follow_a_replacement_pane(cx: &mut TestAppContext) {
+    use shellune_mcp::ApprovalGate as _;
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    let live = cx.update(|_, app| {
+        view.read(app)
+            .pane_for_test(session)
+            .unwrap()
+            .read(app)
+            .tag()
+    });
+    let (gate, mut receiver) = shellune_mcp::approval_channel();
+
+    for (instance, expected_approval) in [
+        (
+            shellune_core::EventTag::new(session, live.generation.wrapping_add(1)),
+            false,
+        ),
+        (live, true),
+    ] {
+        let mut call = gate.request_for_session(
+            shellune_mcp::ApprovalRequest {
+                request_id: uuid::Uuid::new_v4(),
+                caller: shellune_mcp::McpCallerInfo {
+                    client_name: "test-client".to_owned(),
+                    client_version: None,
+                    session_id: "mcp-session".to_owned(),
+                },
+                operation: shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+                    session_id: session.to_string(),
+                    session_label: "web".to_owned(),
+                    command: "pwd".to_owned(),
+                },
+                timeout_secs: 120,
+            },
+            shellune_mcp::ApprovalContext::default(),
+            Some(instance),
+        );
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(call.as_mut().poll(&mut poll).is_pending());
+        let pending = receiver.try_recv().unwrap();
+        cx.update(|_, app| view.update(app, |v, cx| v.mcp_push_approval_for_test(pending, cx)));
+        cx.run_until_parked();
+        click(cx, "mcp.approval.approve");
+        let std::task::Poll::Ready(Ok(decision)) = call.as_mut().poll(&mut poll) else {
+            panic!("decision was not delivered");
+        };
+        assert_eq!(
+            matches!(decision, shellune_mcp::ApprovalDecision::Approved),
+            expected_approval
+        );
+    }
+}
+
+#[gpui::test]
+fn revoking_a_capability_while_an_ai_request_is_open_stops_it(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-review-ai-revoke");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx) = assistant_window(cx, &dir, &secrets, &server, None);
+    let before = note_count(cx, &view);
+    server.enqueue(tool_call_reply("note", "create_note", create_note_call()));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Stopped."],
+    ));
+    send(cx, &view, "Write a note");
+    wait_for_pending(cx, &view, "create_note");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let mut prefs = v.current_preferences_for_test();
+            let policy = prefs.tool_policy.get_or_insert_with(ToolPolicy::default);
+            policy.set_grant(Capability::WriteNotes, Grant::Never);
+            v.use_saved_preferences_for_test(&prefs, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(note_count(cx, &view), before);
+    assert_eq!(
+        tool_records(cx, &view).last().unwrap().status,
+        "policy_denied"
+    );
+}
+
+#[gpui::test]
+fn long_ai_commands_copy_in_full_and_keep_the_decisions_visible(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-review-ai-long");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, session) = assistant_with_live_terminal(cx, &dir, &secrets, &server, None);
+    let command = (0..40)
+        .map(|line| format!("echo review-line-{line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    server.enqueue(tool_call_reply(
+        "inspect",
+        "execute_terminal_command",
+        execute_call(&command),
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Stopped."],
+    ));
+    send(cx, &view, "Run it");
+    wait_for_pending_here(cx, &view, "execute_terminal_command");
+    click(cx, "ai.approval.copy");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(command)
+    );
+    let folded = bounds_of(cx, "ai.approval.payload");
+    click(cx, "ai.approval.expand");
+    assert!(bounds_of(cx, "ai.approval.payload").size.height > folded.size.height);
+    for (locale, zoom, dimensions) in [
+        (Locale::English, Zoom::Compact, design_window()),
+        (Locale::English, Zoom::Regular, narrow_window()),
+        (Locale::Chinese, Zoom::Comfortable, narrow_window()),
+    ] {
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.workspace_mut_for_test().set_locale(locale);
+                v.set_zoom_for_test(zoom, cx);
+            })
+        });
+        cx.simulate_resize(dimensions);
+        redraw(cx);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        for selector in [
+            "ai.approval.approve",
+            "ai.approval.deny",
+            "ai.approval.expand",
+            "ai.approval.copy",
+        ] {
+            assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+        }
+    }
+    cx.update(|window, app| view.update(app, |v, cx| v.focus_ai_prompt_for_test(window, cx)));
+    cx.simulate_keystrokes("shift-tab tab escape");
+    assert!(
+        pending_tool(cx, &view).is_some(),
+        "leaving the review did not execute the command"
+    );
+    cx.simulate_keystrokes("shift-tab enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    wait_for_ai_stream(cx, &view);
+    assert!(!sent_contains(
+        &sent_bytes(cx, &view, session),
+        "review-line-"
+    ));
 }
