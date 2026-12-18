@@ -309,7 +309,9 @@ fn check(case: &Case) {
         case.label,
         blocks[0].output
     );
-    let home_text = normalize(&home.to_string_lossy());
+    // Windows TEMP can use an 8.3 alias. Both PowerShell editions report the
+    // expanded directory name, so resolve the expected path for comparison.
+    let home_text = normalize(&home.canonicalize().unwrap().to_string_lossy());
     assert_eq!(
         blocks[0].cwd.as_deref().map(normalize),
         Some(home_text.clone()),
@@ -356,7 +358,10 @@ fn check(case: &Case) {
 fn normalize(path: &str) -> String {
     let path = path.replace('\\', "/");
     if cfg!(windows) {
-        path.trim_start_matches('/').to_ascii_lowercase()
+        path.strip_prefix("//?/")
+            .unwrap_or(&path)
+            .trim_start_matches('/')
+            .to_ascii_lowercase()
     } else {
         path
     }
