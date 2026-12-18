@@ -1281,6 +1281,9 @@ pub struct ShelluneView {
     /// Inline AI input (thread rename or Settings provider editor) waiting for focus
     /// on the next draw without touching the outer modal return-focus stack.
     ai_inline_focus_pending: Option<FocusHandle>,
+    ai_rule_entries: std::cell::RefCell<Vec<FocusHandle>>,
+    ai_rule_reveal: std::rc::Rc<std::cell::Cell<bool>>,
+    ai_provider_reveal_field: std::rc::Rc<std::cell::Cell<bool>>,
     ai_global_rule_actions: [FocusHandle; 2],
     ai_host_rule_actions: [FocusHandle; 2],
     ai_slash_actions: [FocusHandle; 2],
@@ -4196,6 +4199,9 @@ impl ShelluneView {
             snippet_focus_pending: None,
             field_focus_pending: None,
             ai_inline_focus_pending: None,
+            ai_rule_entries: Default::default(),
+            ai_rule_reveal: Default::default(),
+            ai_provider_reveal_field: Default::default(),
             ai_global_rule_actions: std::array::from_fn(|_| cx.focus_handle()),
             ai_host_rule_actions: std::array::from_fn(|_| cx.focus_handle()),
             ai_slash_actions: std::array::from_fn(|_| cx.focus_handle()),

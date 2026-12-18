@@ -330,7 +330,7 @@ impl ShelluneView {
                 .settings_global_rule
                 .as_ref()
                 .map(|area| area.read(cx).focus_handle().clone())
-                .unwrap_or_else(|| control(self, "settings.ai.global_rule.edit")),
+                .unwrap_or_else(|| self.ai_rule_entry_focus(0, cx)),
             Item::ToolPermissions => {
                 control(self, super::super::tool_policy::TOOL_POLICY_FIRST_CONTROL)
             }

@@ -10724,6 +10724,7 @@ impl ShelluneView {
                 .ai_provider_last_focus
                 .clone()
                 .unwrap_or_else(|| editor.name.read(cx).focus_handle().clone());
+            self.ai_provider_reveal_field.set(true);
             window.focus(&focus);
         }
         cx.notify();
@@ -11949,6 +11950,46 @@ impl ShelluneView {
         card.child(providers_section)
     }
 
+    // Global, add host and add shortcut retain the first three handles;
+    // edit buttons follow in list order. Search enters at the global rule.
+    pub(super) fn ai_rule_entry_focus(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::FocusHandle {
+        let mut entries = self.ai_rule_entries.borrow_mut();
+        while entries.len() <= index {
+            entries.push(cx.focus_handle());
+        }
+        entries[index].clone()
+    }
+
+    fn ai_rule_entry(&self, button: Div, index: usize, cx: &mut Context<Self>) -> Div {
+        let focus = self.ai_rule_entry_focus(index, cx);
+        let reveal = self.ai_rule_reveal.clone();
+        let scroll = self.settings_scroll.clone();
+        button
+            .track_focus(&focus)
+            .focus(super::files_focus_ring)
+            .on_children_prepainted(move |bounds, window, _| {
+                if focus.is_focused(window)
+                    && reveal.replace(false)
+                    && let Some(label) = bounds.first()
+                {
+                    reveal_settings_row(&scroll, label.dilate(px(8.0)));
+                    window.request_animation_frame();
+                }
+            })
+    }
+
+    fn return_to_rule_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.ai_inline_focus_pending = Some(self.ai_rule_entry_focus(index, cx));
+        self.ai_rule_reveal.set(true);
+        self.settings_pending_reveal.set(false);
+        self.settings_pending_reveal_item.set(None);
+        cx.notify();
+    }
+
     // The first children are the label/host selector (when present), then the
     // editable fields. Save and Cancel share the final row, after any error.
     fn ai_rule_form(
@@ -11963,7 +12004,21 @@ impl ShelluneView {
         let bounds = Rc::new(std::cell::RefCell::new(Vec::new()));
         let measured = bounds.clone();
         div()
-            .on_children_prepainted(move |rows, _, _| *measured.borrow_mut() = rows)
+            .on_children_prepainted({
+                let reveal = self.ai_rule_reveal.clone();
+                let focus = fields[0].clone();
+                let scroll = self.settings_scroll.clone();
+                move |rows, window, _| {
+                    if focus.is_focused(window)
+                        && reveal.replace(false)
+                        && let Some(row) = rows.get(first)
+                    {
+                        reveal_settings_row(&scroll, *row);
+                        window.request_animation_frame();
+                    }
+                    *measured.borrow_mut() = rows;
+                }
+            })
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if this.open_picker_kind().is_some() {
@@ -12012,7 +12067,55 @@ impl ShelluneView {
     }
 
     pub(super) fn settings_ai_rules_page(&self, cx: &mut Context<Self>) -> Div {
+        let host_rules = self.ai_providers.book().host_system_prompts().len();
+        let shortcuts = self.ai_providers.book().slash_templates().len();
+        let mut entries = vec![];
+        if let Some(global) = self.ai_panel.settings_global_rule.as_ref() {
+            entries.push(global.read(cx).focus_handle().clone());
+        } else {
+            entries.push(self.ai_rule_entry_focus(0, cx));
+        }
+        if !self.book.hosts().is_empty() || !self.book.connections().is_empty() {
+            entries.push(self.ai_rule_entry_focus(1, cx));
+        }
+        entries.extend((0..host_rules).map(|i| self.ai_rule_entry_focus(3 + i, cx)));
+        entries.push(self.ai_rule_entry_focus(2, cx));
+        entries.extend((0..shortcuts).map(|i| self.ai_rule_entry_focus(3 + host_rules + i, cx)));
         self.settings_surface_card("ai-rules")
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if this.open_picker_kind().is_some()
+                    || key.key != "tab"
+                    || key.modifiers.control
+                    || key.modifiers.alt
+                    || key.modifiers.platform
+                {
+                    return;
+                }
+                let next =
+                    if this.ai_global_rule_actions[1].is_focused(window) && !key.modifiers.shift {
+                        1
+                    } else if let Some(index) = entries.iter().position(|f| f.is_focused(window)) {
+                        if index == 0 && this.ai_panel.settings_global_rule.is_some() {
+                            return;
+                        }
+                        (index
+                            + if key.modifiers.shift {
+                                entries.len() - 1
+                            } else {
+                                1
+                            })
+                            % entries.len()
+                    } else {
+                        return;
+                    };
+                this.settings_pending_reveal.set(false);
+                this.settings_pending_reveal_item.set(None);
+                this.ai_rule_reveal.set(true);
+                window.focus(&entries[next]);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .p(px(0.0))
             .gap(px(0.0))
             .child(self.settings_ai_rules_section(cx))
@@ -12081,14 +12184,10 @@ impl ShelluneView {
                                 .track_focus(&self.ai_global_rule_actions[0])
                                 .focus(super::files_focus_ring)
                                 .debug_selector(|| "settings.ai.global_rule.save".to_owned())
-                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.ai_save_global_rule(cx);
                                     if this.ai_panel.settings_global_rule.is_none() {
-                                        this.focus_settings_control(
-                                            "settings.ai.global_rule.edit",
-                                            window,
-                                            cx,
-                                        );
+                                        this.return_to_rule_entry(0, cx);
                                     }
                                 })),
                         )
@@ -12098,14 +12197,11 @@ impl ShelluneView {
                                 .track_focus(&self.ai_global_rule_actions[1])
                                 .focus(super::files_focus_ring)
                                 .debug_selector(|| "settings.ai.global_rule.cancel".to_owned())
-                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.ai_panel.settings_global_rule = None;
-                                    this.focus_settings_control(
-                                        "settings.ai.global_rule.edit",
-                                        window,
-                                        cx,
-                                    );
-                                    cx.notify();
+                                    if this.ai_panel.settings_global_rule.is_none() {
+                                        this.return_to_rule_entry(0, cx);
+                                    }
                                 })),
                         ),
                 ),
@@ -12138,24 +12234,22 @@ impl ShelluneView {
                                     .child(strings.global_rule_label),
                             )
                             .child(
-                                components::compact_button_with_state(
-                                    strings.edit_provider,
-                                    Variant::Ghost,
-                                    if can_write {
-                                        ControlState::Resting
-                                    } else {
-                                        ControlState::Disabled
-                                    },
-                                    metrics,
+                                self.ai_rule_entry(
+                                    components::compact_button_with_state(
+                                        strings.edit_provider,
+                                        Variant::Ghost,
+                                        if can_write {
+                                            ControlState::Resting
+                                        } else {
+                                            ControlState::Disabled
+                                        },
+                                        metrics,
+                                    ),
+                                    0,
+                                    cx,
                                 )
                                 .id("settings.ai.global_rule.edit")
                                 .debug_selector(|| "settings.ai.global_rule.edit".to_owned())
-                                .when_some(
-                                    self.settings_target_focus("settings.ai.global_rule.edit"),
-                                    |button, focus| {
-                                        button.track_focus(&focus).focus(super::files_focus_ring)
-                                    },
-                                )
                                 .when(can_write, |btn| {
                                     btn.on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.ai_open_global_rule_editor(cx);
@@ -12210,15 +12304,19 @@ impl ShelluneView {
         if has_hosts {
             let first_host_id = saved_hosts[0].0;
             host_header = host_header.child(
-                components::compact_button_with_state(
-                    strings.host_rule_add,
-                    Variant::Secondary,
-                    if can_write {
-                        ControlState::Resting
-                    } else {
-                        ControlState::Disabled
-                    },
-                    metrics,
+                self.ai_rule_entry(
+                    components::compact_button_with_state(
+                        strings.host_rule_add,
+                        Variant::Secondary,
+                        if can_write {
+                            ControlState::Resting
+                        } else {
+                            ControlState::Disabled
+                        },
+                        metrics,
+                    ),
+                    1,
+                    cx,
                 )
                 .id("settings.ai.host_rule.add")
                 .debug_selector(|| "settings.ai.host_rule.add".to_owned())
@@ -12299,8 +12397,11 @@ impl ShelluneView {
                                 .track_focus(&self.ai_host_rule_actions[0])
                                 .focus(super::files_focus_ring)
                                 .debug_selector(|| "settings.ai.host_rule.save".to_owned())
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.ai_save_host_rule(cx);
+                                    if this.ai_panel.settings_host_rule_host.is_none() {
+                                        this.return_to_rule_entry(1, cx);
+                                    }
                                 })),
                         )
                         .child(
@@ -12309,11 +12410,13 @@ impl ShelluneView {
                                 .track_focus(&self.ai_host_rule_actions[1])
                                 .focus(super::files_focus_ring)
                                 .debug_selector(|| "settings.ai.host_rule.cancel".to_owned())
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.ai_panel.settings_host_rule_host = None;
                                     this.ai_panel.settings_host_rule_prompt = None;
                                     this.ai_panel.settings_host_rule_problem = None;
-                                    cx.notify();
+                                    if this.ai_panel.settings_host_rule_host.is_none() {
+                                        this.return_to_rule_entry(1, cx);
+                                    }
                                 })),
                         ),
                 ),
@@ -12389,17 +12492,24 @@ impl ShelluneView {
                                 .items_center()
                                 .gap(metrics.scale(spacing::HAIRLINE))
                                 .child(
-                                    components::compact_button_with_state(
-                                        strings.edit_provider,
-                                        Variant::Ghost,
-                                        if can_write {
-                                            ControlState::Resting
-                                        } else {
-                                            ControlState::Disabled
-                                        },
-                                        metrics,
+                                    self.ai_rule_entry(
+                                        components::compact_button_with_state(
+                                            strings.edit_provider,
+                                            Variant::Ghost,
+                                            if can_write {
+                                                ControlState::Resting
+                                            } else {
+                                                ControlState::Disabled
+                                            },
+                                            metrics,
+                                        ),
+                                        3 + ridx,
+                                        cx,
                                     )
                                     .id(("settings.ai.host_rule.edit", ridx))
+                                    .debug_selector(move || {
+                                        format!("settings.ai.host_rule.edit.{ridx}")
+                                    })
                                     .when(can_write, |btn| {
                                         btn.on_click(cx.listener(move |this, _ev, _w, cx| {
                                             this.ai_open_host_rule_editor(hid, cx);
@@ -12463,17 +12573,21 @@ impl ShelluneView {
                         Some(strings.slash_section_hint),
                     )))
                     .child(
-                        components::compact_button_with_state(
-                            strings.slash_add,
-                            Variant::Secondary,
-                            if can_write {
-                                ControlState::Resting
-                            } else {
-                                ControlState::Disabled
-                            },
-                            metrics,
+                        self.ai_rule_entry(
+                            components::compact_button_with_state(
+                                strings.slash_add,
+                                Variant::Secondary,
+                                if can_write {
+                                    ControlState::Resting
+                                } else {
+                                    ControlState::Disabled
+                                },
+                                metrics,
+                            )
+                            .flex_none(),
+                            2,
+                            cx,
                         )
-                        .flex_none()
                         .id("settings.ai.slash.add")
                         .debug_selector(|| "settings.ai.slash.add".to_owned())
                         .when(can_write, |btn| {
@@ -12537,8 +12651,11 @@ impl ShelluneView {
                                 .track_focus(&self.ai_slash_actions[0])
                                 .focus(super::files_focus_ring)
                                 .debug_selector(|| "settings.ai.slash.save".to_owned())
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.ai_save_slash_template(cx);
+                                    if this.ai_panel.settings_slash_editing.is_none() {
+                                        this.return_to_rule_entry(2, cx);
+                                    }
                                 })),
                         )
                         .child(
@@ -12547,10 +12664,12 @@ impl ShelluneView {
                                 .track_focus(&self.ai_slash_actions[1])
                                 .focus(super::files_focus_ring)
                                 .debug_selector(|| "settings.ai.slash.cancel".to_owned())
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.ai_panel.settings_slash_editing = None;
                                     this.ai_panel.settings_slash_problem = None;
-                                    cx.notify();
+                                    if this.ai_panel.settings_slash_editing.is_none() {
+                                        this.return_to_rule_entry(2, cx);
+                                    }
                                 })),
                         ),
                 ),
@@ -12624,17 +12743,25 @@ impl ShelluneView {
                                 .items_center()
                                 .gap(metrics.scale(spacing::HAIRLINE))
                                 .child(
-                                    components::compact_button_with_state(
-                                        strings.edit_provider,
-                                        Variant::Ghost,
-                                        if can_write {
-                                            ControlState::Resting
-                                        } else {
-                                            ControlState::Disabled
-                                        },
-                                        metrics,
+                                    self.ai_rule_entry(
+                                        components::compact_button_with_state(
+                                            strings.edit_provider,
+                                            Variant::Ghost,
+                                            if can_write {
+                                                ControlState::Resting
+                                            } else {
+                                                ControlState::Disabled
+                                            },
+                                            metrics,
+                                        ),
+                                        3 + self.ai_providers.book().host_system_prompts().len()
+                                            + sidx,
+                                        cx,
                                     )
                                     .id(("settings.ai.slash.edit", sidx))
+                                    .debug_selector(move || {
+                                        format!("settings.ai.slash.edit.{sidx}")
+                                    })
                                     .when(can_write, |btn| {
                                         btn.on_click(cx.listener(move |this, _ev, _w, cx| {
                                             this.ai_open_slash_template_editor(
@@ -12672,6 +12799,9 @@ impl ShelluneView {
     }
 
     fn ai_open_global_rule_editor(&mut self, cx: &mut Context<Self>) {
+        self.ai_rule_reveal.set(true);
+        self.settings_pending_reveal.set(false);
+        self.settings_pending_reveal_item.set(None);
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let initial = self
@@ -12727,6 +12857,9 @@ impl ShelluneView {
     }
 
     fn ai_open_host_rule_editor(&mut self, host_id: HostId, cx: &mut Context<Self>) {
+        self.ai_rule_reveal.set(true);
+        self.settings_pending_reveal.set(false);
+        self.settings_pending_reveal_item.set(None);
         if let (Some(previous), Some(area)) = (
             self.ai_panel.settings_host_rule_host,
             self.ai_panel.settings_host_rule_prompt.as_ref(),
@@ -12815,6 +12948,9 @@ impl ShelluneView {
     }
 
     fn ai_open_slash_template_editor(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.ai_rule_reveal.set(true);
+        self.settings_pending_reveal.set(false);
+        self.settings_pending_reveal_item.set(None);
         if let Some(previous) = &self.ai_panel.settings_slash_editing {
             let old = previous
                 .as_deref()
@@ -13528,10 +13664,24 @@ impl ShelluneView {
         let rows: [Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 5] =
             std::array::from_fn(|_| Rc::default());
         let measure = rows.clone();
+        let field_order = order.clone();
         let field = |label, index: usize| {
             let row = measure[index].clone();
+            let focus = field_order[index].clone();
+            let reveal = self.ai_provider_reveal_field.clone();
+            let scroll = self.settings_scroll.clone();
             components::field_row(label, metrics)
-                .on_children_prepainted(move |bounds, _, _| row.set(bounds.last().copied()))
+                .debug_selector(move || format!("settings.ai.editor.row.{index}"))
+                .on_children_prepainted(move |bounds, window, _| {
+                    row.set(bounds.last().copied());
+                    if focus.is_focused(window)
+                        && reveal.replace(false)
+                        && let Some(target) = row.get()
+                    {
+                        reveal_settings_row(&scroll, target);
+                        window.request_animation_frame();
+                    }
+                })
         };
         let action_bounds = measure[4].clone();
         let confirming = self.ai_provider_leave.is_some();

@@ -3827,3 +3827,147 @@ fn workspace_ux_provider_discard_and_rules_have_keyboard_decisions(cx: &mut Test
         );
     }
 }
+
+#[gpui::test]
+fn workspace_ux_rule_entries_and_edits_by_keyboard(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-rule-entry");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let hosts = seed(
+        &dir.store(),
+        vec![stored_host("home", "10.0.0.3", 22, "qa", None)],
+    );
+    let id = hosts.hosts()[0].id();
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(narrow_window());
+    cx.update(|window, app| window.focus(view.read(app).destination_focus(Destination::Settings)));
+    redraw(cx);
+    press_key(cx, "secondary-f");
+    type_here(cx, "slash");
+    settings_enter(cx);
+    let tab_to = |cx: &mut VisualTestContext, selector: &'static str| {
+        press_key(cx, "tab");
+        redraw(cx);
+        let target = bounds_of(cx, selector);
+        let clip = bounds_of(cx, "settings.scroll");
+        assert!(
+            clip.contains(&target.center()),
+            "{selector} {target:?} {clip:?}"
+        );
+    };
+    tab_to(cx, "settings.ai.host_rule.add");
+    settings_enter(cx);
+    type_here(cx, "host only");
+    tab_to(cx, "settings.ai.host_rule.save");
+    settings_enter(cx);
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .ai_providers_book_for_test()
+            .host_system_prompt(id)
+            .map(str::to_owned))
+            .as_deref(),
+        Some("host only")
+    );
+    tab_to(cx, "settings.ai.host_rule.edit.0");
+    settings_enter(cx);
+    type_here(cx, " modified");
+    press_key(cx, "shift-tab");
+    settings_enter(cx);
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .ai_providers_book_for_test()
+            .host_system_prompt(id)
+            .map(str::to_owned))
+            .as_deref(),
+        Some("host only")
+    );
+    tab_to(cx, "settings.ai.host_rule.edit.0");
+    tab_to(cx, "settings.ai.slash.add");
+    settings_enter(cx);
+    type_here(cx, "quick");
+    press_key(cx, "tab");
+    type_here(cx, "Quick");
+    press_key(cx, "tab");
+    type_here(cx, "Explain");
+    tab_to(cx, "settings.ai.slash.save");
+    settings_enter(cx);
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .ai_providers_book_for_test()
+            .slash_templates()
+            .len()),
+        1
+    );
+    tab_to(cx, "settings.ai.slash.edit.0");
+    settings_enter(cx);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_slash_cmd_for_test(app))
+            .as_deref(),
+        Some("quick")
+    );
+    press_key(cx, "shift-tab");
+    settings_enter(cx);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_slash_cmd_for_test(app)),
+        None
+    );
+    tab_to(cx, "settings.ai.slash.edit.0");
+}
+
+#[gpui::test]
+fn workspace_ux_provider_return_to_name_reveals_the_field(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-long-provider");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let mut book = shellune_core::AiProviderBook::new();
+    let id = book
+        .create(
+            "Server",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://example.invalid/v1",
+            "model",
+            false,
+            false,
+        )
+        .unwrap();
+    book.set_provider_models(id, (0..40).map(|i| format!("custom-model-long-name-{i}")))
+        .unwrap();
+    shellune_storage::AiProviderStore::at(dir.path())
+        .save(&book)
+        .unwrap();
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(narrow_window());
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_provider_settings(cx);
+            v.open_edit_ai_provider(id, cx);
+        })
+    });
+    redraw(cx);
+    type_here(cx, "changed");
+    for action in ["escape", "keep"] {
+        press_key(cx, "escape");
+        redraw(cx);
+        assert!(cx.update(|_, app| view.read(app).ai_provider_leave_pending_for_test()));
+        assert!(
+            bounds_of(cx, "settings.scroll")
+                .contains(&bounds_of(cx, "settings.ai.editor.keep").center())
+        );
+        if action == "escape" {
+            press_key(cx, "escape");
+        } else {
+            settings_enter(cx);
+        }
+        redraw(cx);
+        assert_eq!(
+            cx.update(|window, app| view
+                .read(app)
+                .ai_provider_focused_field_for_test(window, app)),
+            Some("name")
+        );
+        let row = bounds_of(cx, "settings.ai.editor.row.0");
+        let clip = bounds_of(cx, "settings.scroll");
+        assert!(clip.contains(&row.center()), "{action} {row:?} {clip:?}");
+    }
+}
