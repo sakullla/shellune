@@ -902,7 +902,7 @@ impl ShelluneView {
                         .w_full()
                         .min_w_0()
                         .child(header)
-                        .children(self.log_notice(browser.opened_after_toast)),
+                        .children(self.log_notices(browser.opened_after_toast)),
                     subtitle,
                     body: body.into_any_element(),
                     footer: Some(footer),

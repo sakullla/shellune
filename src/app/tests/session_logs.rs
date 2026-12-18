@@ -79,7 +79,7 @@ async fn session_logs_can_be_found_from_home_previewed_and_forgotten_without_del
     let moved = path.with_extension("moved");
     std::fs::rename(&path, &moved).unwrap();
     click(cx, "logs.open");
-    assert!(bounds_of(cx, "logs.notice").bottom() <= bounds_of(cx, "logs.forget").top());
+    assert!(bounds_of(cx, "logs.notice.0").bottom() <= bounds_of(cx, "logs.forget").top());
     std::fs::rename(moved, &path).unwrap();
     click(cx, "logs.forget");
     assert_eq!(SessionLogs::load(&dir.path()).unwrap().entries.len(), 1);
@@ -473,4 +473,78 @@ async fn session_logs_refresh_an_open_palette_after_a_write_failure_and_disconne
         "{results:?}"
     );
     assert!(cx.update(|_, app| view.read(app).palette_open()));
+}
+
+#[gpui::test]
+async fn session_logs_keep_an_unfocused_serial_toolbar_clickable(cx: &mut TestAppContext) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let local = cx.update(|_, app| view.read(app).active_session().unwrap());
+    let (link, _port, _peer) = scripted_serial();
+    let serial = mount_scripted_serial(&view, cx, "console", "COM3", false, link);
+    let pane = cx.update(|_, app| view.read(app).pane_of(serial).unwrap().clone());
+    show_remote_terminal(cx, &view, local);
+    let index = cx.update(|_, app| {
+        view.read(app)
+            .open_tabs()
+            .iter()
+            .position(|id| *id == serial)
+            .unwrap()
+    });
+    right_click(
+        cx,
+        Box::leak(format!("session.tab.{index}").into_boxed_str()),
+    );
+    redraw(cx);
+    click(cx, "tab.menu.merge_split_right");
+    cx.simulate_resize(narrow_window());
+    focus_broadcast_pane(cx, &view, local);
+    cx.update(|_, app| view.update(app, |v, cx| v.start_session_log(local, cx)));
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(local)
+    );
+    assert!(bounds_of(cx, "toasts").bottom() <= bounds_of(cx, "serial.disconnect").top());
+    click(cx, "serial.disconnect");
+    assert!(!cx.update(|_, app| pane.read(app).state().accepts_input()));
+}
+
+#[gpui::test]
+async fn session_logs_show_write_and_index_failures_together(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::new();
+    workspace.set_locale(Locale::English);
+    let (view, cx) = cx.add_window_view(move |_, cx| ShelluneView::with_workspace(cx, workspace));
+    cx.simulate_resize(narrow_window());
+    let (link, _port, _peer) = scripted_serial();
+    let id = mount_scripted_serial(&view, cx, "console", "COM3", false, link);
+    let root = cx.update(|_, app| view.read(app).data_root_for_test());
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.start_session_log(id, cx);
+            v.open_session_logs(Some(id), cx);
+        })
+    });
+    cx.run_until_parked();
+    let file = SessionLogs::load(&root).unwrap().entries[0].path.clone();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(root.join("session_logs.json"), b"broken").unwrap();
+    cx.update(|_, app| view.update(app, |v, cx| v.stop_session_log(id, cx)));
+    redraw(cx);
+    let titles = cx.update(|_, app| view.read(app).toast_titles());
+    assert!(
+        titles
+            .iter()
+            .any(|s| s.contains("Could not access session logs")),
+        "{titles:?}"
+    );
+    assert!(
+        titles.iter().any(|s| s.contains("couldn't write")),
+        "{titles:?}"
+    );
+    assert!(bounds_of(cx, "logs.notice.0").bottom() <= bounds_of(cx, "logs.notice.1").top());
+    assert!(bounds_of(cx, "logs.notice.1").bottom() <= bounds_of(cx, "logs.options").top());
+    click(cx, "logs.options");
+    click(cx, "logs.back");
 }

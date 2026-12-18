@@ -264,27 +264,31 @@ impl ShelluneView {
 
     /// Keep notices that arrive during log browsing out of the way of the
     /// recording options and file actions. Details remain available on hover.
-    pub(super) fn log_notice(&self, after: u64) -> Option<gpui::Stateful<Div>> {
-        let toast = self.toasts.iter().rev().find(|toast| toast.id > after)?;
+    pub(super) fn log_notices(&self, after: u64) -> Vec<gpui::Stateful<Div>> {
         let metrics = self.metrics();
-        let text = SharedString::from(match &toast.detail {
-            Some(detail) => format!("{} · {detail}", toast.title),
-            None => toast.title.clone(),
-        });
-        Some(
-            div()
-                .id("logs.notice")
-                .debug_selector(|| "logs.notice".to_owned())
-                .w_full()
-                .min_w_0()
-                .px(metrics.scale(spacing::BASE))
-                .pb(metrics.scale(spacing::TIGHT))
-                .truncate()
-                .text_size(metrics.caption_size())
-                .text_color(toast.tone.text())
-                .tooltip(components::tooltip(text.clone()))
-                .child(text),
-        )
+        self.toasts
+            .iter()
+            .filter(|toast| toast.id > after)
+            .enumerate()
+            .map(|(index, toast)| {
+                let text = SharedString::from(match &toast.detail {
+                    Some(detail) => format!("{} · {detail}", toast.title),
+                    None => toast.title.clone(),
+                });
+                div()
+                    .id(("logs.notice", toast.id as usize))
+                    .debug_selector(move || format!("logs.notice.{index}"))
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::BASE))
+                    .pb(metrics.scale(spacing::TIGHT))
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(toast.tone.text())
+                    .tooltip(components::tooltip(text.clone()))
+                    .child(text)
+            })
+            .collect()
     }
 
     /// The messages, newest at the bottom, in the corner above the page.
@@ -296,10 +300,20 @@ impl ShelluneView {
         let side = self
             .session_side_panel
             .is_some_and(|tab| self.side_panel_tab_drawn(tab));
+        // A split keeps the serial toolbar visible when another leaf has focus.
+        let layout = self.workspace.layout();
         let serial = self.shows_terminal(self.workspace.destination())
-            && self
+            && (self
                 .active_pane()
-                .is_some_and(|pane| pane.read(cx).is_serial());
+                .is_some_and(|pane| pane.read(cx).is_serial())
+                || layout.active_tab().is_some_and(|tab| {
+                    tab.zoomed().is_none()
+                        && tab.pane_count() > 1
+                        && self.workspace.sessions().items().iter().any(|session| {
+                            matches!(session.kind(), shellune_core::SessionKind::Serial { .. })
+                                && layout.tab_id_of_session(session.id()) == Some(tab.id())
+                        })
+                }));
         // Lift the stack above the bottom session bar so a toast never covers
         // `terminal.search` or `session.more` beside the current work area.
         let bottom_clearance = metrics
