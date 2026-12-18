@@ -20,6 +20,10 @@ pub enum LogOutcome {
 pub struct LogEntry {
     pub source: String,
     pub target: String,
+    /// A redacted ProxyCommand can make two different hosts look identical.
+    /// Older entries without a known host remain visible in the unfiltered list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_host_id: Option<shellune_core::HostId>,
     pub started_at: u64,
     pub path: PathBuf,
     pub raw: bool,
@@ -112,6 +116,7 @@ mod tests {
             logs.entries.push(LogEntry {
                 source: "build".into(),
                 target: "admin@box:22".into(),
+                proxy_host_id: None,
                 started_at: 7,
                 path: path.clone(),
                 raw: false,

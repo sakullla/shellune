@@ -15,6 +15,7 @@ async fn session_logs_can_be_found_from_home_previewed_and_forgotten_without_del
     SessionLogs::update(&dir.path(), |logs| {
         for name in ["alpha", "beta"] {
             logs.entries.push(LogEntry {
+                proxy_host_id: None,
                 source: name.into(),
                 target: format!("user@{name}:22"),
                 started_at: 1_700_000_000,
@@ -92,6 +93,7 @@ async fn session_logs_fit_both_languages_themes_and_all_text_sizes(cx: &mut Test
             SessionLogs::update(&root, |logs| {
                 for index in 0..6 {
                     logs.entries.push(LogEntry {
+                        proxy_host_id: None,
                         source: format!("server {index} {}", "long name ".repeat(15)),
                         target: format!("user@{}org:22", "edge-network.".repeat(17)),
                         started_at: 1_700_000_000,
@@ -222,6 +224,7 @@ async fn session_logs_filter_to_the_target_and_fail_closed_when_the_folder_disap
     SessionLogs::update(&root, |logs| {
         logs.directory = None;
         logs.entries.push(LogEntry {
+            proxy_host_id: None,
             source: "other".into(),
             target: "other@other:22".into(),
             started_at: 0,
@@ -271,6 +274,7 @@ async fn session_logs_keep_long_control_strings_hidden_across_forward_and_backwa
     .unwrap();
     SessionLogs::update(&dir.path(), |logs| {
         logs.entries.push(LogEntry {
+            proxy_host_id: None,
             source: "example".into(),
             target: "user@example.org:22".into(),
             started_at: 1_700_000_000,

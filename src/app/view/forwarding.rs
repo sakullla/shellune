@@ -16,6 +16,7 @@ use crate::app::copy::{self, Strings};
 use crate::app::forwarding::{
     ForwardConfirm, ForwardEditor, ForwardPhase, ForwardScope, ForwardStart, ForwardStatusFilter,
 };
+use crate::app::hosts::ssh_address;
 use crate::app::icons::{self, Icon};
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, radius, spacing};
@@ -325,6 +326,9 @@ impl ShelluneView {
         .track_focus(&self.forward_host_focus)
         .focus(move |style| style.border_color(ring))
         .cursor_pointer()
+        .when_some(chosen, |field, host| {
+            field.tooltip(components::tooltip(self.saved_ssh_target(host)))
+        })
         .child(icons::icon(
             Icon::Server,
             metrics.small_icon_size(),
@@ -356,7 +360,8 @@ impl ShelluneView {
                 .font_family(crate::app::terminal::monospace_family())
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
-                .children(chosen.map(|host| SharedString::from(self.saved_ssh_target(host)))),
+                .debug_selector(|| "forwards.host.endpoint".to_owned())
+                .children(chosen.map(|host| SharedString::from(ssh_address(host)))),
         )
         .child(icons::icon(
             if open {
@@ -428,6 +433,7 @@ impl ShelluneView {
                     .px(metrics.scale(spacing::TIGHT))
                     .rounded(px(radius::SMALL))
                     .cursor_pointer()
+                    .tooltip(components::tooltip(self.saved_ssh_target(host)))
                     .when(marked_row, |row| {
                         row.bg(theme::swatch(palette::SURFACE_SELECTED))
                     })
@@ -458,7 +464,8 @@ impl ShelluneView {
                             .font_family(crate::app::terminal::monospace_family())
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(self.saved_ssh_target(host))),
+                            .debug_selector(move || format!("forwards.host.endpoint.{index}"))
+                            .child(SharedString::from(ssh_address(host))),
                     )
                     .on_click(cx.listener(move |view, _event, window, cx| {
                         view.pick_forward_host(id, window, cx);
@@ -489,8 +496,30 @@ impl ShelluneView {
                         .child(picker.search.clone()),
                 )
                 .child(list)
+                .children(
+                    candidates
+                        .get(marked)
+                        .and_then(|id| self.book.host(*id))
+                        .map(|host| self.forward_route_detail(host, "forwards.host.route")),
+                )
                 .children(none),
         )
+    }
+
+    /// Keep the endpoint visible in each single-line field, with the complete
+    /// public route available to keyboard users before picking and saving.
+    fn forward_route_detail(&self, host: &HostConfig, selector: &'static str) -> gpui::Div {
+        let metrics = self.metrics();
+        div()
+            .debug_selector(move || selector.to_owned())
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .font_family(crate::app::terminal::monospace_family())
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .child(SharedString::from(self.saved_ssh_target(host)))
     }
 
     fn fill_forward_fields(
@@ -1960,12 +1989,8 @@ impl ShelluneView {
             ForwardKind::Remote => (ux.fwd_listen_remote, ux.fwd_target_local),
             _ => (ux.fwd_listen_local, ux.fwd_target_remote),
         };
-        let host_name = editor
-            .host
-            .and_then(|id| self.book.host(id))
-            .map(HostConfig::name)
-            .unwrap_or("—")
-            .to_owned();
+        let host = editor.host.and_then(|id| self.book.host(id));
+        let host_name = host.map(HostConfig::name).unwrap_or("—").to_owned();
 
         let field_label = |text: &'static str| components::form_label(text, metrics);
         let pair = |label: &'static str,
@@ -2082,7 +2107,10 @@ impl ShelluneView {
                 .debug_selector(|| "forwards.preview".to_owned())
                 .text_size(metrics.label_size())
                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .child(SharedString::from(preview)),
+                .child(SharedString::from(preview))
+                .children(
+                    host.map(|host| self.forward_route_detail(host, "forwards.preview.route")),
+                ),
         );
         if let Some(error) = &editor.error {
             form = form.child(

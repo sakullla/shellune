@@ -69,10 +69,15 @@ enum Action {
     Next,
 }
 
+struct LogTarget {
+    label: String,
+    proxy_host_id: Option<HostId>,
+}
+
 pub(super) struct LogBrowser {
     pub(super) search: Entity<TextField>,
     query: String,
-    target: Option<String>,
+    target: Option<LogTarget>,
     filter: bool,
     logs: SessionLogs,
     cursor: usize,
@@ -93,7 +98,10 @@ impl LogBrowser {
 
     fn filtered(&self) -> impl Iterator<Item = &LogEntry> {
         self.logs.entries.iter().filter(|entry| {
-            (!self.filter || self.target.as_ref() == Some(&entry.target))
+            (!self.filter
+                || self.target.as_ref().is_some_and(|target| {
+                    target.label == entry.target && target.proxy_host_id == entry.proxy_host_id
+                }))
                 && (self.query.is_empty()
                     || entry.source.to_lowercase().contains(&self.query)
                     || entry.target.to_lowercase().contains(&self.query))
@@ -175,13 +183,26 @@ impl LogBrowser {
 }
 
 impl ShelluneView {
-    fn log_target(&self, session: &Session) -> String {
-        self.panes
+    fn log_target(&self, session: &Session) -> LogTarget {
+        let route = self
+            .panes
             .iter()
             .find(|pane| pane.tag == session.tag())
-            .and_then(|pane| pane.resume.as_ref())
-            .map(home::ResumeIdentity::log_target)
-            .unwrap_or_else(|| self.target_of(session))
+            .and_then(|pane| pane.resume.as_ref());
+        let proxy_host_id = match session.kind() {
+            SessionKind::Remote { host } | SessionKind::Telnet { host }
+                if route.is_some_and(home::ResumeIdentity::has_proxy_command) =>
+            {
+                Some(*host)
+            }
+            _ => None,
+        };
+        LogTarget {
+            label: route
+                .map(home::ResumeIdentity::log_target)
+                .unwrap_or_else(|| self.target_of(session)),
+            proxy_host_id,
+        }
     }
 
     pub(crate) fn start_session_log(&mut self, id: SessionId, cx: &mut Context<Self>) {
@@ -218,7 +239,8 @@ impl ShelluneView {
             pane.update(cx, |pane, cx| pane.start_log(&path, format, cx))?;
             let entry = LogEntry {
                 source,
-                target,
+                target: target.label,
+                proxy_host_id: target.proxy_host_id,
                 started_at,
                 path: path.clone(),
                 raw: logs.raw,

@@ -17,7 +17,9 @@
 //!   status filter narrows by are read from the sessions this window already has and the
 //!   recent-connection log the host file carries.
 
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use gpui::prelude::*;
 use gpui::{
@@ -345,23 +347,26 @@ struct MetaColumns {
     time: bool,
 }
 
-/// A dialled chain keeps only its public endpoints. Never keep a ProxyCommand
-/// here, since its arguments can contain credentials.
+/// Compare each dialled hop without retaining the ProxyCommand or its credentials.
+/// The fingerprint is private to this process and never used as a history key.
 #[derive(Clone, PartialEq, Eq)]
 struct SshHop {
     id: HostId,
     address: String,
     port: u16,
     user: String,
+    proxy_command_fingerprint: Option<u64>,
 }
 
 impl SshHop {
     fn snapshot(host: &HostConfig) -> Self {
+        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
         Self {
             id: host.id(),
             address: host.address().to_owned(),
             port: host.port().get(),
             user: host.user().to_owned(),
+            proxy_command_fingerprint: host.proxy_command().map(|cmd| HASHER.hash_one(cmd)),
         }
     }
 }
@@ -372,7 +377,6 @@ impl SshHop {
 pub(super) struct ResumeIdentity {
     hops: Vec<SshHop>,
     proxy: Option<ProxyConfig>,
-    proxy_command: bool,
     endpoint: Option<Endpoint>,
 }
 
@@ -387,16 +391,13 @@ struct Endpoint {
 impl ResumeIdentity {
     pub(super) fn ssh(draft: &ChainDraft) -> Option<Self> {
         let mut hops = Vec::with_capacity(draft.order().len());
-        let mut proxy_command = false;
         for id in draft.order() {
             let host = draft.host(*id)?;
-            proxy_command |= host.proxy_command().is_some();
             hops.push(SshHop::snapshot(host));
         }
         (!hops.is_empty()).then(|| Self {
             hops,
             proxy: draft.proxy().map(|(_, proxy)| proxy.clone()),
-            proxy_command,
             endpoint: None,
         })
     }
@@ -406,7 +407,6 @@ impl ResumeIdentity {
             return Some(Self {
                 hops: vec![SshHop::snapshot(host)],
                 proxy: host.proxy().cloned(),
-                proxy_command: host.proxy_command().is_some(),
                 endpoint: None,
             });
         }
@@ -420,7 +420,6 @@ impl ResumeIdentity {
             None if config.jumps().is_empty() => Self {
                 hops: Vec::new(),
                 proxy: config.proxy().cloned(),
-                proxy_command: false,
                 endpoint: None,
             },
             None => return None,
@@ -438,7 +437,6 @@ impl ResumeIdentity {
         Self {
             hops: Vec::new(),
             proxy: target.proxy().cloned(),
-            proxy_command: false,
             endpoint: Some(Endpoint {
                 address: target.address().to_owned(),
                 port: target.port(),
@@ -470,13 +468,19 @@ impl ResumeIdentity {
     }
 
     fn matches(&self, record: &ConnectionRecord, book: &HostBook) -> bool {
-        !self.proxy_command
+        !self.has_proxy_command()
             && !matches!(record, ConnectionRecord::Rdp(config) if config.user().is_none())
             && Self::saved(record, book).as_ref() == Some(self)
     }
 
     pub(super) fn has_ssh_hops(&self) -> bool {
         !self.hops.is_empty()
+    }
+
+    pub(super) fn has_proxy_command(&self) -> bool {
+        self.hops
+            .iter()
+            .any(|hop| hop.proxy_command_fingerprint.is_some())
     }
 
     pub(super) fn target(&self, locale: copy::Locale) -> String {
@@ -506,7 +510,7 @@ impl ResumeIdentity {
                 .unwrap_or_default();
             parts.push(format!("{} {login}{endpoint}", proxy.kind().label()));
         }
-        if self.proxy_command {
+        if self.has_proxy_command() {
             parts.push(proxy_command.to_owned());
         }
         for hop in &self.hops {
@@ -625,7 +629,7 @@ impl ShelluneView {
 
     pub(super) fn reusable_ssh(&self, id: HostId, session: &Session) -> bool {
         self.current_ssh_route(id, session)
-            .is_some_and(|route| !route.proxy_command)
+            .is_some_and(|route| !route.has_proxy_command())
     }
 
     /// Only a live pane for the same endpoint can be resumed. Editing a record

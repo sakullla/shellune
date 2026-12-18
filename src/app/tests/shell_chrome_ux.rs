@@ -1393,3 +1393,170 @@ async fn forwarding_skips_existing_and_dedicated_carriers_after_a_route_change(
         })
     });
 }
+
+#[gpui::test]
+async fn proxy_commands_with_the_same_endpoint_have_separate_log_histories(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::session_logs::SessionLogs;
+    let dir = TempDir::new("host-log-proxy-commands");
+    let hosts = ["first-sensitive-token", "second-sensitive-token"].map(|token| {
+        let mut host = stored_host("app", "127.0.0.1", 22, "ops", None);
+        host.set_proxy_command(Some(&format!("proxy --secret {token}")))
+            .unwrap();
+        host
+    });
+    seed(&dir.store(), hosts.to_vec());
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            for host in &hosts {
+                view.open_remote(host, cx);
+                view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+                view.pump_remote_once(cx);
+                let id = view.active_session().unwrap();
+                view.start_session_log(id, cx);
+                view.stop_session_log(id, cx);
+            }
+            let id = view.active_session().unwrap();
+            view.open_session_logs(Some(id), cx);
+            assert_eq!(view.session_logs_for_test().unwrap().0, 1);
+            view.open_session_logs(None, cx);
+            assert_eq!(view.session_logs_for_test().unwrap().0, 2);
+        })
+    });
+    let logs = SessionLogs::load(&dir.path()).unwrap();
+    for entry in &logs.entries {
+        assert_eq!(entry.target, "ProxyCommand → ops@127.0.0.1:22");
+    }
+    let index = std::fs::read_to_string(dir.path().join("session_logs.json")).unwrap();
+    assert!(!index.contains("sensitive-token"));
+}
+
+#[gpui::test]
+async fn changing_proxy_command_during_auth_cancels_pending_files_and_forwards(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("host-proxy-pending");
+    let mut host = stored_host("app", "127.0.0.1", 22, "ops", None);
+    host.set_proxy_command(Some("proxy --secret first"))
+        .unwrap();
+    let id = host.id();
+    let mut book = seed(&dir.store(), vec![host.clone()]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.files");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let pending = view.active_session().unwrap();
+            view.script_remote_attempt(Vec::new(), cx);
+            view.attach_files_for_test(
+                pending,
+                "app",
+                &host.target(),
+                Box::new(FileAnswers::accepting()),
+                cx,
+            );
+            host.set_proxy_command(Some("proxy --secret second"))
+                .unwrap();
+            book.apply(&HostEdit::replace(host.clone())).unwrap();
+            view.adopt_hosts_for_test(book.clone(), cx);
+            assert!(view.push_scripted_for_test(pending, shellune_ssh::RemoteEvent::Connected));
+            view.pump_remote_once(cx);
+            assert!(!view.files_visible(pending));
+
+            let rule = |port| {
+                ForwardRule::local(
+                    id,
+                    Endpoint::loopback(port).unwrap(),
+                    Endpoint::new("127.0.0.1", 80).unwrap(),
+                )
+            };
+            view.seed_dropped_forwards_for_test(vec![rule(18107)], cx);
+            view.restart_dropped_forwards_for_test(cx);
+            view.script_remote_attempt(Vec::new(), cx);
+            let forward = view.active_session().unwrap();
+            assert_ne!(pending, forward);
+            let mut link =
+                view.install_listening_forward_for_test(forward, rule(18108), "127.0.0.1", 18108);
+            host.set_proxy_command(Some("proxy --secret third"))
+                .unwrap();
+            book.apply(&HostEdit::replace(host)).unwrap();
+            view.adopt_hosts_for_test(book, cx);
+            assert!(view.push_scripted_for_test(forward, shellune_ssh::RemoteEvent::Connected));
+            view.pump_remote_once(cx);
+            assert!(link.commands().is_empty());
+            assert!(view.forward_action_error_for_test().is_some());
+        })
+    });
+}
+
+#[gpui::test]
+async fn forward_picker_keeps_twin_endpoints_readable_after_long_jumps(cx: &mut TestAppContext) {
+    let dir = TempDir::new("host-forward-long-jumps");
+    let gateway = stored_host(
+        "gateway",
+        "first-bastion.example.network",
+        22,
+        "admin",
+        None,
+    );
+    let relay = stored_host("relay", "second-bastion.example.network", 22, "admin", None);
+    let twins = ["192.0.2.3", "192.0.2.4"].map(|address| {
+        let mut host = stored_host("twin", address, 22, "ops", None);
+        host.set_jumps([gateway.id(), relay.id()]);
+        host
+    });
+    seed(
+        &dir.store(),
+        vec![twins[0].clone(), twins[1].clone(), gateway, relay],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    go(cx, GoToForwards);
+    click(cx, "forwards.new");
+    cx.simulate_resize(narrow_window());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(Zoom::Comfortable, cx)
+        })
+    });
+    redraw(cx);
+    scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.host");
+    click(cx, "forwards.host");
+    type_here(cx, "twin");
+    scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.host.picker");
+    let route = |host: &HostConfig| {
+        format!(
+            "admin@first-bastion.example.network:22 → admin@second-bastion.example.network:22 → {}",
+            host.target()
+        )
+    };
+    let check_tip = |cx: &mut VisualTestContext, selector: &'static str, host: &HostConfig| {
+        let bounds = bounds_of(cx, selector);
+        assert_fits_inside(bounds, narrow_window(), selector);
+        assert!(bounds.size.width > px(160.0));
+        hover(cx, selector);
+        let _ = crate::app::components::take_shown_tooltip();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(800));
+        cx.run_until_parked();
+        redraw(cx);
+        assert_eq!(
+            crate::app::components::take_shown_tooltip(),
+            Some(route(host))
+        );
+    };
+    check_tip(cx, "forwards.host.endpoint.0", &twins[0]);
+    check_tip(cx, "forwards.host.endpoint.1", &twins[1]);
+    press_key(cx, "down");
+    assert!(bounds_of(cx, "forwards.host.route").size.height > px(22.0));
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).forward_editor_host_for_test()),
+        Some(twins[1].id())
+    );
+    scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.host");
+    check_tip(cx, "forwards.host.endpoint", &twins[1]);
+    scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.preview.route");
+    assert!(bounds_of(cx, "forwards.preview.route").size.height > px(22.0));
+}
