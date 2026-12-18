@@ -291,18 +291,13 @@ impl ShelluneView {
             .collect()
     }
 
-    /// The messages, newest at the bottom, in the corner above the page.
-    pub(super) fn toast_stack(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
-        if self.toasts.is_empty() || self.log_browser.is_some() {
-            return None;
-        }
-        let metrics = self.metrics();
-        let side = self
-            .session_side_panel
-            .is_some_and(|tab| self.side_panel_tab_drawn(tab));
+    /// A floating stack cannot avoid the toolbar of every nested serial
+    /// pane. Use a single compact row outside the pane tree in that case.
+    pub(super) fn needs_inline_notices(&self, cx: &gpui::App) -> bool {
         // A split keeps the serial toolbar visible when another leaf has focus.
         let layout = self.workspace.layout();
-        let serial = self.shows_terminal(self.workspace.destination())
+        !self.toasts.is_empty()
+            && self.shows_terminal(self.workspace.destination())
             && (self
                 .active_pane()
                 .is_some_and(|pane| pane.read(cx).is_serial())
@@ -313,7 +308,22 @@ impl ShelluneView {
                             matches!(session.kind(), shellune_core::SessionKind::Serial { .. })
                                 && layout.tab_id_of_session(session.id()) == Some(tab.id())
                         })
-                }));
+                }))
+    }
+
+    /// The messages, newest at the bottom, in the corner above the page.
+    pub(super) fn toast_stack(
+        &self,
+        inline: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        if self.toasts.is_empty() || self.log_browser.is_some() {
+            return None;
+        }
+        let metrics = self.metrics();
+        let side = self
+            .session_side_panel
+            .is_some_and(|tab| self.side_panel_tab_drawn(tab));
         // Lift the stack above the bottom session bar so a toast never covers
         // `terminal.search` or `session.more` beside the current work area.
         let bottom_clearance = metrics
@@ -323,21 +333,29 @@ impl ShelluneView {
         let mut stack = div()
             .id("toasts")
             .debug_selector(|| "toasts".to_owned())
-            .absolute()
-            .when(side, |stack| stack.left(metrics.scale(spacing::LOOSE)))
-            .when(!side, |stack| stack.right(metrics.scale(spacing::LOOSE)))
-            .when(
-                serial || (side && !self.side_panel_dock_capable()),
-                |stack| stack.top(bottom_clearance + metrics.control_height()),
-            )
-            .when(
-                !serial && (!side || self.side_panel_dock_capable()),
-                |stack| stack.bottom(bottom_clearance),
-            )
             .flex()
-            .flex_col()
-            .items_end()
-            .gap(metrics.scale(spacing::TIGHT))
+            .when(inline, |stack| {
+                stack
+                    .flex_none()
+                    .items_center()
+                    .w_full()
+                    .bg(theme::swatch(palette::CHROME))
+            })
+            .when(!inline, |stack| {
+                stack
+                    .absolute()
+                    .flex_col()
+                    .items_end()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .when(side, |stack| stack.left(metrics.scale(spacing::LOOSE)))
+                    .when(!side, |stack| stack.right(metrics.scale(spacing::LOOSE)))
+                    .when(side && !self.side_panel_dock_capable(), |stack| {
+                        stack.top(bottom_clearance + metrics.control_height())
+                    })
+                    .when(!side || self.side_panel_dock_capable(), |stack| {
+                        stack.bottom(bottom_clearance)
+                    })
+            })
             .on_hover(cx.listener(|view, hovered: &bool, _window, cx| {
                 view.toasts_hovered = *hovered;
                 cx.notify();
@@ -348,7 +366,7 @@ impl ShelluneView {
             let title = div()
                 .debug_selector(move || format!("toast.{index}.title"))
                 .child(SharedString::from(toast.title.clone()));
-            let full_detail = toast
+            let mut full_detail = toast
                 .detail
                 .as_deref()
                 .filter(|detail| detail.chars().count() > 48 || detail.contains('\n'))
@@ -368,14 +386,31 @@ impl ShelluneView {
                     }))
                     .into_any_element()
             });
-            let card = components::toast_with_action(
-                tone,
-                tone_icon(tone),
-                title,
-                toast.detail.clone().map(SharedString::from),
-                action,
-                metrics,
-            )
+            let card = if inline {
+                full_detail = Some(SharedString::from(match &toast.detail {
+                    Some(detail) => format!("{} · {detail}", toast.title),
+                    None => toast.title.clone(),
+                }));
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .pl(metrics.scale(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .text_color(tone.text())
+                    .child(title.flex_1().min_w_0().truncate())
+                    .children(action)
+            } else {
+                components::toast_with_action(
+                    tone,
+                    tone_icon(tone),
+                    title,
+                    toast.detail.clone().map(SharedString::from),
+                    action,
+                    metrics,
+                )
+            }
             .id(("toast", id as usize))
             .debug_selector(move || format!("toast.{index}"))
             .occlude()

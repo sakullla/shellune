@@ -11018,7 +11018,11 @@ impl TerminalPane {
     /// list that could not be read is never drawn as "no ports", and a saved device that
     /// is absent is named as absent rather than quietly replaced by whatever else is
     /// attached.
-    fn serial_strip(&self, metrics: Metrics, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn serial_strip(
+        &self,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let serial = self.serial.as_ref()?;
         let strings = self.locale.strings();
         let live = self.state.accepts_input();
@@ -11052,6 +11056,47 @@ impl TerminalPane {
             .py(metrics.scale(spacing::HALF))
             .text_size(metrics.caption_size())
             .text_color(muted)
+            // Keep the connection control reachable on the first line even
+            // when a nested split leaves room for only one row.
+            .when(live, |row| {
+                row.child(
+                    components::compact_button(
+                        strings.serial_disconnect,
+                        components::Variant::Ghost,
+                        metrics,
+                    )
+                    .h(metrics.hit_target())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .id("serial.disconnect")
+                    .debug_selector(|| "serial.disconnect".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(
+                        strings.serial_disconnect,
+                    )))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.disconnect_serial(cx);
+                    })),
+                )
+            })
+            .when(!live, |row| {
+                row.child(
+                    components::icon_label_button(
+                        Icon::Refresh,
+                        strings.serial_reconnect,
+                        components::Variant::Secondary,
+                        metrics,
+                    )
+                    .h(metrics.hit_target())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .id("serial.reconnect")
+                    .debug_selector(|| "serial.reconnect".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(
+                        strings.serial_reconnect,
+                    )))
+                    .on_click(cx.listener(|_this, _event, _window, cx| {
+                        cx.emit(PaneRequest::SerialReconnect(None));
+                    })),
+                )
+            })
             .child(
                 div()
                     .id("serial.device.label")
@@ -11302,67 +11347,25 @@ impl TerminalPane {
                             },
                         )),
                     )
-                    .child(
-                        components::compact_button(
-                            strings.serial_disconnect,
-                            components::Variant::Ghost,
-                            metrics,
-                        )
-                        .h(metrics.hit_target())
-                        .px(metrics.scale(spacing::TIGHT))
-                        .id("serial.disconnect")
-                        .debug_selector(|| "serial.disconnect".to_owned())
-                        .tooltip(components::tooltip(SharedString::from(
-                            strings.serial_disconnect,
-                        )))
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.disconnect_serial(cx);
-                            },
-                        )),
-                    )
             })
             .when(!live, |row| {
-                row.child(components::divider_vertical(metrics))
-                    .child(
-                        components::icon_label_button(
-                            Icon::Refresh,
-                            strings.serial_reconnect,
-                            components::Variant::Secondary,
-                            metrics,
-                        )
-                        .h(metrics.hit_target())
-                        .px(metrics.scale(spacing::TIGHT))
-                        .id("serial.reconnect")
-                        .debug_selector(|| "serial.reconnect".to_owned())
-                        .tooltip(components::tooltip(SharedString::from(
-                            strings.serial_reconnect,
-                        )))
-                        .on_click(cx.listener(
-                            |_this, _event, _window, cx| {
-                                cx.emit(PaneRequest::SerialReconnect(None));
-                            },
-                        )),
+                row.child(components::divider_vertical(metrics)).child(
+                    components::compact_button(
+                        strings.serial_ports_refresh,
+                        components::Variant::Ghost,
+                        metrics,
                     )
-                    .child(
-                        components::compact_button(
-                            strings.serial_ports_refresh,
-                            components::Variant::Ghost,
-                            metrics,
-                        )
-                        .h(metrics.hit_target())
-                        .px(metrics.scale(spacing::TIGHT))
-                        .id("serial.ports.refresh")
-                        .debug_selector(|| "serial.ports.refresh".to_owned())
-                        .tooltip(components::tooltip(SharedString::from(
-                            strings.serial_ports_refresh,
-                        )))
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.refresh_serial_ports(cx);
-                            },
-                        )),
-                    )
+                    .h(metrics.hit_target())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .id("serial.ports.refresh")
+                    .debug_selector(|| "serial.ports.refresh".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(
+                        strings.serial_ports_refresh,
+                    )))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.refresh_serial_ports(cx);
+                    })),
+                )
             })
             .when_some(serial.note().map(str::to_owned), |row, note| {
                 let tone = serial.note_tone();
@@ -11595,13 +11598,16 @@ impl TerminalPane {
                 .flex()
                 .flex_col()
                 .flex_none()
+                .id("serial.strip")
+                .max_h(gpui::relative(0.6))
+                .overflow_y_scroll()
                 .debug_selector(|| "serial.strip".to_owned())
                 .bg(theme::swatch(shell_palette::CHROME))
                 .border_t_1()
                 .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
-                .child(row)
-                .children(baud_row)
-                .children(ports_row),
+                .child(row.flex_none())
+                .children(baud_row.map(|row| row.flex_none()))
+                .children(ports_row.map(|row| row.flex_none())),
         )
     }
     /// The status line under the grid, 28 high (R3, ADR-7).

@@ -477,6 +477,13 @@ async fn session_logs_refresh_an_open_palette_after_a_write_failure_and_disconne
 
 #[gpui::test]
 async fn session_logs_keep_an_unfocused_serial_toolbar_clickable(cx: &mut TestAppContext) {
+    check_serial_toolbar(cx, false);
+}
+#[gpui::test]
+async fn session_logs_keep_a_nested_serial_toolbar_clickable(cx: &mut TestAppContext) {
+    check_serial_toolbar(cx, true);
+}
+fn check_serial_toolbar(cx: &mut TestAppContext, nested: bool) {
     let Some((view, cx)) = two_shells(cx) else {
         return;
     };
@@ -498,9 +505,29 @@ async fn session_logs_keep_an_unfocused_serial_toolbar_clickable(cx: &mut TestAp
     );
     redraw(cx);
     click(cx, "tab.menu.merge_split_right");
+    if nested {
+        focus_broadcast_pane(cx, &view, serial);
+        right_click(cx, "session.tab.0");
+        redraw(cx);
+        click(cx, "tab.menu.merge_split_down");
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .workspace()
+                .layout()
+                .active_tab()
+                .unwrap()
+                .pane_count()),
+            3
+        );
+    }
     cx.simulate_resize(narrow_window());
     focus_broadcast_pane(cx, &view, local);
     cx.update(|_, app| view.update(app, |v, cx| v.start_session_log(local, cx)));
+    if nested {
+        cx.update(|_, app| view.update(app, |v, cx| v.stop_session_log(local, cx)));
+    }
     redraw(cx);
     assert_eq!(
         cx.update(|_, app| view.read(app).active_session()),

@@ -34124,6 +34124,9 @@ impl Render for ShelluneView {
                     .min_h_0()
                     .child(page),
             );
+        let inline = !modal_drawn && self.needs_inline_notices(cx);
+        let mut toasts = self.toast_stack(inline, cx);
+        let inline_toasts = if inline { toasts.take() } else { None };
         let root = root.child(
             div()
                 .flex()
@@ -34132,6 +34135,7 @@ impl Render for ShelluneView {
                 .min_w_0()
                 .h_full()
                 .children(header)
+                .children(inline_toasts)
                 .children(notice)
                 .children(in_flow_approval)
                 .child(workspace_row),
@@ -34162,7 +34166,7 @@ impl Render for ShelluneView {
                 // Non-blocking top-layer MCP approval banner painted above modal scrims
                 // and dialogs whenever a modal is open, directly below toasts (R8).
                 .children(floating_approval)
-                .children(self.toast_stack(cx))
+                .children(toasts)
                 .children(session_more_above)
                 .children(self.picker_probe(cx))
                 .children(self.markdown_probe(cx))
