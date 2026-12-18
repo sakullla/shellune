@@ -11,6 +11,7 @@ use shellune_core::{
 };
 use shellune_terminal::GridSize;
 
+use super::home::ResumeIdentity;
 use super::security::SecurityPending;
 use super::{ShelluneView, shell};
 use crate::app::components::{self, Variant};
@@ -29,6 +30,7 @@ pub(crate) struct PendingTelnet {
     session: SessionId,
     generation: u32,
     attempt: TelnetAttempt,
+    resume: Option<ResumeIdentity>,
 }
 
 impl PendingTelnet {
@@ -360,6 +362,7 @@ impl ShelluneView {
         self.security.operation_granted = false;
         self.security_clear_session_failure(session);
         let hops = jumps.map(|(hosts, _)| hosts).unwrap_or_default();
+        let resume = ResumeIdentity::telnet(&config, draft.as_ref());
         let attempt = match draft {
             None => {
                 let size = shellune_telnet::PtySize::new(100, 30);
@@ -418,6 +421,7 @@ impl ShelluneView {
             session,
             generation,
             attempt,
+            resume,
         });
         self.show_terminal_start(session, cx);
         self.watch_telnet(session, cx);
@@ -557,8 +561,7 @@ impl ShelluneView {
             }
             AttemptOutcome::Connected(link, first) => {
                 let pending = self.telnet_attempts.remove(index);
-                let target = pending.attempt.target().to_owned();
-                self.attach_telnet(tag, *link, target, first, cx);
+                self.attach_telnet(tag, *link, pending, first, cx);
                 false
             }
         }
@@ -591,11 +594,16 @@ impl ShelluneView {
         &mut self,
         tag: EventTag,
         link: crate::app::telnet::TelnetLink,
-        target: String,
+        pending: PendingTelnet,
         first: Vec<LinkEvent>,
         cx: &mut Context<Self>,
     ) {
         let session = tag.session;
+        let target = pending
+            .resume
+            .as_ref()
+            .map(|route| route.target(self.workspace.locale()))
+            .unwrap_or_else(|| pending.attempt.target().to_owned());
         let terminal_appearance = self.terminal_appearance_now(cx);
         let mode = self.workspace.layout().session_mode(session);
         let pane = cx.new(|pane_cx| {
@@ -636,7 +644,7 @@ impl ShelluneView {
         // A reconnect that succeeded ends its countdown.
         self.auto_reconnects.remove(&session);
         let focus = self.terminal_start_focused(session);
-        self.attach_pane(tag, pane.clone(), focus, cx);
+        self.attach_terminal_with_identity(tag, pane.clone(), focus, pending.resume, cx);
         pane.update(cx, |pane, cx| {
             pane.adopt_events(tag, events, cx);
         });
@@ -646,10 +654,21 @@ impl ShelluneView {
 
     /// Whether a session is a Telnet session that crosses the network as plain text:
     /// one dialled directly or through a proxy, not through SSH jump hosts (R6).
-    pub(super) fn telnet_unencrypted(&self, session: &Session) -> bool {
+    pub(crate) fn telnet_unencrypted(&self, session: &Session) -> bool {
         let SessionKind::Telnet { host } = session.kind() else {
             return false;
         };
+        // A live plaintext connection stays plaintext after the saved route changes.
+        if let Some(open) = self
+            .panes
+            .iter()
+            .find(|open| open.tag.session == session.id())
+        {
+            return !open
+                .resume
+                .as_ref()
+                .is_some_and(ResumeIdentity::has_ssh_hops);
+        }
         match self.book.connection(*host) {
             Some(ConnectionRecord::Telnet(config)) => !encrypted_route(&config),
             _ => true,
@@ -726,7 +745,8 @@ impl ShelluneView {
                     .child(SharedString::from(format!(
                         "{} ({})",
                         config.name(),
-                        config.target()
+                        self.saved_target(config.id())
+                            .unwrap_or_else(|| config.target())
                     ))),
             )
             .child(

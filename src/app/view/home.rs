@@ -25,7 +25,8 @@ use gpui::{
     Window, div, px, uniform_list,
 };
 use shellune_core::{
-    ConnectionRecord, GroupPath, HostId, Session, SessionId, SessionKind, SessionState,
+    ConnectionRecord, GroupPath, HostConfig, HostId, ProxyConfig, Session, SessionId, SessionKind,
+    SessionState, TelnetConfig,
 };
 
 use super::shell::ModalContent;
@@ -38,9 +39,11 @@ use crate::app::hosts::{
 };
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Destination;
+use crate::app::remote::ChainDraft;
 use crate::app::theme::{self, Elevated as _, Metrics, Tone, palette, radius, spacing};
 use crate::app::view::ShelluneView;
 use crate::app::workspace::SectionState;
+use shellune_storage::HostBook;
 
 /// How wide the sidebar is when it shows its words, before zoom.
 pub(crate) const SIDEBAR_WIDTH: f32 = 220.0;
@@ -342,107 +345,235 @@ struct MetaColumns {
     time: bool,
 }
 
-/// Non-secret connection facts captured before dialing. Keeping each hop's
-/// outgoing edges also detects a nested jump changing while its ID stays put.
-#[derive(Clone)]
-pub(super) struct SshHop {
+/// A dialled chain keeps only its public endpoints. Never keep a ProxyCommand
+/// here, since its arguments can contain credentials.
+#[derive(Clone, PartialEq, Eq)]
+struct SshHop {
     id: HostId,
     address: String,
     port: u16,
     user: String,
-    jumps: Vec<HostId>,
-    proxy: Option<shellune_core::ProxyConfig>,
 }
 
 impl SshHop {
-    fn snapshot(host: &shellune_core::HostConfig) -> Self {
+    fn snapshot(host: &HostConfig) -> Self {
         Self {
             id: host.id(),
             address: host.address().to_owned(),
             port: host.port().get(),
             user: host.user().to_owned(),
-            jumps: host.jumps().to_vec(),
-            proxy: host.proxy().cloned(),
         }
-    }
-
-    fn matches(&self, host: &shellune_core::HostConfig) -> bool {
-        self.address == host.address()
-            && self.port == host.port().get()
-            && self.user == host.user()
-            && self.jumps == host.jumps()
-            && self.proxy.as_ref() == host.proxy()
-            && host.proxy_command().is_none()
     }
 }
 
-/// The rendered target string cannot distinguish every route or login.
-#[derive(Clone)]
-pub(super) enum ResumeIdentity {
-    Ssh(Vec<SshHop>),
-    Desktop {
-        address: String,
-        port: u16,
-        domain: Option<String>,
-        user: Option<String>,
-        proxy: Option<shellune_core::ProxyConfig>,
-    },
+/// For SSH the last hop is the destination. For Telnet the last SSH hop
+/// opens a channel to the destination. Direct Telnet and desktops have no hops.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ResumeIdentity {
+    hops: Vec<SshHop>,
+    proxy: Option<ProxyConfig>,
+    proxy_command: bool,
+    endpoint: Option<Endpoint>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Endpoint {
+    address: String,
+    port: u16,
+    user: Option<String>,
+    domain: Option<String>,
 }
 
 impl ResumeIdentity {
-    pub(super) fn ssh(draft: &crate::app::remote::ChainDraft) -> Option<Self> {
+    pub(super) fn ssh(draft: &ChainDraft) -> Option<Self> {
         let mut hops = Vec::with_capacity(draft.order().len());
+        let mut proxy_command = false;
         for id in draft.order() {
             let host = draft.host(*id)?;
-            // An arbitrary ProxyCommand can change the actual destination and
-            // contain secrets. Keep its tab open without auto-resuming it.
-            if host.proxy_command().is_some() {
-                return None;
-            }
+            proxy_command |= host.proxy_command().is_some();
             hops.push(SshHop::snapshot(host));
         }
-        (!hops.is_empty()).then_some(Self::Ssh(hops))
+        (!hops.is_empty()).then(|| Self {
+            hops,
+            proxy: draft.proxy().map(|(_, proxy)| proxy.clone()),
+            proxy_command,
+            endpoint: None,
+        })
+    }
+
+    fn saved_ssh(host: &HostConfig, book: &HostBook) -> Option<Self> {
+        if host.jumps().is_empty() {
+            return Some(Self {
+                hops: vec![SshHop::snapshot(host)],
+                proxy: host.proxy().cloned(),
+                proxy_command: host.proxy_command().is_some(),
+                endpoint: None,
+            });
+        }
+        let hosts = jump_hosts(host.jumps(), book)?;
+        Self::ssh(&ChainDraft::prepare(&hosts, host))
+    }
+
+    pub(super) fn telnet(config: &TelnetConfig, draft: Option<&ChainDraft>) -> Option<Self> {
+        let mut route = match draft {
+            Some(chain) => Self::ssh(chain)?,
+            None if config.jumps().is_empty() => Self {
+                hops: Vec::new(),
+                proxy: config.proxy().cloned(),
+                proxy_command: false,
+                endpoint: None,
+            },
+            None => return None,
+        };
+        route.endpoint = Some(Endpoint {
+            address: config.address().to_owned(),
+            port: config.port().get(),
+            user: config.user().map(str::to_owned),
+            domain: None,
+        });
+        Some(route)
     }
 
     pub(super) fn desktop(target: &crate::app::desktop::DesktopTarget) -> Self {
-        Self::Desktop {
-            address: target.address().to_owned(),
-            port: target.port(),
-            user: target.user().map(str::to_owned),
-            domain: target.domain().map(str::to_owned),
+        Self {
+            hops: Vec::new(),
             proxy: target.proxy().cloned(),
-        }
-    }
-
-    fn matches(&self, record: &ConnectionRecord, book: &shellune_storage::HostBook) -> bool {
-        match self {
-            Self::Ssh(hops) => {
-                matches!(record, ConnectionRecord::Ssh(_))
-                    && hops.last().is_some_and(|last| last.id == record.id())
-                    && hops
-                        .iter()
-                        .all(|hop| book.host(hop.id).is_some_and(|host| hop.matches(host)))
-            }
-            Self::Desktop {
-                address,
-                port,
-                user,
-                domain,
-                proxy,
-            } => crate::app::desktop::DesktopTarget::of_record(record).is_some_and(|target| {
-                // A missing RDP login cannot identify the desktop account.
-                (!matches!(record, ConnectionRecord::Rdp(_)) || user.is_some())
-                    && address == target.address()
-                    && *port == target.port()
-                    && domain.as_deref() == target.domain()
-                    && user.as_deref() == target.user()
-                    && proxy.as_ref() == target.proxy()
+            proxy_command: false,
+            endpoint: Some(Endpoint {
+                address: target.address().to_owned(),
+                port: target.port(),
+                user: target.user().map(str::to_owned),
+                domain: target.domain().map(str::to_owned),
             }),
         }
     }
+
+    fn saved(record: &ConnectionRecord, book: &HostBook) -> Option<Self> {
+        match record {
+            ConnectionRecord::Ssh(host) => Self::saved_ssh(host, book),
+            ConnectionRecord::Telnet(config) if !config.jumps().is_empty() => {
+                // Telnet prepends its jumps to the last hop's own list, and can
+                // override the proxy. Resolve the same copy the dialler uses.
+                let hosts = jump_hosts(config.jumps(), book)?;
+                let (hosts, last) = crate::app::telnet::jump_chain(config, &hosts)?;
+                let target = hosts.iter().find(|host| host.id() == last)?;
+                Self::telnet(config, Some(&ChainDraft::prepare(&hosts, target)))
+            }
+            ConnectionRecord::Telnet(config) => Self::telnet(config, None),
+            ConnectionRecord::Rdp(_) | ConnectionRecord::Vnc(_) => {
+                crate::app::desktop::DesktopTarget::of_record(record)
+                    .as_ref()
+                    .map(Self::desktop)
+            }
+            ConnectionRecord::Serial(_) => None,
+        }
+    }
+
+    fn matches(&self, record: &ConnectionRecord, book: &HostBook) -> bool {
+        !self.proxy_command
+            && !matches!(record, ConnectionRecord::Rdp(config) if config.user().is_none())
+            && Self::saved(record, book).as_ref() == Some(self)
+    }
+
+    pub(super) fn has_ssh_hops(&self) -> bool {
+        !self.hops.is_empty()
+    }
+
+    pub(super) fn target(&self, locale: copy::Locale) -> String {
+        let mut parts = Vec::new();
+        if let Some(proxy) = &self.proxy {
+            // Don't display URI credentials pasted into a proxy host field.
+            let host = proxy.host();
+            let endpoint = if host.contains(['@', '/', '?', '#']) {
+                "…".to_owned()
+            } else {
+                proxy.endpoint()
+            };
+            let login = proxy
+                .user()
+                .filter(|name| !name.contains([':', '@']))
+                .map(|user| format!("{user}@"))
+                .unwrap_or_default();
+            parts.push(format!("{} {login}{endpoint}", proxy.kind().label()));
+        }
+        if self.proxy_command {
+            parts.push(copy::ux_for(locale).palette_host_proxy_command.to_owned());
+        }
+        for hop in &self.hops {
+            parts.push(format!(
+                "{}@{}",
+                hop.user,
+                socket_label(&hop.address, hop.port)
+            ));
+        }
+        if let Some(endpoint) = &self.endpoint {
+            let socket = socket_label(&endpoint.address, endpoint.port);
+            parts.push(match (&endpoint.domain, &endpoint.user) {
+                (Some(domain), Some(user)) => format!("{domain}\\{user}@{socket}"),
+                (Some(domain), None) => format!("{domain}\\…@{socket}"),
+                (None, Some(user)) => format!("{user}@{socket}"),
+                (None, None) => socket,
+            });
+        }
+        parts.join(" → ")
+    }
+}
+
+fn socket_label(address: &str, port: u16) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{address}:{port}")
+    }
+}
+
+/// Only these records are needed by the chain planner. Avoid cloning the
+/// entire host book per row or per keystroke in the palette.
+fn jump_hosts(jumps: &[HostId], book: &HostBook) -> Option<Vec<HostConfig>> {
+    let mut pending = jumps.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    let mut hosts = Vec::new();
+    while let Some(id) = pending.pop() {
+        if seen.insert(id) {
+            let host = book.host(id)?;
+            pending.extend_from_slice(host.jumps());
+            hosts.push(host.clone());
+        }
+    }
+    Some(hosts)
 }
 
 impl ShelluneView {
+    /// The public route the saved record would take if connected now.
+    pub(crate) fn saved_target(&self, id: HostId) -> Option<String> {
+        self.book
+            .connection(id)
+            .map(|record| self.record_target(&record))
+    }
+
+    pub(super) fn saved_ssh_target(&self, host: &HostConfig) -> String {
+        if host.jumps().is_empty() && host.proxy().is_none() && host.proxy_command().is_none() {
+            return format!(
+                "{}@{}",
+                host.user(),
+                socket_label(host.address(), host.port().get())
+            );
+        }
+        ResumeIdentity::saved_ssh(host, &self.book)
+            .map(|route| route.target(self.workspace.locale()))
+            .unwrap_or_else(|| format!("? → {}", host.target()))
+    }
+
+    pub(super) fn record_target(&self, record: &ConnectionRecord) -> String {
+        match record {
+            ConnectionRecord::Ssh(host) => self.saved_ssh_target(host),
+            ConnectionRecord::Serial(config) => config.target(),
+            _ => ResumeIdentity::saved(record, &self.book)
+                .map(|route| route.target(self.workspace.locale()))
+                .unwrap_or_else(|| format!("? → {}", record.target())),
+        }
+    }
+
     /// Only a live pane for the same endpoint can be resumed. Editing a record
     /// preserves its ID, while a running session keeps the original endpoint.
     fn matches_saved_target(&self, id: HostId, session: &Session) -> bool {
@@ -469,14 +600,11 @@ impl ShelluneView {
                 && match &record {
                     ConnectionRecord::Ssh(_)
                     | ConnectionRecord::Rdp(_)
+                    | ConnectionRecord::Telnet(_)
                     | ConnectionRecord::Vnc(_) => pane
                         .resume
                         .as_ref()
                         .is_some_and(|identity| identity.matches(&record, &self.book)),
-                    // Telnet connects to a socket before any interactive login.
-                    ConnectionRecord::Telnet(config) => {
-                        pane.target == crate::app::telnet::endpoint_label(config)
-                    }
                     ConnectionRecord::Serial(config) => pane.target == config.target(),
                 }
         })
@@ -3897,7 +4025,7 @@ impl ShelluneView {
                         platform: self
                             .host_platform(host.id)
                             .map(|id| SharedString::from(id.to_owned())),
-                        target: SharedString::from(saved.target()),
+                        target: SharedString::from(self.saved_ssh_target(saved)),
                         group: show_meta
                             .then(|| saved.group_text().map(SharedString::from))
                             .flatten(),
@@ -3979,7 +4107,7 @@ impl ShelluneView {
                         name: SharedString::from(saved.name().to_owned()),
                         monogram: monogram(row.id, saved.name()),
                         protocol: SharedString::from(saved.protocol().label()),
-                        target: SharedString::from(saved.target()),
+                        target: SharedString::from(self.record_target(&saved)),
                         group: show_meta
                             .then(|| saved.group_text().map(SharedString::from))
                             .flatten(),
@@ -5644,10 +5772,10 @@ fn card_frame(state: ControlState, picked: bool, open: bool, metrics: Metrics) -
         })
 }
 
-/// Only returns a full name/target tooltip when a card's words are long enough to
-/// potentially truncate; short cards stay clean and unobscured under the pointer.
+/// Routes and domains always get a full tooltip, even on a narrow card.
 fn card_tooltip_if_needed(name: &str, target: &str) -> Option<String> {
     (name.chars().count() > CARD_TOOLTIP_NAME_CHARS
+        || target.contains(['→', '\\'])
         || target.chars().count() > CARD_TOOLTIP_TARGET_CHARS)
         .then(|| format!("{name}\n{target}"))
 }
@@ -5672,7 +5800,8 @@ fn card_head(
         .child(leading)
         .child(
             div()
-                .id(SharedString::from(id))
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id.clone())
                 .flex()
                 .flex_1()
                 .min_w_0()

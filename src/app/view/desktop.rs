@@ -633,12 +633,7 @@ impl DesktopPane {
 
     /// The account actually submitted for this connection, including its domain.
     pub(super) fn connected_target(&self) -> String {
-        let address = self.target.target();
-        match (self.target.domain(), self.target.user()) {
-            (Some(domain), Some(user)) => format!("{domain}\\{user}@{address}"),
-            (None, Some(user)) => format!("{user}@{address}"),
-            (_, None) => address,
-        }
+        self.resume_identity().target(self.locale)
     }
 
     /// A pane for a target that has not been started.

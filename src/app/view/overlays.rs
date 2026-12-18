@@ -124,9 +124,12 @@ pub(super) fn kind_badge_parts(
 }
 
 /// How a host is described in the palette: its target, then a jump or ProxyCommand.
-fn host_palette_detail(host: &HostConfig, locale: crate::app::copy::Locale) -> String {
+fn host_palette_detail(
+    host: &HostConfig,
+    locale: crate::app::copy::Locale,
+    mut detail: String,
+) -> String {
     let ux = copy::ux_for(locale);
-    let mut detail = host.target();
     let jumps = host.jumps().len();
     if jumps == 1 {
         detail.push_str(" · ");
@@ -137,10 +140,6 @@ fn host_palette_detail(host: &HostConfig, locale: crate::app::copy::Locale) -> S
             ux.palette_host_jumps,
             &[("count", &jumps.to_string())],
         ));
-    }
-    if host.proxy_command().is_some() {
-        detail.push_str(" · ");
-        detail.push_str(ux.palette_host_proxy_command);
     }
     detail
 }
@@ -505,11 +504,16 @@ impl ShelluneView {
         for (record, _, _) in self.book.recent_records() {
             seen.insert(record.id());
             let (detail, icon) = match &record {
-                shellune_core::ConnectionRecord::Ssh(host) => {
-                    (host_palette_detail(host, locale), Icon::Plug)
-                }
+                shellune_core::ConnectionRecord::Ssh(host) => (
+                    host_palette_detail(host, locale, self.saved_ssh_target(host)),
+                    Icon::Plug,
+                ),
                 other => (
-                    format!("{} · {}", other.protocol().label(), other.target()),
+                    format!(
+                        "{} · {}",
+                        other.protocol().label(),
+                        self.record_target(other)
+                    ),
                     match other.protocol() {
                         shellune_core::ProtocolKind::Serial => Icon::Terminal,
                         _ => Icon::Monitor,
@@ -534,7 +538,7 @@ impl ShelluneView {
                 command: Command::Connect(host.id()),
                 group: Group::Hosts,
                 title: host.name().to_owned(),
-                detail: host_palette_detail(host, locale),
+                detail: host_palette_detail(host, locale, self.saved_ssh_target(host)),
                 shortcut: None,
                 icon: Icon::Plug,
                 current: false,
@@ -548,7 +552,11 @@ impl ShelluneView {
                 command: Command::Connect(record.id()),
                 group: Group::Hosts,
                 title: record.name().to_owned(),
-                detail: format!("{} · {}", record.protocol().label(), record.target()),
+                detail: format!(
+                    "{} · {}",
+                    record.protocol().label(),
+                    self.record_target(record)
+                ),
                 shortcut: None,
                 icon: match record.protocol() {
                     shellune_core::ProtocolKind::Serial => Icon::Terminal,
@@ -575,7 +583,7 @@ impl ShelluneView {
                 command: Command::ToggleFavorite(id),
                 group: Group::Actions,
                 title: copy::fill(template, &[("name", record.name())]),
-                detail: record.target(),
+                detail: self.record_target(&record),
                 shortcut: None,
                 icon: if favorite {
                     Icon::StarFilled
@@ -1838,6 +1846,10 @@ impl ShelluneView {
         };
         div()
             .id(("palette.item", index))
+            .when(
+                matches!(command, Command::Connect(_) | Command::Switch(_)),
+                |row| row.tooltip(components::tooltip(entry.detail.clone())),
+            )
             .debug_selector(move || format!("palette.item.{index}"))
             .relative()
             .flex()
@@ -2104,7 +2116,7 @@ impl ShelluneView {
         let (id, position) = self.host_menu?;
         let record = self.book.connection(id)?;
         let is_ssh = record.protocol() == shellune_core::ProtocolKind::Ssh;
-        let target = record.target();
+        let target = self.record_target(&record);
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
@@ -3437,19 +3449,13 @@ impl ShelluneView {
                                         .as_deref()
                                         .map(program_label)
                                         .unwrap_or_else(|| strings.session_kind_local.to_owned()),
-                                    PaneTarget::Remote { host } => self
-                                        .book
-                                        .host(*host)
-                                        .map(|host| host.target())
-                                        .unwrap_or_else(|| host.to_string()),
-                                    PaneTarget::Rdp { host }
+                                    PaneTarget::Remote { host }
+                                    | PaneTarget::Rdp { host }
                                     | PaneTarget::Vnc { host }
                                     | PaneTarget::Serial { host }
-                                    | PaneTarget::Telnet { host } => self
-                                        .book
-                                        .connection(*host)
-                                        .map(|record| record.target())
-                                        .unwrap_or_else(|| host.to_string()),
+                                    | PaneTarget::Telnet { host } => {
+                                        self.saved_target(*host).unwrap_or_else(|| host.to_string())
+                                    }
                                 })
                                 .unwrap_or_default();
                             (kind_label, target, strings.pane_pending.to_owned())
@@ -3669,21 +3675,13 @@ impl ShelluneView {
                                 .as_deref()
                                 .map(program_label)
                                 .unwrap_or_else(|| strings.session_kind_local.to_owned()),
-                            PaneTarget::Remote { host } => self
-                                .book
-                                .host(*host)
-                                .map(|host| host.target())
-                                .unwrap_or_else(|| host.to_string()),
-                            // A waiting desktop or serial pane names the connection it
-                            // would start, or the id when that record is gone.
-                            PaneTarget::Rdp { host }
+                            PaneTarget::Remote { host }
+                            | PaneTarget::Rdp { host }
                             | PaneTarget::Vnc { host }
                             | PaneTarget::Serial { host }
-                            | PaneTarget::Telnet { host } => self
-                                .book
-                                .connection(*host)
-                                .map(|record| record.target())
-                                .unwrap_or_else(|| host.to_string()),
+                            | PaneTarget::Telnet { host } => {
+                                self.saved_target(*host).unwrap_or_else(|| host.to_string())
+                            }
                         })
                         .unwrap_or_default();
                     (
@@ -3828,6 +3826,9 @@ impl ShelluneView {
                 .child(
                     div()
                         .flex_1()
+                        .id(("tabs.list.target", index))
+                        .debug_selector(move || format!("tabs.list.target.{index}"))
+                        .tooltip(components::tooltip(target.clone()))
                         .min_w(metrics.scale(TAB_LIST_TARGET_MIN_WIDTH))
                         .truncate()
                         .font_family(crate::app::terminal::monospace_family())

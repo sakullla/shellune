@@ -852,6 +852,18 @@ async fn switching_hosts_requires_the_original_ssh_route_even_after_opening_the_
         Some(third)
     );
     click(cx, "nav.hosts");
+    // The active panes and palette never acquire an edited path.
+    let entries = cx.update(|_, app| view.read(app).palette_entries_for_test());
+    for (session, jump) in [(first, &a), (second, &a), (third, &b)] {
+        let expected = format!("{} → {}", jump.target(), host.target());
+        assert_eq!(
+            cx.update(|_, app| view.read(app).session_target_for_test(session)),
+            expected
+        );
+        assert!(entries.iter().any(|entry| entry.command
+            == crate::app::palette::Command::Switch(session)
+            && entry.detail.contains(&expected)));
+    }
     // Changing an intermediate hop in place also changes the route.
     b.set_address("192.0.2.12").unwrap();
     reload(cx, &b);
@@ -938,5 +950,231 @@ async fn rdp_resume_and_status_bar_follow_the_submitted_account_and_domain(
             vec![session]
         );
         close_test_windows(cx);
+    }
+}
+
+/// Exercise the whole SSH direct-tcpip path, including the vault, pending
+/// Telnet attempt, connected terminal, and a picker left open during an edit.
+#[gpui::test]
+async fn telnet_resumes_only_the_route_that_opened_the_channel(cx: &mut TestAppContext) {
+    use shellune_core::{ConnectionRecord, TelnetConfig};
+    use shellune_ssh::jumpserver::JumpServer;
+    use shellune_telnet::testserver::TestServer;
+    let mut jump = JumpServer::start().unwrap();
+    let mut device = TestServer::start_without_login().unwrap();
+    let dir = TempDir::new("telnet-resume-route");
+    let mut a = stored_host("jump-a", jump.host(), jump.port(), "ops", None);
+    a.set_auth(Some(shellune_core::AuthMethodKind::Password));
+    a.set_remember_secret(true);
+    let b = stored_host("jump-b", "192.0.2.17", 22, "ops", None);
+    let mut config = TelnetConfig::new("device", device.host()).unwrap();
+    config.set_port(u32::from(device.port())).unwrap();
+    config.set_plaintext_confirmed(true);
+    config.set_jumps([a.id()]);
+    let id = config.id();
+    seed_connections(
+        &dir.store(),
+        vec![
+            ConnectionRecord::Ssh(a.clone()),
+            ConnectionRecord::Ssh(b.clone()),
+            ConnectionRecord::Telnet(config.clone()),
+        ],
+    );
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let mut trust = shellune_storage::HostTrust::new();
+    let key = shellune_storage::HostKey::new(
+        "ssh-ed25519".to_owned(),
+        jump.host_key_fingerprint(),
+        "AAAAfixture-identity".to_owned(),
+    )
+    .unwrap();
+    trust
+        .accept(jump.host(), jump.port(), &key, 1_700_000_000)
+        .unwrap();
+    let mut content = shellune_storage::VaultContent::new();
+    content.set_trust(trust);
+    content.set_host_secret(
+        a.id(),
+        shellune_core::SecretString::new("test-only"),
+        "seed",
+    );
+    shellune_storage::VaultStore::at(dir.path())
+        .save_records(
+            &content,
+            &[],
+            &[shellune_storage::UnsealSource::LocalMachine],
+            shellune_storage::KdfParams::new(8, 1, 1).unwrap(),
+            secrets.as_ref(),
+        )
+        .unwrap();
+    let (view, cx) = remembered_window(cx, &dir, secrets);
+    let connect = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.update(app, |view, cx| view.connect_saved_connection(id, cx)));
+        cx.run_until_parked();
+        let session = telnet_session(cx, &view).unwrap();
+        let pane = telnet_pane_for(cx, &view, session);
+        telnet_screen_until(cx, &pane, shellune_telnet::testserver::PROMPT.trim());
+        click(cx, "nav.hosts");
+        session
+    };
+    let reload = |cx: &mut VisualTestContext, config: &TelnetConfig, host: &HostConfig| {
+        let mut book = dir.store().load().unwrap();
+        book.update_connection(ConnectionRecord::Telnet(config.clone()), id)
+            .unwrap();
+        book.apply(&HostEdit::replace(host.clone())).unwrap();
+        dir.store().save(&book).unwrap();
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx)
+            })
+        });
+        cx.run_until_parked();
+    };
+    let open = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).record_is_open(id));
+    let first = connect(cx);
+    assert!(cx.debug_bounds("session.telnet.unencrypted").is_none());
+    let second = connect(cx);
+    let endpoint = config.target();
+    assert_eq!(
+        jump.direct_tcpip_requests(),
+        vec![endpoint.clone(), endpoint.clone()]
+    );
+    let original = format!("{} → {endpoint}", a.target());
+    assert!(open(cx));
+    click(cx, "hosts.connection.connect.0");
+    assert!(cx.debug_bounds("hosts.session.1").is_some());
+    config.set_jumps([b.id()]);
+    reload(cx, &config, &a);
+    assert!(!open(cx));
+    click(cx, "hosts.session.0");
+    assert_eq!(destination_of(&view, cx), Destination::Hosts);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).open_tabs()),
+        vec![first, second]
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).session_target_for_test(first)),
+        original
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).saved_target(id)).unwrap(),
+        format!("{} → {endpoint}", b.target())
+    );
+
+    config.set_jumps([a.id()]);
+    let mut edited = a.clone();
+    edited.set_address("192.0.2.18").unwrap();
+    reload(cx, &config, &edited);
+    assert!(!open(cx));
+    config.set_proxy(Some(test_proxy(None)));
+    reload(cx, &config, &a);
+    assert!(!open(cx));
+    config.set_proxy(None);
+    config.set_jumps([]);
+    reload(cx, &config, &a);
+    assert!(!open(cx));
+    let direct = connect(cx);
+    assert!(open(cx));
+    config.set_jumps([a.id()]);
+    reload(cx, &config, &a);
+    assert!(open(cx));
+    click(cx, "hosts.connection.connect.0");
+    assert!(cx.debug_bounds("hosts.session.1").is_some());
+    assert!(cx.debug_bounds("hosts.session.2").is_none());
+    click(cx, "hosts.session.0");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(first)
+    );
+    // GPUI retains debug bounds for previously rendered chips. Ask the
+    // same predicate the chip uses, independently for each live session.
+    cx.update(|_, app| {
+        let view = view.read(app);
+        assert!(!view.telnet_unencrypted(view.workspace().session(first).unwrap()));
+        assert!(view.telnet_unencrypted(view.workspace().session(direct).unwrap()));
+    });
+    assert_eq!(
+        cx.update(|_, app| view.read(app).session_target_for_test(direct)),
+        endpoint
+    );
+    cx.update(|window, app| view.update(app, |view, cx| view.activate_in(direct, window, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("session.telnet.unencrypted").is_some());
+    device.stop();
+    jump.stop();
+}
+
+#[gpui::test]
+async fn same_named_records_show_their_routes_and_domains_in_both_layouts(cx: &mut TestAppContext) {
+    use shellune_core::{ConnectionRecord, RdpConfig};
+    let dir = TempDir::new("host-routes");
+    let mut book = HostBook::new();
+    let mut expected = Vec::new();
+    for (address, domain) in [("192.0.2.1", "LAB"), ("192.0.2.2", "OPS")] {
+        let jump = stored_host("jump", address, 22, "gateway", None);
+        let mut host = stored_host("twin", "127.0.0.1", 22, "ops", None);
+        host.set_jumps([jump.id()]);
+        let mut rdp = RdpConfig::new("twin", "rdp.example.com", Some("alice")).unwrap();
+        rdp.set_domain(Some(domain));
+        expected.push(format!("{} → {}", jump.target(), host.target()));
+        expected.push(format!("{domain}\\alice@rdp.example.com:3389"));
+        book.insert(jump).unwrap();
+        book.insert(host).unwrap();
+        book.insert_connection(ConnectionRecord::Rdp(rdp)).unwrap();
+    }
+    let mut opaque = stored_host("proxy", "192.0.2.50", 22, "gateway", None);
+    opaque
+        .set_proxy_command(Some("proxy --token never-display-this"))
+        .unwrap();
+    book.insert(opaque).unwrap();
+    dir.store().save(&book).unwrap();
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let palette = cx.update(|_, app| view.read(app).palette_entries_for_test());
+    assert!(
+        palette
+            .iter()
+            .all(|entry| !entry.detail.contains("never-display-this"))
+    );
+    for target in &expected {
+        assert!(
+            palette
+                .iter()
+                .any(|entry| entry.title == "twin" && entry.detail.contains(target))
+        );
+    }
+    type_into(cx, "hosts.search", "twin");
+    expected.sort();
+    for grid in [false, true] {
+        if cx.update(|_, app| view.read(app).hosts_grid_columns().is_some()) != grid {
+            click(cx, "hosts.layout");
+        }
+        let mut actual = Vec::new();
+        for selector in if grid {
+            [
+                "hosts.card.text.0",
+                "hosts.card.text.1",
+                "hosts.connection.card.text.0",
+                "hosts.connection.card.text.1",
+            ]
+        } else {
+            [
+                "hosts.identity.0",
+                "hosts.identity.1",
+                "hosts.connection.identity.0",
+                "hosts.connection.identity.1",
+            ]
+        } {
+            hover(cx, selector);
+            let _ = crate::app::components::take_shown_tooltip();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(800));
+            cx.run_until_parked();
+            redraw(cx);
+            let tip = crate::app::components::take_shown_tooltip()
+                .unwrap_or_else(|| panic!("no tip for {selector}"));
+            actual.push(tip.strip_prefix("twin\n").unwrap().to_owned());
+        }
+        actual.sort();
+        assert_eq!(actual, expected);
     }
 }

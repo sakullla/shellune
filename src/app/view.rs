@@ -5817,9 +5817,9 @@ impl ShelluneView {
                 }
                 "c" if page_focused => {
                     if let Some(id) = self.active_hosts_cursor()
-                        && let Some(record) = self.book.connection(id)
+                        && let Some(target) = self.saved_target(id)
                     {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(record.target()));
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(target));
                         window.dispatch_action(Box::new(crate::app::actions::ShowCopied), cx);
                         true
                     } else {
@@ -7535,7 +7535,16 @@ impl ShelluneView {
         {
             return host.target();
         }
-        session_target(&self.book, session)
+        match session.kind() {
+            SessionKind::Local { .. } => session_target(&self.book, session),
+            SessionKind::Remote { host }
+            | SessionKind::Rdp { host }
+            | SessionKind::Vnc { host }
+            | SessionKind::Telnet { host }
+            | SessionKind::Serial { host } => self
+                .saved_target(*host)
+                .unwrap_or_else(|| session.title().to_owned()),
+        }
     }
 
     /// Adds a terminal for a session that just started and shows it.
@@ -8539,7 +8548,7 @@ impl ShelluneView {
         let registered = self.workspace.register_remote_session(host);
         let id = registered.id();
         let tag = registered.tag();
-        let target = host.target();
+        let target = self.saved_ssh_target(host);
         let grid = GridSize::initial();
         let font_size = self.workspace.local_font_size();
         let locale = self.workspace.locale();
@@ -16139,7 +16148,10 @@ impl ShelluneView {
         let Some(tag) = self.workspace.session(id).map(|session| session.tag()) else {
             return;
         };
-        let target = host.target();
+        let target = resume
+            .as_ref()
+            .map(|route| route.target(self.workspace.locale()))
+            .unwrap_or_else(|| host.target());
         // The browsable side of this connection is taken before the terminal owns the
         // session: the file view then asks on the connection that is already
         // authenticated, and never has to ask for credentials a second time.
@@ -16240,8 +16252,12 @@ impl ShelluneView {
             self.record_host_connection(host.id(), remote::now_unix(), cx);
         }
         if let Some(link) = file_link {
-            self.files
-                .attach(id, host.name(), host.target(), Box::new(link));
+            self.files.attach(
+                id,
+                host.name(),
+                pane.read(cx).connected_target(),
+                Box::new(link),
+            );
         }
         if let Some(link) = transfer_link {
             self.transfers.attach(id, Box::new(link));
@@ -19782,7 +19798,7 @@ impl ShelluneView {
         // The question is asked for a host or for a connection of another protocol, so it
         // names whichever record is really there.
         let target = self.book.connection(id).map_or_else(String::new, |record| {
-            format!("{} ({})", record.name(), record.target())
+            format!("{} ({})", record.name(), self.record_target(&record))
         });
         let question = if self.book.host(id).is_some() {
             strings.host_delete_question
@@ -19981,7 +19997,7 @@ impl ShelluneView {
                         .child(SharedString::from(format!(
                             "{} ({})",
                             record.name(),
-                            record.target()
+                            self.record_target(&record)
                         ))),
                 );
             }
@@ -21855,15 +21871,16 @@ impl ShelluneView {
                 let Some(record) = self.book.connection(id) else {
                     continue;
                 };
+                let target = self.record_target(&record);
                 let (icon, detail) = match record.protocol() {
-                    ProtocolKind::Ssh => (Icon::Server, record.target()),
+                    ProtocolKind::Ssh => (Icon::Server, target.clone()),
                     ProtocolKind::Serial | ProtocolKind::Telnet => (
                         Icon::Terminal,
-                        format!("{} · {}", record.protocol().label(), record.target()),
+                        format!("{} · {target}", record.protocol().label()),
                     ),
                     ProtocolKind::Rdp | ProtocolKind::Vnc => (
                         Icon::Monitor,
-                        format!("{} · {}", record.protocol().label(), record.target()),
+                        format!("{} · {target}", record.protocol().label()),
                     ),
                 };
                 let marked = self.launcher_cursor == Some(item_index);
@@ -21884,6 +21901,7 @@ impl ShelluneView {
                                 ))
                         })
                         .id(("launcher.host", index))
+                        .tooltip(components::tooltip(target))
                         .debug_selector(move || format!("launcher.host.{index}"))
                         .on_click(cx.listener(
                             move |this, event: &gpui::ClickEvent, window, cx| {
@@ -22582,7 +22600,7 @@ impl ShelluneView {
             let protocol = record.protocol().label();
             if words.is_empty()
                 || matches(record.name())
-                || matches(&record.target())
+                || matches(&self.record_target(&record))
                 || matches(protocol)
             {
                 items.push(LaunchItem::Host(id));
