@@ -1909,3 +1909,145 @@ fn a_host_recording_survives_model_switch_and_single_approval(cx: &mut TestAppCo
         "unacknowledged keystrokes are not output"
     );
 }
+
+fn serial_approval_window<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &TempDir,
+    secrets: &Arc<shellune_storage::MemorySecrets>,
+) -> (
+    Entity<ShelluneView>,
+    &'a mut VisualTestContext,
+    SessionId,
+    Arc<FakePort>,
+) {
+    let mut book = HostBook::new();
+    let record = serial_record("console", "COM3");
+    let host = record.id();
+    book.insert_connection(record).unwrap();
+    dir.store().save(&book).unwrap();
+    let (view, cx) = sync_window(cx, dir, secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    let (link, _device, peer) = scripted_serial();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test("COM3", link);
+            view.connect_saved_connection_for_test(host, cx);
+        })
+    });
+    cx.run_until_parked();
+    let session = cx.update(|_, app| view.read(app).active_session().unwrap());
+    (view, cx, session, peer)
+}
+
+fn reopen_serial_during_approval(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    session: SessionId,
+) -> (Arc<FakePort>, Arc<FakePort>) {
+    let (link, device, peer) = scripted_serial();
+    let (pane, old) = cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let pane = view.pane_of(session).unwrap().clone();
+            let old = pane.read(cx).tag();
+            assert!(pane.read(cx).is_live());
+            view.queue_scripted_serial_for_test("COM3", link);
+            view.switch_serial_baud_for_test(session, 9600, cx);
+            assert!(!pane.read(cx).is_live());
+            assert!(!view.workspace().session_accepts_event(old));
+            (pane, old)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let current = view.read(app).workspace().session(session).unwrap().tag();
+        assert_ne!(current, old);
+        assert_eq!(pane.read(app).tag(), current);
+        assert!(pane.read(app).is_live());
+    });
+    (device, peer)
+}
+
+#[gpui::test]
+fn serial_baud_switch_invalidates_pending_ai_commands(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-serial-ai");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx, session, _peer) = serial_approval_window(cx, &dir, &secrets);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.ai_set_assistant_mode(true, cx);
+        })
+    });
+    cx.run_until_parked();
+    let request = |cx: &mut VisualTestContext, command| {
+        server.enqueue(tool_call_reply(
+            command,
+            "execute_terminal_command",
+            execute_call(command),
+        ));
+        server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+            "Local-model",
+            &["Done."],
+        ));
+        send(cx, &view, command);
+        wait_for_pending_here(cx, &view, "execute_terminal_command");
+    };
+    request(cx, "pwd");
+    let (device, _next_peer) = reopen_serial_during_approval(cx, &view, session);
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(tool_records(cx, &view).last().unwrap().status, "error");
+    assert!(device.written().is_empty());
+    request(cx, "whoami");
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    assert!(wait_for(|| device.written().starts_with(b"whoami")));
+}
+
+#[gpui::test]
+fn serial_baud_switch_invalidates_pending_mcp_commands(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-serial-mcp");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx, session, _peer) = serial_approval_window(cx, &dir, &secrets);
+    cx.update(|_, app| view.update(app, |v, cx| v.set_mcp_enabled(true, cx)));
+    cx.run_until_parked();
+    let (port, token) = cx.update(|_, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().unwrap(),
+            v.mcp_token_for_test().unwrap(),
+        )
+    });
+    let sid = mcp_initialize_session(cx, port, &token);
+    let request = |id: i32, command: &str| {
+        spawn_mcp_post(
+            port,
+            Some(token.clone()),
+            None,
+            Some(sid.clone()),
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"execute_terminal_command",
+                    "arguments":{"session_id":session.to_string(),"command":command}}
+            })
+            .to_string(),
+        )
+    };
+    let rx = request(2, "pwd");
+    wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+    let (device, _next_peer) = reopen_serial_during_approval(cx, &view, session);
+    click(cx, "mcp.approval.approve");
+    let reply = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(reply.body.contains("approval_denied"), "{}", reply.body);
+    assert!(device.written().is_empty());
+    let rx = request(3, "whoami");
+    wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+    click(cx, "mcp.approval.approve");
+    let reply = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(
+        wait_for(|| device.written().starts_with(b"whoami")),
+        "{}",
+        reply.body
+    );
+}

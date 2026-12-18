@@ -8364,10 +8364,30 @@ impl ShelluneView {
             self.open_serial_port(session, target, cx);
             return;
         };
+        // Even a baud change replaces the connection. Reserve its generation now,
+        // leaving the pane on the old tag until the new link is installed. This
+        // also fences off late pane events and concurrent attempts to reopen.
+        let Some(current) = self.workspace.session(session) else {
+            return;
+        };
+        if current.tag() != pane.read(cx).tag() {
+            return;
+        }
+        if matches!(current.state(), SessionState::Connected) {
+            self.workspace
+                .session_failed(session, SessionFailure::ConnectionLost);
+        }
+        if !self.workspace.session_reconnecting(session) {
+            return;
+        }
+        let Some(tag) = self.workspace.session(session).map(Session::tag) else {
+            return;
+        };
         // Release the existing exclusive serial port handle BEFORE spawning open_for (R11).
         pane.update(cx, |pane, cx| {
             let _ = pane.release_serial(cx);
         });
+        cx.notify();
         let settings_summary = target.settings_summary();
         #[cfg(test)]
         let scripted = self.take_scripted_serial(target.device());
@@ -8383,7 +8403,13 @@ impl ShelluneView {
         cx.spawn(async move |this, cx| {
             let opened = open.await;
             let _ = this.update(cx, |view, cx| {
+                if !view.workspace.session_accepts_event(tag)
+                    || view.pane_for(session) != Some(&pane)
+                {
+                    return;
+                }
                 pane.update(cx, |pane, cx| {
+                    pane.retag(tag);
                     pane.reconnect_serial_with_settings(
                         target.device(),
                         Some(&settings_summary),
@@ -8396,12 +8422,13 @@ impl ShelluneView {
                         .terminal()
                         .is_some_and(|terminal| terminal == &pane)
                 }) {
+                    open.tag = tag;
                     open.target = pane.read(cx).connected_target();
                 }
                 if let Some(failure) = pane.read(cx).state().failure() {
                     view.workspace.session_failed(session, failure);
                 } else {
-                    view.reopen_serial_session(session, &pane, cx);
+                    view.workspace.session_connected(session);
                     // The line is open again: its login script runs again (R3).
                     view.rerun_pane_login_script(session, &pane, cx);
                 }
@@ -8409,43 +8436,6 @@ impl ShelluneView {
             });
         })
         .detach();
-    }
-
-    /// Records that a serial line reopened in place is live again.
-    ///
-    /// A line that ended - released, unplugged or refused - left its session
-    /// disconnected, a state that only a reconnect leaves. The reopened line is the
-    /// next process of that session, as a reconnect in a new pane is: the session
-    /// starts again and the pane is moved to the new generation, so what it reports -
-    /// a program's title among it - is taken in again (R21). A line that was still
-    /// live (a baud switch) stays the process it was.
-    fn reopen_serial_session(
-        &mut self,
-        session: SessionId,
-        pane: &Entity<TerminalPane>,
-        cx: &mut Context<Self>,
-    ) {
-        let ended = self
-            .workspace
-            .session(session)
-            .is_some_and(|record| record.state().can_reconnect());
-        if ended
-            && self.workspace.session_reconnecting(session)
-            && let Some(tag) = self
-                .workspace
-                .session(session)
-                .map(shellune_core::Session::tag)
-        {
-            pane.update(cx, |pane, _cx| pane.retag(tag));
-            for open in self
-                .panes
-                .iter_mut()
-                .filter(|open| open.tag.session == session)
-            {
-                open.tag = tag;
-            }
-        }
-        self.workspace.session_connected(session);
     }
 
     /// Exposes the transfer views mutably for tests.

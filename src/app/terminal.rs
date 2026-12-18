@@ -4171,14 +4171,14 @@ impl TerminalPane {
         closed
     }
 
-    /// Releases the port of a serial pane whose session is already over (R17, R21).
+    /// Ends the current serial connection and releases its port (R17, R21).
     ///
     /// A device that went away, a read that failed and a close all end the connection,
     /// and the writer thread together with the queue of bytes waiting for the device
     /// must not outlive it: until the port is released the driver keeps the line open,
     /// so the next open of the same device fails for a reason nothing on screen explains.
     ///
-    /// The pane stays exactly as it is - it still names the device and the failure - and
+    /// The pane still names the device and any existing failure, and
     /// the sentence about what remained is the one a close states.
     pub fn release_serial(&mut self, cx: &mut Context<Self>) -> Option<CloseNotice> {
         self.serial.as_ref()?;
@@ -4200,6 +4200,13 @@ impl TerminalPane {
         };
         let report = link.close_for(self.locale);
         self.source = None;
+        // A reopen can take time. No input may be accepted in the gap.
+        if self.state.accepts_input() {
+            self.state = PaneState::Exited {
+                report: ExitReport::Clean,
+            };
+            self.forget_program_title();
+        }
         self.stop_polling(cx);
         if let Some(serial) = self.serial.as_mut() {
             serial.set_modem_status(None);
