@@ -41,7 +41,7 @@
 //! rather than to a surface, so a run keeps polling while the library or the history is
 //! on screen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -85,12 +85,6 @@ pub const MAX_HISTORY_RUNS: usize = 500;
 /// read from its end: a bounded read, not a load of the whole file.
 #[allow(dead_code)] // read by the history surface and by the tests here.
 pub const MAX_HISTORY_LOG_BYTES: usize = 256 * 1024;
-
-/// How many targets the preview lists.
-///
-/// The count above the list is exact; the rows are what a person can scan. A task of
-/// five thousand hosts says so in one line rather than drawing five thousand rows.
-pub const MAX_PREVIEW_ROWS: usize = 120;
 
 /// The two surfaces an earlier build drew as the whole panel.
 ///
@@ -317,6 +311,8 @@ pub struct StoredStepTime {
 /// What one host of a stored run left behind: its output and its step times.
 #[derive(Clone, Debug, Default)]
 pub struct StoredDetail {
+    /// The bounded log read could not include every event.
+    pub partial: bool,
     /// What the host printed, bounded the same way a live page bounds it.
     pub output: HostOutput,
     /// When each step it reached ran, oldest first.
@@ -874,6 +870,11 @@ pub struct BatchCenter {
     scope: SelectionScope,
     /// The frozen targets of this definition.
     targets: Vec<BatchTarget>,
+    /// All candidates are frozen on entry. A text filter never changes the run.
+    candidates: Vec<BatchTarget>,
+    current_results: HashSet<HostId>,
+    explicit_selection: bool,
+    selected_only: bool,
     /// The hosts that could not be included, with the reason.
     refused: Vec<(String, String)>,
     /// The command fields, in the order the steps will run.
@@ -933,6 +934,10 @@ impl BatchCenter {
             task_id: BatchTaskId::new(),
             scope: SelectionScope::CurrentResults,
             targets: Vec::new(),
+            candidates: Vec::new(),
+            current_results: HashSet::new(),
+            explicit_selection: false,
+            selected_only: false,
             refused: Vec::new(),
             steps: Vec::new(),
             concurrency: None,
@@ -1066,7 +1071,11 @@ impl BatchCenter {
     ) {
         let ux = copy::ux();
         self.scope = scope;
+        self.candidates = targets.clone();
         self.targets = targets;
+        self.current_results.clear();
+        self.explicit_selection = false;
+        self.selected_only = false;
         self.refused = refused;
         self.on_failure = FailurePolicy::default();
         self.problem = None;
@@ -1107,6 +1116,10 @@ impl BatchCenter {
         self.view = BatchCenterView::Editor;
         self.scope = SelectionScope::CurrentResults;
         self.targets = task.targets().to_vec();
+        self.candidates.clone_from(&self.targets);
+        self.current_results.clear();
+        self.explicit_selection = true;
+        self.selected_only = false;
         self.refused = Vec::new();
         self.on_failure = task.on_failure();
         self.problem = None;
@@ -1209,18 +1222,130 @@ impl BatchCenter {
         Ok(())
     }
 
-    /// Chooses the scope the targets were taken from, before the task is confirmed.
-    ///
-    /// The targets themselves are not recomputed here: the caller re-snapshots them, so
-    /// one place decides which hosts a scope means.
-    pub fn set_scope(&mut self, scope: SelectionScope) {
-        self.scope = scope;
+    /// Add the book to the frozen preview. Existing saved targets take precedence
+    /// over any changes to the original host. Retries never gain new candidates.
+    pub fn set_candidates(
+        &mut self,
+        mut all: Vec<BatchTarget>,
+        current: HashSet<HostId>,
+        explicit: bool,
+        saved: bool,
+    ) {
+        if self.is_retry() {
+            return;
+        }
+        if saved {
+            let frozen: HashSet<_> = self.targets.iter().map(BatchTarget::host_id).collect();
+            all.retain(|t| !frozen.contains(&t.host_id()));
+            self.candidates.extend(all);
+            self.scope = SelectionScope::AllHosts;
+        } else {
+            self.candidates = all;
+        }
+        self.current_results = current;
+        self.explicit_selection = explicit;
     }
 
-    /// Replaces the frozen targets of a preview that has not been confirmed.
-    pub fn retarget(&mut self, targets: Vec<BatchTarget>, refused: Vec<(String, String)>) {
-        self.targets = targets;
-        self.refused = refused;
+    /// Retry rows have per-host starting steps that a new snapshot would lose.
+    pub fn is_retry(&self) -> bool {
+        self.retry_of.is_some() || self.candidates.iter().any(|target| target.starts_at() > 0)
+    }
+
+    pub fn candidates(&self) -> &[BatchTarget] {
+        &self.candidates
+    }
+
+    pub fn selected_only(&self) -> bool {
+        self.selected_only
+    }
+
+    pub fn toggle_selected_only(&mut self) {
+        self.selected_only = !self.selected_only;
+    }
+
+    pub fn scope_count(&self, scope: SelectionScope) -> usize {
+        if scope == SelectionScope::AllHosts {
+            self.candidates.len()
+        } else {
+            self.candidates
+                .iter()
+                .filter(|t| self.current_results.contains(&t.host_id()))
+                .count()
+        }
+    }
+
+    /// Untouched implicit selections follow the scope. Once a person picks hosts,
+    /// broadening the scope only adds candidates, never execution targets.
+    pub fn set_scope(&mut self, scope: SelectionScope) {
+        if self.is_retry() || scope == self.scope {
+            return;
+        }
+        self.scope = scope;
+        if self.explicit_selection {
+            self.targets.retain(|t| {
+                scope == SelectionScope::AllHosts || self.current_results.contains(&t.host_id())
+            });
+        } else {
+            self.targets = self
+                .candidates
+                .iter()
+                .filter(|t| {
+                    scope == SelectionScope::AllHosts || self.current_results.contains(&t.host_id())
+                })
+                .cloned()
+                .collect();
+        }
+        self.problem = None;
+    }
+
+    /// Indices in the complete snapshot, paired with the checkbox state.
+    pub fn visible_targets(&self, query: &str) -> Vec<(usize, bool)> {
+        let selected: HashSet<_> = self.targets.iter().map(BatchTarget::host_id).collect();
+        let needle = query.trim().to_lowercase();
+        let all = self.scope == SelectionScope::AllHosts || self.is_retry();
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, target)| {
+                let id = target.host_id();
+                let checked = selected.contains(&id);
+                if (!all && !self.current_results.contains(&id)) || (self.selected_only && !checked)
+                {
+                    return None;
+                }
+                (needle.is_empty()
+                    || target.label().to_lowercase().contains(&needle)
+                    || target.destination().to_lowercase().contains(&needle))
+                .then_some((i, checked))
+            })
+            .collect()
+    }
+
+    pub fn toggle_target(&mut self, id: HostId) {
+        if let Some(i) = self.targets.iter().position(|t| t.host_id() == id) {
+            self.targets.remove(i);
+        } else if let Some(t) = self.candidates.iter().find(|t| t.host_id() == id) {
+            self.targets.push(t.clone());
+        }
+        self.explicit_selection = true;
+        self.problem = None;
+    }
+
+    pub fn select_matching(&mut self, query: &str) {
+        for (index, checked) in self.visible_targets(query) {
+            if !checked {
+                self.targets.push(self.candidates[index].clone());
+            }
+        }
+        self.explicit_selection = true;
+        self.problem = None;
+    }
+
+    pub fn clear_targets(&mut self) {
+        self.explicit_selection = true;
+        self.selected_only = false;
+        self.targets.clear();
+        self.problem = None;
     }
 
     /// Sets what a failure does to the rest of the task.
@@ -1458,22 +1583,22 @@ impl BatchCenter {
     /// Sets the host state filter on the active run page and keeps selection on a visible host.
     pub fn set_run_host_filter(&mut self, filter: Option<BatchHostFilter>) {
         self.run_host_filter = filter;
-        if let Some(page) = self.active.as_mut() {
-            let visible: Vec<HostId> = page
-                .run
-                .hosts()
-                .iter()
-                .filter(|host| {
-                    let id = host.target().host_id();
-                    filter.is_none_or(|f| f.matches_host(host.state(), page.questions.get(&id)))
-                })
-                .map(|host| host.target().host_id())
-                .collect();
-            if let Some(first) = visible.first().copied()
-                && page.selected.is_none_or(|sel| !visible.contains(&sel))
-            {
-                page.selected = Some(first);
-            }
+        self.align_run_host("");
+    }
+
+    /// When a query or a running host's state changes, details and copy must
+    /// follow a visible host. Empty results have no active output.
+    pub fn align_run_host(&mut self, query: &str) {
+        let Some(page) = self.active.as_mut() else {
+            return;
+        };
+        let visible = page.matching_hosts(self.run_host_filter, query);
+        let current = page.selected;
+        if !visible
+            .iter()
+            .any(|host| Some(host.target().host_id()) == current)
+        {
+            page.selected = visible.first().map(|host| host.target().host_id());
         }
     }
 
@@ -1719,6 +1844,7 @@ impl BatchCenter {
     pub fn set_history_filter(&mut self, filter: Option<RunState>) {
         self.history_filter = filter;
         self.history_open = None;
+        self.history_selected = 0;
     }
 
     /// The state the stored runs are narrowed to, when one is chosen.
@@ -1987,6 +2113,10 @@ impl BatchCenter {
         self.task_id = task.id();
         self.scope = SelectionScope::CurrentResults;
         self.targets = task.targets().to_vec();
+        self.candidates.clone_from(&self.targets);
+        self.current_results.clear();
+        self.explicit_selection = true;
+        self.selected_only = false;
         self.refused.clear();
         self.on_failure = task.on_failure();
         self.retry_of = task.retry_of();
@@ -2200,7 +2330,10 @@ impl BatchCenter {
         let log = store
             .read_events_tail(run, max_bytes)
             .map_err(|error| error.to_string())?;
-        let mut detail = StoredDetail::default();
+        let mut detail = StoredDetail {
+            partial: log.head_skipped() || log.tail_ignored(),
+            ..StoredDetail::default()
+        };
         for event in log.events() {
             match event.kind() {
                 BatchEventKind::Output {
@@ -2547,6 +2680,47 @@ mod tests {
             ConnectionDefaults::default(),
         )
         .expect("a valid target")
+    }
+
+    #[test]
+    fn widening_scope_does_not_add_hosts_after_a_person_makes_a_selection() {
+        let mut centre = BatchCenter::new();
+        let first = fixture_target("one");
+        let second = fixture_target("two");
+        centre.set_candidates(
+            vec![first.clone(), second.clone()],
+            [first.host_id()].into(),
+            true,
+            false,
+        );
+        centre.toggle_target(first.host_id());
+        centre.set_scope(SelectionScope::AllHosts);
+        assert_eq!(centre.targets(), std::slice::from_ref(&first));
+        centre.select_matching("two");
+        centre.select_matching("two");
+        assert_eq!(centre.target_count(), 2);
+        centre.set_scope(SelectionScope::CurrentResults);
+        assert_eq!(centre.targets(), std::slice::from_ref(&first));
+        centre.clear_targets();
+        centre.set_scope(SelectionScope::AllHosts);
+        assert!(centre.targets().is_empty());
+    }
+
+    #[test]
+    fn retry_selection_can_only_restore_the_original_remaining_steps() {
+        let mut centre = BatchCenter::new();
+        let target = fixture_target("failed").with_start_step(2);
+        centre.candidates = vec![target.clone()];
+        centre.set_candidates(
+            vec![fixture_target("done")],
+            Default::default(),
+            false,
+            false,
+        );
+        centre.clear_targets();
+        centre.set_scope(SelectionScope::AllHosts);
+        centre.select_matching("");
+        assert_eq!(centre.targets(), &[target]);
     }
 
     fn fixture_task(steps: &[&str], hosts: &[&str]) -> BatchTask {

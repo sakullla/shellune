@@ -1007,6 +1007,10 @@ pub struct ShelluneView {
     batch: crate::app::batch::BatchPanel,
     /// Whether the batch page is already asking the runner what happened.
     batch_polling: bool,
+    batch_target_search: Entity<TextField>,
+    batch_target_scroll: gpui::UniformListScrollHandle,
+    batch_target_cursor: usize,
+    batch_targets_expanded: bool,
     /// Search field for saved batch tasks.
     batch_library_search: Entity<TextField>,
     /// Search field for stored batch runs.
@@ -3882,18 +3886,33 @@ impl ShelluneView {
         let forward_listen_port = cx.new(|cx| TextField::new("8080", cx));
         let forward_target_host = cx.new(|cx| TextField::new("db.internal", cx));
         let forward_target_port = cx.new(|cx| TextField::new("5432", cx));
+        let batch_target_search = cx.new(|cx| {
+            let mut field = TextField::new(ux_init.batch_run_search, cx);
+            field.set_clearable(true, cx);
+            field.set_bubbles_vertical_arrows(true);
+            field.set_leading_icon(Icon::Search, cx);
+            field.set_clearable(true, cx);
+            field.set_bubbles_vertical_arrows(true);
+            field
+        });
         let batch_library_search = cx.new(|cx| {
             let mut field = TextField::new(ux_init.batch_library_search, cx);
+            field.set_clearable(true, cx);
+            field.set_bubbles_vertical_arrows(true);
             field.set_leading_icon(Icon::Search, cx);
             field
         });
         let batch_history_search = cx.new(|cx| {
             let mut field = TextField::new(ux_init.batch_history_search, cx);
+            field.set_clearable(true, cx);
+            field.set_bubbles_vertical_arrows(true);
             field.set_leading_icon(Icon::Search, cx);
             field
         });
         let batch_run_search = cx.new(|cx| {
             let mut field = TextField::new(ux_init.batch_run_search, cx);
+            field.set_clearable(true, cx);
+            field.set_bubbles_vertical_arrows(true);
             field.set_leading_icon(Icon::Search, cx);
             field
         });
@@ -4039,6 +4058,10 @@ impl ShelluneView {
             hosts: HostsPanel::new(),
             batch: crate::app::batch::BatchPanel::new(),
             batch_polling: false,
+            batch_target_search,
+            batch_target_scroll: gpui::UniformListScrollHandle::new(),
+            batch_target_cursor: 0,
+            batch_targets_expanded: false,
             batch_library_search,
             batch_history_search,
             batch_run_search,
@@ -7385,6 +7408,10 @@ impl ShelluneView {
             (
                 &self.batch_history_search,
                 copy::ux_for(self.workspace.locale()).batch_history_search,
+            ),
+            (
+                &self.batch_target_search,
+                copy::ux_for(self.workspace.locale()).batch_run_search,
             ),
             (
                 &self.batch_run_search,
@@ -14124,13 +14151,8 @@ impl ShelluneView {
     /// Wires Tab and Shift+Tab across the visible Port Forwarding form fields, with the
     /// through-host control as the stop before the first of them (ADR-7).
     fn bind_forward_fields(&mut self, cx: &mut Context<Self>) {
-        for search in [
-            &self.forward_search,
-            &self.batch_library_search,
-            &self.batch_history_search,
-            &self.batch_run_search,
-            &self.batch_snippet_search,
-        ] {
+        self.bind_batch_search(cx);
+        for search in [&self.forward_search, &self.batch_snippet_search] {
             cx.observe(search, |_view, _field, cx| cx.notify()).detach();
         }
         let candidates = [
@@ -20607,6 +20629,14 @@ impl ShelluneView {
                 .launcher_field
                 .as_ref()
                 .is_some_and(|field| field.read(cx).focus_handle() == handle)
+            || [
+                &self.batch_target_search,
+                &self.batch_library_search,
+                &self.batch_history_search,
+                &self.batch_run_search,
+            ]
+            .into_iter()
+            .any(|field| field.read(cx).focus_handle() == handle)
             || self
                 .batch
                 .steps()

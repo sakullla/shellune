@@ -21226,6 +21226,18 @@ async fn a_finished_run_is_in_the_history_with_its_output_and_timeline(cx: &mut 
         "the step times come from the log, not from memory"
     );
 
+    click(cx, "batch.history.host.1");
+    click(cx, "batch.history.next_failure");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        let selected = panel.stored_host().expect("failure selected");
+        let run = panel.stored_summary().expect("stored run");
+        assert_eq!(
+            run.host(selected).expect("host").state(),
+            shellune_core::HostState::Failed
+        );
+    });
+
     // The filter narrows the list to the states it names, and the runs it keeps out are
     // counted rather than silently dropped.
     click(cx, "batch.history.back");
@@ -41190,6 +41202,34 @@ async fn t5_batch_virtualized_run_search_progress_expand_cancelling_trust_and_sn
         view.update(app, |view, cx| {
             view.set_batch_run_search_for_test("", cx);
         });
+    });
+    cx.run_until_parked();
+
+    // A filter cannot leave the detail and its copy action on a hidden host.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_batch_run_search_for_test("no-such-host", cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(
+            view.read(app).batch_panel().run().expect("run").selected(),
+            None
+        );
+        view.update(app, |view, cx| {
+            view.set_batch_run_search_for_test("node-204", cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let page = view.read(app).batch_panel().run().expect("run");
+        let selected = page.selected().expect("matching host");
+        assert_eq!(
+            page.run().host(selected).expect("host").target().label(),
+            "node-204"
+        );
+        view.update(app, |view, cx| view.set_batch_run_search_for_test("", cx));
     });
     cx.run_until_parked();
 
@@ -68128,6 +68168,7 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
 // module's helpers through `use super::*`.
 mod ai_linkage_ux;
 mod ai_ux;
+mod batch_workspace;
 mod foundation_ux;
 mod inline_ai_ux;
 mod markdown_ux;
