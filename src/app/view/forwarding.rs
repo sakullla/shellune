@@ -346,11 +346,10 @@ impl ShelluneView {
                     palette::TEXT_MUTED
                 }))
                 .debug_selector(|| "forwards.host.name".to_owned())
-                .child(SharedString::from(
-                    chosen
-                        .map_or(ux.fwd_host_choose, HostConfig::name)
-                        .to_owned(),
-                )),
+                .child(SharedString::from(chosen.map_or_else(
+                    || ux.fwd_host_choose.to_owned(),
+                    |host| self.saved_ssh_name(host),
+                ))),
         )
         .child(
             div()
@@ -454,7 +453,7 @@ impl ShelluneView {
                             .truncate()
                             .text_size(metrics.label_size())
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(host.name().to_owned())),
+                            .child(SharedString::from(self.saved_ssh_name(host))),
                     )
                     .child(
                         div()
@@ -1269,7 +1268,7 @@ impl ShelluneView {
                 let name = self
                     .book
                     .host(host_id)
-                    .map_or_else(|| "?".to_owned(), |host| host.name().to_owned());
+                    .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
                 let selected = self.forwards.scope() == ForwardScope::Host(host_id);
                 host_bar = host_bar.child(
                     components::segment(name, selected, metrics)
@@ -1382,8 +1381,7 @@ impl ShelluneView {
             let host_name = self
                 .book
                 .host(row.rule.host())
-                .map(HostConfig::name)
-                .unwrap_or("?");
+                .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
             let kind = kind_label(row.rule.kind(), strings);
             let listen = displayed_listen(&row.rule, &row.phase);
             let target = row
@@ -1822,7 +1820,7 @@ impl ShelluneView {
         let host_name = self
             .book
             .host(rule.host())
-            .map_or_else(|| "?".to_owned(), |host| host.name().to_owned());
+            .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
         let endpoint = match rule.kind() {
             ForwardKind::Local => format!("{} {}", ux.fwd_here, listen.0),
             ForwardKind::Remote => format!("{} {}", ux.fwd_there, listen.0),

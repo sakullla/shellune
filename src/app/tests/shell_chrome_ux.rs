@@ -1236,7 +1236,7 @@ async fn proxy_command_history_follows_the_same_endpoint_across_languages(cx: &m
     let mut host = stored_host("web", "server.example.com", 22, "ops", None);
     host.set_proxy_command(Some("proxy --secret hidden-value"))
         .unwrap();
-    seed(&dir.store(), vec![host]);
+    let mut book = seed(&dir.store(), vec![host.clone()]);
     let (view, cx) = hosts_view_with_trust(cx, &dir);
     cx.update(|_, app| view.update(app, |view, cx| view.set_capture_locale(Locale::Chinese, cx)));
     let first = live_remote(cx, &view);
@@ -1250,6 +1250,11 @@ async fn proxy_command_history_follows_the_same_endpoint_across_languages(cx: &m
     cx.run_until_parked();
     click(cx, "nav.hosts");
     click(cx, "hosts.connect.0");
+    assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), vec![first]);
+    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+    click(cx, "nav.hosts");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.connect");
     cx.update(|_, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
@@ -1265,6 +1270,25 @@ async fn proxy_command_history_follows_the_same_endpoint_across_languages(cx: &m
         logs.entries[0].target,
         "ProxyCommand → ops@server.example.com:22"
     );
+    cx.run_until_parked();
+    press_key(cx, "escape");
+    click(cx, "nav.hosts");
+    click(cx, "hosts.connect.0");
+    assert!(cx.debug_bounds("hosts.session.1").is_some());
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(first)
+    );
+    click(cx, "nav.hosts");
+    click(cx, "hosts.connect.0");
+    host.set_proxy_command(Some("proxy --secret changed-value"))
+        .unwrap();
+    book.apply(&HostEdit::replace(host.clone())).unwrap();
+    cx.update(|_, app| view.update(app, |view, cx| view.adopt_hosts_for_test(book, cx)));
+    assert!(!cx.update(|_, app| view.read(app).record_is_open(host.id())));
+    press_key(cx, "enter");
+    assert_eq!(destination_of(&view, cx), Destination::Hosts);
 }
 
 #[gpui::test]
@@ -1408,13 +1432,63 @@ async fn proxy_commands_with_the_same_endpoint_have_separate_log_histories(
     });
     seed(&dir.store(), hosts.to_vec());
     let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let targets = hosts.each_ref().map(|host| {
+        let target = cx.update(|_, app| view.read(app).saved_target(host.id()).unwrap());
+        assert!(target.contains(&host.id().to_string()[..8]));
+        assert!(!target.contains("sensitive-token"));
+        target
+    });
+    let tip = |cx: &mut VisualTestContext, selector: &'static str| {
+        hover(cx, selector);
+        let _ = crate::app::components::take_shown_tooltip();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(800));
+        cx.run_until_parked();
+        redraw(cx);
+        crate::app::components::take_shown_tooltip().unwrap()
+    };
+    let mut expected = targets.clone().map(|target| format!("app\n{target}"));
+    expected.sort();
+    for (grid, selectors) in [
+        (false, ["hosts.identity.0", "hosts.identity.1"]),
+        (true, ["hosts.card.text.0", "hosts.card.text.1"]),
+    ] {
+        if cx.update(|_, app| view.read(app).hosts_grid_columns().is_some()) != grid {
+            click(cx, "hosts.layout");
+        }
+        let mut tips = selectors.map(|selector| tip(cx, selector));
+        tips.sort();
+        assert_eq!(tips, expected);
+    }
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.copy_target");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(hosts[0].target())
+    );
+    go(cx, GoToForwards);
+    click(cx, "forwards.new");
+    click(cx, "forwards.host");
+    assert_eq!(tip(cx, "forwards.host.endpoint.0"), targets[0]);
+    press_key(cx, "down");
+    assert_eq!(tip(cx, "forwards.host.endpoint.1"), targets[1]);
+    assert!(cx.debug_bounds("forwards.host.route").is_some());
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).forward_editor_host_for_test()),
+        Some(hosts[1].id())
+    );
+    assert_eq!(tip(cx, "forwards.host.endpoint"), targets[1]);
+    assert!(cx.debug_bounds("forwards.preview.route").is_some());
+    click(cx, "forwards.dialog.close");
     cx.update(|_, app| {
         view.update(app, |view, cx| {
-            for host in &hosts {
+            for (host, target) in hosts.iter().zip(&targets) {
                 view.open_remote(host, cx);
                 view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
                 view.pump_remote_once(cx);
                 let id = view.active_session().unwrap();
+                assert_eq!(&view.session_target_for_test(id), target);
                 view.start_session_log(id, cx);
                 view.stop_session_log(id, cx);
             }

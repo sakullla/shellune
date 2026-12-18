@@ -468,8 +468,7 @@ impl ResumeIdentity {
     }
 
     fn matches(&self, record: &ConnectionRecord, book: &HostBook) -> bool {
-        !self.has_proxy_command()
-            && !matches!(record, ConnectionRecord::Rdp(config) if config.user().is_none())
+        !matches!(record, ConnectionRecord::Rdp(config) if config.user().is_none())
             && Self::saved(record, book).as_ref() == Some(self)
     }
 
@@ -484,7 +483,19 @@ impl ResumeIdentity {
     }
 
     pub(super) fn target(&self, locale: copy::Locale) -> String {
-        self.label(copy::ux_for(locale).palette_host_proxy_command)
+        self.identify_proxy_host(self.label(copy::ux_for(locale).palette_host_proxy_command))
+    }
+
+    /// A redacted command can leave multiple networks with the same public
+    /// endpoint. Show the saved host's short ID before the part that may clip.
+    fn identify_proxy_host(&self, text: String) -> String {
+        if self.has_proxy_command()
+            && let Some(host) = self.hops.last()
+        {
+            format!("#{} · {text}", &host.id.to_string()[..8])
+        } else {
+            text
+        }
     }
 
     /// A history entry survives a language switch. Keep the protocol name
@@ -594,6 +605,17 @@ impl ShelluneView {
             .unwrap_or_else(|| format!("? → {}", host.target()))
     }
 
+    /// Name-only controls need the same cue as the full route.
+    pub(super) fn saved_ssh_name(&self, host: &HostConfig) -> String {
+        let name = host.name().to_owned();
+        if (!host.jumps().is_empty() || host.proxy_command().is_some())
+            && let Some(route) = ResumeIdentity::saved_ssh(host, &self.book)
+        {
+            return route.identify_proxy_host(name);
+        }
+        name
+    }
+
     pub(super) fn record_target(&self, record: &ConnectionRecord) -> String {
         match record {
             ConnectionRecord::Ssh(host) => self.saved_ssh_target(host),
@@ -632,15 +654,14 @@ impl ShelluneView {
             .is_some_and(|route| !route.has_proxy_command())
     }
 
-    /// Only a live pane for the same endpoint can be resumed. Editing a record
-    /// preserves its ID, while a running session keeps the original endpoint.
+    /// Switching to a live pane starts no new work on the connection. An
+    /// unchanged ProxyCommand may be resumed here even though reusable_ssh
+    /// excludes that transport from new file and forwarding requests.
     fn matches_saved_target(&self, id: HostId, session: &Session) -> bool {
         let host = match session.kind() {
             SessionKind::Local { .. } => return false,
-            SessionKind::Remote { .. } => {
-                return self.pane_for(session.id()).is_some() && self.reusable_ssh(id, session);
-            }
-            SessionKind::Rdp { host }
+            SessionKind::Remote { host }
+            | SessionKind::Rdp { host }
             | SessionKind::Vnc { host }
             | SessionKind::Serial { host }
             | SessionKind::Telnet { host } => *host,
@@ -648,11 +669,7 @@ impl ShelluneView {
         if host != id || !matches!(session.state(), SessionState::Connected) {
             return false;
         }
-        let Some(pane) = self
-            .panes
-            .iter()
-            .find(|open| open.tag.session == session.id())
-        else {
+        let Some(pane) = self.panes.iter().find(|open| open.tag == session.tag()) else {
             return false;
         };
         self.book.connection(id).is_some_and(|record| {
