@@ -300,6 +300,8 @@ struct OpenPane {
     tag: EventTag,
     /// Endpoint of this process, also retained when the saved host changes.
     target: String,
+    /// Route and account of the process that owns this pane.
+    resume: Option<home::ResumeIdentity>,
     /// Immutable keyboard focus handle of this pane's surface, kept here so focus
     /// queries never re-borrow `Entity<TerminalPane>` / `Entity<DesktopPane>` mid-update.
     focus: gpui::FocusHandle,
@@ -317,7 +319,7 @@ struct OpenPane {
 /// zero-disconnect transfer to another window (R5).
 struct LiveSessionBox {
     session: Session,
-    pane: Option<(EventTag, PaneContent)>,
+    pane: Option<(EventTag, PaneContent, Option<home::ResumeIdentity>)>,
     files: Option<crate::app::files::SessionFiles>,
     pending_file_ops: Vec<(FileSource, shellune_ssh::FileOpResponse)>,
     files_filter_fields: Vec<(FileSource, Entity<TextField>)>,
@@ -607,6 +609,8 @@ struct Attempt {
     id: SessionId,
     /// The session generation this transport belongs to.
     generation: u32,
+    /// Snapshot of the resolved route taken at dial time.
+    resume: Option<home::ResumeIdentity>,
     /// The transport, until it becomes a terminal or ends.
     link: Option<AttemptLink>,
     /// Whether a poll loop is already watching it.
@@ -634,6 +638,7 @@ struct Attempt {
 /// The facts a connected attempt still needs after its transport has been taken.
 struct ConnectedSession {
     host: HostConfig,
+    resume: Option<home::ResumeIdentity>,
     ephemeral: bool,
     show: bool,
     forward_only: bool,
@@ -7548,6 +7553,17 @@ impl ShelluneView {
         focus: bool,
         cx: &mut Context<Self>,
     ) {
+        self.attach_terminal_with_identity(tag, pane, focus, None, cx);
+    }
+
+    fn attach_terminal_with_identity(
+        &mut self,
+        tag: EventTag,
+        pane: Entity<TerminalPane>,
+        focus: bool,
+        resume: Option<home::ResumeIdentity>,
+        cx: &mut Context<Self>,
+    ) {
         // A new terminal takes the place of the last screen a reconnect kept.
         self.forget_reconnect_screen(tag.session);
         // The pane reports what its process does; the entry is observed so the session
@@ -7598,6 +7614,7 @@ impl ShelluneView {
         self.panes.push(OpenPane {
             tag,
             target: pane.read(cx).connected_target(),
+            resume,
             focus: pane_focus,
             paste_waiting,
             content: PaneContent::Terminal(pane.clone()),
@@ -7669,6 +7686,7 @@ impl ShelluneView {
         self.panes.push(OpenPane {
             tag,
             target: pane.read(cx).connected_target(),
+            resume: Some(pane.read(cx).resume_identity()),
             focus: pane_focus,
             paste_waiting: None,
             content: PaneContent::Desktop(pane.clone()),
@@ -7736,16 +7754,20 @@ impl ShelluneView {
     /// keeps a single wording for one session: a first frame makes it live, and a
     /// protocol failure ends it with the reason the layer reported.
     fn sync_desktop(&mut self, pane: Entity<desktop::DesktopPane>, cx: &mut Context<Self>) {
-        let Some(session) = self
+        let Some(open) = self
             .panes
-            .iter()
+            .iter_mut()
             .find(|open| open.content.desktop().is_some_and(|held| *held == pane))
-            .map(|open| open.tag.session)
         else {
             return;
         };
+        let session = open.tag.session;
         let (phase, stage, fullscreen) = {
             let pane = pane.read(cx);
+            // Inline sign-in can change the live account without editing the
+            // saved connection. Refresh both caches before publishing Live.
+            open.target = pane.connected_target();
+            open.resume = Some(pane.resume_identity());
             (pane.phase().clone(), pane.stage(), pane.is_fullscreen())
         };
         // The whole window belongs to the pane that asked for it, and goes back to
@@ -8536,7 +8558,8 @@ impl ShelluneView {
         });
         self.workspace.session_verified_and_authenticated(id);
         self.workspace.session_connected(id);
-        self.attach_pane(tag, pane, true, cx);
+        let resume = home::ResumeIdentity::ssh(&ChainDraft::single(host.clone()));
+        self.attach_terminal_with_identity(tag, pane, true, resume, cx);
         self.activate(id, cx);
         id
     }
@@ -10133,7 +10156,7 @@ impl ShelluneView {
                 .position(|open| open.tag.session == id)
                 .map(|idx| {
                     let open = self.panes.remove(idx);
-                    (open.tag, open.content)
+                    (open.tag, open.content, open.resume)
                 });
             let (files, pending_file_ops) = self.files.take_session(id);
             let mut files_filter_fields = Vec::new();
@@ -10261,10 +10284,10 @@ impl ShelluneView {
             if let Some(shell) = item.local_shell {
                 self.workspace.restore_local_entry(id, shell);
             }
-            if let Some((tag, content)) = item.pane {
+            if let Some((tag, content, resume)) = item.pane {
                 match content {
                     PaneContent::Terminal(pane) => {
-                        self.attach_pane(tag, pane, false, cx);
+                        self.attach_terminal_with_identity(tag, pane, false, resume, cx);
                     }
                     PaneContent::Desktop(pane) => {
                         self.attach_desktop(tag, pane, cx);
@@ -14272,6 +14295,7 @@ impl ShelluneView {
         self.attempts.push(Attempt {
             id,
             generation,
+            resume: None,
             link: None,
             watching: false,
             panel: None,
@@ -14466,6 +14490,7 @@ impl ShelluneView {
         self.attempts.push(Attempt {
             id,
             generation,
+            resume: None,
             link: None,
             watching: false,
             panel: Some(panel),
@@ -14524,6 +14549,7 @@ impl ShelluneView {
         self.attempts.push(Attempt {
             id,
             generation,
+            resume: None,
             link: None,
             watching: false,
             panel: Some(panel),
@@ -15583,6 +15609,7 @@ impl ShelluneView {
         // Worked out while the draft is still here, and said only once the attempt
         // exists: a notice about a connection that never started would mislead.
         let ignored_notice = self.ignored_proxies_notice(&draft);
+        let resume = home::ResumeIdentity::ssh(&draft);
         let Some(mut request) = draft.into_request(PtySize::new(100, 30)) else {
             return;
         };
@@ -15679,6 +15706,7 @@ impl ShelluneView {
         self.attempts.push(Attempt {
             id,
             generation,
+            resume,
             link: Some(AttemptLink::Chain(shellune_ssh::ChainSession::connect(
                 request,
             ))),
@@ -15994,6 +16022,11 @@ impl ShelluneView {
             .find(|attempt| attempt.id == id)
             .map(|attempt| attempt.pending_rules.clone())
             .unwrap_or_default();
+        let resume = self
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == id)
+            .and_then(|attempt| attempt.resume.take());
         let Some(link) = self.take_transport(id) else {
             return false;
         };
@@ -16012,6 +16045,7 @@ impl ShelluneView {
             pending,
             ConnectedSession {
                 host,
+                resume,
                 ephemeral,
                 show,
                 forward_only,
@@ -16096,6 +16130,7 @@ impl ShelluneView {
     ) {
         let ConnectedSession {
             host,
+            resume,
             ephemeral,
             show,
             forward_only,
@@ -16217,7 +16252,7 @@ impl ShelluneView {
             let line = format!("{command}\r");
             pane.update(cx, |pane, cx| pane.type_text(&line, cx));
         }
-        self.attach_pane(tag, pane.clone(), show, cx);
+        self.attach_terminal_with_identity(tag, pane.clone(), show, resume, cx);
         // The login script runs once the session is there, after the startup command
         // (R3); a script that sends a vault password waits for the vault first.
         self.start_pane_login_script(id, &pane, cx);
@@ -16873,10 +16908,18 @@ impl ShelluneView {
                     (false, Vec::new())
                 }
             });
+        let resume = self
+            .attempts
+            .iter()
+            .find(|attempt| attempt.id == id)
+            .and_then(|attempt| attempt.resume.clone())
+            .or_else(|| self.chain.as_ref().and_then(home::ResumeIdentity::ssh))
+            .or_else(|| home::ResumeIdentity::ssh(&ChainDraft::single(target.clone())));
         self.attempts.retain(|attempt| attempt.id != id);
         self.attempts.push(Attempt {
             id,
             generation,
+            resume,
             link: Some(AttemptLink::Remote(scripted.take_session())),
             watching: false,
             panel: None,

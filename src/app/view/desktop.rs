@@ -627,12 +627,17 @@ pub struct DesktopPane {
 }
 
 impl DesktopPane {
-    /// Saved-endpoint spelling for matching a live desktop after the record changes.
+    pub(super) fn resume_identity(&self) -> super::home::ResumeIdentity {
+        super::home::ResumeIdentity::desktop(&self.target)
+    }
+
+    /// The account actually submitted for this connection, including its domain.
     pub(super) fn connected_target(&self) -> String {
         let address = self.target.target();
-        match self.target.user() {
-            Some(user) => format!("{user}@{address}"),
-            None => address,
+        match (self.target.domain(), self.target.user()) {
+            (Some(domain), Some(user)) => format!("{domain}\\{user}@{address}"),
+            (None, Some(user)) => format!("{user}@{address}"),
+            (_, None) => address,
         }
     }
 
@@ -1266,6 +1271,14 @@ impl DesktopPane {
         self.started_password
             .as_ref()
             .map(|password| password.as_deref())
+    }
+
+    /// Supply the transport for the inline prompt's next sign-in without
+    /// dialing the network. The prompt still updates the account normally.
+    #[cfg(test)]
+    pub(crate) fn sign_in_link_for_test(&mut self, link: Box<dyn DesktopLink>) {
+        assert!(self.link.is_none() && self.sign_in.is_some());
+        self.link = Some(link);
     }
 
     /// Starts the session: dials it and takes the first frames.
@@ -3399,16 +3412,21 @@ impl DesktopPane {
                             pane.fail(LinkFailure::Cancelled, "", cx);
                         })),
                 )
-                .child(connect.id("desktop.signin.connect").when(ready, |btn| {
-                    btn.track_focus(&connect_focus)
-                        .focus(|s| {
-                            s.border_2()
-                                .border_color(theme::swatch(palette::FOCUS_RING))
-                        })
-                        .on_click(
-                            cx.listener(|pane, _, window, cx| pane.submit_credentials(window, cx)),
-                        )
-                })),
+                .child(
+                    connect
+                        .id("desktop.signin.connect")
+                        .debug_selector(|| "desktop.signin.connect".to_owned())
+                        .when(ready, |btn| {
+                            btn.track_focus(&connect_focus)
+                                .focus(|s| {
+                                    s.border_2()
+                                        .border_color(theme::swatch(palette::FOCUS_RING))
+                                })
+                                .on_click(cx.listener(|pane, _, window, cx| {
+                                    pane.submit_credentials(window, cx)
+                                }))
+                        }),
+                ),
         );
         div()
             .id("desktop.signin")

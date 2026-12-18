@@ -342,6 +342,106 @@ struct MetaColumns {
     time: bool,
 }
 
+/// Non-secret connection facts captured before dialing. Keeping each hop's
+/// outgoing edges also detects a nested jump changing while its ID stays put.
+#[derive(Clone)]
+pub(super) struct SshHop {
+    id: HostId,
+    address: String,
+    port: u16,
+    user: String,
+    jumps: Vec<HostId>,
+    proxy: Option<shellune_core::ProxyConfig>,
+}
+
+impl SshHop {
+    fn snapshot(host: &shellune_core::HostConfig) -> Self {
+        Self {
+            id: host.id(),
+            address: host.address().to_owned(),
+            port: host.port().get(),
+            user: host.user().to_owned(),
+            jumps: host.jumps().to_vec(),
+            proxy: host.proxy().cloned(),
+        }
+    }
+
+    fn matches(&self, host: &shellune_core::HostConfig) -> bool {
+        self.address == host.address()
+            && self.port == host.port().get()
+            && self.user == host.user()
+            && self.jumps == host.jumps()
+            && self.proxy.as_ref() == host.proxy()
+            && host.proxy_command().is_none()
+    }
+}
+
+/// The rendered target string cannot distinguish every route or login.
+#[derive(Clone)]
+pub(super) enum ResumeIdentity {
+    Ssh(Vec<SshHop>),
+    Desktop {
+        address: String,
+        port: u16,
+        domain: Option<String>,
+        user: Option<String>,
+        proxy: Option<shellune_core::ProxyConfig>,
+    },
+}
+
+impl ResumeIdentity {
+    pub(super) fn ssh(draft: &crate::app::remote::ChainDraft) -> Option<Self> {
+        let mut hops = Vec::with_capacity(draft.order().len());
+        for id in draft.order() {
+            let host = draft.host(*id)?;
+            // An arbitrary ProxyCommand can change the actual destination and
+            // contain secrets. Keep its tab open without auto-resuming it.
+            if host.proxy_command().is_some() {
+                return None;
+            }
+            hops.push(SshHop::snapshot(host));
+        }
+        (!hops.is_empty()).then_some(Self::Ssh(hops))
+    }
+
+    pub(super) fn desktop(target: &crate::app::desktop::DesktopTarget) -> Self {
+        Self::Desktop {
+            address: target.address().to_owned(),
+            port: target.port(),
+            user: target.user().map(str::to_owned),
+            domain: target.domain().map(str::to_owned),
+            proxy: target.proxy().cloned(),
+        }
+    }
+
+    fn matches(&self, record: &ConnectionRecord, book: &shellune_storage::HostBook) -> bool {
+        match self {
+            Self::Ssh(hops) => {
+                matches!(record, ConnectionRecord::Ssh(_))
+                    && hops.last().is_some_and(|last| last.id == record.id())
+                    && hops
+                        .iter()
+                        .all(|hop| book.host(hop.id).is_some_and(|host| hop.matches(host)))
+            }
+            Self::Desktop {
+                address,
+                port,
+                user,
+                domain,
+                proxy,
+            } => crate::app::desktop::DesktopTarget::of_record(record).is_some_and(|target| {
+                // A missing RDP login cannot identify the desktop account.
+                (!matches!(record, ConnectionRecord::Rdp(_)) || user.is_some())
+                    && address == target.address()
+                    && *port == target.port()
+                    && domain.as_deref() == target.domain()
+                    && user.as_deref() == target.user()
+                    && proxy.as_ref() == target.proxy()
+            }),
+        }
+    }
+}
+
 impl ShelluneView {
     /// Only a live pane for the same endpoint can be resumed. Editing a record
     /// preserves its ID, while a running session keeps the original endpoint.
@@ -357,19 +457,28 @@ impl ShelluneView {
         if host != id || !matches!(session.state(), SessionState::Connected) {
             return false;
         }
-        let Some(target) = self.connected_target(session.id()) else {
+        let Some(pane) = self
+            .panes
+            .iter()
+            .find(|open| open.tag.session == session.id())
+        else {
             return false;
         };
         self.book.connection(id).is_some_and(|record| {
             session.kind().protocol() == Some(record.protocol())
-                && target
-                    == match &record {
-                        // Telnet connects to a socket before any interactive login.
-                        ConnectionRecord::Telnet(config) => {
-                            crate::app::telnet::endpoint_label(config)
-                        }
-                        _ => record.target(),
+                && match &record {
+                    ConnectionRecord::Ssh(_)
+                    | ConnectionRecord::Rdp(_)
+                    | ConnectionRecord::Vnc(_) => pane
+                        .resume
+                        .as_ref()
+                        .is_some_and(|identity| identity.matches(&record, &self.book)),
+                    // Telnet connects to a socket before any interactive login.
+                    ConnectionRecord::Telnet(config) => {
+                        pane.target == crate::app::telnet::endpoint_label(config)
                     }
+                    ConnectionRecord::Serial(config) => pane.target == config.target(),
+                }
         })
     }
 
@@ -381,7 +490,7 @@ impl ShelluneView {
         })
     }
 
-    pub(super) fn record_is_open(&self, id: HostId) -> bool {
+    pub(crate) fn record_is_open(&self, id: HostId) -> bool {
         self.workspace
             .sessions()
             .items()

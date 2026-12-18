@@ -782,3 +782,161 @@ async fn host_direct_failure_keeps_the_original_query_for_mouse_and_keyboard(
         close_test_windows(cx);
     }
 }
+
+/// The same loopback address through two bastions names different machines.
+/// A store reload while the session picker is open must invalidate the choice.
+#[gpui::test]
+async fn switching_hosts_requires_the_original_ssh_route_even_after_opening_the_picker(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("host-changed-ssh-route");
+    let mut a = stored_host("jump-a", "192.0.2.10", 22, "gateway", None);
+    let mut b = stored_host("jump-b", "192.0.2.11", 22, "gateway", None);
+    for jump in [&mut a, &mut b] {
+        jump.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    }
+    let mut host = stored_host("app", "127.0.0.1", 22, "ops", None);
+    let id = host.id();
+    host.set_jumps([a.id()]);
+    seed(&dir.store(), vec![host.clone(), a.clone(), b.clone()]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let is_open =
+        |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).record_is_open(id));
+    let dial = |cx: &mut VisualTestContext| {
+        click(cx, "hosts.more.0");
+        click(cx, "host.menu.connect");
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                assert_eq!(view.remote_state().unwrap().host().id(), id);
+                view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+        cx.run_until_parked();
+        let session = cx.update(|_, app| view.read(app).active_session().unwrap());
+        click(cx, "nav.hosts");
+        session
+    };
+    let reload = |cx: &mut VisualTestContext, updated: &HostConfig| {
+        let mut book = dir.store().load().unwrap();
+        book.apply(&HostEdit::replace(updated.clone())).unwrap();
+        dir.store().save(&book).unwrap();
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx)
+            })
+        });
+        cx.run_until_parked();
+    };
+    let first = dial(cx);
+    let second = dial(cx);
+    assert!(is_open(cx));
+    click(cx, "hosts.connect.0");
+    assert!(cx.debug_bounds("hosts.session.1").is_some());
+    host.set_jumps([b.id()]);
+    reload(cx, &host);
+    assert!(!is_open(cx));
+    click(cx, "hosts.session.0");
+    assert_eq!(destination_of(&view, cx), Destination::Hosts);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).open_tabs()),
+        vec![first, second]
+    );
+    let third = dial(cx);
+    assert!(is_open(cx));
+    click(cx, "hosts.connect.0");
+    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(third)
+    );
+    click(cx, "nav.hosts");
+    // Changing an intermediate hop in place also changes the route.
+    b.set_address("192.0.2.12").unwrap();
+    reload(cx, &b);
+    assert!(!is_open(cx));
+}
+
+#[gpui::test]
+async fn rdp_resume_and_status_bar_follow_the_submitted_account_and_domain(
+    cx: &mut TestAppContext,
+) {
+    for save in [false, true] {
+        let dir = TempDir::new("host-rdp-account");
+        let mut config =
+            shellune_core::RdpConfig::new("rdp", "rdp.example.com", Some("alice")).unwrap();
+        config.set_domain(Some("OPS"));
+        let record = shellune_core::ConnectionRecord::Rdp(config);
+        let id = record.id();
+        let mut book = HostBook::new();
+        book.insert_connection(record.clone()).unwrap();
+        dir.store().save(&book).unwrap();
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, vcx) = remembered_window(cx, &dir, secrets);
+        let (link, _) = ScriptedLink::new(vec![LinkEvent::State {
+            state: LinkState::Failed(LinkFailure::CredentialsRequired),
+            failure: LinkFailure::CredentialsRequired,
+            detail: 0,
+            reason: String::new(),
+        }]);
+        let session = mount_scripted_desktop(&view, vcx, &record, link);
+        clear_field(vcx, "desktop.signin.user", "alice".len());
+        type_into(vcx, "desktop.signin.user", "bob");
+        type_into(vcx, "desktop.signin.password", "test-only");
+        if save {
+            click(vcx, "desktop.signin.save");
+        }
+        let (link, _) = ScriptedLink::new(live_desktop_events());
+        vcx.update(|_, app| {
+            let pane = view.read(app).desktop_of(session).unwrap().clone();
+            pane.update(app, |pane, _| pane.sign_in_link_for_test(Box::new(link)));
+        });
+        click(vcx, "desktop.signin.connect");
+        pump_desktop(&view, vcx, session);
+        let expected = r"OPS\bob@rdp.example.com:3389";
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).session_target_for_test(session)),
+            expected
+        );
+        click(vcx, "session.target");
+        assert_eq!(
+            vcx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(expected)
+        );
+        click(vcx, "nav.hosts");
+        assert_eq!(vcx.update(|_, app| view.read(app).record_is_open(id)), save);
+        let mut book = dir.store().load().unwrap();
+        let shellune_core::ConnectionRecord::Rdp(mut saved) = book.connection(id).unwrap() else {
+            panic!("saved RDP record");
+        };
+        assert_eq!(saved.user(), Some(if save { "bob" } else { "alice" }));
+        if save {
+            click(vcx, "hosts.connection.connect.0");
+            assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+            assert_eq!(
+                vcx.update(|_, app| view.read(app).active_session()),
+                Some(session)
+            );
+            click(vcx, "nav.hosts");
+            saved.set_domain(Some("LAB"));
+            book.update_connection(shellune_core::ConnectionRecord::Rdp(saved), id)
+                .unwrap();
+            dir.store().save(&book).unwrap();
+            vcx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx)
+                })
+            });
+            vcx.run_until_parked();
+            assert!(!vcx.update(|_, app| view.read(app).record_is_open(id)));
+        }
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).open_tabs()),
+            vec![session]
+        );
+        close_test_windows(cx);
+    }
+}

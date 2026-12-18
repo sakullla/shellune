@@ -496,12 +496,24 @@ impl ShelluneView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(transport) = self
-            .pane_for(source_session)
+        let Some(source) = self
+            .panes
+            .iter()
+            .find(|open| open.tag.session == source_session)
+        else {
+            return false;
+        };
+        let Some(transport) = source
+            .content
+            .terminal()
             .and_then(|pane| pane.read(cx).shared_ssh_transport())
         else {
             return false;
         };
+        // The new shell uses the existing transport, even if the user
+        // edited its saved host or a jump after opening this tab.
+        let target = source.target.clone();
+        let resume = source.resume.clone();
         let host_record = self.book.host(host_id).cloned().or_else(|| {
             self.unsaved
                 .iter()
@@ -560,7 +572,6 @@ impl ShelluneView {
         if !negotiated.is_empty() {
             self.session_security.insert(new_id, negotiated);
         }
-        let target = host_cfg.target();
         let font_size = self.workspace.local_font_size();
         let locale = self.workspace.locale();
         let mode = self.workspace.layout().session_mode(new_id);
@@ -581,7 +592,7 @@ impl ShelluneView {
         });
         self.workspace.session_verified_and_authenticated(new_id);
         self.workspace.session_connected(new_id);
-        self.attach_pane(tag, pane, true, cx);
+        self.attach_terminal_with_identity(tag, pane, true, resume, cx);
         if let Some(window) = window {
             self.activate_in(new_id, window, cx);
         } else {
@@ -1215,6 +1226,10 @@ impl ShelluneView {
                 }
             }
         } else if let Some(tree) = self.active_tab_tree(cx) {
+            // Terminal panes host their own bar. A windowed desktop needs the
+            // same account and endpoint outside the remote input surface.
+            let mut standalone =
+                desktop && !desktop_without_picture && self.desktop_fullscreen.is_none();
             let side = match self.session_side_panel {
                 Some(super::SessionSidePanel::Notes) if self.notes_enabled => {
                     Some(self.notes_side_panel(cx))
@@ -1261,21 +1276,23 @@ impl ShelluneView {
                     }
                     column = column.child(split);
                 } else {
-                    column = column
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .size_full()
-                                .child(panel),
-                        )
-                        .children(self.standalone_session_bar(cx));
+                    standalone = true;
+                    column = column.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .size_full()
+                            .child(panel),
+                    );
                 }
             } else {
                 column = column.child(tree);
+            }
+            if standalone {
+                column = column.children(self.standalone_session_bar(cx));
             }
         }
         // A session with no terminal on screen - still connecting, or ended without one
@@ -2092,8 +2109,7 @@ impl ShelluneView {
         } else if let Some(id) = session
             && let Some(surface) = self.desktop_for(id)
         {
-            // A desktop pane draws its own canvas and its own status card; the
-            // window adds no chrome of its own around a remote screen (R18).
+            // A desktop pane draws its own canvas and its own status card.
             frame = frame.child(surface.clone());
         } else if let Some(id) = session
             && let Some(terminal) = self.pane_for(id)
@@ -2201,7 +2217,7 @@ impl ShelluneView {
                 shellune_core::SessionKind::Local { .. } => {
                     super::program_label(&super::session_target(&self.book, session))
                 }
-                _ => super::session_target(&self.book, session),
+                _ => self.target_of(session),
             };
             let state = crate::app::copy::session_state_label(session.state(), locale);
             let detail = (!target.is_empty() && target != name).then_some(target);

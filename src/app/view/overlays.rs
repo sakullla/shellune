@@ -453,7 +453,7 @@ impl ShelluneView {
                 | SessionKind::Rdp { .. }
                 | SessionKind::Vnc { .. }
                 | SessionKind::Serial { .. }
-                | SessionKind::Telnet { .. } => session_target(&self.book, session),
+                | SessionKind::Telnet { .. } => self.target_of(session),
             };
             // A tab a program named is still found, and told apart, by its
             // automatic name, which the detail writes out before the target (R2).
@@ -3410,7 +3410,7 @@ impl ShelluneView {
                                 SessionKind::Local { .. } => {
                                     program_label(&session_target(&self.book, sess))
                                 }
-                                _ => session_target(&self.book, sess),
+                                _ => self.target_of(sess),
                             };
                             (
                                 kind_label,
@@ -3639,7 +3639,7 @@ impl ShelluneView {
                         | SessionKind::Rdp { .. }
                         | SessionKind::Vnc { .. }
                         | SessionKind::Serial { .. }
-                        | SessionKind::Telnet { .. } => session_target(&self.book, session),
+                        | SessionKind::Telnet { .. } => self.target_of(session),
                     };
                     (
                         kind_label,
@@ -3984,7 +3984,7 @@ impl ShelluneView {
                 | SessionKind::Rdp { .. }
                 | SessionKind::Vnc { .. }
                 | SessionKind::Serial { .. }
-                | SessionKind::Telnet { .. } => session_target(&self.book, session),
+                | SessionKind::Telnet { .. } => self.target_of(session),
             });
         let subtitle = shown.map(|shown| match target {
             Some(target) => format!("{shown} · {target}"),
