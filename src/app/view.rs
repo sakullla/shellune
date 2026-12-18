@@ -298,6 +298,8 @@ struct GroupOutcome {
 struct OpenPane {
     /// Which session process this pane shows.
     tag: EventTag,
+    /// Endpoint of this process, also retained when the saved host changes.
+    target: String,
     /// Immutable keyboard focus handle of this pane's surface, kept here so focus
     /// queries never re-borrow `Entity<TerminalPane>` / `Entity<DesktopPane>` mid-update.
     focus: gpui::FocusHandle,
@@ -1532,8 +1534,8 @@ pub struct ShelluneView {
     /// Whether the terminal on screen could open its search bar when the palette was
     /// opened; read once there because the entries are listed without the app.
     palette_search_ready: bool,
-    /// Whether the terminal on screen was logging when the palette was opened (R3).
-    palette_logging: bool,
+    /// History scope and available recording action for the cached command palette.
+    palette_log: (Option<SessionId>, Option<crate::app::palette::Command>),
     /// The login script line of the terminal on screen when the palette was opened:
     /// `Some(true)` while the script runs, `Some(false)` while its line stays (R3).
     palette_login: Option<bool>,
@@ -4283,7 +4285,7 @@ impl ShelluneView {
             focus_lost_watch: None,
             palette_selected: 0,
             palette_search_ready: false,
-            palette_logging: false,
+            palette_log: (None, None),
             palette_login: None,
             files_type_ahead: None,
             palette_scroll: gpui::ScrollHandle::new(),
@@ -7511,9 +7513,18 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// The text of a session's target: the saved host's, or the unsaved one's that
-    /// a quick connection made.
+    fn connected_target(&self, id: SessionId) -> Option<&str> {
+        self.panes
+            .iter()
+            .find(|open| open.tag.session == id)
+            .map(|open| open.target.as_str())
+    }
+
+    /// Only a session without a surface needs to look up its saved target.
     fn target_of(&self, session: &Session) -> String {
+        if let Some(target) = self.connected_target(session.id()) {
+            return target.to_owned();
+        }
         if let SessionKind::Remote { .. } = session.kind()
             && let Some((_, host)) = self.unsaved.iter().find(|(id, _)| *id == session.id())
         {
@@ -7586,6 +7597,7 @@ impl ShelluneView {
         self.workspace.set_program_title(tag.session, program_title);
         self.panes.push(OpenPane {
             tag,
+            target: pane.read(cx).connected_target(),
             focus: pane_focus,
             paste_waiting,
             content: PaneContent::Terminal(pane.clone()),
@@ -7656,6 +7668,7 @@ impl ShelluneView {
         let pane_focus = pane.read(cx).focus_handle().clone();
         self.panes.push(OpenPane {
             tag,
+            target: pane.read(cx).connected_target(),
             focus: pane_focus,
             paste_waiting: None,
             content: PaneContent::Desktop(pane.clone()),
@@ -8343,6 +8356,13 @@ impl ShelluneView {
                         cx,
                     );
                 });
+                if let Some(open) = view.panes.iter_mut().find(|open| {
+                    open.content
+                        .terminal()
+                        .is_some_and(|terminal| terminal == &pane)
+                }) {
+                    open.target = pane.read(cx).connected_target();
+                }
                 if let Some(failure) = pane.read(cx).state().failure() {
                     view.workspace.session_failed(session, failure);
                 } else {
@@ -8689,15 +8709,8 @@ impl ShelluneView {
                 self.stop_session_log(id, cx);
                 return;
             }
-            terminal::PaneRequest::LogFailed { path, reason } => {
-                self.report_log_end(
-                    Some(shellune_terminal::LogReport {
-                        path,
-                        error: Some(reason),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
+            terminal::PaneRequest::LogEnded(report) => {
+                self.report_log_end(Some(report), cx);
                 return;
             }
             terminal::PaneRequest::LinkRefused(refusal) => {
@@ -33037,6 +33050,7 @@ impl Render for ShelluneView {
         // language from here.
         self.workspace.locale().set_current();
         self.reap_aborted_ephemeral_ssh_secrets();
+        self.refresh_palette_log(cx);
         self.mcp_reset_reveal_if_hidden();
         // A banner control that went away under the keyboard hands it back before
         // this frame is laid out, so no key is spent on a control nobody sees.

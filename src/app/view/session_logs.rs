@@ -14,6 +14,7 @@ struct Preview {
     offset: u64,
     more: bool,
     text: Result<String, String>,
+    parser: Box<PlainText>,
 }
 
 fn check_file(path: &Path) -> std::io::Result<()> {
@@ -23,20 +24,29 @@ fn check_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_page(path: &Path, offset: u64) -> std::io::Result<(String, bool)> {
+fn read_page(
+    path: &Path,
+    offset: u64,
+    parser: &mut PlainText,
+    resume: bool,
+) -> std::io::Result<(String, bool)> {
     check_file(path)?;
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
-    // Parse a short overlap for split UTF-8 characters and terminal sequences.
-    // The preview is always plain text, never input to a terminal.
-    let prefix = offset.min(PAGE_BYTES);
-    file.seek(SeekFrom::Start(offset - prefix))?;
-    let mut bytes = Vec::new();
-    file.take(prefix + PAGE_BYTES).read_to_end(&mut bytes)?;
-    let mut parser = PlainText::default();
-    let (before, current) = bytes.split_at(bytes.len().min(prefix as usize));
-    parser.feed(before);
-    Ok((parser.feed(current), len > offset + PAGE_BYTES))
+    let mut bytes = [0; PAGE_BYTES as usize];
+    // A raw control string can span arbitrarily many pages. Keep the parser
+    // when moving forward and rebuild from the known initial state on rewind.
+    if resume {
+        file.seek(SeekFrom::Start(offset))?;
+    } else {
+        for _ in 0..offset / PAGE_BYTES {
+            file.read_exact(&mut bytes)?;
+            parser.feed(&bytes);
+        }
+    }
+    let count = len.saturating_sub(offset).min(PAGE_BYTES) as usize;
+    file.read_exact(&mut bytes[..count])?;
+    Ok((parser.feed(&bytes[..count]), len > offset + PAGE_BYTES))
 }
 
 enum Page {
@@ -68,6 +78,7 @@ pub(super) struct LogBrowser {
     cursor: usize,
     page: Page,
     scroll: gpui::ScrollHandle,
+    reveal: std::rc::Rc<std::cell::Cell<bool>>,
     button: Option<Action>,
 }
 
@@ -130,7 +141,17 @@ impl LogBrowser {
     }
 
     fn preview(&mut self, entry: LogEntry, offset: u64) {
-        let (text, more) = match read_page(&entry.path, offset) {
+        let (mut parser, resume) = match &mut self.page {
+            Page::Preview(previous)
+                if previous.entry.path == entry.path
+                    && previous.text.is_ok()
+                    && previous.offset + PAGE_BYTES == offset =>
+            {
+                (std::mem::take(&mut previous.parser), true)
+            }
+            _ => (Box::default(), false),
+        };
+        let (text, more) = match read_page(&entry.path, offset, &mut parser, resume) {
             Ok((text, more)) => (Ok(text), more),
             Err(error) => (Err(error.to_string()), false),
         };
@@ -139,6 +160,7 @@ impl LogBrowser {
             offset,
             more,
             text,
+            parser,
         });
         self.scroll.set_offset(Default::default());
         self.button = None;
@@ -147,6 +169,7 @@ impl LogBrowser {
     fn back(&mut self) {
         self.page = Page::List;
         self.button = None;
+        self.reveal.set(true);
         self.scroll.set_offset(Default::default());
     }
 }
@@ -159,7 +182,7 @@ impl ShelluneView {
         let Some(session) = self.workspace.session(id) else {
             return;
         };
-        if !pane.read(cx).state().accepts_input() || pane.read(cx).logging().is_some() {
+        if !pane.read(cx).can_start_log() {
             return;
         }
         let ux = copy::ux_for(self.workspace.locale());
@@ -336,6 +359,7 @@ impl ShelluneView {
             cursor: 0,
             page: Page::List,
             scroll: gpui::ScrollHandle::new(),
+            reveal: Default::default(),
             button: None,
         });
         cx.notify();
@@ -512,7 +536,7 @@ impl ShelluneView {
                 if browser.cursor.is_multiple_of(PAGE_ROWS) {
                     browser.scroll.set_offset(Default::default());
                 } else {
-                    scroll_by_key(&browser.scroll, key);
+                    browser.reveal.set(true);
                 }
                 cx.notify();
             }
@@ -645,12 +669,17 @@ impl ShelluneView {
                         strings.plain
                     };
                     let when = crate::app::hosts::format_unix(entry.started_at);
-                    let selector = format!("logs.row.{}", index - first);
+                    let row_index = index - first;
+                    let selector = format!("logs.row.{row_index}");
+                    let reveal = browser.reveal.clone();
+                    let scroll = browser.scroll.clone();
                     body = body.child(
                         div()
                             .id(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
+                            .relative()
                             .flex()
+                            .flex_none()
                             .items_center()
                             .w_full()
                             .min_w_0()
@@ -660,7 +689,28 @@ impl ShelluneView {
                             .cursor_pointer()
                             .hover(|row| row.bg(theme::swatch(palette::SURFACE_HOVER)))
                             .when(index == browser.cursor, |row| {
-                                row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                                row.bg(theme::swatch(palette::SURFACE_SELECTED)).child(
+                                    gpui::canvas(
+                                        move |bounds, window, _cx| {
+                                            let area = scroll.bounds();
+                                            if area.size.height <= px(0.0) || !reveal.replace(false)
+                                            {
+                                                return;
+                                            }
+                                            let delta = (area.top() - bounds.top()).max(px(0.0))
+                                                - (bounds.bottom() - area.bottom()).max(px(0.0));
+                                            if delta != px(0.0) {
+                                                let mut offset = scroll.offset();
+                                                offset.y += delta;
+                                                scroll.set_offset(offset);
+                                                window.refresh();
+                                            }
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
                             })
                             .child(
                                 div()
@@ -685,9 +735,17 @@ impl ShelluneView {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_none()
                                     .items_end()
-                                    .child(caption().child(when))
-                                    .child(caption().child(format)),
+                                    .child(
+                                        caption()
+                                            .whitespace_nowrap()
+                                            .debug_selector(move || {
+                                                format!("logs.time.{row_index}")
+                                            })
+                                            .child(when),
+                                    )
+                                    .child(caption().whitespace_nowrap().child(format)),
                             )
                             .child(components::chip(status, tone, metrics))
                             .on_click(cx.listener(move |view, _, _, cx| {
@@ -740,7 +798,24 @@ impl ShelluneView {
             }
             Page::Preview(preview) => {
                 let location = preview.entry.path.display().to_string();
-                body = body.child(caption().whitespace_normal().child(location));
+                body = body
+                    .child(
+                        div()
+                            .w_full()
+                            .whitespace_normal()
+                            .font_weight(metrics.medium_weight())
+                            .debug_selector(|| "logs.source".into())
+                            .child(preview.entry.source.clone()),
+                    )
+                    .child(
+                        caption()
+                            .w_full()
+                            .whitespace_normal()
+                            .font_family(terminal::monospace_family())
+                            .debug_selector(|| "logs.target".into())
+                            .child(preview.entry.target.clone()),
+                    )
+                    .child(caption().w_full().whitespace_normal().child(location));
                 if preview.more || preview.offset != 0 {
                     let mut pages = div()
                         .flex()

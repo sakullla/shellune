@@ -1852,13 +1852,8 @@ pub enum PaneRequest {
     LogHistory,
     /// Stop the running log; the window says where it was saved (R3).
     StopLog,
-    /// The log stopped because writing failed; the terminal goes on (R3).
-    LogFailed {
-        /// The file it was writing.
-        path: std::path::PathBuf,
-        /// Why writing failed.
-        reason: String,
-    },
+    /// The pane ended its log (writer failure or serial link release).
+    LogEnded(LogReport),
     /// An OSC 8 link was not opened, and why (R1).
     LinkRefused(LinkRefusal),
     /// A file path on this computer was clicked with the link modifier (R6).
@@ -4107,10 +4102,12 @@ impl TerminalPane {
         // session. This runs before matching the source: a link may already be gone
         // while its refused answer is still queued.
         self.discard_protocol_writes();
+        if let Some(report) = self.stop_log(cx) {
+            cx.emit(PaneRequest::LogEnded(report));
+        }
         let Some(PaneSource::Serial(link)) = self.source.as_mut() else {
             return None;
         };
-        drop(self.log.take());
         let report = link.close_for(self.locale);
         self.source = None;
         self.stop_polling(cx);
@@ -5638,15 +5635,36 @@ impl TerminalPane {
     /// Stops a log whose writing failed and tells the window why (R3). The terminal
     /// is not touched: the session goes on, only the file stops growing.
     fn check_log(&mut self, cx: &mut Context<Self>) {
-        let Some(reason) = self.log.as_mut().and_then(|log| log.writer.poll_error()) else {
-            return;
-        };
-        if let Some(log) = self.log.take() {
-            let path = log.writer.path().to_owned();
-            drop(log.writer.stop());
-            cx.emit(PaneRequest::LogFailed { path, reason });
-            cx.notify();
+        if self
+            .log
+            .as_mut()
+            .is_some_and(|log| log.writer.poll_error().is_some())
+            && let Some(report) = self.stop_log(cx)
+        {
+            cx.emit(PaneRequest::LogEnded(report));
         }
+    }
+
+    /// The endpoint of this process, independent of later address book edits.
+    pub(super) fn connected_target(&self) -> String {
+        match (&self.origin, &self.serial) {
+            (PaneOrigin::Local(shell), _) => shell.program().to_owned(),
+            (PaneOrigin::Serial { device }, Some(serial)) => {
+                // Initial opens append a flow-control description after the
+                // baud and frame. Saved records and in-place reopens omit it.
+                let settings = serial.settings();
+                let line = settings.split_once(',').map_or(settings, |(line, _)| line);
+                format!("{device}@{line}")
+            }
+            _ => self.origin.label().to_owned(),
+        }
+    }
+
+    /// During an in-place port switch the old pane is still visible without a link.
+    pub(super) fn can_start_log(&self) -> bool {
+        self.state.accepts_input()
+            && self.log.is_none()
+            && (self.serial.is_none() || self.source.is_some())
     }
 
     /// Starts a new output log without replacing any file or active writer.
@@ -7699,7 +7717,7 @@ impl TerminalPane {
         if self.log.is_some() {
             rows.push((ContextCommand::LogStop, true));
         } else {
-            rows.push((ContextCommand::LogStart, self.state.accepts_input()));
+            rows.push((ContextCommand::LogStart, self.can_start_log()));
         }
         rows.push((ContextCommand::LogHistory, true));
         rows

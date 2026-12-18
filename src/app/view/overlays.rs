@@ -210,10 +210,7 @@ impl ShelluneView {
             .active
             .and_then(|id| self.pane_for(id))
             .is_some_and(|pane| pane.read(cx).can_search());
-        self.palette_logging = self
-            .active
-            .and_then(|id| self.pane_for(id))
-            .is_some_and(|pane| pane.read(cx).logging().is_some());
+        self.palette_log = self.palette_log_state(cx);
         self.palette_login = self
             .active
             .and_then(|id| self.pane_for(id))
@@ -275,6 +272,48 @@ impl ShelluneView {
         self.palette_pointer_locked = false;
         self.palette_last_mouse = None;
         cx.notify();
+    }
+
+    fn palette_log_state(&self, cx: &gpui::App) -> (Option<SessionId>, Option<Command>) {
+        let target = self.active.filter(|&id| {
+            self.shows_terminal(self.workspace.destination()) && self.pane_for(id).is_some()
+        });
+        let action = target.and_then(|id| {
+            let pane = self.pane_for(id)?.read(cx);
+            if pane.logging().is_some() {
+                Some(Command::StopSessionLog(id))
+            } else if pane.can_start_log() {
+                Some(Command::StartSessionLog(id))
+            } else {
+                None
+            }
+        });
+        (target, action)
+    }
+
+    /// A write failure or disconnect may change what can run while someone
+    /// searches. Refresh only on a transition and retain the highlighted command.
+    pub(super) fn refresh_palette_log(&mut self, cx: &mut Context<Self>) {
+        if self.palette.is_none() {
+            return;
+        }
+        let state = self.palette_log_state(cx);
+        if state == self.palette_log {
+            return;
+        }
+        let selected = self
+            .palette_results()
+            .get(self.palette_selected)
+            .map(|entry| entry.command);
+        self.palette_log = state;
+        self.palette_cache = self.palette_entries();
+        let results = self.palette_results();
+        self.palette_selected = results
+            .iter()
+            .position(|entry| Some(entry.command) == selected)
+            .unwrap_or_else(|| self.palette_selected.min(results.len().saturating_sub(1)));
+        self.palette_pointer_locked = true;
+        self.palette_reveal(&results, cx);
     }
 
     /// Closes the palette and gives the keyboard back to what was on screen.
@@ -1103,29 +1142,12 @@ impl ShelluneView {
                 current: false,
             });
         }
-        let log_target = self
-            .active
-            .filter(|&id| on_screen && self.pane_for(id).is_some());
-        if let Some(id) = log_target
-            && (self.palette_logging
-                || self.workspace.session(id).is_some_and(|session| {
-                    crate::app::workspace::SessionStatus::of(session)
-                        .phase()
-                        .is_live()
-                }))
-        {
-            let (command, title, icon) = if self.palette_logging {
-                (
-                    Command::StopSessionLog(id),
-                    ux.terminal_log_stop,
-                    Icon::Stop,
-                )
+        let (log_target, log_action) = self.palette_log;
+        if let Some(command) = log_action {
+            let (title, icon) = if matches!(command, Command::StopSessionLog(_)) {
+                (ux.terminal_log_stop, Icon::Stop)
             } else {
-                (
-                    Command::StartSessionLog(id),
-                    ux.terminal_log_start,
-                    Icon::Play,
-                )
+                (ux.terminal_log_start, Icon::Play)
             };
             entries.push(Entry {
                 command,

@@ -627,6 +627,15 @@ pub struct DesktopPane {
 }
 
 impl DesktopPane {
+    /// Saved-endpoint spelling for matching a live desktop after the record changes.
+    pub(super) fn connected_target(&self) -> String {
+        let address = self.target.target();
+        match self.target.user() {
+            Some(user) => format!("{user}@{address}"),
+            None => address,
+        }
+    }
+
     /// A pane for a target that has not been started.
     pub fn new(
         target: DesktopTarget,
