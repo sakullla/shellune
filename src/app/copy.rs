@@ -7486,6 +7486,22 @@ macro_rules! snippet_var_strings {
 }
 
 snippet_var_strings! {
+    /// Keep a shortcut at the top of the list.
+    favorite_add: "Add to favorites", "添加到收藏";
+    /// Clear the local favorite flag.
+    favorite_remove: "Remove from favorites", "取消收藏";
+    /// Only show favorite shortcuts.
+    favorites_only: "Favorites", "收藏";
+    /// Create a new draft based on the current command.
+    duplicate: "Duplicate", "创建副本";
+    /// The target changed after the user picked a command.
+    target_changed: "Destination changed. Choose the command again.", "目标已变更，请重新选择命令。";
+    /// Executable destination of the current command.
+    destination: "Terminal", "终端";
+    /// Destination of a command inserted into a task.
+    step_destination: "Batch step {count}", "批量任务 · 步骤 {count}";
+    /// A step that would be submitted to multiple terminals.
+    broadcast_destination: "Broadcast", "广播";
     /// Editor field: the tags
     field_tags: "Tags", "标签";
     /// Placeholder of the tags field
@@ -7534,17 +7550,17 @@ snippet_var_strings! {
     /// Title of the form when the command will run
     fill_title_run: "Run {name}", "执行 {name}";
     /// Under the title of the form
-    fill_hint: "Fill in each value; an empty field uses its default. Tab moves on, up to Run on multiple hosts; Enter in the last field sends.",
-        "依次填写各项值，留空则使用默认值。Tab 依次切换，直到“在多台主机上执行”；在最后一项按 Enter 发送。";
+    fill_hint: "Leave blank to use defaults. Tab moves between fields.",
+        "留空使用默认值，按 Tab 切换参数。";
     /// Under the title of the form, when the command goes into a batch step
-    fill_hint_step: "Fill in each value; an empty field uses its default. Tab moves to the next field; Enter in the last one adds the command to the step.",
-        "依次填写各项值，留空则使用默认值。Tab 切换到下一项，在最后一项按 Enter 填入步骤。";
+    fill_hint_step: "Only the selected step will change.",
+        "仅写入所选步骤，不执行。";
     /// Default of a variable, beside its field
     fill_default: "Default: {value}", "默认值：{value}";
     /// A value still missing
     fill_missing: "Fill in {name} to continue.", "请先填写 {name}。";
     /// Heading of the preview
-    fill_preview: "Will be sent", "将发送";
+    fill_preview: "Command preview", "命令预览";
     /// Button: insert the filled-in command
     fill_insert: "Fill in", "填入";
     /// Button: run the filled-in command
@@ -7552,7 +7568,7 @@ snippet_var_strings! {
     /// Button: add the filled-in command to a batch step
     fill_to_step: "Add to step", "填入步骤";
     /// Button: send the filled-in command to a batch task
-    fill_batch: "Run on multiple hosts…", "在多台主机上执行…";
+    fill_batch: "New batch task…", "新建批量任务…";
     /// Tooltip of that button
     fill_batch_hint: "Opens a batch task with this command as its step; choose the hosts there.",
         "打开批量任务，以此命令作为步骤，在其中选择主机。";
@@ -7566,10 +7582,10 @@ snippet_var_strings! {
     /// Title of the picker
     picker_title: "Insert a shortcut command", "插入快捷命令";
     /// Under the title of the picker
-    picker_hint: "Search by name, command, tag or folder. Enter fills in; {run_key} runs.",
-        "按名称、命令、标签或目录搜索。Enter 填入，{run_key} 执行。";
+    picker_hint: "↑↓ Select   ·   Enter Fill in   ·   {run_key} Run",
+        "↑↓ 选择   ·   Enter 填入   ·   {run_key} 执行";
     /// Placeholder of the picker's search field
-    picker_search: "Search shortcut commands…", "搜索快捷命令…";
+    picker_search: "Search name, command, #tag or folder…", "搜索名称、命令、#标签或目录…";
     /// The library is empty
     picker_empty: "No shortcut commands yet. Manage them to add one.", "还没有快捷命令，可在管理中新建。";
     /// Nothing matches the search

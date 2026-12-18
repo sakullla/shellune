@@ -14,9 +14,9 @@
 //!   library is in that state, because an unreadable library is somebody's data, not an
 //!   empty one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use gpui::{Entity, ScrollHandle};
+use gpui::{Entity, ScrollStrategy, UniformListScrollHandle};
 
 use shellune_core::{
     GroupPath, GroupPathError, Snippet, SnippetBook, SnippetId, SnippetProblem, Template,
@@ -65,9 +65,94 @@ impl SnippetSaveError {
     }
 }
 
+/// Device-local preferences contain only opaque command IDs. In particular they
+/// never copy command bodies or expand the versioned, synced library format.
+const FAVORITES_FILE: &str = "snippet-favorites.json";
+
+fn load_favorites(store: &SnippetStore) -> Result<BTreeSet<SnippetId>, String> {
+    match std::fs::read(store.root().join(FAVORITES_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SearchEntry {
+    name: String,
+    other: String,
+}
+
+impl SearchEntry {
+    fn index(book: &SnippetBook) -> Vec<Self> {
+        book.snippets().iter().map(Self::from_snippet).collect()
+    }
+
+    fn from_snippet(snippet: &Snippet) -> Self {
+        let mut other = snippet.body().to_lowercase();
+        for tag in snippet.tags() {
+            other.push_str("\n#");
+            other.push_str(&tag.to_lowercase());
+        }
+        if let Some(folder) = snippet.folder() {
+            other.push('\n');
+            other.push_str(&folder.to_canonical().to_lowercase());
+        }
+        Self {
+            name: snippet.name().to_lowercase(),
+            other,
+        }
+    }
+
+    fn rank(&self, query: &str, words: &[&str]) -> Option<usize> {
+        if query.is_empty() || self.name == query {
+            return Some(0);
+        }
+        let mut outside_name = 0;
+        for &word in words {
+            if !self.name.contains(word) {
+                if !self.other.contains(word) {
+                    return None;
+                }
+                outside_name += 1;
+            }
+        }
+        Some(if self.name.starts_with(query) {
+            1
+        } else {
+            2 + outside_name
+        })
+    }
+}
+
+/// Rebuild once per library change, not once per key or animation frame.
+#[derive(Clone, Debug)]
+struct SearchIndex {
+    entries: Vec<SearchEntry>,
+    tags: Vec<String>,
+    folders: Vec<GroupPath>,
+}
+
+impl SearchIndex {
+    fn new(book: &SnippetBook) -> Self {
+        let mut tags = BTreeMap::new();
+        for tag in book.snippets().iter().flat_map(Snippet::tags) {
+            tags.entry(tag.to_lowercase())
+                .or_insert_with(|| tag.clone());
+        }
+        Self {
+            entries: SearchEntry::index(book),
+            tags: tags.into_values().collect(),
+            folders: browsable_folders(book),
+        }
+    }
+}
+
 /// The saved commands, as the window has them.
 #[derive(Clone, Debug)]
 pub struct SnippetLibrary {
+    favorites: Result<BTreeSet<SnippetId>, String>,
+    search: SearchIndex,
     store: SnippetStore,
     book: SnippetBook,
     /// Why the file could not be read. While this is set, nothing is saved over it.
@@ -89,24 +174,66 @@ impl SnippetLibrary {
     /// inserts nothing into a terminal and opens no session.
     #[must_use]
     pub fn load(store: SnippetStore) -> Self {
-        match store.load() {
-            Ok(book) => Self {
-                store,
-                book,
-                read_problem: None,
-                write_problem: None,
-                hold: false,
-                held: false,
-            },
-            Err(error) => Self {
-                read_problem: Some(error.to_string()),
-                store,
-                book: SnippetBook::new(),
-                write_problem: None,
-                hold: false,
-                held: false,
-            },
+        let (book, read_problem) = match store.load() {
+            Ok(book) => (book, None),
+            Err(error) => (SnippetBook::new(), Some(error.to_string())),
+        };
+        Self {
+            favorites: load_favorites(&store),
+            search: SearchIndex::new(&book),
+            store,
+            book,
+            read_problem,
+            write_problem: None,
+            hold: false,
+            held: false,
         }
+    }
+
+    pub fn tags(&self) -> &[String] {
+        &self.search.tags
+    }
+    pub fn folders(&self) -> &[GroupPath] {
+        &self.search.folders
+    }
+
+    pub fn favorite(&self, id: SnippetId) -> bool {
+        self.favorites.as_ref().is_ok_and(|ids| ids.contains(&id))
+    }
+
+    pub fn toggle_favorite(&mut self, id: SnippetId) -> Result<(), String> {
+        if self.get(id).is_none() {
+            return Err(copy::ux().snippet_problem_unknown.to_owned());
+        }
+        let mut next = load_favorites(&self.store)?;
+        if !next.remove(&id) {
+            next.insert(id);
+        }
+        next.retain(|id| self.get(*id).is_some());
+        let bytes = serde_json::to_vec(&next).map_err(|err| err.to_string())?;
+        shellune_storage::write_atomic_file(self.store.root(), FAVORITES_FILE, &bytes)
+            .map_err(|err| err.to_string())?;
+        self.favorites = Ok(next);
+        Ok(())
+    }
+
+    /// Shared ranking for the manager, quick picker and batch step picker. Stable
+    /// ordering preserves library order among matches of equal quality.
+    pub fn search_indices(&self, query: &str) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        let words = query.split_whitespace().collect::<Vec<_>>();
+        let mut ranked = self
+            .search
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let rank = entry.rank(&query, &words)?;
+                Some((rank, !self.favorite(self.snippets()[index].id()), index))
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, _, index)| index).collect()
     }
 
     /// Where the commands are saved.
@@ -250,6 +377,7 @@ impl SnippetLibrary {
             return Err(SnippetSaveError::Write(reason));
         }
         if self.hold {
+            self.search = SearchIndex::new(&next);
             self.book = next;
             self.held = true;
             self.write_problem = None;
@@ -257,6 +385,7 @@ impl SnippetLibrary {
         }
         match self.store.save(&next) {
             Ok(()) => {
+                self.search = SearchIndex::new(&next);
                 self.book = next;
                 self.write_problem = None;
                 Ok(())
@@ -296,6 +425,12 @@ impl SnippetEditor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterKind {
+    Tag,
+    Folder,
+}
+
 /// The manager's own state: the editor, the deletion question and the row the keyboard is
 /// on. The library itself is [`SnippetLibrary`]; nothing here is saved.
 #[derive(Default)]
@@ -305,7 +440,11 @@ pub struct SnippetsPanel {
     selected: usize,
     search: Option<Entity<TextField>>,
     query: String,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
+    pub session: Option<shellune_core::SessionId>,
+    pub favorites_only: bool,
+    pub expanded_filter: Option<FilterKind>,
+
     /// The tag the list is narrowed to (R2).
     tag: Option<String>,
     /// The folder the list is browsing, with everything under it (R2).
@@ -316,16 +455,13 @@ impl SnippetsPanel {
     /// An empty panel.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            editor: None,
-            pending_delete: None,
-            selected: 0,
-            search: None,
-            query: String::new(),
-            scroll: ScrollHandle::new(),
-            tag: None,
-            folder: None,
-        }
+        Self::default()
+    }
+
+    pub fn reset_selection(&mut self) {
+        self.selected = 0;
+        self.keep();
+        self.scroll_to_selected();
     }
 
     /// The tag the list is narrowed to, if any (R2).
@@ -338,7 +474,7 @@ impl SnippetsPanel {
     pub fn set_tag_filter(&mut self, tag: Option<String>) {
         if self.tag != tag {
             self.tag = tag;
-            self.selected = 0;
+            self.reset_selection();
         }
     }
 
@@ -352,19 +488,20 @@ impl SnippetsPanel {
     pub fn set_folder_filter(&mut self, folder: Option<GroupPath>) {
         if self.folder != folder {
             self.folder = folder;
-            self.selected = 0;
+            self.reset_selection();
         }
     }
 
     /// Scroll handle for the snippet list so keyboard navigation stays in view.
     #[must_use]
-    pub fn scroll(&self) -> &ScrollHandle {
+    pub fn scroll(&self) -> &UniformListScrollHandle {
         &self.scroll
     }
 
     /// Scrolls the list so the currently selected row is visible.
     pub fn scroll_to_selected(&self) {
-        self.scroll.scroll_to_item(self.selected);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Center);
     }
 
     /// The search field that narrows the snippet list, while initialized.
@@ -385,25 +522,42 @@ impl SnippetsPanel {
             return false;
         }
         self.query = query;
-        self.selected = 0;
+        self.reset_selection();
         true
     }
 
-    /// Indices into `snippets` that match the current search phrase.
-    #[must_use]
+    fn includes(&self, snippet: &Snippet) -> bool {
+        self.tag.as_deref().is_none_or(|tag| has_tag(snippet, tag))
+            && self
+                .folder
+                .as_ref()
+                .is_none_or(|folder| in_folder(snippet, folder))
+    }
+
+    pub fn results(&self, library: &SnippetLibrary) -> Vec<usize> {
+        let mut matches = library.search_indices(&self.query);
+        matches.retain(|&index| {
+            let snippet = &library.snippets()[index];
+            (!self.favorites_only || library.favorite(snippet.id())) && self.includes(snippet)
+        });
+        matches
+    }
+
+    /// Unranked selection used by the legacy filter tests.
+    #[cfg(test)]
     pub fn filtered_indices(&self, snippets: &[Snippet]) -> Vec<usize> {
+        let query = self.query.trim().to_lowercase();
+        let words = query.split_whitespace().collect::<Vec<_>>();
         snippets
             .iter()
             .enumerate()
-            .filter(|(_, snippet)| {
-                self.tag.as_deref().is_none_or(|tag| has_tag(snippet, tag))
-                    && self
-                        .folder
-                        .as_ref()
-                        .is_none_or(|folder| in_folder(snippet, folder))
-                    && matches_query(snippet, &self.query)
+            .filter_map(|(index, snippet)| {
+                (self.includes(snippet)
+                    && SearchEntry::from_snippet(snippet)
+                        .rank(&query, &words)
+                        .is_some())
+                .then_some(index)
             })
-            .map(|(index, _)| index)
             .collect()
     }
 
@@ -508,43 +662,19 @@ pub fn in_folder(snippet: &Snippet, folder: &GroupPath) -> bool {
     snippet.folder().is_some_and(|own| own.starts_with(folder))
 }
 
-/// Whether every word of `query` is in the name, the body, a tag or the folder of
-/// `snippet`. An empty query matches everything.
-#[must_use]
-pub fn matches_query(snippet: &Snippet, query: &str) -> bool {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    if words.is_empty() {
-        return true;
-    }
-    let mut haystack = format!("{}\n{}", snippet.name(), snippet.body());
-    for tag in snippet.tags() {
-        haystack.push('\n');
-        haystack.push_str(tag);
-    }
-    if let Some(folder) = snippet.folder() {
-        haystack.push('\n');
-        haystack.push_str(&folder.to_canonical());
-    }
-    let haystack = haystack.to_lowercase();
-    words.iter().all(|word| haystack.contains(word.as_str()))
-}
-
 /// Every folder the list can browse: each folder in use and every folder above one,
 /// sorted so a folder comes right before what is inside it (R2).
 #[must_use]
 pub fn browsable_folders(book: &SnippetBook) -> Vec<GroupPath> {
-    let mut folders: Vec<GroupPath> = Vec::new();
+    let mut folders = BTreeSet::new();
     for folder in book.folders() {
         let mut current = Some(folder);
         while let Some(path) = current {
             current = path.parent();
-            if !folders.contains(&path) {
-                folders.push(path);
-            }
+            folders.insert(path);
         }
     }
-    folders.sort();
-    folders
+    folders.into_iter().collect()
 }
 
 /// The tags typed into the editor: separated by commas (`,` or `，`), trimmed, blanks
@@ -677,6 +807,198 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn snippet_search_ranks_and_persists_favorites_without_changing_library_data() {
+        let dir = scratch("favorites");
+        let store = SnippetStore::at(&dir);
+        let mut library = SnippetLibrary::load(store.clone());
+        let favorite = library
+            .create_labelled(
+                "qa",
+                "deploy",
+                &["Service".to_owned()],
+                parse_folder("运维/发布").unwrap(),
+            )
+            .unwrap();
+        library.create("deploy", "other").unwrap();
+        let third = library.create("check", "pwd").unwrap();
+        let original = std::fs::read(store.path()).unwrap();
+        library.toggle_favorite(third).unwrap();
+        library.toggle_favorite(favorite).unwrap();
+        let mut loaded = SnippetLibrary::load(store.clone());
+        assert_eq!(loaded.search_indices(""), [0, 2, 1]);
+        assert_eq!(loaded.search_indices("deploy"), [1, 0]);
+        assert_eq!(loaded.search_indices("运维 #SERVICE deploy"), [0]);
+        loaded.toggle_favorite(favorite).unwrap();
+        assert_eq!(loaded.search_indices(""), [2, 0, 1]);
+        assert_eq!(std::fs::read(store.path()).unwrap(), original);
+        let file = dir.join(FAVORITES_FILE);
+        std::fs::write(&file, "broken").unwrap();
+        let mut damaged = SnippetLibrary::load(store);
+        assert!(damaged.toggle_favorite(third).is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "broken");
+        assert_eq!(damaged.search_indices("运维 #Service"), [0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    async fn snippet_detail_starts_only_a_draft_and_fills_parameters_before_handoff(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::{ShelluneView, workspace::Workspace};
+        use shellune_storage::{HostStore, TrustStore};
+        let root = scratch("batch-command");
+        let mut book = SnippetBook::new();
+        book.create("static", "uname -a").unwrap();
+        book.create("release", "./copy_image.sh {{service}}:{{tag:stable}}")
+            .unwrap();
+        SnippetStore::at(&root).save(&book).unwrap();
+        let store = HostStore::at(&root);
+        let trust = TrustStore::at(&root);
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+        });
+        for (index, expected) in [(0, "uname -a"), (1, "./copy_image.sh web:stable")] {
+            cx.update(|_, app| view.update(app, |v, cx| v.open_snippets(false, cx)));
+            cx.run_until_parked();
+            if index == 1 {
+                cx.simulate_keystrokes("down");
+                cx.run_until_parked();
+            }
+            let button = cx
+                .debug_bounds(if index == 0 {
+                    "snippet.batch.0"
+                } else {
+                    "snippet.batch.1"
+                })
+                .unwrap();
+            cx.simulate_click(button.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            if index == 1 {
+                assert!(cx.debug_bounds("snippet.fill").is_some());
+                assert!(cx.debug_bounds("snippet.fill.batch").is_none());
+                cx.simulate_input("web");
+                cx.run_until_parked();
+                let confirm = cx.debug_bounds("snippet.fill.confirm").unwrap();
+                cx.simulate_click(confirm.center(), gpui::Modifiers::default());
+                cx.run_until_parked();
+            }
+            cx.update(|_, app| {
+                let panel = view.read(app).batch_panel();
+                assert!(panel.view().is_editor());
+                assert!(panel.active_run().is_none());
+                assert_eq!(panel.steps()[0].read(app).text(), expected);
+            });
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[gpui::test]
+    async fn snippet_workspace_reaches_the_last_result_and_preserves_it_in_the_picker(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::{ShelluneView, copy::Locale, theme::ThemeChoice, workspace::Workspace};
+        use gpui::{Modifiers, px, size};
+        use shellune_storage::{HostStore, TrustStore};
+        let dir = scratch("large-workspace");
+        let mut book = SnippetBook::new();
+        for i in 0..360 {
+            let id = book
+                .create(
+                    format!("发布 {i:03}"),
+                    format!("echo {i}\n./deploy {{{{service}}}}"),
+                )
+                .unwrap();
+            book.set_labels(
+                id,
+                [format!("service{i}")],
+                parse_folder(&format!("运维/项目{i}")).unwrap(),
+            )
+            .unwrap();
+        }
+        SnippetStore::at(&dir).save(&book).unwrap();
+        let store = HostStore::at(&dir);
+        let trust = TrustStore::at(&dir);
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+        });
+        cx.update(|_, app| {
+            app.bind_keys(crate::app::key_bindings(
+                crate::app::nav::Platform::current(),
+            ))
+        });
+        for (width, height, theme, locale) in [
+            (1120.0, 734.0, ThemeChoice::Light, Locale::Chinese),
+            (720.0, 480.0, ThemeChoice::Dark, Locale::English),
+        ] {
+            cx.simulate_resize(size(px(width), px(height)));
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.set_theme_choice_for_test(theme, cx);
+                    view.set_capture_locale(locale, cx);
+                    view.open_snippets(false, cx);
+                })
+            });
+
+            cx.run_until_parked();
+            cx.simulate_keystrokes("up");
+            cx.run_until_parked();
+            let list = cx.debug_bounds("snippets.list").expect("result list");
+            let row = cx
+                .debug_bounds("snippet.row.359")
+                .expect("last row is visible");
+            let detail = cx.debug_bounds("snippet.detail").expect("detail");
+            assert!(
+                row.top() >= list.top() - px(1.) && row.bottom() <= list.bottom() + px(1.),
+                "{row:?} outside {list:?}"
+            );
+            assert!(
+                detail.left() >= list.right() && detail.right() <= px(width),
+                "{detail:?} overlaps {list:?}"
+            );
+            assert!(cx.debug_bounds("snippet.insert.359").unwrap().bottom() <= px(height));
+            let duplicate = cx.debug_bounds("snippet.duplicate.359").unwrap();
+            cx.simulate_click(duplicate.center(), Modifiers::default());
+            cx.run_until_parked();
+            cx.update(|_, app| {
+                let editor = view.read(app).snippet_panel().editor().unwrap();
+                assert!(editor.is_new());
+                assert_eq!(editor.folder.read(app).text(), "运维/项目359");
+            });
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("snippet.duplicate.359").is_some());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|_, app| view.update(app, |view, cx| view.open_snippet_picker(cx)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("up");
+            cx.run_until_parked();
+            let list = cx.debug_bounds("snippet.picker.list").unwrap();
+            let row = cx
+                .debug_bounds("snippet.picker.row.359")
+                .expect("keyboard follows the cursor");
+            assert!(
+                row.top() >= list.top() - px(1.) && row.bottom() <= list.bottom() + px(1.),
+                "{row:?} outside {list:?}"
+            );
+            cx.simulate_input("运维 #service359");
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_, app| view.read(app).snippet_picker_names_for_test()),
+                ["发布 359"]
+            );
+            cx.simulate_input(" missing");
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("snippet.picker.empty").is_some());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

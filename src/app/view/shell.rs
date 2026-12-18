@@ -28,23 +28,14 @@ use crate::app::copy;
 use crate::app::files::FileSource;
 use crate::app::icons::{self, Icon};
 use crate::app::nav::{Destination, Platform};
-use crate::app::scrollbar;
-use crate::app::snippets::{SnippetEditor, SnippetSaveError, body_preview};
+mod commands;
+use crate::app::snippets::{FilterKind as SnippetFilter, SnippetEditor, SnippetSaveError};
 use crate::app::terminal;
 use crate::app::terminal::SnippetOffer;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, ThemeChoice, Tone, palette, radius, spacing};
 use crate::app::workspace::{AttentionKind, NotifyKind, SectionState};
-
-/// One of the manager's two filter rows (R2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnippetFilter {
-    /// The tags.
-    Tag,
-    /// The folders.
-    Folder,
-}
 
 #[cfg(test)]
 thread_local! {
@@ -54,14 +45,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// The least width a saved command's name and preview keep before its actions wrap.
-const SNIPPET_DETAIL_MIN_WIDTH: f32 = 160.0;
-
 /// Maximum height of the multi-line command editor before it scrolls, before zoom.
 const SNIPPET_BODY_MAX_HEIGHT: f32 = 160.0;
-
-/// Maximum height of the snippet list inside the manager dialog, before zoom.
-const SNIPPET_LIST_MAX_HEIGHT: f32 = 340.0;
 
 /// The ring of the bar's colour around a notice badge, so the dot stands off the
 /// control it marks; unscaled, like a border.
@@ -3081,6 +3066,10 @@ impl ShelluneView {
         // without saying why.
         self.snippet_panel.set_tag_filter(None);
         self.snippet_panel.set_folder_filter(None);
+        self.snippet_panel.session = self.active;
+        self.snippet_panel.expanded_filter = None;
+        self.snippet_panel.favorites_only = false;
+        self.snippet_panel.reset_selection();
         if self.snippet_panel.search_field().is_none() {
             let placeholder = copy::ux_for(self.workspace.locale()).snippet_search_placeholder;
             let field = cx.new(|cx| {
@@ -3165,6 +3154,7 @@ impl ShelluneView {
         let body = cx.new(|cx| {
             let mut area = TextArea::new(&body_text, metrics.scale(SNIPPET_BODY_MAX_HEIGHT), cx);
             area.set_placeholder(ux.snippet_body_placeholder, cx);
+            area.set_monospace(true, cx);
             area
         });
         // Enter in the name field saves; inside the multi-line body, Enter inserts a new
@@ -3323,15 +3313,14 @@ impl ShelluneView {
         let outcome = match id {
             Some(id) => self
                 .snippets
-                .replace_labelled(id, &name, &body, &tags, folder),
-            None => self
-                .snippets
-                .create_labelled(&name, &body, &tags, folder)
-                .map(|_id| ()),
+                .replace_labelled(id, &name, &body, &tags, folder)
+                .map(|()| id),
+            None => self.snippets.create_labelled(&name, &body, &tags, folder),
         };
         match outcome {
-            Ok(()) => {
+            Ok(saved) => {
                 self.snippet_panel.end_edit();
+                self.reveal_command(saved, cx);
                 self.snippet_list_focus(cx);
                 self.note_data_changed(cx);
                 self.toast(Tone::Positive, copy::ux().snippet_saved, None, cx);
@@ -3374,7 +3363,7 @@ impl ShelluneView {
         match self.snippets.remove(id) {
             Ok(true) => {
                 self.note_data_changed(cx);
-                let count = self.snippets.snippets().len();
+                let count = self.snippet_panel.results(&self.snippets).len();
                 self.snippet_panel
                     .select(self.snippet_panel.selected(), count);
                 self.snippet_list_focus(cx);
@@ -3575,9 +3564,7 @@ impl ShelluneView {
         {
             return;
         }
-        let filtered = self
-            .snippet_panel
-            .filtered_indices(self.snippets.snippets());
+        let filtered = self.snippet_panel.results(&self.snippets);
         let len = filtered.len();
         let selected_id = filtered
             .get(self.snippet_panel.selected())
@@ -3590,12 +3577,14 @@ impl ShelluneView {
         match key {
             "down" => {
                 cx.stop_propagation();
+                self.snippet_panel.keep();
                 self.snippet_panel.step(1, len);
                 self.snippet_panel.scroll_to_selected();
                 cx.notify();
             }
             "up" => {
                 cx.stop_propagation();
+                self.snippet_panel.keep();
                 self.snippet_panel.step(-1, len);
                 self.snippet_panel.scroll_to_selected();
                 cx.notify();
@@ -3651,20 +3640,12 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let count = self.snippets.snippets().len();
-        let subtitle = if count == 0 {
-            ux.snippet_manage_hint.to_owned()
-        } else {
-            format!(
-                "{} · {}",
-                copy::fill(ux.snippet_count, &[("count", &count.to_string())]),
-                ux.snippet_manage_hint
-            )
-        };
+        let editing = self.snippet_panel.is_editing();
         let close_header = close.clone();
         let (header, hint) = self.modal_header(
             Some(Icon::Terminal),
             ux.snippet_manage_title.to_owned(),
-            Some(subtitle),
+            None,
             "snippets.dialog.close",
             cx,
             move |this, cx| close_header(this, cx),
@@ -3725,106 +3706,20 @@ impl ShelluneView {
                     .debug_selector(|| "snippets.empty".to_owned()),
                 );
             }
-            let filtered = self
-                .snippet_panel
-                .filtered_indices(self.snippets.snippets());
-            if count > 0
-                && let Some(search) = self.snippet_panel.search_field().cloned()
-            {
-                body = body.child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .min_w_0()
-                        .debug_selector(|| "snippets.search".to_owned())
-                        .child(search),
-                );
-            }
             if count > 0 {
-                body = body.children(self.snippet_filters(window, cx));
-            }
-            let mut list = div()
-                .id("snippets.list.scroll")
-                .track_scroll(self.snippet_panel.scroll())
-                .max_h(metrics.scale(SNIPPET_LIST_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .debug_selector(|| "snippets.list".to_owned());
-            if count > 0 && filtered.is_empty() {
-                list = list.child(
-                    div()
-                        .py(metrics.scale(spacing::SNUG))
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "snippets.search.empty".to_owned())
-                        .child(ux.snippet_search_empty),
-                );
-            } else {
-                let pending_delete = self.snippet_panel.pending_delete();
-                for (pos, &index) in filtered.iter().enumerate() {
-                    let row_id = self
-                        .snippets
-                        .snippets()
-                        .get(index)
-                        .map(shellune_core::Snippet::id);
-                    let mut item = div()
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(self.snippet_row(pos, index, filtered.len(), cx));
-                    if row_id.is_some()
-                        && row_id == pending_delete
-                        && let Some(question) = self.snippet_delete_question(cx)
-                    {
-                        item = item.child(question);
-                    }
-                    list = list.child(item);
-                }
-            }
-            body = body.child(div().relative().w_full().child(list).child(scrollbar::bar(
-                "snippets.list.scrollbar",
-                self.snippet_panel.scroll().clone(),
-            )));
-            if count > 0 {
-                let platform = crate::app::nav::Platform::current();
-                let run_key = crate::app::keymap::keystroke_label(
-                    &format!("{}-enter", platform.keystroke_modifier()),
-                    platform,
-                );
-                let new_key = crate::app::keymap::keystroke_label(
-                    &format!("{}-n", platform.keystroke_modifier()),
-                    platform,
-                );
-                let mut keys_hint = copy::fill(
-                    ux.snippet_keys_hint,
-                    &[("run_key", &run_key), ("new_key", &new_key)],
-                );
-                // The filters are reached with Tab and chosen with the arrows (R2).
-                if self.snippet_list_tab_stops().len() > 1 {
-                    keys_hint.push_str(" · ");
-                    keys_hint.push_str(copy::snippet_vars_for(self.workspace.locale()).filter_keys);
-                }
-                body = body.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "snippets.keys.hint".to_owned())
-                        .child(SharedString::from(keys_hint)),
-                );
+                body = body.child(self.command_workspace(window, cx));
             }
         }
 
-        // Where the commands live, and what must not be kept in one, in the words the
-        // editor does not hide behind a link.
-        body = body.child(
-            div()
-                .debug_selector(|| "snippets.storage".to_owned())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(ux.snippet_storage_note),
-        );
+        if editing || count == 0 {
+            body = body.child(
+                div()
+                    .debug_selector(|| "snippets.storage".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(ux.snippet_storage_note),
+            );
+        }
 
         let writable = self.snippets.can_write();
         let new_button = components::button_with_state(
@@ -3846,135 +3741,47 @@ impl ShelluneView {
                 this.open_snippet_editor(None, cx);
             }))
         });
-        let close_footer = close.clone();
-        let footer = components::modal_footer(metrics)
-            .justify_between()
-            .child(self.text_button(
-                SharedString::from("snippets.dialog.footer.close"),
-                ux.tool_close,
-                Variant::Ghost,
-                cx,
-                move |this, cx| close_footer(this, cx),
-            ))
-            .child(new_button);
-
+        let footer = (!editing).then(|| {
+            let platform = Platform::current();
+            let key = |suffix| {
+                crate::app::keymap::keystroke_label(
+                    &format!("{}-{suffix}", platform.keystroke_modifier()),
+                    platform,
+                )
+            };
+            let mut hint = copy::fill(
+                ux.snippet_keys_hint,
+                &[("run_key", &key("enter")), ("new_key", &key("n"))],
+            );
+            if self.snippet_list_tab_stops().len() > 1 {
+                hint.push_str(" · ");
+                hint.push_str(copy::snippet_vars_for(self.workspace.locale()).filter_keys);
+            }
+            components::modal_footer(metrics)
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "snippets.keys.hint".to_owned())
+                        .child(SharedString::from(hint)),
+                )
+                .child(new_button)
+        });
         self.modal(
             window,
             "snippets.dialog",
-            640.0,
+            if count > 0 && !editing { 956.0 } else { 640.0 },
             ModalContent {
                 header,
                 subtitle: hint,
                 body: body.into_any_element(),
-                footer: Some(footer),
+                footer,
             },
         )
-    }
-
-    /// The tag and folder filters over the list (R2), when the library uses any.
-    ///
-    /// Each is a row of choices with "all" first, so the list can be narrowed to one tag
-    /// and browsed by folder - a folder shows what is in it and in the folders under
-    /// it - and widened again with one press.
-    fn snippet_filters(&self, window: &Window, cx: &mut Context<Self>) -> Vec<Div> {
-        let metrics = self.metrics();
-        // Each row is one keyboard stop, as a group of radio buttons is: it is drawn
-        // with the focus ring while it has the keyboard.
-        let ring = |track: Div, handle: &gpui::FocusHandle| {
-            let keyed = handle.is_focused(window);
-            track.track_focus(handle).when(keyed, |track| {
-                track
-                    .border_2()
-                    .border_color(theme::swatch(palette::FOCUS_RING))
-            })
-        };
-        let strings = copy::snippet_vars_for(self.workspace.locale());
-        let tags = self.snippets.book().tags();
-        let folders = crate::app::snippets::browsable_folders(self.snippets.book());
-        let mut rows = Vec::new();
-        let filter_row = |label: &'static str, selector: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::TIGHT))
-                .debug_selector(move || selector.to_owned())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(label),
-                )
-        };
-        if !tags.is_empty() {
-            let current = self.snippet_panel.tag_filter().map(str::to_lowercase);
-            let mut track = components::segmented(metrics).child(
-                components::segment(strings.filter_all_tags, current.is_none(), metrics)
-                    .id("snippets.tag.all")
-                    .debug_selector(|| "snippets.tag.all".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.snippet_panel.set_tag_filter(None);
-                        cx.notify();
-                    })),
-            );
-            for (index, tag) in tags.into_iter().enumerate() {
-                let selected = current.as_deref() == Some(tag.to_lowercase().as_str());
-                let chosen = tag.clone();
-                track = track.child(
-                    components::segment(format!("#{tag}"), selected, metrics)
-                        .id(SharedString::from(format!("snippets.tag.{index}")))
-                        .debug_selector(move || format!("snippets.tag.{index}"))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            let next = (!selected).then(|| chosen.clone());
-                            this.snippet_panel.set_tag_filter(next);
-                            cx.notify();
-                        })),
-                );
-            }
-            let track = ring(track, &self.snippet_tag_focus);
-            rows.push(filter_row(strings.filter_tags, "snippets.tags").child(track));
-        }
-        if !folders.is_empty() {
-            let current = self.snippet_panel.folder_filter().cloned();
-            let mut track = components::segmented(metrics).child(
-                components::segment(strings.filter_all_folders, current.is_none(), metrics)
-                    .id("snippets.folder.all")
-                    .debug_selector(|| "snippets.folder.all".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.snippet_panel.set_folder_filter(None);
-                        cx.notify();
-                    })),
-            );
-            for (index, folder) in folders.into_iter().enumerate() {
-                let selected = current.as_ref() == Some(&folder);
-                // A folder inside another is drawn by its own name after a step for
-                // each level above it, so the row reads as the tree it is.
-                let label = format!(
-                    "{}{}",
-                    "› ".repeat(folder.depth().saturating_sub(1)),
-                    folder.leaf()
-                );
-                let chosen = folder.clone();
-                track = track.child(
-                    components::segment(label, selected, metrics)
-                        .id(SharedString::from(format!("snippets.folder.{index}")))
-                        .debug_selector(move || format!("snippets.folder.{index}"))
-                        .tooltip(components::tooltip(SharedString::from(
-                            folder.to_canonical(),
-                        )))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            let next = (!selected).then(|| chosen.clone());
-                            this.snippet_panel.set_folder_filter(next);
-                            cx.notify();
-                        })),
-                );
-            }
-            let track = ring(track, &self.snippet_folder_focus);
-            rows.push(filter_row(strings.filter_folders, "snippets.folders").child(track));
-        }
-        rows
     }
 
     /// The manager's Tab ring while its list is shown: the search, then the tag filter
@@ -4020,24 +3827,23 @@ impl ShelluneView {
 
     /// How many choices a filter row offers, "all" included.
     fn snippet_filter_count(&self, filter: SnippetFilter) -> usize {
-        let book = self.snippets.book();
         1 + match filter {
-            SnippetFilter::Tag => book.tags().len(),
-            SnippetFilter::Folder => crate::app::snippets::browsable_folders(book).len(),
+            SnippetFilter::Tag => self.snippets.tags().len(),
+            SnippetFilter::Folder => self.snippets.folders().len(),
         }
     }
 
     /// The choice a filter row has now: 0 is "all", then each tag or folder in the
     /// order the row draws them.
     fn snippet_filter_index(&self, filter: SnippetFilter) -> usize {
-        let book = self.snippets.book();
         match filter {
             SnippetFilter::Tag => self
                 .snippet_panel
                 .tag_filter()
                 .map(str::to_lowercase)
                 .and_then(|current| {
-                    book.tags()
+                    self.snippets
+                        .tags()
                         .iter()
                         .position(|tag| tag.to_lowercase() == current)
                 })
@@ -4046,7 +3852,8 @@ impl ShelluneView {
                 .snippet_panel
                 .folder_filter()
                 .and_then(|current| {
-                    crate::app::snippets::browsable_folders(book)
+                    self.snippets
+                        .folders()
                         .iter()
                         .position(|folder| folder == current)
                 })
@@ -4060,15 +3867,13 @@ impl ShelluneView {
             SnippetFilter::Tag => {
                 let tag = index
                     .checked_sub(1)
-                    .and_then(|at| self.snippets.book().tags().get(at).cloned());
+                    .and_then(|at| self.snippets.tags().get(at).cloned());
                 self.snippet_panel.set_tag_filter(tag);
             }
             SnippetFilter::Folder => {
-                let folder = index.checked_sub(1).and_then(|at| {
-                    crate::app::snippets::browsable_folders(self.snippets.book())
-                        .get(at)
-                        .cloned()
-                });
+                let folder = index
+                    .checked_sub(1)
+                    .and_then(|at| self.snippets.folders().get(at).cloned());
                 self.snippet_panel.set_folder_filter(folder);
             }
         }
@@ -4123,210 +3928,6 @@ impl ShelluneView {
                 SnippetFilter::Tag => "tags",
                 SnippetFilter::Folder => "folders",
             })
-    }
-
-    /// One saved command: what it is, what it runs and what can be done with it.
-    fn snippet_row(
-        &self,
-        pos: usize,
-        index: usize,
-        visible_len: usize,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let ux = copy::ux();
-        let Some(snippet) = self.snippets.snippets().get(index) else {
-            return div().id(SharedString::from(format!("snippet.row.{index}")));
-        };
-        let id = snippet.id();
-        let lines = snippet.line_count();
-        let selected = self.snippet_panel.selected() == pos;
-        // The name and the body are one line each, ellipsized when the row is narrow: a
-        // column that is allowed to wrap instead is squeezed to a few pixels by the four
-        // actions beside it, and at 200% text in the minimum window that turned each
-        // command's preview into a ribbon of single characters thousands of pixels tall
-        // (R4). The share the row keeps for them is a floor, so the actions wrap under
-        // them as a group rather than leaving no room for what the row is about.
-        let mut detail = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(metrics.scale(SNIPPET_DETAIL_MIN_WIDTH))
-            .gap(px(components::HAIRLINE_WIDTH))
-            .child(
-                div()
-                    .truncate()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(snippet.name().to_owned())),
-            )
-            .child(
-                div()
-                    .debug_selector({
-                        let selector = format!("snippet.preview.{index}");
-                        move || selector.clone()
-                    })
-                    .truncate()
-                    .font_family(crate::app::terminal::monospace_family())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(SharedString::from(body_preview(snippet.body(), 96))),
-            );
-        if lines > 1 {
-            detail = detail.child(
-                components::chip(
-                    copy::fill(ux.snippet_line_count, &[("count", &lines.to_string())]),
-                    Tone::Neutral,
-                    metrics,
-                )
-                .debug_selector({
-                    let selector = format!("snippet.lines.{index}");
-                    move || selector.clone()
-                }),
-            );
-        }
-        // Where the command is filed, what it is tagged with and how many values it asks
-        // for, as marks under its preview (R2).
-        let variables = crate::app::snippets::template_variables(snippet.body()).len();
-        if snippet.folder().is_some() || !snippet.tags().is_empty() || variables > 0 {
-            let strings = copy::snippet_vars_for(self.workspace.locale());
-            let mut marks = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::HALF))
-                .debug_selector({
-                    let selector = format!("snippet.marks.{index}");
-                    move || selector.clone()
-                });
-            if let Some(folder) = snippet.folder() {
-                marks = marks.child(components::chip(
-                    folder.to_canonical(),
-                    Tone::Neutral,
-                    metrics,
-                ));
-            }
-            for tag in snippet.tags() {
-                marks = marks.child(components::chip(format!("#{tag}"), Tone::Accent, metrics));
-            }
-            if variables > 0 {
-                marks = marks.child(
-                    components::chip(
-                        copy::fill(strings.variables_chip, &[("count", &variables.to_string())]),
-                        Tone::Neutral,
-                        metrics,
-                    )
-                    .debug_selector({
-                        let selector = format!("snippet.variables.{index}");
-                        move || selector.clone()
-                    }),
-                );
-            }
-            detail = detail.child(marks);
-        }
-        let state = if selected {
-            components::ControlState::Selected
-        } else {
-            components::ControlState::Resting
-        };
-        components::list_row_frame(state, metrics)
-            .id(SharedString::from(format!("snippet.row.{index}")))
-            .debug_selector({
-                let selector = format!("snippet.row.{index}");
-                move || selector.clone()
-            })
-            .flex_wrap()
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.snippet_panel.select(pos, visible_len);
-                cx.notify();
-            }))
-            .child(detail)
-            // What can be done with the command stays together: at 200% text the
-            // labels are wider than the row, so they take a line of their own below the
-            // name and body instead of splitting the name into a column of characters.
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    // Filling in is the ordinary action and carries the row's weight;
-                    // running submits the command, so it stays the quieter one and says
-                    // what it will do before it is pressed (R17).
-                    .child(self.snippet_row_button(
-                        format!("snippet.insert.{index}"),
-                        ux.snippet_insert,
-                        ux.snippet_fill_hint,
-                        id,
-                        false,
-                        cx,
-                    ))
-                    .child(self.snippet_row_button(
-                        format!("snippet.run.{index}"),
-                        ux.snippet_run,
-                        ux.snippet_run_hint,
-                        id,
-                        true,
-                        cx,
-                    ))
-                    .child(
-                        self.text_button(
-                            SharedString::from(format!("snippet.copy.{index}")),
-                            ux.snippet_copy,
-                            Variant::Ghost,
-                            cx,
-                            move |this, cx| this.copy_snippet(id, cx),
-                        )
-                        .tooltip(components::tooltip(ux.snippet_copy_hint)),
-                    )
-                    .child(self.text_button(
-                        SharedString::from(format!("snippet.edit.{index}")),
-                        ux.snippet_edit,
-                        Variant::Ghost,
-                        cx,
-                        move |this, cx| this.open_snippet_editor(Some(id), cx),
-                    ))
-                    .child(self.text_button(
-                        SharedString::from(format!("snippet.delete.{index}")),
-                        ux.snippet_delete,
-                        Variant::Ghost,
-                        cx,
-                        move |this, cx| {
-                            this.snippet_panel.ask_delete(id);
-                            this.snippet_panel.select(pos, visible_len);
-                            cx.notify();
-                        },
-                    )),
-            )
-    }
-
-    /// The fill-in or run button of one row.
-    ///
-    /// Filling in writes the command and runs nothing, so it is the row's ordinary
-    /// action; running also submits it, so it is drawn quieter and explains itself in a
-    /// tooltip. The two are never the same control in two moods: a person choosing one
-    /// can tell from the words what will happen to the terminal (R17).
-    fn snippet_row_button(
-        &self,
-        selector: String,
-        label: &'static str,
-        hint: &'static str,
-        id: SnippetId,
-        execute: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        self.text_button(
-            SharedString::from(selector),
-            label,
-            if execute {
-                Variant::Ghost
-            } else {
-                Variant::Secondary
-            },
-            cx,
-            move |this, cx| this.use_snippet(id, execute, cx),
-        )
-        .tooltip(components::tooltip(hint))
     }
 
     /// The editor of one command: its name, its body and what to do with a refused draft.
