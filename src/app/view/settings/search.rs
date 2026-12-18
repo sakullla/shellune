@@ -325,7 +325,12 @@ impl ShelluneView {
             Item::ImportBackup => control(self, "settings.backup.import"),
             Item::Modules => control(self, "settings.module.notes"),
             Item::AiProviders => control(self, "settings.ai.add"),
-            Item::AiRules => control(self, "settings.ai.global_rule.edit"),
+            Item::AiRules => self
+                .ai_panel
+                .settings_global_rule
+                .as_ref()
+                .map(|area| area.read(cx).focus_handle().clone())
+                .unwrap_or_else(|| control(self, "settings.ai.global_rule.edit")),
             Item::ToolPermissions => {
                 control(self, super::super::tool_policy::TOOL_POLICY_FIRST_CONTROL)
             }

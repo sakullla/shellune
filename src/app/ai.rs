@@ -738,6 +738,8 @@ pub struct AiProviderOriginal {
 
 /// Editor form state for adding or editing an AI provider in Settings (R2, R5).
 pub struct AiProviderEditor {
+    /// Test (or stop testing), cancel and save, in visual order.
+    pub action_focus: [FocusHandle; 3],
     /// Existing provider id, or `None` when adding a new provider.
     pub id: Option<AiProviderId>,
     /// Identity of this particular opening, including repeated edits of one provider.
@@ -909,8 +911,6 @@ pub struct AiStreamState {
     pub scope: String,
     /// Active session id where this stream was started, if any (for Jump to active chat).
     pub session_id: Option<SessionId>,
-    /// Provider id used for this turn.
-    pub provider_id: AiProviderId,
     /// Cloned provider config snapshot for multi-step tool rounds.
     pub provider: AiProviderConfig,
     /// Effective model identifier used for this turn.
@@ -975,14 +975,12 @@ impl AiStreamState {
         system_prompt: String,
         wire_messages: Vec<ChatMessage>,
     ) -> Self {
-        let provider_id = provider.id();
         Self {
             request_id,
             cancel,
             conversation_id,
             scope,
             session_id,
-            provider_id,
             provider,
             model_name,
             api_key,

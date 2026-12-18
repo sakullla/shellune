@@ -21461,7 +21461,7 @@ impl ShelluneView {
                 self.notes_panel.pending_delete = None;
             }
             if self.tool == Some(shell::Tool::Ai) {
-                self.ai_reset_transient_ui();
+                self.ai_reset_non_draft_transient_ui();
                 self.drop_ai_pickers();
             }
             self.tool = None;
@@ -21545,7 +21545,7 @@ impl ShelluneView {
                 SessionSidePanel::Ai if self.ai_side_panel_drawn() => {
                     self.session_side_panel = None;
                     self.drop_ai_pickers();
-                    self.ai_reset_transient_ui();
+                    self.ai_reset_non_draft_transient_ui();
                     self.markdown_selection.clear();
                     self.pane_focus_pending = self.active;
                     cx.notify();
@@ -23714,7 +23714,7 @@ impl ShelluneView {
             Some(SessionSidePanel::Ai) => {
                 self.session_side_panel = None;
                 self.drop_ai_pickers();
-                self.ai_reset_transient_ui();
+                self.ai_reset_non_draft_transient_ui();
             }
             None => return,
         }

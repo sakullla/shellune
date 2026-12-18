@@ -3465,3 +3465,274 @@ fn the_suggestion_and_sectioned_list_captures_reach_their_states(cx: &mut TestAp
         close_test_windows(cx);
     }
 }
+
+#[gpui::test]
+fn workspace_ux_model_picker_protects_drafts_and_distinguishes_duplicate_sources(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-duplicate-model");
+    seed(
+        &dir.store(),
+        vec![stored_host("Alpha", "10.0.0.1", 22, "qa", None)],
+    );
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let first = shellune_ai::testing::MockAiServer::start();
+    let second = shellune_ai::testing::MockAiServer::start();
+    let mut book = shellune_core::AiProviderBook::new();
+    for server in [&first, &second] {
+        book.create(
+            "Gateway",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            server.base_url("/v1"),
+            "shared",
+            false,
+            false,
+        )
+        .unwrap();
+    }
+    shellune_storage::AiProviderStore::at(dir.path())
+        .save(&book)
+        .unwrap();
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let _session = live_remote(cx, &view);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.set_ai_send_on_enter(true, cx);
+            v.attach_selection_text_to_ai("attached bytes".to_owned(), cx);
+            v.set_ai_prompt_for_test("unsent", cx);
+        })
+    });
+    redraw(cx);
+    let source = second
+        .base_url("")
+        .trim_end_matches('/')
+        .split_once("://")
+        .unwrap()
+        .1
+        .to_owned();
+    press_key(cx, "tab");
+    assert!(cx.debug_bounds("picker.search").is_some());
+    type_here(cx, &source);
+    press_key(cx, "enter");
+    assert!(
+        cx.update(|_, app| view.read(app).ai_model_tooltip_for_test().unwrap())
+            .contains(&source)
+    );
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            assert_eq!(v.ai_prompt_text_for_test(cx).as_deref(), Some("unsent"));
+            assert_eq!(v.ai_context_len_for_test(), 1);
+            assert!(!v.ai_is_streaming_for_test());
+            v.set_ai_prompt_for_test("/explain", cx);
+            v.focus_ai_prompt_for_test(window, cx);
+        })
+    });
+    redraw(cx);
+    press_key(cx, "alt-down");
+    assert!(cx.update(|_, app| view.read(app).picker_open_for_test()));
+    type_here(cx, &source);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).picker_query_for_test(app)),
+        Some(source.clone())
+    );
+    press_key(cx, "enter");
+    assert!(!cx.update(|_, app| view.read(app).picker_open_for_test()));
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("/explain")
+    );
+    assert!(first.recorded_requests().is_empty() && second.recorded_requests().is_empty());
+    second.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "shared",
+        &["ok"],
+    ));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_ai_prompt_for_test("please inspect", cx);
+            v.ai_send_prompt(cx);
+        })
+    });
+    wait_for_ai_stream(cx, &view);
+    assert!(first.recorded_requests().is_empty());
+    assert_eq!(second.recorded_requests().len(), 1);
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.set_ai_prompt_for_test("restore draft", cx);
+            v.attach_selection_text_to_ai("new attachment".to_owned(), cx);
+            v.ai_start_edit_turn(0, window, cx);
+        })
+    });
+    redraw(cx);
+    click(cx, "session.sidebar");
+    click(cx, "session.sidebar");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_cancel_edit_turn(cx);
+            assert_eq!(
+                v.ai_prompt_text_for_test(cx).as_deref(),
+                Some("restore draft")
+            );
+            assert_eq!(v.ai_context_len_for_test(), 1);
+        })
+    });
+}
+
+#[gpui::test]
+fn workspace_ux_late_replies_keep_the_new_provider_on_disk(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-late-reply");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let ids = seed_plain_ai_providers(&dir, &["Local", "Next"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_, app| view.update(app, |v, cx| v.open_ai_panel(cx)));
+    for cancel in [false, true] {
+        enqueue_slow_ai_reply(&server, "received", if cancel { 10 } else { 2 });
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.ai_select_provider(ids[0], cx);
+                v.set_ai_prompt_for_test("reply slowly", cx);
+                v.ai_send_prompt(cx);
+                v.ai_select_provider(ids[1], cx);
+            })
+        });
+        if cancel {
+            wait_for_ai_stream_past(cx, &view, 0);
+            cx.update(|_, app| view.update(app, |v, cx| v.ai_cancel_stream(cx)));
+        }
+        wait_for_ai_stream(cx, &view);
+        let history = shellune_storage::AiHistoryStore::at(dir.path())
+            .load()
+            .unwrap();
+        let saved = history.get("global").unwrap();
+        assert_eq!(saved.provider_id, Some(ids[1]));
+        assert_eq!(saved.model.as_deref(), Some("Next-model"));
+        let reply = saved.messages.last().unwrap();
+        assert_eq!(reply.model.as_deref(), Some("Local-model"));
+        assert_eq!(reply.cancelled, cancel);
+    }
+}
+
+fn settings_enter(cx: &mut VisualTestContext) {
+    press_key(cx, "enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn workspace_ux_provider_settings_search_test_and_save_by_keyboard(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-keyboard");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(narrow_window());
+    cx.update(|window, app| window.focus(view.read(app).destination_focus(Destination::Settings)));
+    redraw(cx);
+    press_key(cx, "secondary-f");
+    type_here(cx, "api key");
+    settings_enter(cx);
+    assert!(cx.debug_bounds("settings.ai.add").is_some());
+    settings_enter(cx);
+    assert!(cx.debug_bounds("settings.ai.editor").is_some());
+    type_here(cx, "Loopback");
+    press_key(cx, "tab");
+    press_key(cx, "secondary-a");
+    type_here(cx, &server.base_url("/v1"));
+    press_key(cx, "tab");
+    type_here(cx, "local-model");
+    press_key(cx, "tab");
+    press_key(cx, "tab");
+    redraw(cx);
+    let button = bounds_of(cx, "settings.ai.editor.test");
+    let clip = bounds_of(cx, "settings.scroll");
+    assert!(clip.contains(&button.center()), "{button:?} {clip:?}");
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "local-model",
+        &["ok"],
+    ));
+    settings_enter(cx);
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
+    while std::time::Instant::now() < deadline
+        && cx.debug_bounds("settings.ai.editor.test.ok").is_none()
+    {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(server.recorded_requests().len(), 1);
+    assert!(cx.debug_bounds("settings.ai.editor.test.ok").is_some());
+    press_key(cx, "tab");
+    press_key(cx, "tab");
+    settings_enter(cx);
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .ai_providers_book_for_test()
+            .providers()
+            .len()),
+        1
+    );
+}
+
+#[gpui::test]
+fn workspace_ux_rule_drafts_survive_section_changes_and_repeated_add(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-rule-draft");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("Alpha", "10.0.0.1", 22, "qa", None),
+            stored_host("Beta", "10.0.0.2", 22, "qa", None),
+        ],
+    );
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.update(|window, app| window.focus(view.read(app).destination_focus(Destination::Settings)));
+    press_key(cx, "secondary-f");
+    type_here(cx, "slash");
+    settings_enter(cx);
+    assert!(cx.debug_bounds("settings.ai.global_rule.edit").is_some());
+    settings_enter(cx);
+    type_here(cx, "preserve this rule");
+    click(cx, "settings.ai.nav.ai-providers");
+    press_key(cx, "escape");
+    click(cx, "settings.ai.nav.ai-rules");
+    click(cx, "settings.ai.global_rule.save");
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .ai_providers_book_for_test()
+            .global_system_prompt()
+            .map(str::to_owned))
+            .as_deref(),
+        Some("preserve this rule")
+    );
+    assert_eq!(cx.update(|_, app| view.read(app).book().hosts().len()), 2);
+    redraw(cx);
+    click(cx, "settings.ai.host_rule.add");
+    type_here(cx, "only for the selected host");
+    click(cx, "settings.ai.host_rule.picker");
+    click(cx, "settings.ai.host_rule.host.1");
+    assert!(cx.debug_bounds("settings.ai.host_rule.problem").is_some());
+    click(cx, "settings.ai.host_rule.save");
+    cx.update(|_, app| {
+        let v = view.read(app);
+        let rules = v.ai_providers_book_for_test();
+        assert_eq!(
+            rules.host_system_prompt(v.book().hosts()[0].id()),
+            Some("only for the selected host")
+        );
+        assert!(rules.host_system_prompt(v.book().hosts()[1].id()).is_none());
+    });
+    click(cx, "settings.ai.slash.add");
+    type_here(cx, "preserved");
+    click(cx, "settings.ai.slash.add");
+    click(cx, "settings.ai.nav.ai-providers");
+    press_key(cx, "escape");
+    click(cx, "settings.ai.nav.ai-rules");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_slash_cmd_for_test(app)),
+        Some("preserved".to_string())
+    );
+}

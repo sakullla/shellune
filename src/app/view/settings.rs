@@ -6293,7 +6293,28 @@ impl ShelluneView {
                     || focused(&editor.base_url)
                     || focused(&editor.model)
                     || focused(&editor.api_key)
+                    || focused(&editor.model_filter)
+                    || focused(&editor.custom_model_input)
+                    || focused(&editor.max_output_limit)
             })
+            || self
+                .ai_panel
+                .settings_slash_cmd
+                .as_ref()
+                .is_some_and(focused)
+            || self
+                .ai_panel
+                .settings_slash_title
+                .as_ref()
+                .is_some_and(focused)
+            || [
+                &self.ai_panel.settings_global_rule,
+                &self.ai_panel.settings_host_rule_prompt,
+                &self.ai_panel.settings_slash_prompt,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|area| area.read(cx).focus_handle().is_focused(window))
             || self.shell_profile_form_focused(window, cx)
     }
 

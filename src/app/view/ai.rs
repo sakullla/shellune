@@ -234,11 +234,43 @@ struct AiResolvedModel {
     fallback_notice: Option<String>,
 }
 
-impl AiResolvedModel {
-    /// "provider · model", whole: what the composer's drop-down names in its tooltip
-    /// when a short row cuts the provider (R10).
-    fn full_name(&self) -> String {
-        format!("{} \u{00B7} {}", self.provider.name(), self.model)
+impl ShelluneView {
+    // Duplicate names need the same identity in Settings, search and the composer.
+    // Never include paths, query strings or credentials from the provider URL.
+    fn ai_provider_label(&self, provider: &AiProviderConfig) -> String {
+        let providers = self.ai_providers.providers();
+        let duplicate = |p: &AiProviderConfig| {
+            p.id() != provider.id() && p.name().eq_ignore_ascii_case(provider.name())
+        };
+        if !providers.iter().any(duplicate) {
+            return provider.name().to_owned();
+        }
+        let id = provider.id().to_string();
+        let short = &id[..8];
+        let code = if providers
+            .iter()
+            .filter(|p| duplicate(p))
+            .any(|p| p.id().to_string().starts_with(short))
+        {
+            &id
+        } else {
+            short
+        };
+        let host = provider
+            .base_url()
+            .split_once("://")
+            .and_then(|(_, tail)| tail.split(['/', '?', '#']).next())
+            .filter(|host| !host.contains('@'))
+            .unwrap_or_default();
+        format!("#{code} {} · {host}", provider.name())
+    }
+
+    fn ai_model_label(&self, resolved: &AiResolvedModel) -> String {
+        format!(
+            "{} · {}",
+            self.ai_provider_label(&resolved.provider),
+            resolved.model
+        )
     }
 }
 
@@ -796,7 +828,7 @@ impl ShelluneView {
     /// keyboard reply index) without discarding draft-owned state (`editing_turn`,
     /// `edit_snapshot`, `preview_chip`), which [`Self::ai_sync_composer_draft`] saves
     /// and restores per conversation.
-    fn ai_reset_non_draft_transient_ui(&mut self) {
+    pub(super) fn ai_reset_non_draft_transient_ui(&mut self) {
         self.ai_panel.pending_clear = false;
         self.ai_panel.pending_delete_thread = None;
         self.ai_panel.renaming_thread = None;
@@ -977,17 +1009,19 @@ impl ShelluneView {
     }
 
     /// Handles Escape on `Settings -> Workspace -> AI providers` for inline confirm
-    /// bars, model dropdown, rules/slash forms, and the provider editor form (R2, R4, R5).
+    /// bars, model dropdown and the provider editor form (R2, R4, R5).
     pub(super) fn ai_settings_handle_escape(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.workspace.destination() != Destination::Settings
-            || !self
-                .settings_nav
-                .shows_item(super::settings::Item::AiProviders)
-        {
+        use super::settings::Item;
+        if self.workspace.destination() != Destination::Settings {
+            return false;
+        }
+        // Rules may have several open forms. Escape returns to navigation;
+        // only each form's own Save or Cancel should consume its draft.
+        if !self.settings_nav.shows_item(Item::AiProviders) {
             return false;
         }
         if self.ai_provider_leave.is_some() {
@@ -1006,21 +1040,6 @@ impl ShelluneView {
             if self.request_ai_provider_editor_leave(AiProviderLeaveIntent::Cancel, cx) {
                 self.close_ai_provider_editor(cx);
             }
-            return true;
-        }
-        if self.ai_panel.settings_slash_editing.take().is_some() {
-            self.ai_panel.settings_slash_problem = None;
-            cx.notify();
-            return true;
-        }
-        if self.ai_panel.settings_host_rule_host.take().is_some() {
-            self.ai_panel.settings_host_rule_prompt = None;
-            self.ai_panel.settings_host_rule_problem = None;
-            cx.notify();
-            return true;
-        }
-        if self.ai_panel.settings_global_rule.take().is_some() {
-            cx.notify();
             return true;
         }
         if self.ai_panel.pending_clear_all {
@@ -2106,7 +2125,7 @@ impl ShelluneView {
                 self.ai_history.push_message_in_scope(
                     active.conversation_id.clone(),
                     Some(active.scope),
-                    Some(active.provider_id),
+                    None, // The next turn may already use a different provider.
                     msg,
                 );
                 if !active.thinking.trim().is_empty()
@@ -3059,7 +3078,7 @@ impl ShelluneView {
             self.ai_history.push_message_in_scope(
                 finished.conversation_id.clone(),
                 Some(finished.scope),
-                Some(finished.provider_id),
+                None, // Keep the conversation binding chosen during the stream.
                 msg,
             );
             if !finished.thinking.trim().is_empty()
@@ -7029,13 +7048,16 @@ impl ShelluneView {
             let model_detail = resolved
                 .as_ref()
                 .filter(|_| multiple)
-                .map(|r| SharedString::from(r.provider.name().to_owned()));
-            let model_tooltip = resolved.as_ref().map(|r| SharedString::from(r.full_name()));
+                .map(|r| SharedString::from(self.ai_provider_label(&r.provider)));
+            let model_tooltip = resolved
+                .as_ref()
+                .map(|r| SharedString::from(self.ai_model_label(r)));
 
             let mut items: Vec<PickerItem> = Vec::new();
             let mut targets: Vec<(AiProviderId, String)> = Vec::new();
             for provider in self.ai_providers.providers() {
                 let all_models = provider.all_models();
+                let source = self.ai_provider_label(provider);
 
                 for (m_idx, model_name) in all_models.into_iter().enumerate() {
                     let pick_idx = targets.len();
@@ -7043,10 +7065,10 @@ impl ShelluneView {
                         && selected_model.as_deref() == Some(model_name.as_str());
                     let mut item =
                         PickerItem::new(format!("ai.provider.pick.{pick_idx}"), model_name.clone())
-                            .tooltip(format!("{} · {}", model_name, provider.name()))
+                            .tooltip(format!("{model_name} · {source}"))
                             .chosen(is_chosen);
                     if multiple {
-                        item = item.detail(provider.name().to_owned());
+                        item = item.detail(source.clone());
                     } else {
                         item = item.search_alias(provider.name().to_owned());
                     }
@@ -9210,7 +9232,7 @@ impl ShelluneView {
                 .is_some_and(|area| area.read(cx).focus_handle().is_focused(w))
         });
         let slash_matches = self.ai_slash_matches(cx);
-        let slash_open = !slash_matches.is_empty();
+        let slash_open = !slash_matches.is_empty() && self.open_picker_kind().is_none();
         let slash_marked = self
             .ai_panel
             .slash_highlight
@@ -9371,6 +9393,15 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HALF))
             .debug_selector(|| "ai.composer".to_owned())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.open_picker_kind().is_some()
+                    || !this
+                        .ai_panel
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|area| area.read(cx).focus_handle().is_focused(window))
+                {
+                    return;
+                }
                 let modifiers = &event.keystroke.modifiers;
                 let matches = this.ai_slash_matches(cx);
                 if !matches.is_empty() && modifiers.number_of_modifiers() == 0 {
@@ -9410,6 +9441,23 @@ impl ShelluneView {
                             return;
                         }
                         _ => {}
+                    }
+                }
+                if (event.keystroke.key == "tab" && modifiers.number_of_modifiers() == 0)
+                    || (event.keystroke.key == "down"
+                        && modifiers.alt
+                        && modifiers.number_of_modifiers() == 1)
+                {
+                    let count = this
+                        .ai_providers
+                        .providers()
+                        .iter()
+                        .map(|provider| provider.all_models().len())
+                        .sum();
+                    if count > 0 {
+                        this.toggle_picker(PickerKind::AiProvider, count, window, cx);
+                        cx.stop_propagation();
+                        return;
                     }
                 }
                 if event.keystroke.key == "enter" {
@@ -10713,15 +10761,6 @@ impl ShelluneView {
             field.set_revealable(true, cx);
             field
         });
-        TextField::wire_tab_ring(
-            &[
-                name.clone(),
-                base_url.clone(),
-                model.clone(),
-                api_key.clone(),
-            ],
-            cx,
-        );
         cx.observe(&base_url, |_, _, cx| cx.notify()).detach();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&model_filter, |_, _, cx| cx.notify()).detach();
@@ -10730,6 +10769,7 @@ impl ShelluneView {
         self.ai_inline_focus_pending = Some(name.read(cx).focus_handle().clone());
         self.next_ai_provider_generation = self.next_ai_provider_generation.wrapping_add(1);
         self.ai_provider_editor = Some(AiProviderEditor {
+            action_focus: std::array::from_fn(|_| cx.focus_handle()),
             id: None,
             generation: self.next_ai_provider_generation.wrapping_sub(1),
             preset: AiProviderPreset::OpenAi,
@@ -10812,15 +10852,6 @@ impl ShelluneView {
             field.set_revealable(true, cx);
             field
         });
-        TextField::wire_tab_ring(
-            &[
-                name.clone(),
-                base_url.clone(),
-                model.clone(),
-                api_key.clone(),
-            ],
-            cx,
-        );
         cx.observe(&base_url, |_, _, cx| cx.notify()).detach();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&model_filter, |_, _, cx| cx.notify()).detach();
@@ -10830,6 +10861,7 @@ impl ShelluneView {
         self.ai_inline_focus_pending = Some(name.read(cx).focus_handle().clone());
         self.next_ai_provider_generation = self.next_ai_provider_generation.wrapping_add(1);
         self.ai_provider_editor = Some(AiProviderEditor {
+            action_focus: std::array::from_fn(|_| cx.focus_handle()),
             id: Some(id),
             generation: self.next_ai_provider_generation.wrapping_sub(1),
             preset,
@@ -11586,6 +11618,10 @@ impl ShelluneView {
                 )
                 .id("settings.ai.add")
                 .debug_selector(|| "settings.ai.add".to_owned())
+                .when_some(
+                    self.settings_target_focus("settings.ai.add"),
+                    |button, focus| button.track_focus(&focus).focus(super::files_focus_ring),
+                )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     if this.ai_providers.can_write() {
                         this.open_new_ai_provider(cx);
@@ -11828,7 +11864,9 @@ impl ShelluneView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_size(metrics.body_size())
                                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                            .child(SharedString::from(provider.name().to_owned())),
+                                            .child(SharedString::from(
+                                                self.ai_provider_label(provider),
+                                            )),
                                     )
                                     .child(components::settings_pill_badge(
                                         protocol_label,
@@ -12005,6 +12043,12 @@ impl ShelluneView {
                                 )
                                 .id("settings.ai.global_rule.edit")
                                 .debug_selector(|| "settings.ai.global_rule.edit".to_owned())
+                                .when_some(
+                                    self.settings_target_focus("settings.ai.global_rule.edit"),
+                                    |button, focus| {
+                                        button.track_focus(&focus).focus(super::files_focus_ring)
+                                    },
+                                )
                                 .when(can_write, |btn| {
                                     btn.on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.ai_open_global_rule_editor(cx);
@@ -12033,9 +12077,15 @@ impl ShelluneView {
         // Per-host rules list + add/edit form.
         let saved_hosts: Vec<(HostId, String)> = self
             .book
-            .connections()
+            .hosts()
             .iter()
-            .map(|c| (c.id(), c.name().to_owned()))
+            .map(|host| (host.id(), host.name().to_owned()))
+            .chain(
+                self.book
+                    .connections()
+                    .iter()
+                    .map(|c| (c.id(), c.name().to_owned())),
+            )
             .collect();
         let has_hosts = !saved_hosts.is_empty();
         let mut host_header = div()
@@ -12530,7 +12580,32 @@ impl ShelluneView {
         cx.notify();
     }
 
+    fn ai_finish_draft_hint(&self) -> String {
+        if self.workspace.locale() == copy::Locale::Chinese {
+            "请先保存或取消当前编辑，再切换。"
+        } else {
+            "Save or cancel the current draft before switching."
+        }
+        .to_owned()
+    }
+
     fn ai_open_host_rule_editor(&mut self, host_id: HostId, cx: &mut Context<Self>) {
+        if let (Some(previous), Some(area)) = (
+            self.ai_panel.settings_host_rule_host,
+            self.ai_panel.settings_host_rule_prompt.as_ref(),
+        ) && area.read(cx).text()
+            != self
+                .ai_providers
+                .book()
+                .host_system_prompt(previous)
+                .unwrap_or_default()
+        {
+            self.ai_panel.settings_host_rule_problem =
+                (host_id != previous).then(|| self.ai_finish_draft_hint());
+            self.ai_inline_focus_pending = Some(area.read(cx).focus_handle().clone());
+            cx.notify();
+            return;
+        }
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let initial = self
@@ -12603,6 +12678,35 @@ impl ShelluneView {
     }
 
     fn ai_open_slash_template_editor(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if let Some(previous) = &self.ai_panel.settings_slash_editing {
+            let old = previous
+                .as_deref()
+                .and_then(|key| self.ai_providers.book().get_slash_template(key));
+            let panel = &self.ai_panel;
+            if panel
+                .settings_slash_cmd
+                .as_ref()
+                .is_some_and(|f| f.read(cx).text() != old.map_or("", |v| &v.command))
+                || panel
+                    .settings_slash_title
+                    .as_ref()
+                    .is_some_and(|f| f.read(cx).text() != old.map_or("", |v| &v.title))
+                || panel
+                    .settings_slash_prompt
+                    .as_ref()
+                    .is_some_and(|f| f.read(cx).text() != old.map_or("", |v| &v.prompt))
+            {
+                self.ai_panel.settings_slash_problem =
+                    (*previous != id).then(|| self.ai_finish_draft_hint());
+                self.ai_inline_focus_pending = self
+                    .ai_panel
+                    .settings_slash_cmd
+                    .as_ref()
+                    .map(|f| f.read(cx).focus_handle().clone());
+                cx.notify();
+                return;
+            }
+        }
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let existing = id
@@ -13272,15 +13376,62 @@ impl ShelluneView {
         }
 
         let expanded = editor.advanced || editor.max_output_problem.is_some();
+        let order = [
+            editor.name.read(cx).focus_handle().clone(),
+            editor.base_url.read(cx).focus_handle().clone(),
+            editor.model.read(cx).focus_handle().clone(),
+            editor.api_key.read(cx).focus_handle().clone(),
+            editor.action_focus[0].clone(),
+            editor.action_focus[1].clone(),
+            editor.action_focus[2].clone(),
+        ];
+        let scroll = self.settings_scroll.clone();
+        // Measure the rendered rows, including wrapped labels. Only keyboard
+        // navigation should move the viewport; manual scrolling stays free.
+        let rows: [Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 5] =
+            std::array::from_fn(|_| Rc::default());
+        let measure = rows.clone();
+        let field = |label, index: usize| {
+            let row = measure[index].clone();
+            components::field_row(label, metrics)
+                .on_children_prepainted(move |bounds, _, _| row.set(bounds.last().copied()))
+        };
+        let action_bounds = measure[4].clone();
         let mut form = div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let m = event.keystroke.modifiers;
+                if event.keystroke.key != "tab" || m.alt || m.control || m.platform || save_pending
+                {
+                    return;
+                }
+                if let Some(index) = order.iter().position(|focus| focus.is_focused(window)) {
+                    let delta = if m.shift { order.len() - 1 } else { 1 };
+                    let next = (index + delta) % order.len();
+                    this.settings_pending_reveal.set(false);
+                    this.settings_pending_reveal_item.set(None);
+                    window.focus(&order[next]);
+                    if let Some(row) = rows[next.min(4)].get() {
+                        let clip = scroll.bounds();
+                        let dy = if row.top() < clip.top() {
+                            clip.top() - row.top()
+                        } else {
+                            (clip.bottom() - row.bottom()).min(px(0.0))
+                        };
+                        let offset = scroll.offset();
+                        scroll.set_offset(gpui::point(offset.x, offset.y + dy));
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .debug_selector(|| "settings.ai.editor".to_owned())
             .child(components::field_row(strings.field_preset, metrics).child(preset_row))
-            .child(components::field_row(strings.field_name, metrics).child(name_control))
+            .child(field(strings.field_name, 0).child(name_control))
             .children(ai_inline_problem(
                 "settings.ai.editor.name.problem",
                 editor.name_problem.as_deref(),
@@ -13294,20 +13445,20 @@ impl ShelluneView {
                     )
                 },
             )
-            .child(components::field_row(strings.field_base_url, metrics).child(base_url_control))
+            .child(field(strings.field_base_url, 1).child(base_url_control))
             .children(ai_inline_problem(
                 "settings.ai.editor.base_url.problem",
                 editor.base_url_problem.as_deref(),
                 metrics,
             ))
-            .child(components::field_row(strings.field_model, metrics).child(model_row))
+            .child(field(strings.field_model, 2).child(model_row))
             .children(fetched_models_block)
             .children(ai_inline_problem(
                 "settings.ai.editor.model.problem",
                 editor.model_problem.as_deref(),
                 metrics,
             ))
-            .child(components::field_row(strings.field_api_key, metrics).child(api_key_control));
+            .child(field(strings.field_api_key, 3).child(api_key_control));
 
         form = form
             .child(
@@ -13568,6 +13719,14 @@ impl ShelluneView {
 
         form.child(
             div()
+                .on_children_prepainted(move |bounds, _, _| {
+                    action_bounds.set(
+                        bounds
+                            .first()
+                            .zip(bounds.last())
+                            .map(|(first, last)| first.union(last)),
+                    );
+                })
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -13586,6 +13745,8 @@ impl ShelluneView {
                                 metrics,
                             )
                             .id("settings.ai.editor.test.cancel")
+                            .track_focus(&editor.action_focus[0])
+                            .focus(super::files_focus_ring)
                             .debug_selector(|| "settings.ai.editor.test.cancel".to_owned())
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.cancel_ai_provider_connection_test(cx);
@@ -13603,6 +13764,8 @@ impl ShelluneView {
                                 metrics,
                             )
                             .id("settings.ai.editor.test")
+                            .track_focus(&editor.action_focus[0])
+                            .focus(super::files_focus_ring)
                             .debug_selector(|| "settings.ai.editor.test".to_owned())
                             .when(!save_pending, |button| {
                                 button.on_click(cx.listener(|this, _event, window, cx| {
@@ -13644,6 +13807,8 @@ impl ShelluneView {
                                 metrics,
                             )
                             .id("settings.ai.editor.cancel")
+                            .track_focus(&editor.action_focus[1])
+                            .focus(super::files_focus_ring)
                             .debug_selector(|| "settings.ai.editor.cancel".to_owned())
                             .when(!save_pending, |button| {
                                 button.on_click(cx.listener(|this, _event, window, cx| {
@@ -13673,6 +13838,8 @@ impl ShelluneView {
                                 metrics,
                             )
                             .id("settings.ai.editor.save")
+                            .track_focus(&editor.action_focus[2])
+                            .focus(super::files_focus_ring)
                             .debug_selector(|| "settings.ai.editor.save".to_owned())
                             .when(!save_pending, |button| {
                                 button.on_click(cx.listener(|this, _event, window, cx| {
@@ -14427,7 +14594,7 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_model_tooltip_for_test(&self) -> Option<String> {
         self.ai_resolve_model_for(&self.ai_conversation_id())
-            .map(|resolved| resolved.full_name())
+            .map(|resolved| self.ai_model_label(&resolved))
     }
 
     /// The composer's token count and its tooltip for the conversation on screen, for
@@ -14604,6 +14771,15 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn ai_slash_cmd_for_test(&self, cx: &App) -> Option<String> {
+        self.ai_panel.settings_slash_editing.as_ref()?;
+        self.ai_panel
+            .settings_slash_cmd
+            .as_ref()
+            .map(|f| f.read(cx).text().to_owned())
+    }
+
+    #[cfg(test)]
     pub(crate) fn ai_provider_focused_field_for_test(
         &self,
         window: &Window,
@@ -14619,7 +14795,11 @@ impl ShelluneView {
         } else if editor.api_key.read(cx).focus_handle().is_focused(window) {
             Some("api_key")
         } else {
-            None
+            editor
+                .action_focus
+                .iter()
+                .position(|f| f.is_focused(window))
+                .map(|i| ["test", "cancel", "save"][i])
         }
     }
 }

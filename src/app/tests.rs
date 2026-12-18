@@ -50284,7 +50284,7 @@ fn t5_ai_provider_presets_protocol_url_tab_ring_and_test_connection(cx: &mut Tes
     assert!(cx.debug_bounds("settings.ai.presets").is_some());
     assert!(cx.debug_bounds("settings.ai.editor.test").is_some());
 
-    // Opening the editor auto-focuses Name, and Tab / Shift+Tab cycle the full 4-field ring.
+    // Opening the editor auto-focuses Name, and Tab / Shift+Tab reach the fields and actions.
     assert_eq!(
         cx.update(|window, app| view
             .read(app)
@@ -50312,20 +50312,24 @@ fn t5_ai_provider_presets_protocol_url_tab_ring_and_test_connection(cx: &mut Tes
             .ai_provider_focused_field_for_test(window, app)),
         Some("api_key")
     );
-    press_key(cx, "tab");
-    assert_eq!(
-        cx.update(|window, app| view
-            .read(app)
-            .ai_provider_focused_field_for_test(window, app)),
-        Some("name")
-    );
-    press_key(cx, "shift-tab");
-    assert_eq!(
-        cx.update(|window, app| view
-            .read(app)
-            .ai_provider_focused_field_for_test(window, app)),
-        Some("api_key")
-    );
+    for (key, expected) in [
+        ("tab", "test"),
+        ("tab", "cancel"),
+        ("tab", "save"),
+        ("tab", "name"),
+        ("shift-tab", "save"),
+        ("shift-tab", "cancel"),
+        ("shift-tab", "test"),
+        ("shift-tab", "api_key"),
+    ] {
+        press_key(cx, key);
+        assert_eq!(
+            cx.update(|window, app| view
+                .read(app)
+                .ai_provider_focused_field_for_test(window, app)),
+            Some(expected)
+        );
+    }
 
     // Presets populate protocol, Base URL, and default name.
     click(cx, "settings.ai.preset.anthropic");
