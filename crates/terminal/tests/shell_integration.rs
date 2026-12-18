@@ -46,7 +46,11 @@ impl Scratch {
         std::fs::create_dir_all(root.join("home/work")).unwrap();
         // macOS hands out /var/folders/..., which is a link to /private/var/...;
         // the shell reports the real path.
-        Self(root.canonicalize().unwrap())
+        // On Windows canonicalize adds a \\?\ prefix, which breaks relative
+        // Set-Location calls in PowerShell. Keep the drive path from temp_dir.
+        #[cfg(not(windows))]
+        let root = root.canonicalize().unwrap();
+        Self(root)
     }
 
     fn home(&self) -> PathBuf {
