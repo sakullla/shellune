@@ -2051,3 +2051,27 @@ fn serial_baud_switch_invalidates_pending_mcp_commands(cx: &mut TestAppContext) 
         reply.body
     );
 }
+
+#[gpui::test]
+fn serial_reopen_blocks_tab_detach_only_until_the_link_is_ready(cx: &mut TestAppContext) {
+    let dir = TempDir::new("serial-reopen-detach");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx, session, _peer) = serial_approval_window(cx, &dir, &secrets);
+    let (link, _device, _next_peer) = scripted_serial();
+    let tab = cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let tab = view.workspace().layout().active_tab_id().unwrap();
+            view.queue_scripted_serial_for_test("COM3", link);
+            view.switch_serial_baud_for_test(session, 9600, cx);
+            assert!(view.detach_tab(tab, cx).is_none());
+            tab
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            assert!(view.pane_of(session).unwrap().read(cx).is_live());
+            assert!(view.detach_tab(tab, cx).is_some());
+        })
+    });
+}

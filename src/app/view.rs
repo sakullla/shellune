@@ -10089,8 +10089,8 @@ impl ShelluneView {
         });
     }
 
-    /// Whether `tab_id` currently owns a session still completing its connection handshake
-    /// (`self.attempts`), which cannot safely be detached mid-handshake (R5).
+    /// A pending handshake or serial open completes on this window. Moving its
+    /// tab before the callback runs would leave the new window waiting forever.
     pub(super) fn tab_has_connecting_attempt(&self, tab_id: TabId) -> bool {
         let Some(tab) = self
             .workspace
@@ -10101,9 +10101,13 @@ impl ShelluneView {
         else {
             return false;
         };
-        tab.session_ids()
-            .iter()
-            .any(|id| self.attempts.iter().any(|attempt| attempt.id == *id))
+        tab.session_ids().iter().any(|id| {
+            self.attempts.iter().any(|attempt| attempt.id == *id)
+                || self.workspace.session(*id).is_some_and(|session| {
+                    matches!(session.kind(), SessionKind::Serial { .. })
+                        && session.state().is_pending()
+                })
+        })
     }
 
     /// Detaches one tab and all of its live sessions (terminal/desktop panes, SFTP file
