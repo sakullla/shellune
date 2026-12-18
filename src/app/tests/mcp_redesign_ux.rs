@@ -618,7 +618,7 @@ fn minimizing_a_review_returns_to_the_terminal_without_approving(cx: &mut TestAp
     });
     cx.run_until_parked();
     click(cx, "mcp.approval.toggle");
-    assert!(cx.debug_bounds("mcp.approval.approve").is_none());
+    assert!(cx.update(|_, app| view.read(app).mcp_review_minimized_for_test()));
     assert!(cx.debug_bounds("mcp.approval.countdown").is_some());
     assert!(cx.update(|window, app| {
         view.read(app)
@@ -639,4 +639,52 @@ fn minimizing_a_review_returns_to_the_terminal_without_approving(cx: &mut TestAp
         mcp_injected_decision(&mut call),
         Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
     ));
+}
+
+#[gpui::test]
+fn a_cancelled_clients_reason_is_not_sent_to_the_next_client(cx: &mut TestAppContext) {
+    use shellune_mcp::ApprovalGate as _;
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    let (gate, mut receiver) = shellune_mcp::approval_channel();
+    let request = |client: &str| {
+        gate.request_approval(shellune_mcp::ApprovalRequest {
+            request_id: uuid::Uuid::new_v4(),
+            caller: shellune_mcp::McpCallerInfo {
+                client_name: client.to_owned(),
+                client_version: None,
+                session_id: client.to_owned(),
+            },
+            operation: shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+                session_id: session.to_string(),
+                session_label: "web".to_owned(),
+                command: "pwd".to_owned(),
+            },
+            timeout_secs: 120,
+        })
+    };
+    let mut first = request("first");
+    let mut second = request("second");
+    let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+    for call in [&mut first, &mut second] {
+        assert!(call.as_mut().poll(&mut poll).is_pending());
+        let pending = receiver.try_recv().unwrap();
+        cx.update(|_, app| view.update(app, |v, cx| v.mcp_push_approval_for_test(pending, cx)));
+    }
+    cx.run_until_parked();
+    click(cx, "mcp.approval.deny_menu");
+    click(cx, "mcp.approval.deny_menu.option.0");
+    cx.simulate_input("private first client reason");
+    drop(first);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(!cx.update(|_, app| view.read(app).mcp_deny_reason_shown_for_test()));
+    click(cx, "mcp.approval.deny");
+    let std::task::Poll::Ready(Ok(shellune_mcp::ApprovalDecision::Denied { reason })) =
+        second.as_mut().poll(&mut poll)
+    else {
+        panic!("second request did not receive its own rejection")
+    };
+    assert!(!reason.unwrap_or_default().contains("private"));
 }

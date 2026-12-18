@@ -621,7 +621,7 @@ fn an_allow_listed_command_runs_without_a_card_and_others_still_ask(cx: &mut Tes
     let records = tool_records(cx, &view);
     assert_eq!(
         records.last().map(|record| record.status.as_str()),
-        Some("ok")
+        Some("submitted")
     );
 
     server.enqueue(tool_call_reply(
@@ -1065,19 +1065,146 @@ fn long_ai_commands_copy_in_full_and_keep_the_decisions_visible(cx: &mut TestApp
             assert_fits_inside(bounds_of(cx, selector), viewport, selector);
         }
     }
-    cx.update(|window, app| view.update(app, |v, cx| v.focus_ai_prompt_for_test(window, cx)));
-    cx.simulate_keystrokes("shift-tab tab escape");
+    cx.update(|window, app| {
+        window.activate_window();
+        view.update(app, |v, cx| v.focus_ai_prompt_for_test(window, cx));
+    });
+    redraw(cx);
+    press_key(cx, "shift-tab");
+    assert!(
+        cx.update(|window, app| view.read(app).ai_deny_focused_for_test(window)),
+        "enter review on deny"
+    );
+    press_key(cx, "tab");
+    assert!(
+        !cx.update(|window, app| view.read(app).ai_deny_focused_for_test(window)),
+        "tab to next action"
+    );
+    press_key(cx, "escape");
     assert!(
         pending_tool(cx, &view).is_some(),
         "leaving the review did not execute the command"
     );
-    cx.simulate_keystrokes("shift-tab enter");
-    cx.simulate_event(gpui::KeyUpEvent {
-        keystroke: gpui::Keystroke::parse("enter").unwrap(),
-    });
+    press_key(cx, "shift-tab");
+    redraw(cx);
+    assert!(
+        cx.update(|window, app| view.read(app).ai_deny_focused_for_test(window)),
+        "return to deny"
+    );
+    press_key(cx, "enter");
+    release_key(cx, "enter");
+    cx.run_until_parked();
+    assert!(
+        pending_tool(cx, &view).is_none(),
+        "Enter rejected the command"
+    );
     wait_for_ai_stream(cx, &view);
     assert!(!sent_contains(
         &sent_bytes(cx, &view, session),
         "review-line-"
     ));
+}
+
+#[gpui::test]
+fn a_non_object_read_uses_the_reviewed_session_after_switching_tabs(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-review-ai-read-origin");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let mut policy = ToolPolicy::default();
+    policy.set_grant(Capability::ReadTerminal, Grant::Ask);
+    let (view, cx, first) = assistant_with_live_terminal(cx, &dir, &secrets, &server, Some(policy));
+    click(cx, "nav.hosts");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.connect");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.script_remote_attempt(
+                vec![
+                    shellune_ssh::RemoteEvent::Connected,
+                    shellune_ssh::RemoteEvent::Data(b"unreviewed-session-output\r\n".to_vec()),
+                ],
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| view.update(app, |v, cx| v.pump_remote_once(cx)));
+    cx.run_until_parked();
+    let second = cx.update(|_, app| view.read(app).active_session().unwrap());
+    assert_ne!(first, second);
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.ai_set_assistant_mode(true, cx);
+        })
+    });
+    cx.run_until_parked();
+    server.enqueue(tool_call_reply(
+        "read",
+        "read_terminal_output",
+        serde_json::Value::Null,
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Done."],
+    ));
+    send(cx, &view, "Read the terminal");
+    wait_for_pending_here(cx, &view, "read_terminal_output");
+    show_remote_terminal(cx, &view, second);
+    cx.update(|_, app| view.update(app, |v, cx| v.open_ai_panel(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(second)
+    );
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    let result = tool_results(&server);
+    assert!(result[0].contains("policy-marker-output"), "{result:?}");
+    assert!(!result[0].contains("unreviewed-session-output"));
+}
+
+#[gpui::test]
+fn waiting_for_a_shell_exit_distinguishes_failure_success_and_timeout(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-review-shell-exit");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, session) = assistant_with_live_terminal(cx, &dir, &secrets, &server, None);
+    for (command, exit, status) in [
+        ("false", Some(1), "error"),
+        ("true", Some(0), "ok"),
+        ("sleep 10", None, "command_timed_out"),
+    ] {
+        server.enqueue(tool_call_reply(
+            "execute",
+            "execute_terminal_command",
+            serde_json::json!({
+                "command": command,
+                "wait_for_completion": true,
+                "wait_timeout_secs": 1,
+            }),
+        ));
+        server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+            "Local-model",
+            &["Received."],
+        ));
+        send(cx, &view, command);
+        wait_for_pending_here(cx, &view, "execute_terminal_command");
+        click(cx, "ai.approval.approve");
+        assert!(sent_contains(&sent_bytes(cx, &view, session), command));
+        if let Some(code) = exit {
+            feed_session(
+                cx,
+                &view,
+                session,
+                &block_bytes(command, "", &format!("133;D;{code}")),
+            );
+        }
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        wait_for_ai_stream(cx, &view);
+        let records = tool_records(cx, &view);
+        assert_eq!(records.last().unwrap().status, status, "{command}");
+    }
 }

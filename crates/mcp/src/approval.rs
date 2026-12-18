@@ -132,6 +132,9 @@ pub enum ApprovalOperation {
         /// Optional group path label.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<String>,
+        /// Local-only guard against saved account or route changes.
+        #[serde(skip)]
+        review_fingerprint: Option<[u8; 32]>,
     },
     /// Write UTF-8 text to a remote file over an existing multiplexed SSH SFTP session.
     SftpWriteFile {
@@ -235,6 +238,20 @@ pub enum EditedApprovalPayload {
 }
 
 impl ApprovalOperation {
+    /// Use the same host snapshot for the AI panel and external client approvals.
+    #[must_use]
+    pub fn connect_host(host: crate::backend::McpHostSummary) -> Self {
+        Self::ConnectHost {
+            host_id: host.id,
+            host_name: host.name,
+            protocol: host.protocol,
+            address: host.address,
+            port: host.port,
+            group: host.group,
+            review_fingerprint: host.review_fingerprint,
+        }
+    }
+
     /// MCP tool name associated with this operation.
     #[must_use]
     pub const fn tool_name(&self) -> &'static str {
@@ -368,9 +385,9 @@ impl ApprovalOperation {
                 ..
             } => {
                 let host = if session_label.trim().is_empty() {
-                    session_id.as_str()
+                    session_id.clone()
                 } else {
-                    session_label.as_str()
+                    format!("{session_label} ({session_id})")
                 };
                 format!("{host}:{remote_path}")
             }
@@ -381,9 +398,9 @@ impl ApprovalOperation {
                 to_path,
             } => {
                 let host = if session_label.trim().is_empty() {
-                    session_id.as_str()
+                    session_id.clone()
                 } else {
-                    session_label.as_str()
+                    format!("{session_label} ({session_id})")
                 };
                 format!("{host}:{from_path} -> {to_path}")
             }

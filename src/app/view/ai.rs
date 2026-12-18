@@ -91,6 +91,9 @@ const AI_MODEL_DROPDOWN_MAX_HEIGHT: f32 = 200.0;
 const AI_RULE_AREA_MAX_HEIGHT: f32 = 120.0;
 const AI_APPROVAL_PAYLOAD_MAX_HEIGHT: f32 = 140.0;
 const AI_APPROVAL_BODY_MAX_HEIGHT: f32 = 160.0;
+/// Reserve the panel header, conversation tools and composer on short screens.
+const AI_APPROVAL_CHROME_HEIGHT: f32 = 360.0;
+const AI_APPROVAL_BODY_MIN_HEIGHT: f32 = 64.0;
 const AI_TOOL_SUMMARY_MAX_HEIGHT: f32 = 120.0;
 const AI_OPTION_FIELD_WIDTH: f32 = 156.0;
 const AI_FIND_BAR_MAX_WIDTH: f32 = 240.0;
@@ -891,6 +894,19 @@ impl ShelluneView {
             return true;
         }
         let conv_id = self.ai_conversation_id();
+        // The window captures Escape before focused children. Leave the review
+        // without closing the enclosing panel or answering the pending call.
+        if self
+            .ai_panel
+            .streams
+            .get(&conv_id)
+            .and_then(|stream| stream.current_approval.as_ref())
+            .is_some_and(|pending| pending.review_focus.contains_focused(window, cx))
+            && let Some(area) = self.ai_panel.prompt.as_ref()
+        {
+            window.focus(area.read(cx).focus_handle());
+            return true;
+        }
         let has_messages = self
             .ai_history
             .get(&conv_id)
@@ -3542,7 +3558,7 @@ impl ShelluneView {
                     input_summary,
                     started,
                     rx,
-                    |val| serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
                     cx,
                 );
             }
@@ -3684,7 +3700,7 @@ impl ShelluneView {
         input_summary: Option<String>,
         started: Instant,
         rx: oneshot::Receiver<Result<T, shellune_mcp::McpBackendError>>,
-        encode: impl FnOnce(T) -> String + 'static,
+        encode: impl FnOnce(T) -> (String, &'static str) + 'static,
         cx: &mut Context<Self>,
     ) {
         let expected_request_id = self.ai_panel.streams.get_mut(conv_id).map(|stream| {
@@ -3706,18 +3722,18 @@ impl ShelluneView {
                 let dur = started.elapsed().as_millis() as u64;
                 match res {
                     Ok(Ok(val)) => {
-                        let raw_json = encode(val);
+                        let (raw_json, status) = encode(val);
                         let token = this.mcp.token();
                         let scrubbed = redact_sensitive_text_with_secret(&raw_json, token.as_ref());
                         this.ai_finish_tool_call(
                             &conv_owned,
                             call,
                             target,
-                            "ok",
+                            status,
                             input_summary,
                             scrubbed.text,
                             scrubbed.redacted,
-                            false,
+                            status == "error",
                             dur,
                             cx,
                         );
@@ -3921,6 +3937,7 @@ impl ShelluneView {
         if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
             stream.current_approval = Some(AiPendingToolApproval {
                 session_tag,
+                review_focus: cx.focus_handle().tab_stop(false),
                 deny_focus: cx.focus_handle().tab_stop(true),
                 editing: false,
                 options_open: false,
@@ -4080,14 +4097,7 @@ impl ShelluneView {
                     .internal_tool_preflight_connect_host(&host_id)
                     .map_err(|e| e.to_string())?;
                 Ok((
-                    ApprovalOperation::ConnectHost {
-                        host_id: summary.id,
-                        host_name: summary.name,
-                        protocol: summary.protocol,
-                        address: summary.address,
-                        port: summary.port,
-                        group: summary.group,
-                    },
+                    ApprovalOperation::connect_host(summary),
                     ApprovalContext::default(),
                     None,
                 ))
@@ -4333,12 +4343,12 @@ impl ShelluneView {
             ..
         } = pending.operation
         {
-            if let Some(object) = args.as_object_mut() {
-                object.insert(
-                    "session_id".to_owned(),
-                    serde_json::Value::String(session_id),
-                );
+            // Even a model that sent null or an array must not fall back to
+            // whichever tab became active while the decision was pending.
+            if !args.is_object() {
+                args = serde_json::json!({});
             }
+            args["session_id"] = serde_json::Value::String(session_id);
             self.ai_execute_read_only_tool(conv_id, pending.call, args, cx);
         }
     }
@@ -4568,7 +4578,17 @@ impl ShelluneView {
                     input_summary,
                     started,
                     rx,
-                    |val| serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                    |val| {
+                        use shellune_mcp::CommandStatus;
+                        let status = match val.command_status() {
+                            CommandStatus::Submitted => "submitted",
+                            CommandStatus::Succeeded => "ok",
+                            CommandStatus::Failed => "error",
+                            CommandStatus::Unknown => "command_unknown",
+                            CommandStatus::TimedOut => "command_timed_out",
+                        };
+                        ai_serialized_tool_result(serde_json::to_string(&val), status)
+                    },
                     cx,
                 );
             }
@@ -4723,7 +4743,7 @@ impl ShelluneView {
                     input_summary,
                     started,
                     rx,
-                    |val| serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
                     cx,
                 );
             }
@@ -4741,7 +4761,7 @@ impl ShelluneView {
                     input_summary,
                     started,
                     rx,
-                    |val| serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
                     cx,
                 );
             }
@@ -4760,7 +4780,7 @@ impl ShelluneView {
                     input_summary,
                     started,
                     rx,
-                    |val| serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
                     cx,
                 );
             }
@@ -4779,7 +4799,7 @@ impl ShelluneView {
                     input_summary,
                     started,
                     rx,
-                    |val| serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
                     cx,
                 );
             }
@@ -4798,7 +4818,7 @@ impl ShelluneView {
                     input_summary,
                     started,
                     rx,
-                    |val| serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
                     cx,
                 );
             }
@@ -4816,7 +4836,7 @@ impl ShelluneView {
                     input_summary,
                     started,
                     rx,
-                    |val| serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
                     cx,
                 );
             }
@@ -7590,7 +7610,11 @@ impl ShelluneView {
         } else {
             Icon::ChevronRight
         };
+        let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
         let (status_label, status_tone) = match record.status.as_str() {
+            "submitted" => (words.submitted, Tone::Info),
+            "command_unknown" => (words.command_unknown, Tone::Warning),
+            "command_timed_out" => (words.command_timed_out, Tone::Warning),
             "ok" => (strings.tool_status_ok, Tone::Positive),
             "denied" => (strings.tool_status_denied, Tone::Warning),
             "cancelled" => (strings.tool_status_cancelled, Tone::Warning),
@@ -7791,9 +7815,12 @@ impl ShelluneView {
             AiPendingOperation::Write(op) => super::mcp::mcp_operation_label(shared, op),
         };
         let mut target = ai_pending_target_label(&pending.operation);
+        if let Some(endpoint) = self.approval_endpoint(pending.session_tag, cx) {
+            target = format!("{endpoint} · {target}");
+        }
         if let Some(sid) = pending.operation.session_id() {
             target.push_str(" · ");
-            target.extend(sid.chars().take(8));
+            target.push_str(sid);
         }
         let target = copy::fill(strings.approval_target, &[("target", &target)]);
         let payload = match &pending.operation {
@@ -7959,7 +7986,12 @@ impl ShelluneView {
             .min_h_0()
             .w_full()
             .min_w_0()
-            .max_h(metrics.scale(AI_APPROVAL_BODY_MAX_HEIGHT))
+            .max_h(
+                (self.viewport_height - metrics.scale(AI_APPROVAL_CHROME_HEIGHT)).clamp(
+                    metrics.scale(AI_APPROVAL_BODY_MIN_HEIGHT),
+                    metrics.scale(AI_APPROVAL_BODY_MAX_HEIGHT),
+                ),
+            )
             .overflow_y_scroll()
             .gap(metrics.scale(spacing::HALF));
         body = body.child(
@@ -7967,6 +7999,11 @@ impl ShelluneView {
                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
                 .debug_selector(|| "ai.approval.target".to_owned()),
         );
+        if let AiPendingOperation::Write(op) = &pending.operation
+            && let Some(detail) = super::mcp::approval_scope_detail(op, words, shared)
+        {
+            body = body.child(caption(detail).debug_selector(|| "ai.approval.scope".to_owned()));
+        }
         if pending.options_open {
             let conv = conv_id.to_owned();
             body =
@@ -8207,27 +8244,19 @@ impl ShelluneView {
             .bg(theme::swatch(palette::RAISED))
             .overflow_hidden()
             .tab_group()
-            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+            .track_focus(&pending.review_focus)
+            .capture_key_down(cx.listener(|_view, event: &KeyDownEvent, window, cx| {
                 let m = &event.keystroke.modifiers;
                 if m.control || m.alt || m.platform {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "tab" => {
-                        cx.stop_propagation();
-                        if m.shift {
-                            window.focus_prev();
-                        } else {
-                            window.focus_next();
-                        }
+                if event.keystroke.key == "tab" {
+                    cx.stop_propagation();
+                    if m.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
                     }
-                    "escape" => {
-                        if let Some(area) = view.ai_panel.prompt.as_ref() {
-                            cx.stop_propagation();
-                            window.focus(area.read(cx).focus_handle());
-                        }
-                    }
-                    _ => {}
                 }
             }))
             .debug_selector(|| "ai.approval.card".to_owned())
@@ -14136,6 +14165,15 @@ impl ShelluneView {
         self.ai_panel.context.chips().len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn ai_deny_focused_for_test(&self, window: &Window) -> bool {
+        self.ai_panel
+            .streams
+            .get(&self.ai_conversation_id())
+            .and_then(|stream| stream.current_approval.as_ref())
+            .is_some_and(|pending| pending.deny_focus.is_focused(window))
+    }
+
     /// Name of the tool currently paused for inline human approval in `conv_id`, for a test.
     #[cfg(test)]
     pub(crate) fn ai_pending_approval_tool_for_test(&self, conv_id: &str) -> Option<String> {
@@ -14628,6 +14666,16 @@ fn truncate_tool_summary(text: &str) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+fn ai_serialized_tool_result(
+    result: serde_json::Result<String>,
+    status: &'static str,
+) -> (String, &'static str) {
+    match result {
+        Ok(json) => (json, status),
+        Err(_) => ("Failed to serialize tool result".to_owned(), "error"),
     }
 }
 

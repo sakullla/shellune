@@ -866,6 +866,8 @@ impl AiPendingOperation {
 pub struct AiPendingToolApproval {
     /// A session ID survives reconnect, but its process generation changes.
     pub session_tag: Option<shellune_core::EventTag>,
+    /// Lets the window Escape handler leave the review before closing the AI panel.
+    pub review_focus: FocusHandle,
     pub deny_focus: FocusHandle,
     pub editing: bool,
     pub options_open: bool,

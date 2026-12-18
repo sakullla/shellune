@@ -92,9 +92,52 @@ pub struct McpHostSummary {
     /// Optional group path label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Local-only digest of the saved record and its ordered jump hosts.
+    /// This keeps login identity changes detectable without disclosing usernames.
+    #[serde(skip)]
+    pub review_fingerprint: Option<[u8; 32]>,
 }
 
 impl McpHostSummary {
+    /// Bind a connection review to all settings used by the dialer.
+    ///
+    /// # Errors
+    /// Returns an error if the local route cannot be represented for comparison.
+    pub fn for_review(
+        record: &ConnectionRecord,
+        lookup: impl Fn(shellune_core::HostId) -> Option<ConnectionRecord>,
+    ) -> Result<Self, McpBackendError> {
+        use sha2::{Digest, Sha256};
+        let jumps = match record {
+            ConnectionRecord::Ssh(host) => host.jumps(),
+            ConnectionRecord::Telnet(host) => host.jumps(),
+            _ => &[],
+        };
+        let route = jumps.iter().map(|id| lookup(*id)).collect::<Vec<_>>();
+        let bytes =
+            serde_json::to_vec(&(record, route)).map_err(|_| McpBackendError::Internal {
+                reason: "Could not verify saved connection settings".to_owned(),
+            })?;
+        Ok(Self {
+            review_fingerprint: Some(Sha256::digest(bytes).into()),
+            ..Self::from_connection(record)
+        })
+    }
+
+    /// Validate the desensitized endpoint again where the connection is opened.
+    ///
+    /// # Errors
+    /// Returns an error if any reviewed connection detail changed.
+    pub fn validate_reviewed_target(&self, reviewed: &Self) -> Result<(), McpBackendError> {
+        if self.review_fingerprint.is_some() && self == reviewed {
+            Ok(())
+        } else {
+            Err(McpBackendError::InvalidInput {
+                reason: "The saved host changed after review. Request a new connection.".to_owned(),
+            })
+        }
+    }
+
     /// Builds a desensitized summary from any saved [`ConnectionRecord`].
     #[must_use]
     pub fn from_connection(record: &ConnectionRecord) -> Self {
@@ -107,6 +150,7 @@ impl McpHostSummary {
                 address: Some(rdp.address().to_owned()),
                 port: Some(rdp.port().get()),
                 group: record.group_text(),
+                review_fingerprint: None,
             },
             ConnectionRecord::Vnc(vnc) => Self {
                 id: vnc.id().to_string(),
@@ -115,6 +159,7 @@ impl McpHostSummary {
                 address: Some(vnc.address().to_owned()),
                 port: Some(vnc.port().get()),
                 group: record.group_text(),
+                review_fingerprint: None,
             },
             ConnectionRecord::Serial(serial) => Self {
                 id: serial.id().to_string(),
@@ -123,6 +168,7 @@ impl McpHostSummary {
                 address: Some(serial.device().to_owned()),
                 port: None,
                 group: record.group_text(),
+                review_fingerprint: None,
             },
             ConnectionRecord::Telnet(telnet) => Self {
                 id: telnet.id().to_string(),
@@ -131,6 +177,7 @@ impl McpHostSummary {
                 address: Some(telnet.address().to_owned()),
                 port: Some(telnet.port().get()),
                 group: record.group_text(),
+                review_fingerprint: None,
             },
         }
     }
@@ -145,6 +192,7 @@ impl McpHostSummary {
             address: Some(host.address().to_owned()),
             port: Some(host.port().get()),
             group: host.group_text(),
+            review_fingerprint: None,
         }
     }
 }
@@ -233,6 +281,26 @@ pub struct TerminalSessionPreflight {
     pub label: String,
     /// Whether the pane is currently in alternate-screen TUI mode.
     pub is_alternate_screen: bool,
+}
+
+impl TerminalSessionPreflight {
+    /// Check the tag accompanying the captured transport before performing any I/O.
+    ///
+    /// # Errors
+    /// Rejects unavailable or replaced processes even if the tab was reused.
+    pub fn validate_reviewed_session(
+        &self,
+        session_id: &str,
+        reviewed: Option<shellune_core::EventTag>,
+    ) -> Result<(), McpBackendError> {
+        if reviewed.is_some() && reviewed == self.session_tag {
+            Ok(())
+        } else {
+            Err(McpBackendError::SessionClosed {
+                session_id: session_id.to_owned(),
+            })
+        }
+    }
 }
 
 /// One OSC 133/633 command block returned by `read_command_blocks` (R7, R8).
@@ -546,7 +614,41 @@ pub struct ExecuteCommandResult {
     pub redacted: bool,
 }
 
+/// What the shell has actually confirmed about a submitted command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandStatus {
+    /// The terminal accepted input. Execution has not been verified.
+    Submitted,
+    /// The wait ended before a result was available.
+    TimedOut,
+    /// No exit code is available, for example after output became idle.
+    Unknown,
+    /// Confirmed exit code zero.
+    Succeeded,
+    /// The shell reported a nonzero exit code or submission failed.
+    Failed,
+}
+
 impl ExecuteCommandResult {
+    /// Output settling alone cannot prove a successful exit.
+    #[must_use]
+    pub fn command_status(&self) -> CommandStatus {
+        if !self.submitted {
+            CommandStatus::Failed
+        } else if self.timed_out == Some(true)
+            || self.completion_source.as_deref() == Some("timed_out")
+        {
+            CommandStatus::TimedOut
+        } else {
+            match (self.completed, self.exit_code) {
+                (Some(true), Some(0)) => CommandStatus::Succeeded,
+                (_, Some(code)) if code != 0 => CommandStatus::Failed,
+                (None, None) => CommandStatus::Submitted,
+                _ => CommandStatus::Unknown,
+            }
+        }
+    }
+
     /// Builds a fire-and-forget submission result without completion wait fields.
     #[must_use]
     pub fn submitted(
@@ -967,6 +1069,7 @@ pub trait McpBackend: Send + Sync + 'static {
     fn sftp_write_file(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         path: String,
         content: String,
     ) -> BoxFuture<'_, Result<McpSftpWriteFileResult, McpBackendError>> {
@@ -984,6 +1087,7 @@ pub trait McpBackend: Send + Sync + 'static {
     fn sftp_upload_file(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         local_path: String,
         remote_path: String,
     ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
@@ -1001,6 +1105,7 @@ pub trait McpBackend: Send + Sync + 'static {
     fn sftp_download_file(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         remote_path: String,
         local_path: String,
     ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
@@ -1018,6 +1123,7 @@ pub trait McpBackend: Send + Sync + 'static {
     fn sftp_delete_path(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         path: String,
         recursive: bool,
     ) -> BoxFuture<'_, Result<McpSftpDeleteResult, McpBackendError>> {
@@ -1035,6 +1141,7 @@ pub trait McpBackend: Send + Sync + 'static {
     fn sftp_rename_path(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         from_path: String,
         to_path: String,
     ) -> BoxFuture<'_, Result<McpSftpRenameResult, McpBackendError>> {
@@ -1066,9 +1173,9 @@ pub trait McpBackend: Send + Sync + 'static {
     /// Called only AFTER interactive user approval succeeds.
     fn connect_host(
         &self,
-        host_id: String,
+        reviewed: McpHostSummary,
     ) -> BoxFuture<'_, Result<McpSessionSummary, McpBackendError>> {
-        let _ = host_id;
+        let _ = reviewed;
         Box::pin(async move {
             Err(McpBackendError::Internal {
                 reason: "connect_host is not wired yet".to_owned(),

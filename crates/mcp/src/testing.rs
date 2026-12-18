@@ -120,6 +120,20 @@ impl MockMcpBackend {
     }
 }
 
+fn mock_host_for_review(
+    state: &MockBackendState,
+    host_id: String,
+) -> Result<McpHostSummary, McpBackendError> {
+    let record = state
+        .hosts
+        .iter()
+        .find(|host| host.id().to_string() == host_id)
+        .ok_or(McpBackendError::HostNotFound { host_id })?;
+    McpHostSummary::for_review(record, |id| {
+        state.hosts.iter().find(|host| host.id() == id).cloned()
+    })
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -852,6 +866,7 @@ impl McpBackend for MockMcpBackend {
     fn sftp_write_file(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         path: String,
         content: String,
     ) -> BoxFuture<'_, Result<McpSftpWriteFileResult, McpBackendError>> {
@@ -876,6 +891,7 @@ impl McpBackend for MockMcpBackend {
     fn sftp_upload_file(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         local_path: String,
         remote_path: String,
     ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
@@ -902,6 +918,7 @@ impl McpBackend for MockMcpBackend {
     fn sftp_download_file(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         remote_path: String,
         local_path: String,
     ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
@@ -935,6 +952,7 @@ impl McpBackend for MockMcpBackend {
     fn sftp_delete_path(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         path: String,
         recursive: bool,
     ) -> BoxFuture<'_, Result<McpSftpDeleteResult, McpBackendError>> {
@@ -981,6 +999,7 @@ impl McpBackend for MockMcpBackend {
     fn sftp_rename_path(
         &self,
         session_id: String,
+        _reviewed: Option<shellune_core::EventTag>,
         from_path: String,
         to_path: String,
     ) -> BoxFuture<'_, Result<McpSftpRenameResult, McpBackendError>> {
@@ -1013,35 +1032,22 @@ impl McpBackend for MockMcpBackend {
             let guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let summary = guard
-                .hosts
-                .iter()
-                .map(McpHostSummary::from_connection)
-                .find(|h| h.id == host_id);
-            match summary {
-                Some(host) => Ok(host),
-                None => Err(McpBackendError::HostNotFound { host_id }),
-            }
+            mock_host_for_review(&guard, host_id)
         })
     }
 
     fn connect_host(
         &self,
-        host_id: String,
+        reviewed: McpHostSummary,
     ) -> BoxFuture<'_, Result<McpSessionSummary, McpBackendError>> {
+        let host_id = reviewed.id.clone();
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let mut guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(host) = guard
-                .hosts
-                .iter()
-                .map(McpHostSummary::from_connection)
-                .find(|h| h.id == host_id)
-            else {
-                return Err(McpBackendError::HostNotFound { host_id });
-            };
+            let host = mock_host_for_review(&guard, host_id.clone())?;
+            host.validate_reviewed_target(&reviewed)?;
             guard.connected_host_ids.push(host_id.clone());
             let new_id = format!("sess-conn-{}", guard.connected_host_ids.len());
             let summary = McpSessionSummary {

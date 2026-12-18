@@ -235,7 +235,7 @@ pub enum McpBackendCall {
         reply: oneshot::Sender<Result<McpHostSummary, McpBackendError>>,
     },
     ConnectHost {
-        host_id: String,
+        reviewed: McpHostSummary,
         reply: oneshot::Sender<Result<McpSessionSummary, McpBackendError>>,
     },
 }
@@ -571,6 +571,17 @@ impl GpuiMcpBackend {
             reply,
         })
         .await
+    }
+
+    /// Validate the generation that supplied this exact transport before opening SFTP.
+    async fn resolve_reviewed_sftp_transport(
+        queue: Arc<McpAsyncQueue<McpBackendCall>>,
+        session_id: &str,
+        reviewed: Option<shellune_core::EventTag>,
+    ) -> Result<SharedSshTransport, McpBackendError> {
+        let (transport, live) = Self::resolve_sftp_transport(queue, session_id.to_owned()).await?;
+        live.validate_reviewed_session(session_id, reviewed)?;
+        Ok(transport)
     }
 }
 
@@ -910,12 +921,14 @@ impl McpBackend for GpuiMcpBackend {
     fn sftp_write_file(
         &self,
         session_id: String,
+        reviewed: Option<shellune_core::EventTag>,
         path: String,
         content: String,
     ) -> BoxFuture<'_, Result<McpSftpWriteFileResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(async move {
-            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            let transport =
+                Self::resolve_reviewed_sftp_transport(queue, &session_id, reviewed).await?;
             exec_sftp_write_file(transport, session_id, path, content).await
         })
     }
@@ -923,12 +936,14 @@ impl McpBackend for GpuiMcpBackend {
     fn sftp_upload_file(
         &self,
         session_id: String,
+        reviewed: Option<shellune_core::EventTag>,
         local_path: String,
         remote_path: String,
     ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(async move {
-            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            let transport =
+                Self::resolve_reviewed_sftp_transport(queue, &session_id, reviewed).await?;
             exec_sftp_upload_file(transport, session_id, local_path, remote_path).await
         })
     }
@@ -936,12 +951,14 @@ impl McpBackend for GpuiMcpBackend {
     fn sftp_download_file(
         &self,
         session_id: String,
+        reviewed: Option<shellune_core::EventTag>,
         remote_path: String,
         local_path: String,
     ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(async move {
-            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            let transport =
+                Self::resolve_reviewed_sftp_transport(queue, &session_id, reviewed).await?;
             exec_sftp_download_file(transport, session_id, remote_path, local_path).await
         })
     }
@@ -949,12 +966,14 @@ impl McpBackend for GpuiMcpBackend {
     fn sftp_delete_path(
         &self,
         session_id: String,
+        reviewed: Option<shellune_core::EventTag>,
         path: String,
         recursive: bool,
     ) -> BoxFuture<'_, Result<McpSftpDeleteResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(async move {
-            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            let transport =
+                Self::resolve_reviewed_sftp_transport(queue, &session_id, reviewed).await?;
             exec_sftp_delete_path(transport, session_id, path, recursive).await
         })
     }
@@ -962,12 +981,14 @@ impl McpBackend for GpuiMcpBackend {
     fn sftp_rename_path(
         &self,
         session_id: String,
+        reviewed: Option<shellune_core::EventTag>,
         from_path: String,
         to_path: String,
     ) -> BoxFuture<'_, Result<McpSftpRenameResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(async move {
-            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            let transport =
+                Self::resolve_reviewed_sftp_transport(queue, &session_id, reviewed).await?;
             exec_sftp_rename_path(transport, session_id, from_path, to_path).await
         })
     }
@@ -984,11 +1005,11 @@ impl McpBackend for GpuiMcpBackend {
 
     fn connect_host(
         &self,
-        host_id: String,
+        reviewed: McpHostSummary,
     ) -> BoxFuture<'_, Result<McpSessionSummary, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(Self::call(queue, |reply| McpBackendCall::ConnectHost {
-            host_id,
+            reviewed,
             reply,
         }))
     }
@@ -1012,6 +1033,12 @@ pub fn audit_event_to_record(event: &McpAuditEvent) -> McpAuditRecord {
         McpAuditOutcome::TimedOut => McpAuditRecordOutcome::TimedOut,
         McpAuditOutcome::Cancelled => McpAuditRecordOutcome::Cancelled,
         McpAuditOutcome::Failed => McpAuditRecordOutcome::Failed,
+        McpAuditOutcome::Submitted => McpAuditRecordOutcome::Submitted,
+        McpAuditOutcome::PolicySubmitted => McpAuditRecordOutcome::PolicySubmitted,
+        McpAuditOutcome::CommandTimedOut => McpAuditRecordOutcome::CommandTimedOut,
+        McpAuditOutcome::CommandUnknown => McpAuditRecordOutcome::CommandUnknown,
+        McpAuditOutcome::CommandSucceeded => McpAuditRecordOutcome::CommandSucceeded,
+        McpAuditOutcome::PolicyCommandSucceeded => McpAuditRecordOutcome::PolicyCommandSucceeded,
         McpAuditOutcome::PolicyApproved => McpAuditRecordOutcome::PolicyApproved,
     };
     McpAuditRecord {
@@ -1037,6 +1064,12 @@ pub fn audit_record_to_event(record: &McpAuditRecord) -> McpAuditEvent {
         McpAuditRecordOutcome::TimedOut => McpAuditOutcome::TimedOut,
         McpAuditRecordOutcome::Cancelled => McpAuditOutcome::Cancelled,
         McpAuditRecordOutcome::Failed => McpAuditOutcome::Failed,
+        McpAuditRecordOutcome::Submitted => McpAuditOutcome::Submitted,
+        McpAuditRecordOutcome::PolicySubmitted => McpAuditOutcome::PolicySubmitted,
+        McpAuditRecordOutcome::CommandTimedOut => McpAuditOutcome::CommandTimedOut,
+        McpAuditRecordOutcome::CommandUnknown => McpAuditOutcome::CommandUnknown,
+        McpAuditRecordOutcome::CommandSucceeded => McpAuditOutcome::CommandSucceeded,
+        McpAuditRecordOutcome::PolicyCommandSucceeded => McpAuditOutcome::PolicyCommandSucceeded,
         McpAuditRecordOutcome::PolicyApproved => McpAuditOutcome::PolicyApproved,
     };
     let id = Uuid::parse_str(record.id.trim()).unwrap_or_else(|_| Uuid::new_v4());
@@ -1093,7 +1126,7 @@ impl McpAuditFilter {
     }
 }
 
-fn outcome_wire_str(outcome: McpAuditOutcome) -> &'static str {
+pub(super) fn outcome_wire_str(outcome: McpAuditOutcome) -> &'static str {
     match outcome {
         McpAuditOutcome::ReadAllowed => "read_allowed",
         McpAuditOutcome::Approved => "approved",
@@ -1101,6 +1134,12 @@ fn outcome_wire_str(outcome: McpAuditOutcome) -> &'static str {
         McpAuditOutcome::TimedOut => "timed_out",
         McpAuditOutcome::Cancelled => "cancelled",
         McpAuditOutcome::Failed => "failed",
+        McpAuditOutcome::Submitted => "submitted",
+        McpAuditOutcome::PolicySubmitted => "policy_submitted",
+        McpAuditOutcome::CommandTimedOut => "command_timed_out",
+        McpAuditOutcome::CommandUnknown => "command_unknown",
+        McpAuditOutcome::CommandSucceeded => "command_succeeded",
+        McpAuditOutcome::PolicyCommandSucceeded => "policy_command_succeeded",
         McpAuditOutcome::PolicyApproved => "policy_approved",
     }
 }
@@ -2083,6 +2122,12 @@ mod tests {
     fn audit_record_conversion_round_trips_all_outcomes() {
         for outcome in [
             McpAuditOutcome::ReadAllowed,
+            McpAuditOutcome::Submitted,
+            McpAuditOutcome::PolicySubmitted,
+            McpAuditOutcome::CommandTimedOut,
+            McpAuditOutcome::CommandUnknown,
+            McpAuditOutcome::CommandSucceeded,
+            McpAuditOutcome::PolicyCommandSucceeded,
             McpAuditOutcome::Approved,
             McpAuditOutcome::Denied,
             McpAuditOutcome::TimedOut,

@@ -61,6 +61,17 @@ locale_table! {
         reset_defaults: "Restore defaults", "恢复默认";
         /// User-facing approval actions and disclosures shared across AI and MCP.
         source_ai: "Built-in AI", "内置 AI";
+        submitted: "Submitted · result pending", "已提交，结果待确认";
+        policy_submitted: "Auto-submitted · result pending", "已自动提交，结果待确认";
+        command_timed_out: "Wait timed out · may still be running", "等待超时，命令可能仍在运行";
+        command_unknown: "Exit status unknown", "退出状态未知";
+        command_succeeded: "Command succeeded", "执行成功";
+        policy_command_succeeded: "Auto-approved · command succeeded", "自动放行，执行成功";
+        approval_recursive: "Includes every file and subdirectory", "递归删除，包含所有文件和子目录";
+        approval_nonrecursive: "Delete only this file or empty directory", "仅删除此文件或空目录，不递归";
+        approval_new_title: "New title · {title}", "新标题 · {title}";
+        approval_new_tags: "New tags · {tags}", "新标签 · {tags}";
+        approval_clear_tags: "Remove all tags", "移除全部标签";
         approval_standard: "Standard risk · permission required", "普通风险 · 权限要求确认";
         approval_execute_once: "Run once", "仅执行这次";
         approval_read_once: "Read once", "允许本次读取";

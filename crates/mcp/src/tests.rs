@@ -2538,7 +2538,12 @@ fn audit_observer_records_all_ten_tools_outcomes_and_never_leaks_secrets() {
         );
 
         for ev in &recorded[6..10] {
-            assert_eq!(ev.outcome, McpAuditOutcome::Approved);
+            let expected = if ev.tool_name == "execute_terminal_command" {
+                McpAuditOutcome::Submitted
+            } else {
+                McpAuditOutcome::Approved
+            };
+            assert_eq!(ev.outcome, expected);
             assert!(ev.error_summary.is_none());
             assert!(ev.target_summary.is_some());
         }
@@ -4108,6 +4113,37 @@ fn new_tools_sftp_connect_host_update_note_snippets_wait_and_editable_approval_e
             "editing high-risk command down to benign command updates audit high_risk to false"
         );
 
+        assert_eq!(
+            events.lock().unwrap().last().unwrap().outcome,
+            McpAuditOutcome::CommandSucceeded
+        );
+        backend
+            .state()
+            .sessions
+            .get_mut("sess-live-1")
+            .unwrap()
+            .wait_completion_reply = Some((7, String::new()));
+        let tok = token.expose().to_owned();
+        let client = sid.clone();
+        let failed = tokio::spawn(async move {
+            call_tool(
+                addr,
+                &tok,
+                &client,
+                "execute_terminal_command",
+                json!({
+                    "session_id": "sess-live-1", "command": "false", "wait_for_completion": true
+                }),
+            )
+            .await
+        });
+        assert!(recv_approval(&mut rx).await.approve());
+        let failed = failed.await.unwrap();
+        assert_eq!(failed["result"]["structuredContent"]["exit_code"], 7);
+        let event = events.lock().unwrap().last().unwrap().clone();
+        assert_eq!(event.outcome, McpAuditOutcome::Failed);
+        assert!(event.error_summary.unwrap().contains('7'));
+
         // 4. Alternate-screen TUI mode sets pending.is_alternate_screen() and audit high_risk=true.
         backend.set_alternate_screen("sess-live-1", true);
         let tok_c = token.expose().to_owned();
@@ -5433,13 +5469,13 @@ fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
             vec!["git status --short".to_owned()]
         );
         let event = last_event();
-        assert_eq!(event.outcome, McpAuditOutcome::PolicyApproved);
+        assert_eq!(event.outcome, McpAuditOutcome::PolicySubmitted);
         assert_eq!(
             event.error_summary, None,
             "a policy approval is not an error"
         );
         let wire = serde_json::to_value(&event).expect("encode audit event");
-        assert_eq!(wire["outcome"], "policy_approved");
+        assert_eq!(wire["outcome"], "policy_submitted");
 
         // A chained command is not covered by the allow list and still asks.
         let tok = token.expose().to_owned();
@@ -5569,7 +5605,7 @@ fn tool_policy_denies_auto_runs_and_still_asks_for_high_risk_calls() {
         let risky = risky.await.expect("join");
         assert_eq!(risky["result"]["isError"], false, "{risky}");
         let event = last_event();
-        assert_eq!(event.outcome, McpAuditOutcome::Approved);
+        assert_eq!(event.outcome, McpAuditOutcome::Submitted);
         assert!(event.high_risk);
         assert_eq!(event.error_summary, None);
 
@@ -5850,4 +5886,71 @@ fn read_terminal_policy_also_guards_session_output_resource_and_prompts() {
 
         server.shutdown().await;
     });
+}
+
+#[test]
+fn reviewed_targets_do_not_follow_reconnects_or_changed_host_details() {
+    use crate::{McpBackend, TerminalSessionPreflight};
+    let session = shellune_core::SessionId::new();
+    let reviewed = shellune_core::EventTag::new(session, 4);
+    let mut live = TerminalSessionPreflight {
+        label: "web".to_owned(),
+        is_alternate_screen: false,
+        session_tag: Some(reviewed),
+    };
+    assert!(
+        live.validate_reviewed_session(&session.to_string(), Some(reviewed))
+            .is_ok()
+    );
+    live.session_tag = Some(shellune_core::EventTag::new(session, 5));
+    assert!(
+        live.validate_reviewed_session(&session.to_string(), Some(reviewed))
+            .is_err()
+    );
+
+    block_on(async {
+        let backend = build_fixture_backend();
+        let host_id = backend.state().hosts[0].id().to_string();
+        let approved = backend.preflight_connect_host(host_id).await.unwrap();
+        let mut changed = approved.clone();
+        changed.address = Some("previous-host.invalid".to_owned());
+        assert!(backend.connect_host(changed).await.is_err());
+        let mut changed = approved.clone();
+        changed.port = Some(22);
+        assert!(backend.connect_host(changed).await.is_err());
+        if let ConnectionRecord::Ssh(host) = &mut backend.state().hosts[0] {
+            host.set_user("another-login").unwrap();
+        }
+        assert!(backend.connect_host(approved).await.is_err());
+        let jump = HostConfig::new("jump", "gateway.invalid", 22, "ops").unwrap();
+        let jump_id = jump.id();
+        backend.add_host(ConnectionRecord::Ssh(jump));
+        if let ConnectionRecord::Ssh(host) = &mut backend.state().hosts[0] {
+            host.set_jumps([jump_id]);
+        }
+        let host_id = backend.state().hosts[0].id().to_string();
+        let approved = backend.preflight_connect_host(host_id).await.unwrap();
+        if let Some(ConnectionRecord::Ssh(hop)) = backend.state().hosts.last_mut() {
+            hop.set_user("another-login").unwrap();
+        }
+        assert!(backend.connect_host(approved).await.is_err());
+        assert!(backend.state().connected_host_ids.is_empty());
+    });
+}
+
+#[test]
+fn command_status_requires_a_confirmed_exit_and_preserves_timeout() {
+    use crate::{CommandStatus, ExecuteCommandResult};
+    let mut result = ExecuteCommandResult::submitted("web", "pwd", "");
+    assert_eq!(result.command_status(), CommandStatus::Submitted);
+    result.completed = Some(false);
+    result.timed_out = Some(true);
+    assert_eq!(result.command_status(), CommandStatus::TimedOut);
+    result.timed_out = Some(false);
+    result.completed = Some(true);
+    assert_eq!(result.command_status(), CommandStatus::Unknown);
+    result.exit_code = Some(2);
+    assert_eq!(result.command_status(), CommandStatus::Failed);
+    result.exit_code = Some(0);
+    assert_eq!(result.command_status(), CommandStatus::Succeeded);
 }

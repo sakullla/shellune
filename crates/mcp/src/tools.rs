@@ -33,7 +33,7 @@ use crate::approval::{
 };
 use crate::audit::{McpAuditEvent, McpAuditOutcome};
 use crate::backend::{
-    CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES, DEFAULT_COMMAND_BLOCKS_LIMIT,
+    CommandStatus, CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES, DEFAULT_COMMAND_BLOCKS_LIMIT,
     DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, DEFAULT_LIST_SNIPPETS_LIMIT, DEFAULT_READ_MAX_BYTES,
     DEFAULT_READ_MAX_LINES, DEFAULT_SEARCH_NOTES_LIMIT, DEFAULT_SFTP_LIST_LIMIT,
     DEFAULT_SFTP_READ_MAX_BYTES, ExecuteCommandOptions, MAX_BLOCK_MAX_OUTPUT_BYTES,
@@ -1352,10 +1352,13 @@ pub(crate) async fn dispatch_tool_call(
     )
     .await;
 
-    if policy.auto_approved.load(Ordering::Relaxed)
-        && dispatched.audit_outcome == McpAuditOutcome::Approved
-    {
-        dispatched.audit_outcome = McpAuditOutcome::PolicyApproved;
+    if policy.auto_approved.load(Ordering::Relaxed) {
+        dispatched.audit_outcome = match dispatched.audit_outcome {
+            McpAuditOutcome::Approved => McpAuditOutcome::PolicyApproved,
+            McpAuditOutcome::Submitted => McpAuditOutcome::PolicySubmitted,
+            McpAuditOutcome::CommandSucceeded => McpAuditOutcome::PolicyCommandSucceeded,
+            outcome => outcome,
+        };
     }
 
     if let Some(observer) = audit_observer {
@@ -1899,11 +1902,25 @@ async fn dispatch_tool_call_inner(
                         result.output = Some(scrubbed.text);
                         result.redacted = result.redacted || scrubbed.redacted;
                     }
-                    ToolDispatchResult::approved_ok(
+                    let mut dispatch = ToolDispatchResult::approved_ok(
                         tool_ok_serialize(&result),
                         target,
                         final_high_risk,
-                    )
+                    );
+                    dispatch.audit_outcome = match result.command_status() {
+                        CommandStatus::Submitted => McpAuditOutcome::Submitted,
+                        CommandStatus::TimedOut => McpAuditOutcome::CommandTimedOut,
+                        CommandStatus::Unknown => McpAuditOutcome::CommandUnknown,
+                        CommandStatus::Succeeded => McpAuditOutcome::CommandSucceeded,
+                        CommandStatus::Failed => {
+                            dispatch.error_summary = Some(result.exit_code.map_or_else(
+                                || "Command submission failed".to_owned(),
+                                |code| format!("Command exited with status {code}"),
+                            ));
+                            McpAuditOutcome::Failed
+                        }
+                    };
+                    dispatch
                 }
                 Err(error) => ToolDispatchResult::backend_err(&error, target, final_high_risk),
             }
@@ -2264,7 +2281,12 @@ async fn dispatch_tool_call_inner(
             };
 
             match backend
-                .sftp_write_file(args.session_id, args.path, final_content)
+                .sftp_write_file(
+                    args.session_id,
+                    preflight.session_tag,
+                    args.path,
+                    final_content,
+                )
                 .await
             {
                 Ok(result) => {
@@ -2326,7 +2348,12 @@ async fn dispatch_tool_call_inner(
                 return ToolDispatchResult::approval_err(&error, target, high_risk);
             }
             match backend
-                .sftp_upload_file(args.session_id, args.local_path, args.remote_path)
+                .sftp_upload_file(
+                    args.session_id,
+                    preflight.session_tag,
+                    args.local_path,
+                    args.remote_path,
+                )
                 .await
             {
                 Ok(result) => {
@@ -2386,7 +2413,12 @@ async fn dispatch_tool_call_inner(
                 return ToolDispatchResult::approval_err(&error, target, false);
             }
             match backend
-                .sftp_download_file(args.session_id, args.remote_path, args.local_path)
+                .sftp_download_file(
+                    args.session_id,
+                    preflight.session_tag,
+                    args.remote_path,
+                    args.local_path,
+                )
                 .await
             {
                 Ok(result) => {
@@ -2446,7 +2478,7 @@ async fn dispatch_tool_call_inner(
                 return ToolDispatchResult::approval_err(&error, target, high_risk);
             }
             match backend
-                .sftp_delete_path(args.session_id, args.path, recursive)
+                .sftp_delete_path(args.session_id, preflight.session_tag, args.path, recursive)
                 .await
             {
                 Ok(result) => {
@@ -2508,7 +2540,12 @@ async fn dispatch_tool_call_inner(
                 return ToolDispatchResult::approval_err(&error, target, high_risk);
             }
             match backend
-                .sftp_rename_path(args.session_id, args.from_path, args.to_path)
+                .sftp_rename_path(
+                    args.session_id,
+                    preflight.session_tag,
+                    args.from_path,
+                    args.to_path,
+                )
                 .await
             {
                 Ok(result) => {
@@ -2531,14 +2568,7 @@ async fn dispatch_tool_call_inner(
                     return ToolDispatchResult::backend_err(&error, Some(args.host_id), false);
                 }
             };
-            let operation = ApprovalOperation::ConnectHost {
-                host_id: host_summary.id,
-                host_name: host_summary.name,
-                protocol: host_summary.protocol,
-                address: host_summary.address,
-                port: host_summary.port,
-                group: host_summary.group,
-            };
+            let operation = ApprovalOperation::connect_host(host_summary.clone());
             let target = Some(operation.target_label());
             if let Err(error) = await_approval(
                 policy,
@@ -2557,7 +2587,7 @@ async fn dispatch_tool_call_inner(
             {
                 return ToolDispatchResult::approval_err(&error, target, false);
             }
-            match backend.connect_host(args.host_id).await {
+            match backend.connect_host(host_summary).await {
                 Ok(session) => {
                     ToolDispatchResult::approved_ok(tool_ok_serialize(&session), target, false)
                 }
