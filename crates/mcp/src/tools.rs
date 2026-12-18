@@ -14,7 +14,7 @@
 //! auto-run or skip-approval bypass parameters.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1275,6 +1275,9 @@ impl ToolDispatchResult {
         target_summary: Option<String>,
         high_risk: bool,
     ) -> Self {
+        if let McpBackendError::PolicyDenied { reason } = error {
+            return Self::policy_denied(reason, target_summary, high_risk);
+        }
         Self {
             outcome: ToolCallOutcome::Result(tool_backend_error(error)),
             target_summary,
@@ -1356,7 +1359,7 @@ pub(crate) async fn dispatch_tool_call(
     )
     .await;
 
-    if policy.auto_approved.load(Ordering::Relaxed) {
+    if policy.authorized.get().is_some_and(|auth| auth.automatic) {
         dispatched.audit_outcome = match dispatched.audit_outcome {
             McpAuditOutcome::Approved => McpAuditOutcome::PolicyApproved,
             McpAuditOutcome::Submitted => McpAuditOutcome::PolicySubmitted,
@@ -1423,6 +1426,7 @@ async fn dispatch_tool_call_inner(
     token_epoch_rx: &mut watch::Receiver<u64>,
 ) -> ToolDispatchResult {
     let request = McpWriteRequest {
+        authorized: Arc::clone(&policy.authorized),
         shutdown: shutdown_rx.clone(),
         closed: session_closed_rx.clone(),
         cancelled: request_cancelled_rx.clone(),
@@ -2689,6 +2693,7 @@ tokio::task_local! {
 /// the same claim. Once started, the backend must report the actual outcome.
 #[derive(Clone)]
 pub struct McpWriteRequest {
+    authorized: Arc<OnceLock<WriteAuthorization>>,
     shutdown: watch::Receiver<bool>,
     closed: watch::Receiver<bool>,
     cancelled: watch::Receiver<bool>,
@@ -2716,11 +2721,33 @@ impl McpWriteRequest {
             || self.cancelled.has_changed().is_err()
     }
 
+    fn check_policy(&self) -> Result<(), McpBackendError> {
+        let Some(auth) = self.authorized.get() else {
+            return Err(McpBackendError::PolicyDenied {
+                reason: "missing approval".to_owned(),
+            });
+        };
+        let reason =
+            match auth
+                .handle
+                .snapshot()
+                .decide(auth.tool, auth.input.as_deref(), auth.high_risk)
+            {
+                PolicyDecision::Deny(reason) => reason.to_string(),
+                PolicyDecision::Ask if auth.automatic => {
+                    "automatic permission was revoked. Request approval again".to_owned()
+                }
+                PolicyDecision::Ask | PolicyDecision::Run => return Ok(()),
+            };
+        Err(McpBackendError::PolicyDenied { reason })
+    }
+
     /// Claim this request immediately before the first mutation.
     ///
     /// # Errors
     /// A cancelled or already claimed request must never execute.
     pub fn begin(&self) -> Result<(), McpBackendError> {
+        self.check_policy()?;
         if self.cancelled() || self.claimed.swap(true, Ordering::AcqRel) {
             return Err(McpBackendError::RequestCancelled);
         }
@@ -2745,6 +2772,7 @@ impl McpWriteRequest {
         &self,
         operation: impl std::future::Future<Output = Result<T, McpBackendError>>,
     ) -> Result<T, McpBackendError> {
+        self.check_policy()?;
         let mut operation = std::pin::pin!(WRITE_REQUEST.scope(self.clone(), operation));
         if let Some(result) = self.while_active(operation.as_mut()).await {
             return result;
@@ -2817,7 +2845,7 @@ async fn await_approval(
     {
         PolicyDecision::Deny(reason) => return Err(GateError::Policy(reason)),
         PolicyDecision::Run => {
-            policy.auto_approved.store(true, Ordering::Relaxed);
+            policy.authorize(&operation, high_risk, true);
             return Ok(None);
         }
         PolicyDecision::Ask => {}
@@ -2866,14 +2894,27 @@ async fn await_approval(
             })?,
         None => operation,
     };
-    if let PolicyDecision::Deny(reason) = policy.handle.snapshot().decide(
-        final_op.tool_name(),
-        final_op.terminal_input(),
-        assess_approval_risk_with_context(&final_op, context).is_high(),
-    ) {
+    let high_risk = assess_approval_risk_with_context(&final_op, context).is_high();
+    if let PolicyDecision::Deny(reason) =
+        policy
+            .handle
+            .snapshot()
+            .decide(final_op.tool_name(), final_op.terminal_input(), high_risk)
+    {
         return Err(GateError::Policy(reason));
     }
+    policy.authorize(&final_op, high_risk, false);
     Ok(edit)
+}
+
+/// Keep only the final inputs to ToolPolicy::decide. File contents, note
+/// bodies and credentials do not belong in the authorization.
+struct WriteAuthorization {
+    handle: McpToolPolicy,
+    tool: &'static str,
+    input: Option<String>,
+    high_risk: bool,
+    automatic: bool,
 }
 
 /// The tool policy in force for one tool call, and whether it let the call run
@@ -2881,7 +2922,7 @@ async fn await_approval(
 struct PolicyCheck<'a> {
     request_id: Uuid,
     handle: &'a McpToolPolicy,
-    auto_approved: AtomicBool,
+    authorized: Arc<OnceLock<WriteAuthorization>>,
 }
 
 impl<'a> PolicyCheck<'a> {
@@ -2889,8 +2930,18 @@ impl<'a> PolicyCheck<'a> {
         Self {
             request_id: Uuid::new_v4(),
             handle,
-            auto_approved: AtomicBool::new(false),
+            authorized: Arc::default(),
         }
+    }
+
+    fn authorize(&self, operation: &ApprovalOperation, high_risk: bool, automatic: bool) {
+        self.authorized.get_or_init(|| WriteAuthorization {
+            handle: self.handle.clone(),
+            tool: operation.tool_name(),
+            input: operation.terminal_input().map(str::to_owned),
+            high_risk,
+            automatic,
+        });
     }
 }
 
@@ -3027,4 +3078,57 @@ fn tool_structured_error(code: &str, message: &str, reason: Option<&str>) -> Val
         root
     });
     tool_response(structured, true)
+}
+
+#[cfg(test)]
+mod execution_policy_tests {
+    use super::*;
+    use shellune_core::tool_policy::{Grant, ToolPolicy};
+
+    #[test]
+    fn the_final_write_requires_live_authority_for_the_exact_reviewed_input() {
+        let mut grants = ToolPolicy::default();
+        grants.set_grant(Capability::ExecuteCommand, Grant::Always);
+        let handle = McpToolPolicy::new(grants);
+        let (_stop, active) = watch::channel(false);
+        let (_rotate, token) = watch::channel(0);
+        let authorize = |automatic| {
+            let policy = PolicyCheck::new(&handle);
+            policy.authorize(
+                &ApprovalOperation::ExecuteTerminalCommand {
+                    session_id: "session".into(),
+                    session_label: "web".into(),
+                    command: "echo edited".into(),
+                },
+                false,
+                automatic,
+            );
+            McpWriteRequest {
+                authorized: policy.authorized,
+                shutdown: active.clone(),
+                closed: active.clone(),
+                cancelled: active.clone(),
+                token: token.clone(),
+                claimed: Arc::default(),
+            }
+        };
+
+        let automatic = authorize(true);
+        handle.set(ToolPolicy::default());
+        assert!(matches!(
+            automatic.begin(),
+            Err(McpBackendError::PolicyDenied { .. })
+        ));
+        assert!(authorize(false).begin().is_ok());
+
+        let reviewed = authorize(false);
+        handle.set(ToolPolicy {
+            deny: vec!["echo edited".to_owned()],
+            ..ToolPolicy::default()
+        });
+        assert!(matches!(
+            reviewed.begin(),
+            Err(McpBackendError::PolicyDenied { .. })
+        ));
+    }
 }

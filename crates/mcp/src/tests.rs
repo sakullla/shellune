@@ -5971,10 +5971,19 @@ fn command_status_requires_a_confirmed_exit_and_preserves_timeout() {
 
 #[test]
 fn cancellation_after_approval_disarms_delete_while_transport_is_pending() {
+    disarm_pending_delete(false);
+}
+
+#[test]
+fn policy_revocation_disarms_an_approved_delete_while_transport_is_pending() {
+    disarm_pending_delete(true);
+}
+
+fn disarm_pending_delete(revoke: bool) {
     block_on(async {
         let backend = build_fixture_backend();
         let (queued, pending) = tokio::sync::oneshot::channel();
-        let (resume, ready) = tokio::sync::oneshot::channel();
+        let (mut resume, ready) = tokio::sync::oneshot::channel();
         backend.state().pending_delete = Some((queued, ready));
         let (gate, mut approvals) = approval_channel();
         let token = generate_token().unwrap();
@@ -6010,30 +6019,38 @@ fn cancellation_after_approval_disarms_delete_while_transport_is_pending() {
             .await
             .unwrap()
             .unwrap();
-        let cancel = post_json(
-            addr,
-            token.expose(),
-            Some(&sid),
-            None,
-            &json!({
-                "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}
-            }),
-        )
-        .await;
-        assert_eq!(cancel.status, 202);
+        if revoke {
+            use shellune_core::tool_policy::{Capability, Grant, ToolPolicy};
+            let mut policy = ToolPolicy::default();
+            policy.set_grant(Capability::SftpWrite, Grant::Never);
+            server.set_tool_policy(policy);
+            resume.send(()).unwrap();
+        } else {
+            let cancel = post_json(
+                addr,
+                token.expose(),
+                Some(&sid),
+                None,
+                &json!({
+                    "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}
+                }),
+            )
+            .await;
+            assert_eq!(cancel.status, 202);
+            tokio::time::timeout(Duration::from_secs(2), resume.closed())
+                .await
+                .unwrap();
+        }
         let response = tokio::time::timeout(Duration::from_secs(2), deletion)
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            response.body.contains("request_cancelled"),
-            "{}",
-            response.body
-        );
-        assert!(
-            resume.send(()).is_err(),
-            "the pending transport must have been dropped"
-        );
+        let code = if revoke {
+            "policy_denied"
+        } else {
+            "request_cancelled"
+        };
+        assert!(response.body.contains(code), "{}", response.body);
         assert!(
             backend.state().sessions["sess-live-1"]
                 .sftp_files

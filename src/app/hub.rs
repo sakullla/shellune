@@ -1123,7 +1123,7 @@ impl AppHub {
     pub fn dispatch_mcp_backend_call(data_root: &Path, call: McpBackendCall, cx: &mut App) {
         let windows = Self::windows_for_root(data_root, cx);
         if windows.is_empty() {
-            reply_mcp_stopped(call);
+            reply_mcp_error(call, mcp_window_closed_error());
             return;
         }
         let active_id = Self::approval_target_window(data_root, cx);
@@ -1274,8 +1274,7 @@ fn mcp_window_closed_error() -> McpBackendError {
     }
 }
 
-fn reply_mcp_stopped(call: McpBackendCall) {
-    let err = mcp_window_closed_error();
+pub(super) fn reply_mcp_error(call: McpBackendCall, err: McpBackendError) {
     match call {
         McpBackendCall::ListHosts { reply, .. } => {
             let _ = reply.send(Err(err));

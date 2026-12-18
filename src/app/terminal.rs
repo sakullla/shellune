@@ -2443,10 +2443,83 @@ pub enum ReviewedInputError {
     Refused,
 }
 
+/// For shells without prompt markers, only a plain command line can
+/// release the next automatic Enter. Editing keys, shell syntax and compound
+/// statements require a fresh OSC input marker or an explicit user interrupt.
+/// The prefix refers only to static keywords, never a buffer of typed bytes.
+struct ShellInputLine {
+    keyword_prefix: Option<&'static str>,
+    requires_prompt: bool,
+}
+
+impl Default for ShellInputLine {
+    fn default() -> Self {
+        Self {
+            keyword_prefix: Some(""),
+            requires_prompt: false,
+        }
+    }
+}
+
+impl ShellInputLine {
+    fn observe(&mut self, bytes: &[u8]) {
+        // Even plain words can begin a compound statement. All other syntax
+        // is already excluded by the shared plain-character allowlist.
+        const OPENERS: &[&str] = &[
+            "if", "then", "else", "elif", "for", "foreach", "select", "do", "case", "while",
+            "until", "function", "coproc", "repeat", "switch", "begin", "try", "time",
+        ];
+        if bytes == b"\x03" {
+            *self = Self::default();
+            return;
+        }
+        // Bracketed paste wrappers are added locally. Inspect only the input
+        // between them, preserving any embedded controls as ambiguous input.
+        let (body, submit) = if let Some(wrapped) = bytes.strip_prefix(b"\x1b[200~") {
+            if let Some(body) = wrapped.strip_suffix(b"\x1b[201~\r") {
+                (body, Some(b'\r'))
+            } else {
+                (wrapped.strip_suffix(b"\x1b[201~").unwrap_or(bytes), None)
+            }
+        } else {
+            (bytes, None)
+        };
+        for byte in body.iter().copied().chain(submit) {
+            if self.requires_prompt {
+                return;
+            }
+            if matches!(byte, b' ' | b'\r' | b'\n') {
+                if let Some(word) = self.keyword_prefix
+                    && !word.is_empty()
+                {
+                    self.requires_prompt = OPENERS.contains(&word);
+                    self.keyword_prefix = None;
+                }
+                if byte != b' ' {
+                    self.keyword_prefix = Some("");
+                }
+            } else if shellune_core::tool_policy::is_plain_char(char::from(byte)) {
+                if let Some(prefix) = self.keyword_prefix {
+                    self.keyword_prefix = OPENERS.iter().find_map(|word| {
+                        (word.starts_with(prefix)
+                            && word.as_bytes().get(prefix.len())
+                                == Some(&byte.to_ascii_lowercase()))
+                        .then(|| &word[..prefix.len() + 1])
+                    });
+                }
+            } else {
+                self.requires_prompt = true;
+            }
+        }
+    }
+}
+
 /// Only metadata is retained, never keystrokes or credentials.
 #[derive(Default)]
 struct TerminalInputState {
     revision: u64,
+    last_unreviewed: u64,
+    line: ShellInputLine,
     draft: bool,
     reserved: Option<CommandBlockId>,
     uncertain: bool,
@@ -7265,7 +7338,12 @@ impl TerminalPane {
 
     fn record_accepted_input(&mut self, bytes: &[u8]) {
         let input = &mut self.progress.input;
+        if input.line.requires_prompt && !input.draft && self.core.at_empty_shell_prompt() {
+            input.line = ShellInputLine::default();
+        }
+        input.line.observe(bytes);
         input.revision = input.revision.wrapping_add(1);
+        input.last_unreviewed = input.revision;
         input.draft = !matches!(bytes.last(), Some(b'\r' | b'\n' | 3));
         let submitted = bytes.iter().filter(|b| matches!(b, b'\r' | b'\n')).count();
         if submitted > 0 {
@@ -7281,8 +7359,14 @@ impl TerminalPane {
         self.progress.input.revision
     }
 
+    pub fn last_unreviewed_input(&self) -> u64 {
+        self.progress.input.last_unreviewed
+    }
+
     pub fn has_unsubmitted_input(&self) -> bool {
-        self.progress.input.draft || self.core.has_unsubmitted_input()
+        self.progress.input.draft
+            || self.core.has_unsubmitted_input()
+            || (self.progress.input.line.requires_prompt && !self.core.at_empty_shell_prompt())
     }
 
     /// Queue a reviewed draft without submitting it to the shell.
@@ -7303,13 +7387,20 @@ impl TerminalPane {
         }
         let trimmed = crate::app::snippets::body_for_terminal(text);
         let input = &self.progress.input;
-        let certain = !trimmed.contains(['\r', '\n'])
+        let previous_input = input.last_unreviewed;
+        let certain = !self.core.in_command_output()
+            && !trimmed.contains(['\r', '\n'])
             && (!input.uncertain
                 || input
                     .reserved
                     .is_none_or(|last| self.core.submission_block_id(None).get() > last.get()));
         if trimmed.trim().is_empty() || !self.write_snippet(trimmed, true, cx) {
             return Err(ReviewedInputError::Refused);
+        }
+        if certain {
+            // Consecutive reviewed single-line writes have distinct reserved
+            // blocks. Any other input invalidates outstanding attribution.
+            self.progress.input.last_unreviewed = previous_input;
         }
         self.progress.input.uncertain = !certain;
         Ok(self.progress.input.reserved.filter(|_| certain))

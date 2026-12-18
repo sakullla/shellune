@@ -3394,8 +3394,21 @@ impl TerminalCore {
     #[must_use]
     pub fn has_unsubmitted_input(&self) -> bool {
         self.blocks.in_input()
-            && !matches!(self.completion_echo, CompletionEcho::NextPrompt)
-            && self.completion_prefix().is_none_or(|line| !line.is_empty())
+            && (matches!(self.completion_echo, CompletionEcho::NextPrompt)
+                || self.completion_prefix().is_none_or(|line| !line.is_empty()))
+    }
+
+    /// An explicit empty input marker confirms that a previously submitted
+    /// line is no longer awaiting continuation.
+    #[must_use]
+    pub fn at_empty_shell_prompt(&self) -> bool {
+        self.blocks.in_input() && !self.has_unsubmitted_input()
+    }
+
+    /// An existing foreground program may consume input as data.
+    #[must_use]
+    pub fn in_command_output(&self) -> bool {
+        self.blocks.in_output()
     }
 
     /// The first command block that can belong to a new submission.
@@ -6060,7 +6073,14 @@ mod tests {
         terminal.feed(b"echo ");
         assert!(terminal.has_unsubmitted_input());
         terminal.note_command_input(b"\r");
-        assert!(!terminal.has_unsubmitted_input());
+        assert!(
+            terminal.has_unsubmitted_input(),
+            "Return alone does not prove a new prompt"
+        );
+        terminal.feed(b"\r\n> ");
+        assert!(terminal.has_unsubmitted_input());
+        terminal.feed(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(terminal.at_empty_shell_prompt());
     }
 
     #[test]

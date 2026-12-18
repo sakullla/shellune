@@ -1317,12 +1317,12 @@ fn mcp_correlates_waits_and_exits_and_never_marks_refused_input_submitted(cx: &m
     assert!(running(cx).is_empty());
     assert!(!sent_contains(&sent_bytes(cx, &view, session), "pwd"));
 
-    // The same text was already running when two more requests arrived.
+    // Correlate two consecutive requests only after the previous program exited.
     feed_session(
         cx,
         &view,
         session,
-        &block_bytes("pwd", "private previous output", ""),
+        &block_bytes("pwd", "private previous output", "133;D;0"),
     );
     let (first, rx1) = run(cx, 3, true);
     wait_until_running(cx, first);
@@ -1334,7 +1334,6 @@ fn mcp_correlates_waits_and_exits_and_never_marks_refused_input_submitted(cx: &m
             .advance_clock(std::time::Duration::from_millis(120));
         cx.run_until_parked();
     };
-    feed_session(cx, &view, session, &osc_bytes("133;D;0"));
     poll(cx);
     assert_eq!(running(cx), vec![first, second]);
     feed_session(
@@ -1411,6 +1410,23 @@ fn mcp_correlates_waits_and_exits_and_never_marks_refused_input_submitted(cx: &m
             .contains("may still be running")
     );
     assert_eq!(audit(cx, cancelled), McpAuditOutcome::CommandWaitCancelled);
+    assert!(running(cx).is_empty());
+
+    // No shell marker has identified the request yet. A later manual command
+    // with exactly the same spelling cannot resolve the outstanding wait.
+    let (interrupted, rx) = run(cx, 9, true);
+    wait_until_running(cx, interrupted);
+    type_terminal_input(cx, &view, session, "pwd\r");
+    feed_session(
+        cx,
+        &view,
+        session,
+        &block_bytes("pwd", "private manual result", "133;D;0"),
+    );
+    poll(cx);
+    let response = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(!response.body.contains("private manual result"));
+    assert_eq!(audit(cx, interrupted), McpAuditOutcome::CommandUnknown);
     assert!(running(cx).is_empty());
 }
 
@@ -1555,6 +1571,44 @@ fn mcp_cancellation_before_dispatch_and_existing_drafts_prevent_writes(cx: &mut 
     });
     cx.run_until_parked();
     assert_eq!(sent_bytes(cx, &view, session), before);
+    for (id, capability) in [(20, Capability::TypeText), (21, Capability::ExecuteCommand)] {
+        let rx = if capability == Capability::TypeText {
+            insert(id)
+        } else {
+            post(
+                id,
+                "execute_terminal_command",
+                serde_json::json!({"session_id":session.to_string(), "command":"pwd"}),
+            )
+        };
+        wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+        cx.update(|_, app| {
+            view.update(app, |v, cx| v.mcp_approve_current_for_test(cx));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !view.read(app).mcp_call_queued_for_test() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            view.update(app, |v, cx| {
+                let mut prefs = v.current_preferences_for_test();
+                prefs
+                    .tool_policy
+                    .get_or_insert_default()
+                    .set_grant(capability, Grant::Never);
+                v.use_saved_preferences_for_test(&prefs, cx);
+            });
+        });
+        let reply = pump_until_mcp_reply(cx, &rx).unwrap();
+        assert!(reply.body.contains("policy_denied"), "{}", reply.body);
+        assert_eq!(sent_bytes(cx, &view, session), before);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let mut prefs = v.current_preferences_for_test();
+                prefs.tool_policy = None;
+                v.use_saved_preferences_for_test(&prefs, cx);
+            })
+        });
+    }
     let rx = insert(3);
     wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
     click(cx, "mcp.approval.approve");
@@ -1663,4 +1717,114 @@ fn queued_multiline_and_manual_input_never_supply_another_requests_output(cx: &m
             &block_bytes("pwd", "actual result", "133;D;0"),
         );
     }
+}
+
+#[gpui::test]
+fn a_foreground_reader_cannot_claim_a_later_manual_command(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    cx.update(|_, app| view.update(app, |v, cx| v.set_mcp_enabled(true, cx)));
+    cx.run_until_parked();
+    let (port, token) = cx.update(|_, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().unwrap(),
+            v.mcp_token_for_test().unwrap(),
+        )
+    });
+    let sid = mcp_initialize_session(cx, port, &token);
+    feed_session(cx, &view, session, &block_bytes("read -r answer", "", ""));
+    let rx = spawn_mcp_post(
+        port,
+        Some(token),
+        None,
+        Some(sid),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"execute_terminal_command","arguments":{
+                    "session_id":session.to_string(),"command":"pwd","wait_for_completion":true
+                }
+            }
+        })
+        .to_string(),
+    );
+    wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+    click(cx, "mcp.approval.approve");
+    let reply = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(sent_bytes(cx, &view, session).ends_with(b"pwd\r"));
+    feed_session(cx, &view, session, &osc_bytes("133;D;0"));
+    type_terminal_input(cx, &view, session, "pwd\r");
+    feed_session(
+        cx,
+        &view,
+        session,
+        &block_bytes("pwd", "late manual output", "133;D;0"),
+    );
+    let data: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    let result = &data["result"]["structuredContent"];
+    assert_eq!(result["completion_source"], "unverified");
+    assert!(result["output"].is_null() && result["exit_code"].is_null());
+}
+
+#[gpui::test]
+fn a_continuation_cannot_complete_a_different_reviewed_command(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    feed_session(cx, &view, session, b"\x1b[?2004l");
+    let submit = |cx: &mut VisualTestContext, text: &str| {
+        cx.update(|_, app| {
+            let pane = view.read(app).pane_for_test(session).unwrap().clone();
+            pane.update(app, |pane, cx| pane.submit_reviewed_command(text, cx))
+        })
+    };
+    // An ordinary command without integration does not need an OSC marker.
+    type_terminal_input(cx, &view, session, "date\r");
+    assert!(submit(cx, "ls").is_ok());
+    assert!(submit(cx, "pwd").is_ok());
+    for line in [
+        "if true\r",
+        "for x in a b\r",
+        "echo \\x\x7f\r",
+        "cmd &&\r",
+        "echo '\r",
+    ] {
+        for key in line.chars() {
+            type_terminal_input(cx, &view, session, &key.to_string());
+        }
+        let before = sent_bytes(cx, &view, session);
+        assert!(submit(cx, "pwd").is_err(), "{line:?}");
+        assert_eq!(sent_bytes(cx, &view, session), before);
+        type_terminal_input(cx, &view, session, "\x03");
+    }
+    feed_session(cx, &view, session, b"\x1b[?2004h");
+    assert!(submit(cx, "ls").is_ok());
+    assert!(submit(cx, "if").is_ok());
+    assert!(submit(cx, "pwd").is_err());
+    type_terminal_input(cx, &view, session, "\x03");
+    feed_session(cx, &view, session, b"\x1b[?2004l");
+    for reviewed in [false, true] {
+        if reviewed {
+            assert!(submit(cx, "echo \\").is_ok());
+        } else {
+            for key in ["echo ", "\\", "\r"] {
+                type_terminal_input(cx, &view, session, key);
+            }
+        }
+        feed_session(cx, &view, session, b"\r\n> ");
+        let before = sent_bytes(cx, &view, session);
+        assert!(matches!(
+            submit(cx, "pwd"),
+            Err(crate::app::terminal::ReviewedInputError::Draft)
+        ));
+        assert_eq!(sent_bytes(cx, &view, session), before);
+        type_terminal_input(cx, &view, session, "\x03");
+        assert!(submit(cx, "pwd").is_ok());
+    }
+
+    feed_session(cx, &view, session, b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+    type_terminal_input(cx, &view, session, "echo \\\r");
+    feed_session(cx, &view, session, b"echo \\\r\n> ");
+    assert!(submit(cx, "pwd").is_err());
+    feed_session(cx, &view, session, b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert!(submit(cx, "pwd").is_ok());
 }

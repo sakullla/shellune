@@ -361,7 +361,8 @@ fn plain_command_words(command: &str) -> Option<Vec<String>> {
 }
 
 /// Whether `ch` means the same literal character in every supported shell.
-fn is_plain_char(ch: char) -> bool {
+#[must_use]
+pub fn is_plain_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '/' | ':' | '=' | '@' | '+' | ',' | '-')
 }
 

@@ -169,8 +169,9 @@ impl QueuedMcpCall {
                 if request.cancelled() {
                     return None;
                 }
-            } else {
-                request.begin().ok()?;
+            } else if let Err(error) = request.begin() {
+                crate::app::hub::reply_mcp_error(self.call, error);
+                return None;
             }
         }
         Some(self.call)

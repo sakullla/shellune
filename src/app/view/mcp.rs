@@ -3018,10 +3018,11 @@ impl ShelluneView {
         let Some(expected) = expected else {
             result.completed = Some(false);
             result.completion_source = Some("unverified".to_owned());
-            result.hint = "Command submitted. Multiline or queued input prevents attributing a shell exit to this request.".to_owned();
+            result.hint = "Command submitted. The active program or queued input prevents attributing a shell exit to this request.".to_owned();
             let _ = reply.send(Ok(result));
             return;
         };
+        let input_at_submission = pane.read(cx).last_unreviewed_input();
         let request_id = request.and_then(|request| request.request_id);
         let cancellation = request.and_then(|request| request.request.clone());
         // Built-in AI tracks its own pending tool. External requests keep their
@@ -3067,7 +3068,8 @@ impl ShelluneView {
                 let state = cx
                     .update(|app| {
                         let read = pane.read(app);
-                        if read.tag() != tag || !read.is_live() {
+                        if read.tag() != tag || !read.is_live()
+                            || read.last_unreviewed_input() != input_at_submission {
                             return None;
                         }
                         let block = read.finished_command_block(expected);

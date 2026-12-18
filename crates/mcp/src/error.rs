@@ -82,6 +82,12 @@ impl ApprovalError {
 /// Domain or operational error returned by [`crate::McpBackend`] implementations (R8).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum McpBackendError {
+    /// The policy no longer permits the reviewed operation.
+    #[error("the tool policy changed before execution: {reason}")]
+    PolicyDenied {
+        /// Why this request needs to be refused or reviewed again.
+        reason: String,
+    },
     /// A queued side effect had not begun when the request was cancelled.
     #[error("the request was cancelled before execution")]
     RequestCancelled,
@@ -165,6 +171,7 @@ impl McpBackendError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::PolicyDenied { .. } => "policy_denied",
             Self::RequestCancelled => "request_cancelled",
             Self::NotesDisabled => "notes_disabled",
             Self::SessionNotFound { .. } => "session_not_found",
