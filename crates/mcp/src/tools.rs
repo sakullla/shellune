@@ -1363,7 +1363,7 @@ pub(crate) async fn dispatch_tool_call(
 
     if let Some(observer) = audit_observer {
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let event = {
+        let mut event = {
             let token_guard = active_token
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1378,6 +1378,8 @@ pub(crate) async fn dispatch_tool_call(
                 Some(&token_guard),
             )
         };
+        // The approval, live indicator and durable outcome identify one call.
+        event.id = policy.request_id;
         observer(event);
     }
 
@@ -1890,9 +1892,28 @@ async fn dispatch_tool_call_inner(
                 wait_timeout_secs: wait_for_completion
                     .then_some(wait_timeout_secs.unwrap_or(DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS)),
             };
-            let exec_res = backend
-                .execute_reviewed_command(args.session_id, final_command, options, preflight)
-                .await;
+            let execution = backend.execute_reviewed_command(
+                args.session_id,
+                final_command,
+                options,
+                preflight,
+                policy.request_id,
+            );
+            let Some(exec_res) = while_request_active(
+                execution,
+                shutdown_rx,
+                session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
+            )
+            .await
+            else {
+                return ToolDispatchResult::approval_err(
+                    &ApprovalError::Cancelled.into(),
+                    target,
+                    final_high_risk,
+                );
+            };
 
             match exec_res {
                 Ok(mut result) => {
@@ -2653,6 +2674,37 @@ fn validate_note_addition(addition: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Cancel approval or the wait for a submitted command if the requesting
+/// client goes away. Dropping the backend future also closes its reply channel.
+async fn while_request_active<T>(
+    operation: impl std::future::Future<Output = T>,
+    shutdown: &mut watch::Receiver<bool>,
+    closed: &mut watch::Receiver<bool>,
+    cancelled: &mut watch::Receiver<bool>,
+    token: &mut watch::Receiver<u64>,
+) -> Option<T> {
+    use std::future::Future as _;
+    if *shutdown.borrow() || *closed.borrow() || *cancelled.borrow() {
+        return None;
+    }
+    let mut shutdown = std::pin::pin!(shutdown.changed());
+    let mut closed = std::pin::pin!(closed.changed());
+    let mut cancelled = std::pin::pin!(cancelled.changed());
+    let mut token = std::pin::pin!(token.changed());
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|cx| {
+        if shutdown.as_mut().poll(cx).is_ready()
+            || closed.as_mut().poll(cx).is_ready()
+            || cancelled.as_mut().poll(cx).is_ready()
+            || token.as_mut().poll(cx).is_ready()
+        {
+            return std::task::Poll::Ready(None);
+        }
+        operation.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn await_approval(
     policy: &PolicyCheck<'_>,
@@ -2688,51 +2740,31 @@ async fn await_approval(
 
     let timeout_secs = timeout.as_secs().max(1);
     let request = ApprovalRequest {
-        request_id: Uuid::new_v4(),
+        request_id: policy.request_id,
         caller,
         operation: operation.clone(),
         timeout_secs,
     };
 
-    let decision = {
-        use std::future::Future as _;
-        let mut shutdown_fut = std::pin::pin!(shutdown_rx.changed());
-        let mut session_closed_fut = std::pin::pin!(session_closed_rx.changed());
-        let mut request_cancelled_fut = std::pin::pin!(request_cancelled_rx.changed());
-        let mut token_epoch_fut = std::pin::pin!(token_epoch_rx.changed());
-        let mut sleep_fut = std::pin::pin!(tokio::time::sleep(timeout));
-        let mut approval_fut = approval_gate.request_for_session(request, context, session_tag);
-
-        enum WaitOutcome {
-            Cancelled,
-            TimedOut,
-            Approval(Result<ApprovalDecision, ApprovalError>),
-        }
-
-        let outcome = std::future::poll_fn(|cx| {
-            if shutdown_fut.as_mut().poll(cx).is_ready()
-                || session_closed_fut.as_mut().poll(cx).is_ready()
-                || request_cancelled_fut.as_mut().poll(cx).is_ready()
-                || token_epoch_fut.as_mut().poll(cx).is_ready()
-            {
-                return std::task::Poll::Ready(WaitOutcome::Cancelled);
+    // If both the deadline and the reply are ready, expiration wins.
+    let mut approval = approval_gate.request_for_session(request, context, session_tag);
+    let mut deadline = std::pin::pin!(tokio::time::sleep(timeout));
+    let decision = while_request_active(
+        std::future::poll_fn(|cx| {
+            use std::future::Future as _;
+            if deadline.as_mut().poll(cx).is_ready() {
+                std::task::Poll::Ready(Err(ApprovalError::TimedOut { timeout_secs }))
+            } else {
+                approval.as_mut().poll(cx)
             }
-            if sleep_fut.as_mut().poll(cx).is_ready() {
-                return std::task::Poll::Ready(WaitOutcome::TimedOut);
-            }
-            if let std::task::Poll::Ready(res) = approval_fut.as_mut().poll(cx) {
-                return std::task::Poll::Ready(WaitOutcome::Approval(res));
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-
-        match outcome {
-            WaitOutcome::Cancelled => return Err(ApprovalError::Cancelled.into()),
-            WaitOutcome::TimedOut => return Err(ApprovalError::TimedOut { timeout_secs }.into()),
-            WaitOutcome::Approval(res) => res?,
-        }
-    };
+        }),
+        shutdown_rx,
+        session_closed_rx,
+        request_cancelled_rx,
+        token_epoch_rx,
+    )
+    .await
+    .ok_or(ApprovalError::Cancelled)??;
 
     let edit = match decision {
         ApprovalDecision::Approved => None,
@@ -2762,6 +2794,7 @@ async fn await_approval(
 /// The tool policy in force for one tool call, and whether it let the call run
 /// without a prompt.
 struct PolicyCheck<'a> {
+    request_id: Uuid,
     handle: &'a McpToolPolicy,
     auto_approved: AtomicBool,
 }
@@ -2769,6 +2802,7 @@ struct PolicyCheck<'a> {
 impl<'a> PolicyCheck<'a> {
     fn new(handle: &'a McpToolPolicy) -> Self {
         Self {
+            request_id: Uuid::new_v4(),
             handle,
             auto_approved: AtomicBool::new(false),
         }

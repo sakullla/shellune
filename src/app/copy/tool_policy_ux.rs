@@ -63,6 +63,7 @@ locale_table! {
         source_ai: "Built-in AI", "内置 AI";
         submitted: "Submitted · result pending", "已提交，结果待确认";
         policy_submitted: "Auto-submitted · result pending", "已自动提交，结果待确认";
+        command_running: "Running · waiting for exit", "执行中，等待结果";
         command_timed_out: "Wait timed out · may still be running", "等待超时，命令可能仍在运行";
         command_unknown: "Exit status unknown", "退出状态未知";
         command_succeeded: "Command succeeded", "执行成功";

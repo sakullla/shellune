@@ -113,7 +113,18 @@ impl McpHostSummary {
             ConnectionRecord::Telnet(host) => host.jumps(),
             _ => &[],
         };
-        let route = jumps.iter().map(|id| lookup(*id)).collect::<Vec<_>>();
+        let mut pending = jumps.to_vec();
+        let mut visited = std::collections::HashSet::new();
+        let mut route = Vec::new();
+        while let Some(id) = pending.pop() {
+            if visited.insert(id) {
+                let hop = lookup(id);
+                if let Some(ConnectionRecord::Ssh(host)) = &hop {
+                    pending.extend_from_slice(host.jumps());
+                }
+                route.push(hop);
+            }
+        }
         let bytes =
             serde_json::to_vec(&(record, route)).map_err(|_| McpBackendError::Internal {
                 reason: "Could not verify saved connection settings".to_owned(),
@@ -600,7 +611,7 @@ pub struct ExecuteCommandResult {
     /// Whether [`Self::output`] was truncated to stay within byte limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_truncated: Option<bool>,
-    /// How completion was detected: `"command_block"`, `"output_idle"`, or `"timed_out"`.
+    /// How completion was detected: `"command_block"`, `"output_idle"`, `"unverified"`, or `"timed_out"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_source: Option<String>,
     /// Whether the wait window timed out before completion was observed.
@@ -968,6 +979,7 @@ pub trait McpBackend: Send + Sync + 'static {
         command: String,
         options: ExecuteCommandOptions,
         _preflight: TerminalSessionPreflight,
+        _request_id: uuid::Uuid,
     ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
         self.execute_terminal_command_with_options(session_id, command, options)
     }

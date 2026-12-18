@@ -2438,6 +2438,8 @@ pub struct TerminalProgress {
 }
 
 struct ProgressTracker {
+    /// Highest block reserved by accepted AI/MCP commands in this process.
+    submitted_block: Option<CommandBlockId>,
     tx: tokio::sync::watch::Sender<TerminalProgress>,
     last_output_at: Option<std::time::Instant>,
 }
@@ -2447,6 +2449,7 @@ impl Default for ProgressTracker {
         let (tx, _rx) = tokio::sync::watch::channel(TerminalProgress::default());
         Self {
             tx,
+            submitted_block: None,
             last_output_at: None,
         }
     }
@@ -4597,6 +4600,7 @@ impl TerminalPane {
     pub fn retag(&mut self, tag: EventTag) {
         debug_assert_eq!(tag.session, self.tag.session, "a pane keeps its session");
         self.tag = tag;
+        self.progress.submitted_block = None;
     }
 
     /// What the shell behind this pane is doing.
@@ -6284,27 +6288,29 @@ impl TerminalPane {
     /// otherwise leave the user typing blind. What the device returns takes `write`
     /// straight into the grid instead, so the transcript cannot gain a break the wire
     /// never carried.
-    fn write_user(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+    fn write_user(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
         self.flush_protocol_writes(cx);
         if self.protocol_input_barrier() {
-            return;
+            return false;
         }
         let Some(serial) = self.serial.as_ref() else {
-            if self.write(bytes, cx) {
+            let accepted = self.write(bytes, cx);
+            if accepted {
                 self.core.note_command_input(bytes);
             }
-            return;
+            return accepted;
         };
         let format = serial.format();
         let echo = serial.echo();
         let outgoing = format.apply(bytes);
         if !self.state.accepts_input() || outgoing.is_empty() {
-            return;
+            return false;
         }
         let accepted = self.write(&outgoing, cx);
         if accepted && echo {
             self.echo(&format.echo(&outgoing), cx);
         }
+        accepted
     }
 
     /// Sends a terminal control report produced by the user (mouse or alternate
@@ -6418,9 +6424,9 @@ impl TerminalPane {
 
     /// User input reveals the live cursor. Protocol replies and mouse reports
     /// use `write` directly so they cannot disturb someone reading history.
-    fn write_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+    fn write_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
         if bytes.is_empty() || !self.state.accepts_input() {
-            return;
+            return false;
         }
         // Anything typed while the SSH integration line waits for its prompt means
         // the user has the line now: typing over it could run half their input
@@ -6428,7 +6434,7 @@ impl TerminalPane {
         self.skip_remote_bootstrap(cx);
         self.wake_cursor();
         self.reveal_input(cx);
-        self.write_user(bytes, cx);
+        self.write_user(bytes, cx)
     }
 
     /// Sends what a key press means, or scrolls for the view-only combinations.
@@ -6912,8 +6918,12 @@ impl TerminalPane {
                 let bytes = encode_text(text);
                 self.write_input(&bytes, cx);
             }
-            BroadcastInput::Paste(text) => self.write_paste(text, cx),
-            BroadcastInput::Command { text, execute } => self.write_snippet(text, *execute, cx),
+            BroadcastInput::Paste(text) => {
+                self.write_paste(text, cx);
+            }
+            BroadcastInput::Command { text, execute } => {
+                self.write_snippet(text, *execute, cx);
+            }
         }
         cx.notify();
         true
@@ -7027,7 +7037,9 @@ impl TerminalPane {
             return;
         };
         match self.origin {
-            PaneOrigin::Local(_) => self.write_input(&[0x16], cx),
+            PaneOrigin::Local(_) => {
+                self.write_input(&[0x16], cx);
+            }
             PaneOrigin::Remote { .. } => cx.emit(PaneRequest::PasteImage(image)),
             // A serial device has no clipboard to read and no channel to upload over, so
             // an image pasted here goes nowhere and is not claimed to have gone
@@ -7227,34 +7239,27 @@ impl TerminalPane {
         SnippetOffer::Written
     }
 
-    /// Writes text or submits a command that the user has already explicitly
-    /// approved in Shellune's MCP window approval banner (R8).
-    ///
-    /// Returns `false` if the session is no longer live and accepts no input.
+    /// Queue a reviewed draft without submitting it to the shell.
     #[must_use]
-    pub fn write_mcp_approved(
+    pub fn insert_reviewed_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        !text.is_empty() && self.write_paste(text, cx)
+    }
+
+    /// Reserve a distinct shell block only when the input queue accepted the
+    /// complete submission. A caller must still verify the command and generation.
+    #[must_use]
+    pub fn submit_reviewed_command(
         &mut self,
         text: &str,
-        execute: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.state.accepts_input() {
-            return false;
+    ) -> Option<CommandBlockId> {
+        let trimmed = crate::app::snippets::body_for_terminal(text);
+        let block = self.core.submission_block_id(self.progress.submitted_block);
+        if trimmed.trim().is_empty() || !self.write_snippet(trimmed, true, cx) {
+            return None;
         }
-        if execute {
-            let trimmed = crate::app::snippets::body_for_terminal(text);
-            if trimmed.trim().is_empty() {
-                return false;
-            }
-            self.write_snippet(trimmed, true, cx);
-        } else {
-            if text.is_empty() {
-                return false;
-            }
-            self.write_paste(text, cx);
-        }
-        cx.notify();
-        true
+        self.progress.submitted_block = Some(block);
+        Some(block)
     }
 
     /// Writes the held paste into this pane only.
@@ -7389,6 +7394,14 @@ impl TerminalPane {
         self.core.command_block(id)
     }
 
+    /// Polling must not snapshot a running block's entire output on every tick.
+    pub fn finished_command_block(&self, id: CommandBlockId) -> Option<CommandBlock> {
+        self.core
+            .command_block_meta(id)
+            .filter(|meta| meta.status != BlockStatus::Running)
+            .and_then(|_| self.core.command_block(id))
+    }
+
     /// Current monotonic [`shellune_terminal::BlockBook`] generation counter (R7).
     #[allow(dead_code)]
     #[must_use]
@@ -7478,21 +7491,21 @@ impl TerminalPane {
         let _ = self.stage_command_confirmed(&command, true, false, cx);
     }
 
-    fn write_paste(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn write_paste(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let bytes = encode_paste(text, self.core.mode());
-        self.write_input(&bytes, cx);
+        self.write_input(&bytes, cx)
     }
 
     /// Types a saved command, and submits it when `execute` says so.
     ///
     /// `text` must already be free of trailing line breaks; the one break this sends is
     /// the submit that running asks for, and nothing else adds another.
-    fn write_snippet(&mut self, text: &str, execute: bool, cx: &mut Context<Self>) {
+    fn write_snippet(&mut self, text: &str, execute: bool, cx: &mut Context<Self>) -> bool {
         let mut bytes = encode_paste(text, self.core.mode());
         if execute {
             bytes.push(b'\r');
         }
-        self.write_input(&bytes, cx);
+        self.write_input(&bytes, cx)
     }
 
     /// Whether the terminal is currently in the alternate screen (full-screen TUI).

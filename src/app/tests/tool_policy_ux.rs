@@ -1208,3 +1208,251 @@ fn waiting_for_a_shell_exit_distinguishes_failure_success_and_timeout(cx: &mut T
         assert_eq!(records.last().unwrap().status, status, "{command}");
     }
 }
+
+fn reject_next_input(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, session: SessionId) {
+    cx.update(|_, app| {
+        let pane = view.read(app).pane_for_test(session).unwrap().clone();
+        pane.update(app, |pane, _| pane.reject_next_writes_for_test(1));
+    });
+}
+
+#[gpui::test]
+fn ai_reports_a_rejected_write_without_waiting_for_an_exit(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-ai-refused-input");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, session) = assistant_with_live_terminal(cx, &dir, &secrets, &server, None);
+    for wait in [false, true] {
+        server.enqueue(tool_call_reply(
+            "refused",
+            "execute_terminal_command",
+            serde_json::json!({"command": "pwd", "wait_for_completion": wait}),
+        ));
+        server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+            "Local-model",
+            &["Stopped."],
+        ));
+        send(cx, &view, "Run pwd");
+        wait_for_pending_here(cx, &view, "execute_terminal_command");
+        reject_next_input(cx, &view, session);
+        click(cx, "ai.approval.approve");
+        wait_for_ai_stream(cx, &view);
+        assert!(!sent_contains(&sent_bytes(cx, &view, session), "pwd"));
+        assert_eq!(tool_records(cx, &view).last().unwrap().status, "error");
+    }
+}
+
+#[gpui::test]
+fn mcp_correlates_waits_and_exits_and_never_marks_refused_input_submitted(cx: &mut TestAppContext) {
+    use shellune_mcp::McpAuditOutcome;
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    cx.update(|_, app| view.update(app, |v, cx| v.set_mcp_enabled(true, cx)));
+    cx.run_until_parked();
+    let (port, token) = cx.update(|_, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().unwrap(),
+            v.mcp_token_for_test().unwrap(),
+        )
+    });
+    let sid = mcp_initialize_session(cx, port, &token);
+    let running = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).mcp_running_commands_for_test())
+    };
+    let run = |cx: &mut VisualTestContext, id: i32, wait: bool| {
+        let rx = spawn_mcp_post(
+            port,
+            Some(token.clone()),
+            None,
+            Some(sid.clone()),
+            serde_json::json!({
+                "jsonrpc":"2.0", "id": id, "method":"tools/call",
+                "params":{"name":"execute_terminal_command","arguments":{
+                    "session_id":session.to_string(), "command":"pwd",
+                    "wait_for_completion":wait, "wait_timeout_secs": 2
+                }}
+            })
+            .to_string(),
+        );
+        wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+        let approval = cx.update(|_, app| view.read(app).mcp_front_approval_id_for_test().unwrap());
+        click(cx, "mcp.approval.approve");
+        (approval, rx)
+    };
+    let audit = |cx: &mut VisualTestContext, id: uuid::Uuid| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let events = cx.update(|_, app| view.read(app).mcp_audit_events_for_test());
+            if let Some(event) = events.into_iter().find(|event| event.id == id) {
+                return event.outcome;
+            }
+            assert!(std::time::Instant::now() < deadline, "no audit for {id}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let wait_until_running = |cx: &mut VisualTestContext, id: uuid::Uuid| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if running(cx).contains(&id) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no progress for {id}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        redraw(cx);
+        assert!(cx.debug_bounds("mcp.command.progress").is_some());
+    };
+    reject_next_input(cx, &view, session);
+    let (refused, rx) = run(cx, 2, false);
+    let response = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(
+        response.body.contains("did not accept"),
+        "{}",
+        response.body
+    );
+    assert_eq!(audit(cx, refused), McpAuditOutcome::Failed);
+    assert!(running(cx).is_empty());
+    assert!(!sent_contains(&sent_bytes(cx, &view, session), "pwd"));
+
+    // The same text was already running when two more requests arrived.
+    feed_session(
+        cx,
+        &view,
+        session,
+        &block_bytes("pwd", "private previous output", ""),
+    );
+    let (first, rx1) = run(cx, 3, true);
+    wait_until_running(cx, first);
+    let (second, rx2) = run(cx, 4, true);
+    wait_until_running(cx, second);
+    assert_eq!(running(cx), vec![first, second]);
+    let poll = |cx: &mut VisualTestContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(120));
+        cx.run_until_parked();
+    };
+    feed_session(cx, &view, session, &osc_bytes("133;D;0"));
+    poll(cx);
+    assert_eq!(running(cx), vec![first, second]);
+    feed_session(
+        cx,
+        &view,
+        session,
+        &block_bytes("pwd", "first output", "133;D;7"),
+    );
+    poll(cx);
+    let response = pump_until_mcp_reply(cx, &rx1).unwrap();
+    assert!(response.body.contains("first output"), "{}", response.body);
+    assert!(!response.body.contains("private previous output"));
+    assert_eq!(audit(cx, first), McpAuditOutcome::Failed);
+    assert_eq!(running(cx), vec![second]);
+    feed_session(
+        cx,
+        &view,
+        session,
+        &block_bytes("pwd", "second output", "133;D;0"),
+    );
+    poll(cx);
+    let response = pump_until_mcp_reply(cx, &rx2).unwrap();
+    assert!(response.body.contains("second output"), "{}", response.body);
+    assert!(!response.body.contains("first output"));
+    assert_eq!(audit(cx, second), McpAuditOutcome::CommandSucceeded);
+    assert!(running(cx).is_empty());
+
+    let (unrelated, rx) = run(cx, 5, true);
+    wait_until_running(cx, unrelated);
+    feed_session(
+        cx,
+        &view,
+        session,
+        &block_bytes("other", "unrelated output", "133;D;0"),
+    );
+    poll(cx);
+    let response = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(!response.body.contains("unrelated output"));
+    assert_eq!(audit(cx, unrelated), McpAuditOutcome::CommandUnknown);
+    let (idle, rx) = run(cx, 6, true);
+    wait_until_running(cx, idle);
+    feed_session(cx, &view, session, b"unrelated scrollback\r\n");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    let response = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(!response.body.contains("unrelated scrollback"));
+    assert_eq!(audit(cx, idle), McpAuditOutcome::CommandUnknown);
+    assert!(running(cx).is_empty());
+
+    let (timed_out, rx) = run(cx, 7, true);
+    wait_until_running(cx, timed_out);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    let response = pump_until_mcp_reply(cx, &rx).unwrap();
+    assert!(!response.body.contains("unrelated scrollback"));
+    assert_eq!(audit(cx, timed_out), McpAuditOutcome::CommandTimedOut);
+    assert!(running(cx).is_empty());
+
+    let (cancelled, rx) = run(cx, 8, true);
+    wait_until_running(cx, cancelled);
+    let cancel = spawn_mcp_post(port, Some(token.clone()), None, Some(sid.clone()),
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8}}).to_string());
+    assert_eq!(pump_until_mcp_reply(cx, &cancel).unwrap().status, 202);
+    assert!(
+        pump_until_mcp_reply(cx, &rx)
+            .unwrap()
+            .body
+            .contains("approval_cancelled")
+    );
+    assert_eq!(audit(cx, cancelled), McpAuditOutcome::Cancelled);
+    poll(cx);
+    assert!(running(cx).is_empty());
+}
+
+#[gpui::test]
+fn both_reviews_show_the_local_account_for_identically_named_connections(cx: &mut TestAppContext) {
+    let dir = TempDir::new("policy-review-saved-login");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let hosts = ["ops-a", "ops-b"].map(|user| stored_host("web", "10.0.0.1", 22, user, None));
+    seed(&dir.store(), hosts.to_vec());
+    let (view, cx) = assistant_window(cx, &dir, &secrets, &server, None);
+    let mut local_targets = Vec::new();
+    for host in &hosts {
+        let host_id = host.id().to_string();
+        assert!(cx.update(|_, app| view.read(app).book().connection(host.id()).is_some()));
+        server.enqueue(tool_call_reply(
+            "connect",
+            "connect_host",
+            serde_json::json!({"host_id": host_id}),
+        ));
+        server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+            "Local-model",
+            &["Cancelled."],
+        ));
+        send(cx, &view, &format!("Connect to {}", host.user()));
+        wait_for_pending_here(cx, &view, "connect_host");
+        let ai = cx
+            .update(|_, app| view.read(app).ai_review_target_for_test(app))
+            .unwrap();
+        assert!(ai.contains(host.user()) && ai.contains(&host_id), "{ai}");
+        click(cx, "ai.approval.deny");
+        wait_for_ai_stream(cx, &view);
+        local_targets.push(ai);
+    }
+    for (host, ai) in hosts.into_iter().zip(local_targets) {
+        let record = shellune_core::ConnectionRecord::Ssh(host.clone());
+        let summary = shellune_mcp::McpHostSummary::for_review(&record, |_| None).unwrap();
+        let op = shellune_mcp::ApprovalOperation::connect_host(summary);
+        assert!(!serde_json::to_string(&op).unwrap().contains(host.user()));
+        let (pending, _reply) = mcp_injected_approval(op, 120);
+        cx.update(|_, app| view.update(app, |v, cx| v.mcp_push_approval_for_test(pending, cx)));
+        cx.run_until_parked();
+        let mcp = cx
+            .update(|_, app| view.read(app).mcp_review_target_for_test(app))
+            .unwrap();
+        assert_eq!(ai, mcp);
+        assert!(cx.debug_bounds("mcp.approval.full_target").is_some());
+        click(cx, "mcp.approval.deny");
+    }
+}

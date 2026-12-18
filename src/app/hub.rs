@@ -77,6 +77,8 @@ pub struct SharedMcpState {
     pub clients_refresh_task: Option<gpui::Task<()>>,
     /// Bounded in-memory device-local Recent Activity audit ring buffer (at most 500 entries).
     pub audit_events: VecDeque<McpAuditEvent>,
+    /// In-flight command waits, keyed by the approval/audit ID. No command text.
+    pub running_commands: Vec<(Uuid, String)>,
     /// FIFO queue of live interactive approval prompts awaiting human decision in the active window.
     pub pending_approvals: VecDeque<PendingApproval>,
     /// When each queued approval arrived on the GPUI executor clock.
@@ -220,6 +222,7 @@ impl SharedMcpState {
     /// Stops the server immediately, cancels all pending approvals, closes RPC/audit
     /// queues, and releases the `127.0.0.1` loopback port.
     pub fn stop_server(&mut self) {
+        self.running_commands.clear();
         let dropped: Vec<Uuid> = self
             .pending_approvals
             .drain(..)

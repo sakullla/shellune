@@ -1402,6 +1402,25 @@ impl BlockBook {
         true
     }
 
+    /// The current prompt may already have an ID, even before the shell
+    /// echoes input. A running command or a line already sent cannot be reused.
+    pub(crate) fn submission_id(
+        &self,
+        input_sent: bool,
+        previous: Option<CommandBlockId>,
+    ) -> CommandBlockId {
+        let candidate = self
+            .open
+            .as_ref()
+            .filter(|open| {
+                open.command.is_empty()
+                    && (open.phase == Phase::Prompt || (open.phase == Phase::Input && !input_sent))
+            })
+            .map_or(self.next_id, |open| open.id.get());
+        let unclaimed = previous.map_or(1, |id| id.get().saturating_add(1));
+        CommandBlockId(candidate.max(unclaimed))
+    }
+
     /// The block that ended most recently, if any is still kept.
     pub(crate) fn last_finished(&self) -> Option<&CommandBlock> {
         self.finished.last()
@@ -1729,6 +1748,29 @@ mod tests {
     fn run(book: &mut BlockBook, command: &str, output: &str, code: i32) {
         start(book, command);
         finish_with(book, output, code);
+    }
+
+    #[test]
+    fn a_submission_uses_the_open_prompt_but_never_reuses_a_sent_or_running_command() {
+        let mut explicit = BlockBook::new();
+        explicit.prompt_start(None);
+        let prompt = explicit.submission_id(false, None);
+        explicit.set_explicit_command("whoami".to_owned(), None);
+        assert_ne!(explicit.submission_id(false, None), prompt);
+
+        let mut book = BlockBook::new();
+        book.prompt_start(None);
+        book.input_start(ANCHOR, None);
+        let first = book.submission_id(false, None);
+        assert_eq!(first, book.open.as_ref().unwrap().id);
+        let queued = book.submission_id(true, None);
+        assert_ne!(first, queued);
+        assert_eq!(book.submission_id(false, Some(first)), queued);
+        book.output_start(None, ANCHOR, Instant::now(), None);
+        assert_eq!(book.submission_id(false, None), queued);
+        finish_with(&mut book, "done", 0);
+        assert_eq!(book.cleared().submission_id(false, None), queued);
+        assert!(book.submission_id(false, Some(queued)).get() > queued.get());
     }
 
     #[test]

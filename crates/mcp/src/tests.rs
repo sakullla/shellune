@@ -4082,6 +4082,7 @@ fn new_tools_sftp_connect_host_update_note_snippets_wait_and_editable_approval_e
             .await
         });
         let pending = recv_approval(&mut rx).await;
+        let request_id = pending.request_id();
         assert!(pending.assess_risk().is_high());
         assert!(
             pending.approve_with_edit(EditedApprovalPayload::TerminalCommand {
@@ -4113,6 +4114,7 @@ fn new_tools_sftp_connect_host_update_note_snippets_wait_and_editable_approval_e
             "editing high-risk command down to benign command updates audit high_risk to false"
         );
 
+        assert_eq!(events.lock().unwrap().last().unwrap().id, request_id);
         assert_eq!(
             events.lock().unwrap().last().unwrap().outcome,
             McpAuditOutcome::CommandSucceeded
@@ -5928,6 +5930,17 @@ fn reviewed_targets_do_not_follow_reconnects_or_changed_host_details() {
         if let ConnectionRecord::Ssh(host) = &mut backend.state().hosts[0] {
             host.set_jumps([jump_id]);
         }
+        let host_id = backend.state().hosts[0].id().to_string();
+        let approved = backend.preflight_connect_host(host_id).await.unwrap();
+        if let Some(ConnectionRecord::Ssh(hop)) = backend.state().hosts.last_mut() {
+            hop.set_user("another-login").unwrap();
+        }
+        assert!(backend.connect_host(approved).await.is_err());
+        let nested = HostConfig::new("nested", "nested.invalid", 22, "admin").unwrap();
+        if let Some(ConnectionRecord::Ssh(hop)) = backend.state().hosts.last_mut() {
+            hop.set_jumps([nested.id()]);
+        }
+        backend.add_host(ConnectionRecord::Ssh(nested));
         let host_id = backend.state().hosts[0].id().to_string();
         let approved = backend.preflight_connect_host(host_id).await.unwrap();
         if let Some(ConnectionRecord::Ssh(hop)) = backend.state().hosts.last_mut() {

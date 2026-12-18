@@ -16,18 +16,17 @@ use shellune_core::{HostId, NoteId, SecretString, SessionId, SessionKind, Sessio
 use shellune_mcp::{
     APPROVAL_GATED_TOOL_NAMES, ActiveMcpSession, AppendNoteResult, ApprovalOperation,
     ApprovalRiskReason, CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
-    DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES,
-    EXPOSED_TOOL_NAMES, EditedApprovalPayload, ExecuteCommandOptions, ExecuteCommandResult,
-    InsertTerminalResult, MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT, McpAuditEvent,
-    McpAuditObserver, McpAuditOutcome, McpBackendError, McpClientPreset, McpCommandBlock,
-    McpCommandBlocksResponse, McpHostSummary, McpNoteDetail, McpNoteSearchResponse, McpNoteSummary,
-    McpProbeError, McpServer, McpServerConfig, McpServerError, McpSessionSummary,
-    McpSftpDeleteResult, McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult,
-    McpSftpTransferResult, McpSftpWriteFileResult, McpSnippetListResponse, McpSnippetSummary,
-    McpTerminalOutput, ReadableTerminalOutput, SearchNotesQuery, TerminalSessionPreflight,
-    TokenEmbedMode, UpdateNoteInput, approval_channel, assess_approval_risk_with_context,
-    enforce_bounded_terminal_text, generate_token, probe_local_mcp_endpoint,
-    redact_sensitive_text_with_secret, truncate_tail_utf8,
+    DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, EXPOSED_TOOL_NAMES, EditedApprovalPayload,
+    ExecuteCommandOptions, ExecuteCommandResult, InsertTerminalResult,
+    MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT, McpAuditEvent, McpAuditObserver,
+    McpAuditOutcome, McpBackendError, McpClientPreset, McpCommandBlock, McpCommandBlocksResponse,
+    McpHostSummary, McpNoteDetail, McpNoteSearchResponse, McpNoteSummary, McpProbeError, McpServer,
+    McpServerConfig, McpServerError, McpSessionSummary, McpSftpDeleteResult, McpSftpListDirResult,
+    McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult, McpSftpWriteFileResult,
+    McpSnippetListResponse, McpSnippetSummary, McpTerminalOutput, ReadableTerminalOutput,
+    SearchNotesQuery, TerminalSessionPreflight, TokenEmbedMode, UpdateNoteInput, approval_channel,
+    assess_approval_risk_with_context, enforce_bounded_terminal_text, generate_token,
+    probe_local_mcp_endpoint, redact_sensitive_text_with_secret, truncate_tail_utf8,
 };
 use shellune_ssh::SharedSshTransport;
 use shellune_storage::{
@@ -63,6 +62,9 @@ const MCP_PORT_FIXED_FEEDBACK: &str = "settings.mcp.port_fixed";
 
 /// Maximum height of the scrollable full-content preview and inline editor in the approval banner, before zoom.
 pub(super) const MCP_APPROVAL_CONTENT_MAX_HEIGHT: f32 = 160.0;
+
+/// Limit the running commands strip to a few lines, before zoom.
+const MCP_COMMAND_PROGRESS_MAX_HEIGHT: f32 = 56.0;
 
 /// Maximum height of the inline read-only note preview inside the approval banner, before zoom.
 const MCP_NOTE_PREVIEW_MAX_HEIGHT: f32 = 120.0;
@@ -400,31 +402,17 @@ fn parse_host_id(raw: &str) -> Option<HostId> {
     Uuid::parse_str(raw.trim()).ok().map(HostId::from_uuid)
 }
 
-/// Extracts incremental terminal output added after `before` (falling back to the
-/// bounded tail when scrollback wrapped past `before`).
-fn extract_incremental_tail(before: &str, after: &str, max_bytes: usize) -> (String, bool) {
-    let delta = if let Some(suffix) = after.strip_prefix(before) {
-        suffix.trim_start_matches(['\r', '\n'])
-    } else {
-        let before_lines: Vec<&str> = before.lines().collect();
-        let after_lines: Vec<&str> = after.lines().collect();
-        let max_overlap = before_lines.len().min(after_lines.len());
-        let mut overlap = 0usize;
-        for len in (1..=max_overlap).rev() {
-            if before_lines[before_lines.len() - len..] == after_lines[..len] {
-                overlap = len;
-                break;
-            }
-        }
-        if overlap > 0 && overlap < after_lines.len() {
-            let joined = after_lines[overlap..].join("\n");
-            let (slice, clipped) = truncate_tail_utf8(&joined, max_bytes);
-            return (slice.to_owned(), clipped);
-        }
-        after
-    };
-    let (slice, clipped) = truncate_tail_utf8(delta, max_bytes);
-    (slice.to_owned(), clipped)
+/// A rejected write may be temporary (queue pressure or a file transfer).
+fn input_refused() -> McpBackendError {
+    McpBackendError::Internal {
+        reason: "The terminal did not accept the input. Check its connection and input queue."
+            .to_owned(),
+    }
+}
+
+/// The same short reference is shown before, during and after execution.
+fn command_reference(id: Uuid) -> String {
+    format!("#{}", &id.simple().to_string()[..8])
 }
 
 /// Whether what the clipboard reads back is exactly what was written. Line endings are
@@ -467,6 +455,8 @@ fn notify_mcp_command_outcome(
             event.outcome,
             McpAuditOutcome::Submitted
                 | McpAuditOutcome::CommandSucceeded
+                | McpAuditOutcome::PolicyCommandSucceeded
+                | McpAuditOutcome::Cancelled
                 | McpAuditOutcome::Failed
                 | McpAuditOutcome::CommandUnknown
                 | McpAuditOutcome::CommandTimedOut
@@ -481,7 +471,11 @@ fn notify_mcp_command_outcome(
             copy::tool_policy_ux::tool_policy_for(locale),
             event.outcome,
         );
-        let title = format!("{} · {label}", event.caller);
+        let title = format!(
+            "{} · {label} · {}",
+            command_reference(event.id),
+            event.caller
+        );
         view.toast(tone, title, event.target_summary.clone(), cx);
     };
     if let Some(window) =
@@ -1957,6 +1951,40 @@ impl ShelluneView {
             .is_ok_and(|live| ApprovalOperation::connect_host(live) == *op)
     }
 
+    /// Resolve saved account and route details only for the local UI, after
+    /// checking that the record still matches the original review.
+    pub(super) fn approval_display_target(
+        &self,
+        operation: &ApprovalOperation,
+        instance: Option<shellune_core::EventTag>,
+        cx: &gpui::App,
+    ) -> String {
+        if let ApprovalOperation::ConnectHost {
+            host_id,
+            host_name,
+            protocol,
+            ..
+        } = operation
+        {
+            if self.approval_host_is_current(operation)
+                && let Some(target) = parse_host_id(host_id).and_then(|id| self.saved_target(id))
+            {
+                return format!("{host_name} · {protocol} · {target} · {host_id}");
+            }
+            let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
+            return format!(
+                "{} · {host_id} · {}",
+                operation.target_label(),
+                words.approval_stale
+            );
+        }
+        let label = operation.target_label();
+        match self.approval_endpoint(instance, cx) {
+            Some(endpoint) => format!("{endpoint} · {label}"),
+            None => label,
+        }
+    }
+
     /// Only the local review surface sees the connected login and endpoint.
     /// Never recover a target from a renamed host or a replacement pane.
     pub(super) fn approval_endpoint(
@@ -2367,7 +2395,14 @@ impl ShelluneView {
             let _ = reply.send(Err(err));
             return;
         }
-        self.mcp_execute_terminal_command_async(session_id, &command.text, options, reply, cx);
+        self.mcp_execute_terminal_command_async(
+            session_id,
+            &command.text,
+            options,
+            command.request_id,
+            reply,
+            cx,
+        );
     }
 
     pub(crate) fn mcp_resolve_sftp_transport_for_hub(
@@ -2896,11 +2931,8 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Result<InsertTerminalResult, McpBackendError> {
         let (_, pane, _) = self.resolve_live_terminal(session_id, cx)?;
-        let written = pane.update(cx, |pane, cx| pane.write_mcp_approved(text, false, cx));
-        if !written {
-            return Err(McpBackendError::SessionClosed {
-                session_id: session_id.to_owned(),
-            });
+        if !pane.update(cx, |pane, cx| pane.insert_reviewed_text(text, cx)) {
+            return Err(input_refused());
         }
         Ok(InsertTerminalResult {
             session_id: session_id.to_owned(),
@@ -2914,252 +2946,142 @@ impl ShelluneView {
         session_id: &str,
         command: &str,
         options: ExecuteCommandOptions,
+        request_id: Option<Uuid>,
         reply: oneshot::Sender<Result<ExecuteCommandResult, McpBackendError>>,
         cx: &mut Context<Self>,
     ) {
-        let (_, pane, _) = match self.resolve_live_terminal(session_id, cx) {
+        if reply.is_canceled() {
+            return;
+        }
+        let (_, pane, label) = match self.resolve_live_terminal(session_id, cx) {
             Ok(resolved) => resolved,
             Err(err) => {
                 let _ = reply.send(Err(err));
                 return;
             }
         };
-
+        let tag = pane.read(cx).tag();
         let prev_progress = pane.read(cx).terminal_progress();
-        let before_tail = if options.wait_for_completion {
-            pane.read(cx)
-                .tail_text(DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES)
-                .text
-        } else {
-            String::new()
+        let Some(expected) = pane.update(cx, |pane, cx| pane.submit_reviewed_command(command, cx))
+        else {
+            let _ = reply.send(Err(input_refused()));
+            return;
         };
-
-        let written = pane.update(cx, |pane, cx| pane.write_mcp_approved(command, true, cx));
-        if !written {
-            let _ = reply.send(Err(McpBackendError::SessionClosed {
-                session_id: session_id.to_owned(),
-            }));
-            return;
-        }
-
+        let mut result = ExecuteCommandResult::submitted(
+            session_id,
+            command,
+            "Command submitted. Read terminal output or command blocks to check progress.",
+        );
         if !options.wait_for_completion {
-            let _ = reply.send(Ok(ExecuteCommandResult::submitted(
-                session_id,
-                command,
-                "Command submitted to the live terminal. Call read_terminal_output or read_command_blocks to inspect asynchronous output.",
-            )));
+            let _ = reply.send(Ok(result));
             return;
         }
 
+        // Built-in AI tracks its own pending tool. External requests keep their
+        // approval ID across the wait, including when the owning window changes.
+        if let Some(id) = request_id {
+            self.mcp
+                .shared
+                .borrow_mut()
+                .running_commands
+                .push((id, label));
+            self.broadcast_hub(HubBroadcast::McpUpdated, cx);
+            cx.notify();
+        }
+        let shared = Rc::clone(&self.mcp.shared);
         let wait_secs = options
             .wait_timeout_secs
             .unwrap_or(DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS)
             .clamp(1, MAX_EXECUTE_WAIT_TIMEOUT_SECS);
         let wait_budget = Duration::from_secs(wait_secs);
         let started = cx.background_executor().now();
-        let session_id_owned = session_id.to_owned();
-        let command_owned = command.to_owned();
         let active_token = self.mcp.token();
 
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |view, cx| {
             let mut last_output_gen = prev_progress.output_generation;
-            let mut saw_new_output = false;
-            let mut last_output_change = started;
-
-            loop {
-                if reply.is_canceled() {
-                    return;
-                }
+            let mut last_output_change = None;
+            result.completed = Some(false);
+            result.timed_out = Some(false);
+            result.completion_source = Some("unverified".to_owned());
+            result.hint = "Could not associate a shell exit with this submission.".to_owned();
+            while !reply.is_canceled() {
                 cx.background_executor().timer(EXEC_WAIT_POLL_STEP).await;
-                if reply.is_canceled() {
-                    return;
-                }
                 let now = cx.background_executor().now();
                 let elapsed = now.saturating_duration_since(started);
+                let state = cx
+                    .update(|app| {
+                        let read = pane.read(app);
+                        if read.tag() != tag || !read.is_live() {
+                            return None;
+                        }
+                        let block = read.finished_command_block(expected);
+                        Some((read.terminal_progress(), block))
+                    })
+                    .ok()
+                    .flatten();
+                result.duration_ms = Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
 
-                enum PollOutcome {
-                    CompletedBlock(shellune_terminal::CommandBlock),
-                    OutputSettled(String),
-                    TimedOut(String),
-                    KeepWaiting {
-                        output_gen: u64,
-                        block_gen: u64,
-                        is_live: bool,
-                    },
+                let Some((progress, block)) = state else {
+                    break;
+                };
+                if let Some(block) = block {
+                    // Matching an ID alone is insufficient when input was already
+                    // buffered or a shell issued a different command.
+                    if block.command != result.command.trim() {
+                        break;
+                    }
+                    let (sliced, clipped) =
+                        truncate_tail_utf8(&block.output, DEFAULT_BLOCK_MAX_OUTPUT_BYTES);
+                    let scrubbed = redact_sensitive_text_with_secret(sliced, active_token.as_ref());
+                    result.completed = Some(true);
+                    result.exit_code = match block.status {
+                        BlockStatus::Exited(code) => Some(code),
+                        BlockStatus::Running | BlockStatus::Unknown => None,
+                    };
+                    result.output = Some(scrubbed.text);
+                    result.output_truncated = Some(block.output_omitted || clipped);
+                    result.redacted = scrubbed.redacted;
+                    result.completion_source = Some("command_block".to_owned());
+                    result.hint =
+                        "Command finished (captured from shell command block).".to_owned();
+                    if let Some(duration) = block.duration {
+                        result.duration_ms =
+                            Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+                    }
+                    break;
                 }
-
-                let state = cx.update(|app| {
-                    let read = pane.read(app);
-                    if let Some(block) =
-                        read.latest_completed_block_since(prev_progress.completed_blocks)
-                    {
-                        return PollOutcome::CompletedBlock(block);
-                    }
-                    let progress = read.terminal_progress();
-                    let is_live = read.is_live();
-                    if elapsed >= wait_budget {
-                        let tail = read
-                            .tail_text(DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES)
-                            .text;
-                        return PollOutcome::TimedOut(tail);
-                    }
-                    if !is_live {
-                        let tail = read
-                            .tail_text(DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES)
-                            .text;
-                        return PollOutcome::OutputSettled(tail);
-                    }
-                    PollOutcome::KeepWaiting {
-                        output_gen: progress.output_generation,
-                        block_gen: progress.block_generation,
-                        is_live,
-                    }
-                });
-
-                match state {
-                    Ok(PollOutcome::CompletedBlock(block)) => {
-                        let exit_code = match block.status {
-                            BlockStatus::Exited(code) => Some(code),
-                            BlockStatus::Running | BlockStatus::Unknown => None,
-                        };
-                        let (sliced, clipped) =
-                            truncate_tail_utf8(&block.output, DEFAULT_BLOCK_MAX_OUTPUT_BYTES);
-                        let scrubbed =
-                            redact_sensitive_text_with_secret(sliced, active_token.as_ref());
-                        let duration_ms = block
-                            .duration
-                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                            .or_else(|| {
-                                Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-                            });
-                        let _ = reply.send(Ok(ExecuteCommandResult {
-                            session_id: session_id_owned,
-                            submitted: true,
-                            command: command_owned,
-                            hint: "Command finished (captured from shell command block).".to_owned(),
-                            completed: Some(true),
-                            exit_code,
-                            output: Some(scrubbed.text),
-                            output_truncated: Some(block.output_omitted || clipped),
-                            completion_source: Some("command_block".to_owned()),
-                            timed_out: Some(false),
-                            duration_ms,
-                            redacted: scrubbed.redacted,
-                        }));
-                        return;
-                    }
-                    Ok(PollOutcome::OutputSettled(after_tail)) => {
-                        let (delta, clipped) = extract_incremental_tail(
-                            &before_tail,
-                            &after_tail,
-                            DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
-                        );
-                        let scrubbed =
-                            redact_sensitive_text_with_secret(&delta, active_token.as_ref());
-                        let _ = reply.send(Ok(ExecuteCommandResult {
-                            session_id: session_id_owned,
-                            submitted: true,
-                            command: command_owned,
-                            hint: "Command output settled (no OSC 133/633 shell block markers detected).".to_owned(),
-                            completed: Some(true),
-                            exit_code: None,
-                            output: Some(scrubbed.text),
-                            output_truncated: Some(clipped),
-                            completion_source: Some("output_idle".to_owned()),
-                            timed_out: Some(false),
-                            duration_ms: Some(
-                                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                            ),
-                            redacted: scrubbed.redacted,
-                        }));
-                        return;
-                    }
-                    Ok(PollOutcome::TimedOut(after_tail)) => {
-                        let (delta, clipped) = extract_incremental_tail(
-                            &before_tail,
-                            &after_tail,
-                            DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
-                        );
-                        let scrubbed =
-                            redact_sensitive_text_with_secret(&delta, active_token.as_ref());
-                        let _ = reply.send(Ok(ExecuteCommandResult {
-                            session_id: session_id_owned,
-                            submitted: true,
-                            command: command_owned,
-                            hint: "Command is still running after wait_timeout_secs. Call read_terminal_output or read_command_blocks to inspect further output.".to_owned(),
-                            completed: Some(false),
-                            exit_code: None,
-                            output: Some(scrubbed.text),
-                            output_truncated: Some(clipped),
-                            completion_source: Some("timed_out".to_owned()),
-                            timed_out: Some(true),
-                            duration_ms: Some(
-                                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                            ),
-                            redacted: scrubbed.redacted,
-                        }));
-                        return;
-                    }
-                    Ok(PollOutcome::KeepWaiting {
-                        output_gen,
-                        block_gen,
-                        is_live,
-                    }) => {
-                        if output_gen != last_output_gen {
-                            last_output_gen = output_gen;
-                            saw_new_output = true;
-                            last_output_change = now;
-                        }
-                        // Only apply idle-output fallback when no OSC 133/633 block started.
-                        let no_osc_block_active = block_gen == prev_progress.block_generation;
-                        if is_live
-                            && saw_new_output
-                            && no_osc_block_active
-                            && now.saturating_duration_since(last_output_change)
-                                >= EXEC_WAIT_IDLE_SETTLE
-                        {
-                            let after_tail = cx
-                                .update(|app| {
-                                    pane.read(app)
-                                        .tail_text(DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES)
-                                        .text
-                                })
-                                .unwrap_or_default();
-                            let (delta, clipped) = extract_incremental_tail(
-                                &before_tail,
-                                &after_tail,
-                                DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
-                            );
-                            let scrubbed =
-                                redact_sensitive_text_with_secret(&delta, active_token.as_ref());
-                            let _ = reply.send(Ok(ExecuteCommandResult {
-                                session_id: session_id_owned,
-                                submitted: true,
-                                command: command_owned,
-                                hint: "Command output became idle (shell integration exit code unavailable).".to_owned(),
-                                completed: Some(true),
-                                exit_code: None,
-                                output: Some(scrubbed.text),
-                                output_truncated: Some(clipped),
-                                completion_source: Some("output_idle".to_owned()),
-                                timed_out: Some(false),
-                                duration_ms: Some(
-                                    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                                ),
-                                redacted: scrubbed.redacted,
-                            }));
-                            return;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = reply.send(Err(McpBackendError::Internal {
-                            reason: "Shellune window closed while waiting for command completion"
-                                .to_owned(),
-                        }));
-                        return;
-                    }
+                if elapsed >= wait_budget {
+                    result.hint = "Wait timed out. The command may still be running.".to_owned();
+                    result.completion_source = Some("timed_out".to_owned());
+                    result.timed_out = Some(true);
+                    break;
+                }
+                if progress.output_generation != last_output_gen {
+                    last_output_gen = progress.output_generation;
+                    last_output_change = Some(now);
+                }
+                if progress.block_generation == prev_progress.block_generation
+                    && last_output_change.is_some_and(|changed| {
+                        now.saturating_duration_since(changed) >= EXEC_WAIT_IDLE_SETTLE
+                    })
+                {
+                    // Without matching shell markers there is no safe way to
+                    // attribute a scrollback delta to this particular request.
+                    result.completion_source = Some("output_idle".to_owned());
+                    break;
                 }
             }
+            if let Some(id) = request_id {
+                shared
+                    .borrow_mut()
+                    .running_commands
+                    .retain(|(key, _)| *key != id);
+                let _ = view.update(cx, |view, cx| {
+                    view.broadcast_hub(HubBroadcast::McpUpdated, cx);
+                    cx.notify();
+                });
+            }
+            let _ = reply.send(Ok(result));
         })
         .detach();
     }
@@ -3658,7 +3580,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<ExecuteCommandResult, McpBackendError>> {
         let (tx, rx) = oneshot::channel();
-        self.mcp_execute_terminal_command_async(session_id, command, options, tx, cx);
+        self.mcp_execute_terminal_command_async(session_id, command, options, None, tx, cx);
         rx
     }
 
@@ -4047,6 +3969,9 @@ impl ShelluneView {
                     .child(components::chip(status_label, status_tone, metrics)),
             );
 
+        if let Some(progress) = self.mcp_command_progress() {
+            card = card.child(progress);
+        }
         if let Some(err) = error {
             card = card.child(Self::mcp_notice(
                 Tone::Danger,
@@ -4612,7 +4537,7 @@ impl ShelluneView {
     /// from Reject's menu), Reject, Reject's menu, then Approve - so F6 landing on Reject
     /// puts Approve two Tabs away and leaves past Approve (R8, ADR-4).
     fn mcp_banner_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
-        let Some((request_id, has_clickable_target, editable, original_long, total)) =
+        let Some((request_id, has_clickable_target, editable, original_long, has_content, total)) =
             self.mcp.with_displayed_approval(|_, displayed, total| {
                 let req = displayed.request();
                 let clickable_target = matches!(
@@ -4634,6 +4559,7 @@ impl ShelluneView {
                     clickable_target,
                     editable,
                     original_long,
+                    !matches!(req.operation, ApprovalOperation::ConnectHost { .. }),
                     total,
                 )
             })
@@ -4650,7 +4576,7 @@ impl ShelluneView {
         if total > 1 {
             stops.extend([McpStop::ApprovalPrev, McpStop::ApprovalNext]);
         }
-        if has_clickable_target {
+        if has_clickable_target && self.mcp.approval_minimized != Some(request_id) {
             stops.push(McpStop::ApprovalTarget);
         }
         stops.push(McpStop::ApprovalToggle);
@@ -4660,8 +4586,10 @@ impl ShelluneView {
         if editable {
             stops.push(McpStop::ApprovalEdit);
         }
-        stops.push(McpStop::ApprovalCopy);
-        if long_content && !editing {
+        if has_content {
+            stops.push(McpStop::ApprovalCopy);
+        }
+        if has_content && long_content && !editing {
             stops.push(McpStop::ApprovalExpand);
         }
         if editing {
@@ -5071,6 +4999,67 @@ impl ShelluneView {
             });
     }
 
+    /// Keep waiting calls visible without occupying the full approval banner.
+    fn mcp_command_progress(&self) -> Option<Div> {
+        let shared = self.mcp.shared.borrow();
+        if shared.running_commands.is_empty() {
+            return None;
+        }
+        let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
+        let metrics = self.metrics();
+        let rows = shared.running_commands.iter().map(|(id, target)| {
+            let selector = format!("mcp.command.waiting.{id}");
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .debug_selector(move || selector.clone())
+                .child(components::status_dot(Tone::Info, metrics))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(Tone::Info.text())
+                        .child(format!(
+                            "MCP · {} · {}",
+                            command_reference(*id),
+                            words.command_running
+                        )),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(target.clone()),
+                )
+        });
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .bg(theme::swatch(palette::RAISED))
+                .px(metrics.scale(spacing::BASE))
+                .py(metrics.scale(spacing::TIGHT))
+                .child(
+                    div()
+                        .id("mcp.command.progress")
+                        .debug_selector(|| "mcp.command.progress".to_owned())
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .max_h(metrics.scale(MCP_COMMAND_PROGRESS_MAX_HEIGHT))
+                        .overflow_y_scroll()
+                        .text_size(metrics.caption_size())
+                        .children(rows),
+                ),
+        )
+    }
+
     /// Non-blocking approval banner drawn in-flow when no modal is open, or in a
     /// non-blocking top-anchored floating overlay layer painted above `modal.scrim` and
     /// modal dialogs whenever `floating == true` (R5, R8, R10).
@@ -5082,6 +5071,13 @@ impl ShelluneView {
     ) -> Option<Div> {
         if !self.mcp_owns_approval_banner(cx) {
             return None;
+        }
+        if !self.mcp.has_pending_approvals() {
+            return if floating {
+                None
+            } else {
+                self.mcp_command_progress()
+            };
         }
         let (index, request, context, instance, total) =
             self.mcp.with_displayed_approval(|idx, pending, total| {
@@ -5140,9 +5136,19 @@ impl ShelluneView {
             | ApprovalOperation::SftpRenamePath { .. } => Icon::File,
         };
         let op_label = mcp_operation_label(strings, &effective_operation);
-        let caller_label = request.caller.display_label();
-        let target_label = effective_operation.target_label();
-        let endpoint = self.approval_endpoint(instance, cx);
+        let caller_label = if matches!(
+            effective_operation,
+            ApprovalOperation::ExecuteTerminalCommand { .. }
+        ) {
+            format!(
+                "{} · {}",
+                command_reference(request_id),
+                request.caller.display_label()
+            )
+        } else {
+            request.caller.display_label()
+        };
+        let target_label = self.approval_display_target(&effective_operation, instance, cx);
         let original_content = request.operation.full_content().to_owned();
         let full_content = effective_operation.full_content();
         let full_content_copy = full_content.to_owned();
@@ -5270,9 +5276,13 @@ impl ShelluneView {
                     metrics.small_icon_size(),
                     theme::swatch(palette::TEXT_MUTED),
                 ))
-                .child(div().min_w_0().truncate().child(SharedString::from(
-                    endpoint.clone().unwrap_or_else(|| target_label.clone()),
-                )))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .whitespace_normal()
+                        .child(SharedString::from(target_label.clone())),
+                )
                 .child(icons::icon(trailing, metrics.small_icon_size(), color))
         };
         let target_control: AnyElement = match &effective_operation {
@@ -5329,12 +5339,22 @@ impl ShelluneView {
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .whitespace_normal()
                         .child(SharedString::from(target_label.clone())),
                 )
                 .into_any_element(),
         };
-        title = title.child(target_control);
+        let minimized = self.mcp.approval_minimized == Some(request_id);
+        if minimized {
+            title = title.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(SharedString::from(target_label)),
+            );
+        }
 
         let mut queue_and_time = div()
             .flex()
@@ -5397,7 +5417,6 @@ impl ShelluneView {
                     ),
                 ),
         );
-        let minimized = self.mcp.approval_minimized == Some(request_id);
         let (toggle_icon, toggle_label) = if minimized {
             (Icon::ChevronDown, words.approval_restore)
         } else {
@@ -5451,12 +5470,12 @@ impl ShelluneView {
         };
         let scope = approval_scope_detail(&effective_operation, words, strings)
             .map(|scope| detail(scope).debug_selector(|| "mcp.approval.scope".to_owned()));
-        let full_target = match endpoint {
-            Some(endpoint) => format!("{endpoint} · {target_label}"),
-            None => target_label,
-        };
-        let full_target =
-            detail(full_target).debug_selector(|| "mcp.approval.full_target".to_owned());
+        let full_target = div()
+            .flex_none()
+            .min_w_0()
+            .w_full()
+            .debug_selector(|| "mcp.approval.full_target".to_owned())
+            .child(target_control);
 
         // Optional inline read-only note preview for AppendNote / UpdateNote when toggled open.
         let note_preview = match &effective_operation {
@@ -5833,8 +5852,10 @@ impl ShelluneView {
                 )
             })
             .children(risk_callout)
-            .child(content_head)
-            .child(content_box)
+            .when(
+                !matches!(effective_operation, ApprovalOperation::ConnectHost { .. }),
+                |body| body.child(content_head).child(content_box),
+            )
             .children(deny_reason_row);
 
         // 3. The decision row, outside the scrolling part so it is always reachable:
@@ -8261,7 +8282,17 @@ impl ShelluneView {
                                     div()
                                         .text_size(metrics.caption_size())
                                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                        .child(SharedString::from(event.caller.clone())),
+                                        .child(SharedString::from(
+                                            if event.tool_name == "execute_terminal_command" {
+                                                format!(
+                                                    "{} · {}",
+                                                    command_reference(event.id),
+                                                    event.caller
+                                                )
+                                            } else {
+                                                event.caller.clone()
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -8612,6 +8643,24 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn mcp_running_commands_for_test(&self) -> Vec<Uuid> {
+        self.mcp
+            .shared
+            .borrow()
+            .running_commands
+            .iter()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mcp_review_target_for_test(&self, cx: &gpui::App) -> Option<String> {
+        self.mcp.with_displayed_approval(|_, pending, _| {
+            self.approval_display_target(&pending.request().operation, pending.session_tag(), cx)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn mcp_front_approval_id_for_test(&self) -> Option<Uuid> {
         self.mcp
             .shared
@@ -8732,24 +8781,6 @@ mod unit_tests {
         let detail = approval_scope_detail(&update, words, strings).unwrap();
         assert!(detail.contains("after"));
         assert!(detail.contains("new-tag"));
-    }
-
-    #[test]
-    fn extract_incremental_tail_handles_prefix_overlap_and_utf8_cap() {
-        let (delta, clipped) =
-            extract_incremental_tail("line1\nline2", "line1\nline2\nline3\nline4", 64);
-        assert_eq!(delta, "line3\nline4");
-        assert!(!clipped);
-
-        let (overlap_delta, overlap_clipped) =
-            extract_incremental_tail("old\nline2\nline3", "line2\nline3\nline4", 64);
-        assert_eq!(overlap_delta, "line4");
-        assert!(!overlap_clipped);
-
-        let (utf8_delta, utf8_clipped) = extract_incremental_tail("a", "a\n你好世界", 6);
-        assert!(utf8_clipped);
-        assert!(utf8_delta.len() <= 6);
-        assert!(utf8_delta.is_char_boundary(0));
     }
 
     #[test]

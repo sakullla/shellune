@@ -3389,6 +3389,17 @@ impl TerminalCore {
         self.blocks.recent(limit)
     }
 
+    /// The first command block that can belong to a new submission.
+    /// Supply the previous reservation to keep adjacent submissions distinct
+    /// while their shell integration markers are still in flight.
+    #[must_use]
+    pub fn submission_block_id(&self, previous: Option<CommandBlockId>) -> CommandBlockId {
+        self.blocks.submission_id(
+            matches!(self.completion_echo, CompletionEcho::NextPrompt),
+            previous,
+        )
+    }
+
     /// A number that differs after every block add, update or eviction (R5).
     ///
     /// A list of ids from [`TerminalCore::search_block_ids`] stays valid while

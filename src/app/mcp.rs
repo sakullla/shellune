@@ -141,6 +141,7 @@ impl<T> McpAsyncQueue<T> {
 
 /// Only the backend can attach a preflight. Never trust a client-supplied pane identity.
 pub struct ReviewedTerminalInput {
+    pub request_id: Option<Uuid>,
     pub text: String,
     pub preflight: TerminalSessionPreflight,
 }
@@ -784,7 +785,11 @@ impl McpBackend for GpuiMcpBackend {
         Box::pin(Self::call(queue, |reply| {
             McpBackendCall::InsertTerminalText {
                 session_id,
-                text: ReviewedTerminalInput { text, preflight },
+                text: ReviewedTerminalInput {
+                    text,
+                    preflight,
+                    request_id: None,
+                },
                 reply,
             }
         }))
@@ -812,7 +817,7 @@ impl McpBackend for GpuiMcpBackend {
             let preflight = self
                 .preflight_terminal_session_info(session_id.clone())
                 .await?;
-            self.execute_reviewed_command(session_id, command, options, preflight)
+            self.execute_reviewed_command(session_id, command, options, preflight, Uuid::new_v4())
                 .await
         })
     }
@@ -823,12 +828,14 @@ impl McpBackend for GpuiMcpBackend {
         command: String,
         options: ExecuteCommandOptions,
         preflight: TerminalSessionPreflight,
+        request_id: Uuid,
     ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(Self::call(queue, move |reply| {
             McpBackendCall::ExecuteTerminalCommand {
                 session_id,
                 command: ReviewedTerminalInput {
+                    request_id: Some(request_id),
                     text: command,
                     preflight,
                 },

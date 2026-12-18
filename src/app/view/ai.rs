@@ -7814,17 +7814,11 @@ impl ShelluneView {
             AiPendingOperation::Read { .. } => words.capability_read_terminal,
             AiPendingOperation::Write(op) => super::mcp::mcp_operation_label(shared, op),
         };
-        let mut target = ai_pending_target_label(&pending.operation);
-        if let Some(endpoint) = self.approval_endpoint(pending.session_tag, cx) {
-            target = format!("{endpoint} · {target}");
-        }
-        if let Some(sid) = pending.operation.session_id() {
-            target.push_str(" · ");
-            target.push_str(sid);
-        }
+        let target = self.ai_review_target(pending, cx);
         let target = copy::fill(strings.approval_target, &[("target", &target)]);
         let payload = match &pending.operation {
-            AiPendingOperation::Read { .. } => None,
+            AiPendingOperation::Read { .. }
+            | AiPendingOperation::Write(ApprovalOperation::ConnectHost { .. }) => None,
             AiPendingOperation::Write(operation) => Some(match &pending.payload_editor {
                 Some(editor) => editor.read(cx).text().to_owned(),
                 None => ai_operation_payload_preview(operation),
@@ -14163,6 +14157,34 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_context_len_for_test(&self) -> usize {
         self.ai_panel.context.chips().len()
+    }
+
+    fn ai_review_target(&self, pending: &AiPendingToolApproval, cx: &gpui::App) -> String {
+        match &pending.operation {
+            AiPendingOperation::Write(op) => {
+                self.approval_display_target(op, pending.session_tag, cx)
+            }
+            AiPendingOperation::Read {
+                session_label,
+                session_id,
+                ..
+            } => {
+                let endpoint = self.approval_endpoint(pending.session_tag, cx);
+                let label = endpoint.as_deref().unwrap_or(session_label);
+                format!("{label} · {session_id}")
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_review_target_for_test(&self, cx: &gpui::App) -> Option<String> {
+        let pending = self
+            .ai_panel
+            .streams
+            .get(&self.ai_conversation_id())?
+            .current_approval
+            .as_ref()?;
+        Some(self.ai_review_target(pending, cx))
     }
 
     #[cfg(test)]
