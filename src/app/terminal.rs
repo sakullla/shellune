@@ -1805,6 +1805,8 @@ pub enum PaneRequest {
     Platform(String),
     /// Open the snippets / shortcut commands manager for this terminal.
     OpenSnippets,
+    /// Reuse the completed command in a local draft without sending input.
+    EditCommand(String),
     /// Send the current terminal selection to the built-in AI assistant (R1, R6).
     SendSelectionToAi(String),
     /// Send one command block (command + retained output + exit status + cwd) to the
@@ -2747,6 +2749,7 @@ enum DetailAction {
 /// One command of the details' "More" menu (R5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailMenuItem {
+    EditCommand,
     CopyCommand,
     CopyOutput,
     CopyBoth,
@@ -5009,6 +5012,16 @@ impl TerminalPane {
     #[must_use]
     pub fn directory(&self) -> Option<String> {
         self.core.directory().map(str::to_owned)
+    }
+
+    pub(super) fn local_directory_report(&self) -> Option<shellune_terminal::WorkingDirectory> {
+        let PaneOrigin::Local(shell) = &self.origin else {
+            return None;
+        };
+        if !self.is_live() || matches!(shell.kind(), shellune_core::LocalShellKind::Wsl { .. }) {
+            return None;
+        }
+        self.core.directory_report().cloned()
     }
 
     /// Whether the backing session is live and accepts terminal input (R3, R6, R8).
@@ -7641,6 +7654,40 @@ impl TerminalPane {
         let _ = self.stage_command_confirmed(&command, true, false, cx);
     }
 
+    pub(super) fn command_target(&self) -> &str {
+        self.origin.label()
+    }
+
+    pub(super) fn can_accept_draft(&self, tag: EventTag, revision: u64) -> bool {
+        self.tag() == tag
+            && self.input_revision() == revision
+            && self.is_live()
+            && !self.alternate_screen()
+            && self.core.at_empty_shell_prompt()
+            && !self.has_unsubmitted_input()
+            && self.pending_paste.is_none()
+            && self.marked.is_none()
+    }
+
+    pub(super) fn can_insert_draft(&self, text: &str) -> bool {
+        if !text.chars().any(char::is_control) {
+            return true;
+        }
+        // Without bracketed paste, even a newline within the body can
+        // submit the preceding command. Never embed a bracket terminator.
+        self.core.mode().contains(TermMode::BRACKETED_PASTE) && !text.contains(['\x1b', '\u{9b}'])
+    }
+
+    pub(super) fn write_block_draft(
+        &mut self,
+        text: &str,
+        execute: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Already reviewed in the draft editor. No broadcast or AI handoff.
+        self.write_snippet(text, execute, cx)
+    }
+
     fn write_paste(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let bytes = encode_paste(text, self.core.mode());
         self.write_input(&bytes, cx)
@@ -8578,8 +8625,7 @@ impl TerminalPane {
         actions
     }
 
-    /// The commands of the details' "More" menu, in their drawn order: the three
-    /// copies, and saving to a note when notes are on (R5).
+    /// Copies, optional notes, and editing a completed command, in display order.
     fn detail_menu_items(&self) -> Vec<DetailMenuItem> {
         let mut items = vec![
             DetailMenuItem::CopyCommand,
@@ -8588,6 +8634,13 @@ impl TerminalPane {
         ];
         if self.notes_enabled {
             items.push(DetailMenuItem::SaveNote);
+        }
+        if self.block_details.is_some_and(|id| {
+            self.core
+                .command_block_meta(id)
+                .is_some_and(|meta| meta.status != BlockStatus::Running)
+        }) {
+            items.push(DetailMenuItem::EditCommand);
         }
         items
     }
@@ -8776,6 +8829,16 @@ impl TerminalPane {
             DetailMenuItem::CopyOutput => self.copy_block_part(id, CopyPart::Output, cx),
             DetailMenuItem::CopyBoth => self.copy_block_part(id, CopyPart::Both, cx),
             DetailMenuItem::SaveNote => self.save_block_to_note(id, cx),
+            DetailMenuItem::EditCommand => {
+                if self
+                    .core
+                    .command_block_meta(id)
+                    .is_some_and(|meta| meta.status != BlockStatus::Running)
+                    && let Some(command) = self.core.command_block_command(id)
+                {
+                    cx.emit(PaneRequest::EditCommand(command));
+                }
+            }
         }
         cx.notify();
     }
@@ -13876,6 +13939,12 @@ impl TerminalPane {
                     },
                     Icon::Copy,
                     "terminal.block.detail.copy_both",
+                ),
+                DetailMenuItem::EditCommand => (
+                    crate::app::copy::terminal_linkage_ux::terminal_linkage_for(self.locale)
+                        .block_edit,
+                    Icon::Pencil,
+                    "terminal.block.detail.edit",
                 ),
                 DetailMenuItem::SaveNote => (
                     crate::app::copy::notes_for(self.locale).terminal_save_block,

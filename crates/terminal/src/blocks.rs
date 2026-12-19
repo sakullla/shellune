@@ -493,6 +493,7 @@ const MAX_DIRECTORY_PATH: usize = 4096;
 /// not really name. Nothing here is guessed from ordinary output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkingDirectory {
+    authority: String,
     path: String,
 }
 
@@ -505,23 +506,71 @@ impl WorkingDirectory {
 
     /// Parses the body of an OSC 7 sequence, which is `file://<host>/<path>`.
     ///
-    /// The host part is not compared with anything: a terminal on the client side
-    /// cannot see the server's own name, and the report is already bound to one
-    /// session by the step that consumes it. What decides whether the path is usable
-    /// is checked here.
+    /// Keep the authority for local splits. SFTP still uses the path relative
+    /// to its own server, whose hostname need not match the SSH alias.
     fn parse(body: &[u8]) -> Option<Self> {
         let rest = body.strip_prefix(b"file://")?;
         // A Windows shell occasionally omits the third slash (`file://C:/...`).
         if starts_with_windows_drive(rest) {
             let path = decode_path(rest)?;
-            return Some(Self { path });
+            return Some(Self {
+                authority: String::new(),
+                path,
+            });
         }
         // The authority ends at the first slash; an empty host is allowed, because a
         // shell does not always know its own name.
         let slash = rest.iter().position(|byte| *byte == b'/')?;
         let path = decode_path(&rest[slash..])?;
-        Some(Self { path })
+        let authority = std::str::from_utf8(&rest[..slash]).ok()?.to_owned();
+        Some(Self { authority, path })
     }
+
+    /// Validate a local pane's report on the launch thread, before passing it
+    /// to the PTY. In particular, a nested SSH session can report a path that
+    /// happens to exist on both machines.
+    #[must_use]
+    pub fn local_start_directory(&self) -> Option<&std::path::Path> {
+        let path = std::path::Path::new(&self.path);
+        if !path.is_absolute() || self.path.starts_with("//") || self.path.starts_with(r"\\") {
+            return None;
+        }
+        if !self.authority.is_empty() && !self.authority.eq_ignore_ascii_case("localhost") {
+            let host = local_host_name()?;
+            let short = host.split('.').next()?;
+            if !self.authority.eq_ignore_ascii_case(&host)
+                && !self.authority.eq_ignore_ascii_case(short)
+            {
+                return None;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+            // SAFETY: name is a live NUL-terminated path; access only reads it.
+            if unsafe { libc::access(name.as_ptr(), libc::X_OK | libc::R_OK) } != 0 {
+                return None;
+            }
+        }
+        path.is_dir().then_some(path)
+    }
+}
+
+#[cfg(unix)]
+fn local_host_name() -> Option<String> {
+    let mut name = [0u8; 256];
+    // SAFETY: the whole buffer is writable. Reject an unterminated name.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return None;
+    }
+    let end = name.iter().position(|&c| c == 0)?;
+    std::str::from_utf8(&name[..end]).ok().map(str::to_owned)
+}
+
+#[cfg(not(unix))]
+fn local_host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
 }
 
 fn starts_with_windows_drive(bytes: &[u8]) -> bool {
@@ -2032,11 +2081,35 @@ mod tests {
     }
 
     #[test]
+    fn local_start_directory_checks_host_and_path_before_launch() {
+        let cwd = std::env::current_dir().unwrap();
+        let path = cwd.to_str().unwrap().replace('\\', "/");
+        let path = if path.starts_with('/') {
+            path
+        } else {
+            format!("/{path}")
+        };
+        let parse = |host: &str| {
+            WorkingDirectory::parse(format!("file://{host}{path}").as_bytes()).unwrap()
+        };
+        for host in ["localhost", &local_host_name().unwrap()] {
+            assert_eq!(parse(host).local_start_directory(), Some(cwd.as_path()));
+        }
+        assert!(parse("foreign.invalid").local_start_directory().is_none());
+        let local_file = WorkingDirectory {
+            authority: String::new(),
+            path: cwd.join("Cargo.toml").to_string_lossy().into_owned(),
+        };
+        assert!(local_file.local_start_directory().is_none());
+    }
+
+    #[test]
     fn an_osc_7_report_is_a_directory_and_never_grid_text() {
         let segments = events(&directory("/var/log"));
         assert_eq!(
             segments,
             vec![Segment::Directory(WorkingDirectory {
+                authority: "host".to_owned(),
                 path: "/var/log".to_owned(),
             })]
         );
@@ -2052,6 +2125,7 @@ mod tests {
             segments,
             vec![
                 Segment::Directory(WorkingDirectory {
+                    authority: "server".to_owned(),
                     path: "/var/log".to_owned(),
                 }),
                 Segment::Bytes(b"tail".to_vec()),
@@ -2066,6 +2140,7 @@ mod tests {
         assert_eq!(
             segments,
             vec![Segment::Directory(WorkingDirectory {
+                authority: "host".to_owned(),
                 path: "/home/dev/文档 dir".to_owned(),
             })]
         );
@@ -2122,6 +2197,13 @@ mod tests {
             assert_eq!(
                 segments,
                 vec![Segment::Directory(WorkingDirectory {
+                    authority: if body.starts_with("7;file://DESKTOP-01/") {
+                        "DESKTOP-01".into()
+                    } else if body.starts_with("7;file://localhost/") {
+                        "localhost".into()
+                    } else {
+                        String::new()
+                    },
                     path: expected.to_owned(),
                 })],
                 "failed for {body}"

@@ -772,3 +772,276 @@ async fn an_ssh_path_click_reveals_the_file_in_the_session_file_view(cx: &mut Te
         "no path interaction reached the shell"
     );
 }
+
+#[cfg(unix)]
+#[gpui::test]
+async fn local_split_and_duplicate_use_only_the_source_directory(cx: &mut TestAppContext) {
+    let (view, cx, dir) = dialog_view(cx, Vec::new());
+    let target = dir.path().join("中文 project");
+    std::fs::create_dir(&target).unwrap();
+    // Write the observed working directory to a file, independently of the
+    // terminal transcript and without passing a command through the PTY.
+    let observed = dir.path().join("observed");
+    let shell = LocalShell::new("Probe", "/bin/sh")
+        .with_args(["-c", r#"pwd -P > "$PROBE_OUTPUT""#])
+        .with_env([shellune_core::ShellEnvVar::new(
+            "PROBE_OUTPUT",
+            observed.to_string_lossy(),
+        )])
+        .with_cwd(Some(dir.path()));
+    let attach = |path: &std::path::Path, cx: &mut VisualTestContext| {
+        let report = format!("\x1b]7;file://localhost{}\x07", path.display());
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.attach_local_shell_for_test(shell.clone(), report.as_bytes(), Some(window), cx)
+            })
+        })
+    };
+    let first = attach(&target, cx);
+    attach(&dir.path(), cx);
+    let check = |expected: &std::path::Path, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let expected = expected.canonicalize().unwrap();
+        assert!(
+            wait_for(|| std::fs::read_to_string(&observed)
+                .is_ok_and(|s| std::path::Path::new(s.trim_end()) == expected)),
+            "expected {expected:?}, got {:?}",
+            std::fs::read_to_string(&observed)
+        );
+        std::fs::remove_file(&observed).unwrap();
+    };
+    cx.update(|window, app| view.update(app, |v, cx| v.duplicate_session(first, window, cx)));
+    check(&target, cx);
+    for axis in [
+        shellune_core::SplitAxis::LeftRight,
+        shellune_core::SplitAxis::TopBottom,
+    ] {
+        let origin = attach(&target, cx);
+        cx.update(|window, app| {
+            view.update(app, |v, cx| v.split_active_for_test(axis, window, cx))
+        });
+        check(&target, cx);
+        let original = cx
+            .update(|_, app| view.read(app).shell_of_session_for_test(origin))
+            .unwrap();
+        assert_eq!(original.cwd(), Some(dir.path().as_path()));
+    }
+    std::fs::remove_dir(&target).unwrap();
+    cx.update(|window, app| view.update(app, |v, cx| v.duplicate_session(first, window, cx)));
+    check(&dir.path(), cx);
+}
+
+fn open_block_editor(
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    cx: &mut VisualTestContext,
+) -> Entity<TerminalPane> {
+    let pane = cx.update(|_, app| view.read(app).pane_for_test(id).unwrap().clone());
+    cx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_presentation(TerminalMode::Integrated, cx);
+            let mut bytes = block_bytes("ls previous", "not found", "133;D;1");
+            bytes.extend(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+            pane.feed_for_test(&bytes, cx);
+            let block = pane.command_blocks()[0].id;
+            pane.open_block_details_for_test(block, cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "terminal.block.detail.more");
+    click(cx, "terminal.block.detail.edit");
+    assert!(cx.debug_bounds("block.draft.editor").is_some());
+    pane
+}
+
+#[gpui::test]
+fn block_draft_cancel_insert_and_run_are_distinct(cx: &mut TestAppContext) {
+    for (action, appended) in [
+        ("block.draft.cancel", ""),
+        ("block.draft.insert", "ls new-dir"),
+        ("block.draft.run", "ls new-dir\r"),
+    ] {
+        let (view, vcx) = remote_view(cx);
+        if action == "block.draft.insert" {
+            vcx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    v.set_capture_locale(Locale::Chinese, cx);
+                    v.set_zoom_for_test(Zoom::Comfortable, cx);
+                })
+            });
+            vcx.run_until_parked();
+        }
+        let id = live_remote(vcx, &view);
+        let pane = open_block_editor(&view, id, vcx);
+        let before = sent_bytes(&pane, vcx);
+        vcx.simulate_resize(narrow_window());
+        vcx.run_until_parked();
+        for key in [
+            "block.draft.cancel",
+            "block.draft.insert",
+            "block.draft.run",
+            "block.draft.copy",
+        ] {
+            assert_fits_inside(bounds_of(vcx, key), narrow_window(), key);
+        }
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                assert_eq!(v.block_draft_for_test(cx).as_deref(), Some("ls previous"));
+                v.edit_block_draft_for_test("ls new-dir", cx);
+            })
+        });
+        vcx.run_until_parked();
+        assert_eq!(sent_bytes(&pane, vcx), before);
+        click(vcx, action);
+        assert_eq!(
+            sent_bytes(&pane, vcx),
+            [before.as_slice(), appended.as_bytes()].concat()
+        );
+        assert!(
+            vcx.update(|_, app| view.read(app).block_draft_for_test(app))
+                .is_none()
+        );
+        close_test_windows(cx);
+    }
+}
+
+#[gpui::test]
+fn block_draft_rechecks_the_prompt_after_multiline_confirmation(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let pane = open_block_editor(&view, id, cx);
+    let before = sent_bytes(&pane, cx);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.edit_block_draft_for_test("echo a\necho b", cx)
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "block.draft.run");
+    assert_eq!(sent_bytes(&pane, cx), before);
+    assert!(cx.debug_bounds("block.draft.confirm").is_some());
+    cx.update(|_, app| pane.update(app, |p, cx| p.feed_for_test(b"other input", cx)));
+    cx.run_until_parked();
+    assert!(!cx.update(|_, app| view.read(app).draft_ready_for_test(app)));
+    click(cx, "block.draft.copy");
+    assert_eq!(sent_bytes(&pane, cx), before);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, app| view.read(app).block_draft_for_test(app))
+            .is_none()
+    );
+    assert_eq!(sent_bytes(&pane, cx), before);
+}
+
+#[gpui::test]
+fn block_draft_is_copy_only_after_switch_or_disconnect(cx: &mut TestAppContext) {
+    for disconnect in [false, true] {
+        let (view, vcx) = remote_view(cx);
+        let id = live_remote(vcx, &view);
+        let pane = open_block_editor(&view, id, vcx);
+        let before = sent_bytes(&pane, vcx);
+        vcx.update(|window, app| {
+            view.update(app, |v, cx| {
+                assert!(v.draft_ready_for_test(cx));
+                if disconnect {
+                    v.simulate_remote_drop_for_test(
+                        id,
+                        shellune_core::SessionFailure::AuthenticationFailed,
+                        cx,
+                    );
+                } else {
+                    v.attach_local_session_for_test(b"", Some(window), cx);
+                }
+                assert!(!v.draft_ready_for_test(cx));
+                v.edit_block_draft_for_test("echo keep", cx);
+            })
+        });
+        vcx.run_until_parked();
+        click(vcx, "block.draft.copy");
+        assert_eq!(
+            vcx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("echo keep")
+        );
+        assert_eq!(sent_bytes(&pane, vcx), before);
+        close_test_windows(cx);
+    }
+}
+
+#[gpui::test]
+fn block_draft_confirmation_is_bound_to_the_reviewed_text(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let pane = open_block_editor(&view, id, cx);
+    let before = sent_bytes(&pane, cx);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.edit_block_draft_for_test("echo a\necho b", cx)
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "block.draft.run");
+    assert_eq!(before, sent_bytes(&pane, cx));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.edit_block_draft_for_test("echo c\necho d\n", cx)
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "block.draft.run");
+    assert_eq!(before, sent_bytes(&pane, cx));
+    click(cx, "block.draft.confirm");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        [before.as_slice(), b"echo c\recho d\r"].concat()
+    );
+}
+
+#[gpui::test]
+fn block_draft_bracketed_insert_stays_with_its_origin_in_a_broadcast(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view,
+        cx,
+        panes,
+        ssh,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(broadcast_members(cx, &view), ssh);
+    let pane = open_block_editor(&view, ssh[0], cx);
+    let before: Vec<_> = panes.iter().map(|p| typed(cx, p)).collect();
+    cx.update(|_, app| {
+        pane.update(app, |p, cx| {
+            assert!(!p.can_insert_draft("a\nb"));
+            p.feed_for_test(b"\x1b[?2004h", cx);
+            assert!(p.can_insert_draft("a\nb"));
+            assert!(!p.can_insert_draft("\x1b[201~\rmv file"));
+            p.reject_next_writes_for_test(1);
+        });
+        view.update(app, |v, cx| {
+            v.edit_block_draft_for_test("echo a\necho b", cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "block.draft.insert");
+    assert_eq!(typed(cx, &pane), before[0]);
+    click(cx, "block.draft.confirm");
+    assert_eq!(typed(cx, &pane), before[0]);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).block_draft_for_test(app))
+            .as_deref(),
+        Some("echo a\necho b")
+    );
+    click(cx, "block.draft.confirm");
+    assert_eq!(
+        typed(cx, &pane),
+        format!("{}\x1b[200~echo a\recho b\x1b[201~", before[0])
+    );
+    for (p, old) in panes.iter().zip(before.iter()).skip(1) {
+        assert_eq!(&typed(cx, p), old);
+    }
+}

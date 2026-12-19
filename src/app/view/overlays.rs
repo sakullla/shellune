@@ -10,8 +10,8 @@ use gpui::{
     SharedString, Stateful, Window, div, px,
 };
 use shellune_core::{
-    HostConfig, LocalShell, MAX_TAB_NAME_CHARS, PaneTarget, SessionId, SessionKind, SplitAxis,
-    TabAccent, TabId, tab_name_in_limits,
+    HostConfig, MAX_TAB_NAME_CHARS, PaneTarget, SessionId, SessionKind, SplitAxis, TabAccent,
+    TabId, tab_name_in_limits,
 };
 
 use super::shell::ModalContent;
@@ -2343,7 +2343,6 @@ impl ShelluneView {
             return;
         };
         let kind = session.kind().clone();
-        let title = session.title().to_owned();
         // A duplicate is a new tab, not a split of the pane that was armed.
         self.security_reset_reveal();
         self.workspace.clear_armed();
@@ -2353,25 +2352,9 @@ impl ShelluneView {
                     self.workspace.select(Destination::LocalShells);
                 }
                 self.session_terminal = true;
-                let known = self
-                    .workspace
-                    .shells()
-                    .iter()
-                    .find(|candidate| {
-                        shell
-                            .as_deref()
-                            .is_some_and(|program| candidate.program() == program)
-                    })
-                    .cloned();
-                let shell = match (known, shell) {
-                    (Some(known), _) => known,
-                    (None, Some(program)) => LocalShell::new(title, program),
-                    (None, None) => match self.workspace.selected_shell() {
-                        Some(shell) => shell.clone(),
-                        None => return,
-                    },
-                };
-                self.start_shell(shell, cx);
+                if let Some(shell) = self.shell_of_session(id, shell) {
+                    self.start_shell_from(shell, Some(id), cx);
+                }
             }
             SessionKind::Remote { host } => {
                 if let Some(saved) = self.book.host(host).cloned() {

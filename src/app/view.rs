@@ -105,6 +105,7 @@ pub(crate) mod automation;
 mod backup;
 pub(crate) mod banner;
 pub(crate) mod batch;
+mod block_draft;
 pub(crate) mod broadcast;
 mod data_guard;
 mod desktop;
@@ -1878,6 +1879,7 @@ pub struct ShelluneView {
     /// additional windows and tear-off target windows).
     skip_workspace_restore: bool,
     /// On-demand terminal output browser. Closed by default on every page.
+    block_draft: Option<block_draft::BlockDraft>,
     log_browser: Option<session_logs::LogBrowser>,
     /// Whether the operating system asks for reduced motion, as last read. Combined with
     /// the user's preference on every draw; re-read when the window comes back to the
@@ -4475,6 +4477,7 @@ impl ShelluneView {
             sync_update_started: false,
             restore_window_index: None,
             skip_workspace_restore: false,
+            block_draft: None,
             log_browser: None,
             system_reduces_motion: false,
             layout_persist: false,
@@ -7114,7 +7117,7 @@ impl ShelluneView {
 
     /// Whether a paste confirmation is on screen.
     fn paste_prompt_open(&self, cx: &gpui::App) -> bool {
-        self.paste_prompt(cx).is_some()
+        self.block_draft.is_some() || self.paste_prompt(cx).is_some()
     }
 
     /// Whether a paste confirmation is on screen, for the tests that check it leaves.
@@ -7133,6 +7136,10 @@ impl ShelluneView {
     ///
     /// Returns whether a paste was waiting. Nothing is written when the answer is no.
     fn confirm_paste_prompt(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.block_draft.is_some() {
+            self.apply_block_draft(false, false, cx);
+            return true;
+        }
         let Some((id, pane)) = self.paste_prompt(cx) else {
             return false;
         };
@@ -7168,6 +7175,9 @@ impl ShelluneView {
 
     /// Whether the paste dialog's text is being edited: then keys type into it.
     fn paste_editing(&self, window: &Window, cx: &gpui::App) -> bool {
+        if let Some(draft) = &self.block_draft {
+            return draft.area.read(cx).focus_handle().is_focused(window);
+        }
         self.paste_editor
             .as_ref()
             .is_some_and(|editor| editor.area.read(cx).focus_handle().is_focused(window))
@@ -7222,6 +7232,10 @@ impl ShelluneView {
 
     /// Drops the waiting paste without writing anything.
     fn cancel_paste_prompt(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.block_draft.is_some() {
+            self.close_block_draft(cx);
+            return true;
+        }
         let Some((id, pane)) = self.paste_prompt(cx) else {
             return false;
         };
@@ -8625,6 +8639,10 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let (locals, unsupported) = match request {
+            terminal::PaneRequest::EditCommand(command) => {
+                self.open_block_draft(pane, command, cx);
+                return;
+            }
             terminal::PaneRequest::OpenSnippets => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
@@ -17412,15 +17430,27 @@ impl ShelluneView {
     /// session record, so the destination cannot show a terminal that has no process
     /// behind it.
     fn start_shell(&mut self, shell: LocalShell, cx: &mut Context<Self>) {
+        self.start_shell_from(shell, None, cx);
+    }
+
+    fn start_shell_from(
+        &mut self,
+        shell: LocalShell,
+        source: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) {
         self.security_reset_reveal();
+        let directory = source
+            .and_then(|id| self.pane_for(id))
+            .and_then(|pane| pane.read(cx).local_directory_report());
         let session = self.workspace.register_local_session(&shell);
         let held = self.workspace.layout_mut().take_adopted();
-        self.launch_local(session.tag(), shell, LocalLaunch::New(held), cx);
+        self.launch_local(session.tag(), shell, LocalLaunch::New(held), directory, cx);
     }
 
     fn start_local_pane(&mut self, id: SessionId, shell: LocalShell, cx: &mut Context<Self>) {
         if let Some(tag) = self.workspace.session(id).map(Session::tag) {
-            self.launch_local(tag, shell, LocalLaunch::Reconnect, cx);
+            self.launch_local(tag, shell, LocalLaunch::Reconnect, None, cx);
         }
     }
 
@@ -17445,6 +17475,7 @@ impl ShelluneView {
         tag: EventTag,
         shell: LocalShell,
         launch: LocalLaunch,
+        directory: Option<shellune_terminal::WorkingDirectory>,
         cx: &mut Context<Self>,
     ) {
         let id = tag.session;
@@ -17488,7 +17519,9 @@ impl ShelluneView {
             let opened = shellune_terminal::LocalSession::spawn_integrated(
                 &program,
                 grid,
-                None,
+                directory
+                    .as_ref()
+                    .and_then(|report| report.local_start_directory()),
                 integration.as_ref(),
             );
             (opened, install_failed)
@@ -20552,6 +20585,10 @@ impl ShelluneView {
             || handle == &self.snippet_tag_focus
             || handle == &self.snippet_folder_focus
             || handle == &self.transfer_inspection.center_focus
+            || self
+                .block_draft
+                .as_ref()
+                .is_some_and(|draft| draft.area.read(cx).focus_handle() == handle)
             || handle == &self.paste_focus
             || self
                 .paste_editor
@@ -33546,7 +33583,12 @@ impl Render for ShelluneView {
         self.sync_paste_editor(cx);
         if self.paste_prompt_open(cx) {
             // The dialog keeps the keyboard; the editor inside it may have it instead.
-            if !self.paste_focus.is_focused(window) && !self.paste_editing(window, cx) {
+            if let Some(draft) = &self.block_draft {
+                let editor = draft.area.read(cx).focus_handle();
+                if !editor.is_focused(window) {
+                    window.focus(editor);
+                }
+            } else if !self.paste_focus.is_focused(window) && !self.paste_editing(window, cx) {
                 window.focus(&self.paste_focus);
             }
             if self.paste_watch.is_none() {
@@ -34178,7 +34220,11 @@ impl Render for ShelluneView {
         push_layer(self.session_logs_overlay(window, cx));
         push_layer(self.palette_overlay(window, cx));
         push_layer(self.key_capture_overlay(window, cx));
-        push_layer(self.paste_overlay(window, cx));
+        if self.block_draft.is_some() {
+            push_layer(self.block_draft_overlay(window, cx));
+        } else {
+            push_layer(self.paste_overlay(window, cx));
+        }
         // A question asked before work is stopped is answered before anything
         // else: it is drawn over every other layer.
         let close_transfer = self.close_transfer_question(window, cx);

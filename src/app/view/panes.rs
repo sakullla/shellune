@@ -333,7 +333,7 @@ impl ShelluneView {
                     if !self.workspace.arm_split(axis) {
                         return;
                     }
-                    self.start_shell(shell, cx);
+                    self.start_shell_from(shell, Some(id), cx);
                 }
                 SessionKind::Remote { host } => {
                     if !self.try_split_remote_multiplexed(id, host, axis, Some(window), cx) {
@@ -402,7 +402,7 @@ impl ShelluneView {
                 if !self.workspace.arm_split(axis) {
                     return;
                 }
-                self.start_shell(shell, cx);
+                self.start_shell_from(shell, Some(id), cx);
             }
             SessionKind::Remote { host } => {
                 if self.form_session.is_some() {

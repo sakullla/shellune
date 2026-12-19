@@ -2683,6 +2683,12 @@ impl TerminalCore {
         self.directory.as_ref().map(WorkingDirectory::path)
     }
 
+    /// The full OSC 7 report, including the host, for local launch validation.
+    #[must_use]
+    pub fn directory_report(&self) -> Option<&WorkingDirectory> {
+        self.directory.as_ref()
+    }
+
     /// Current grid size.
     #[must_use]
     pub fn grid(&self) -> GridSize {

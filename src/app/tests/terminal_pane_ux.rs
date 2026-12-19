@@ -1210,6 +1210,7 @@ async fn the_open_details_show_two_actions_and_keep_the_rest_in_more(cx: &mut Te
         "terminal.block.detail.copy_output",
         "terminal.block.detail.copy_both",
         "terminal.block.detail.save_note",
+        "terminal.block.detail.edit",
     ] {
         assert!(
             cx.debug_bounds(kept).is_none(),
@@ -1238,6 +1239,7 @@ async fn the_open_details_show_two_actions_and_keep_the_rest_in_more(cx: &mut Te
         "terminal.block.detail.copy_output",
         "terminal.block.detail.copy_both",
         "terminal.block.detail.save_note",
+        "terminal.block.detail.edit",
     ] {
         assert_inside_bounds(bounds_of(cx, kept), menu, kept);
     }
@@ -1249,8 +1251,14 @@ async fn the_open_details_show_two_actions_and_keep_the_rest_in_more(cx: &mut Te
     cx.simulate_keystrokes("end");
     assert_eq!(
         blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::DetailMenu(4),
+        "End reaches the completed command's editor"
+    );
+    cx.simulate_keystrokes("up");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
         crate::app::terminal::BlocksPart::DetailMenu(3),
-        "save to note is the menu's last command"
+        "saving to a note keeps its original position"
     );
     cx.simulate_keystrokes("escape");
     assert_eq!(

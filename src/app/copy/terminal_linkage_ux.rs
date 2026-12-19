@@ -8,6 +8,11 @@ locale_table! {
     /// Strings of the shell integration settings, the host switch, the block panel's
     /// empty states and clickable paths.
     TerminalLinkageStrings, ENGLISH_TERMINAL_LINKAGE, CHINESE_TERMINAL_LINKAGE {
+        block_edit: "Edit and reuse", "编辑后使用";
+        block_edit_insert: "Insert only", "只插入";
+        block_edit_unavailable: "The original session needs an empty prompt. You can still edit or copy.", "原会话没有可用的空提示符。仍可编辑或复制。";
+        block_edit_run_only: "This shell may interpret control characters as keystrokes. Insert only is unavailable.", "当前 Shell 可能将控制字符当作按键，无法只插入。";
+        block_edit_confirm: "Multiple lines or control characters could run commands. Review the text before confirming.", "多行文本或控制字符可能触发命令，请核对后确认。";
         /// Terminal settings: the shell integration switch.
         settings_shell_integration: "Shell integration", "Shell 集成";
         /// Under the switch: what it does and what it never touches.
