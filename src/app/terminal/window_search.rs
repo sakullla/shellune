@@ -319,9 +319,13 @@ impl TerminalPane {
                 target.search_cursor = target.search_query.len();
                 target.search_selection = None;
                 target.search_options = options;
-                target.search_mark =
-                    Some(target.core.anchor_search(position.line, position.column));
-                target.refresh_search(true);
+                target.search_mark = Some(SearchMark::Window {
+                    anchor: target.core.anchor_search(position.line, position.column),
+                    length: position.length,
+                });
+                target.search_evicted = false;
+                target.refresh_search(false);
+                target.reveal_current();
                 window.focus(&target.focus);
                 cx.notify();
             });

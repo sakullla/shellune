@@ -2353,7 +2353,7 @@ pub struct TerminalPane {
     /// Index of the match the viewport was last put on, counted from zero.
     search_at: usize,
     /// The current hit follows its text through scrolling and line wrapping.
-    search_mark: Option<SearchAnchor>,
+    search_mark: Option<SearchMark>,
     /// Literal, case and expression switches, shared by the scrollback and the blocks.
     search_options: SearchOptions,
     /// Top row of the viewport when the bar opened, put back when it closes.
@@ -2895,6 +2895,15 @@ fn step_menu_cursor(current: Option<usize>, selectable: &[bool], delta: isize) -
     Some(start)
 }
 
+/// An explicit window result must still match the same span after its pane
+/// becomes visible. An edited pane query may move to the next match.
+#[derive(Clone, Copy)]
+enum SearchMark {
+    Pane(SearchAnchor),
+    Window { anchor: SearchAnchor, length: usize },
+    Stale,
+}
+
 /// What the find bar says beside the query (R1).
 ///
 /// Exactly one of these is drawn, so "nothing matched" and "this pattern is broken"
@@ -2912,6 +2921,8 @@ pub enum SearchNote {
     },
     /// The query matched nothing.
     Empty,
+    /// The selected window result no longer matches in the visible grid.
+    Stale,
     /// Output arrived that has not been counted yet; the numbers are the last count.
     Updating {
         /// One-based position among the last counted matches, zero when none.
@@ -9301,7 +9312,7 @@ impl TerminalPane {
                 .map(|range| (range.start.line.0, range.start.column.0));
             let mark = start.map(|(line, column)| {
                 let column = self.history_byte_column(line, column);
-                self.core.anchor_search(line, column)
+                SearchMark::Pane(self.core.anchor_search(line, column))
             });
             self.search_mark = mark;
             if !self.search_query.is_empty() {
@@ -9382,10 +9393,16 @@ impl TerminalPane {
         // Resolved after the grid has moved. Comparing the line number saved
         // before a scroll with the numbers after it skips the hit: those numbers
         // are more negative, so the old line now belongs to a later match.
-        let previous = self
-            .search_mark
-            .and_then(|anchor| self.core.search_position(anchor));
-        if self.search_mark.is_some() && previous.is_none() && !self.search_query.is_empty() {
+        let (anchor, exact_length) = match self.search_mark {
+            Some(SearchMark::Pane(anchor)) => (Some(anchor), None),
+            Some(SearchMark::Window { anchor, length }) => {
+                (Some(anchor), (!reveal).then_some(length))
+            }
+            Some(SearchMark::Stale) if !reveal && !self.search_query.is_empty() => return,
+            Some(SearchMark::Stale) | None => (None, None),
+        };
+        let previous = anchor.and_then(|anchor| self.core.search_position(anchor));
+        if anchor.is_some() && previous.is_none() && !self.search_query.is_empty() {
             // The row the current match was on left the scrollback.
             self.search_evicted = true;
         }
@@ -9401,6 +9418,21 @@ impl TerminalPane {
             .search_history_positions(&self.search_query, self.search_options)
         {
             Ok(hits) => {
+                // Reflow can invalidate a row-sensitive expression such as ^ERR.
+                // Do not replace an explicit jump with a neighbouring result.
+                if let Some(length) = exact_length {
+                    let exact = previous.and_then(|at| {
+                        hits.binary_search_by_key(&at, |hit| (hit.line, hit.column))
+                            .ok()
+                    });
+                    let Some(index) = exact.filter(|&i| hits[i].length == length) else {
+                        self.search_mark = Some(SearchMark::Stale);
+                        return;
+                    };
+                    self.search_hits = hits;
+                    self.search_at = index;
+                    return;
+                }
                 self.search_hits = hits;
                 let Some(last) = self.search_hits.len().checked_sub(1) else {
                     self.search_mark = None;
@@ -9435,7 +9467,7 @@ impl TerminalPane {
         self.search_mark = self
             .search_hits
             .get(self.search_at)
-            .map(|hit| self.core.anchor_search(hit.line, hit.column));
+            .map(|hit| SearchMark::Pane(self.core.anchor_search(hit.line, hit.column)));
     }
 
     /// The byte offset in `line`'s text where the cell at `column` starts.
@@ -9752,6 +9784,13 @@ impl TerminalPane {
             self.step_window_result(step, cx);
             return;
         }
+        if matches!(self.search_mark, Some(SearchMark::Stale)) {
+            self.refresh_search(true);
+            cx.notify();
+            if step > 0 {
+                return;
+            }
+        }
         let count = i32::try_from(self.search_hits.len()).unwrap_or(0);
         if count == 0 {
             return;
@@ -9807,6 +9846,9 @@ impl TerminalPane {
         }
         if let Some(state) = &self.window_search {
             return state.note();
+        }
+        if matches!(self.search_mark, Some(SearchMark::Stale)) {
+            return SearchNote::Stale;
         }
         let total = self.search_hits.len();
         let position = if total > 0 { self.search_at + 1 } else { 0 };
@@ -14151,6 +14193,17 @@ impl TerminalPane {
                     .child(SharedString::from(
                         strings.terminal_search_updating.to_owned(),
                     )),
+            ),
+            SearchNote::Stale => Some(
+                div()
+                    .min_w_0()
+                    .debug_selector(|| "terminal.window.stale".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .child(match self.locale {
+                        Locale::Chinese => "原匹配已失效，按回车重新查找。",
+                        Locale::English => "Match changed. Press Enter to search again.",
+                    }),
             ),
             SearchNote::Evicted { position, total } => Some(
                 div()

@@ -1819,17 +1819,22 @@ fn add_window_search_split(cx: &mut VisualTestContext, view: &Entity<ShelluneVie
 async fn window_search_reveals_a_hidden_split_without_reflowing_the_selected_match(
     cx: &mut TestAppContext,
 ) {
-    jump_to_wrapped_match_in_hidden_split(cx, false);
+    jump_to_wrapped_match_in_hidden_split(cx, false, "ERR");
 }
 
 #[gpui::test]
 async fn window_search_follows_the_selected_match_when_a_hidden_split_reflows(
     cx: &mut TestAppContext,
 ) {
-    jump_to_wrapped_match_in_hidden_split(cx, true);
+    jump_to_wrapped_match_in_hidden_split(cx, true, "ERR");
 }
 
-fn jump_to_wrapped_match_in_hidden_split(cx: &mut TestAppContext, widen: bool) {
+#[gpui::test]
+async fn window_search_warns_when_reflow_removes_the_selected_regex_match(cx: &mut TestAppContext) {
+    jump_to_wrapped_match_in_hidden_split(cx, true, "^ERR");
+}
+
+fn jump_to_wrapped_match_in_hidden_split(cx: &mut TestAppContext, widen: bool, query: &str) {
     let dir = TempDir::new("window-search-zoom");
     let (view, cx, left, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
     if widen {
@@ -1872,19 +1877,58 @@ fn jump_to_wrapped_match_in_hidden_split(cx: &mut TestAppContext, widen: bool) {
     let sent = sent_bytes(&origin, cx);
     cx.dispatch_action(crate::app::actions::TerminalSearch);
     cx.simulate_keystrokes("alt-w");
-    cx.simulate_input("ERR");
+    let anchored = query.starts_with('^');
+    if anchored {
+        cx.simulate_keystrokes("alt-r");
+    }
+    cx.simulate_input(query);
     cx.run_until_parked();
-    cx.simulate_keystrokes("down enter");
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 2,
+            total: 2
+        }
+    );
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_, app| view.read(app).active_session()),
         Some(right)
     );
+    if anchored {
+        assert!(cx.debug_bounds("terminal.window.stale").is_some());
+        assert_eq!(search_state_of(&target, cx).note, SearchNote::Stale);
+        cx.update(|_, app| target.update(app, |pane, cx| pane.feed_for_test(b"\r\nmore\r\n", cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("terminal.window.stale").is_some());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            search_state_of(&target, cx).note,
+            SearchNote::Position {
+                position: 1,
+                total: 1
+            }
+        );
+    } else {
+        assert_eq!(
+            search_state_of(&target, cx).note,
+            SearchNote::Position {
+                position: 2,
+                total: 2
+            }
+        );
+    }
+    // Editing the query is a new search and may select a neighbouring match.
+    cx.simulate_input("x");
+    cx.run_until_parked();
     assert_eq!(
         search_state_of(&target, cx).note,
         SearchNote::Position {
-            position: 2,
-            total: 2
+            position: 1,
+            total: 1
         }
     );
     let revealed_cols = cx.update(|_, app| target.read(app).grid().cols);
