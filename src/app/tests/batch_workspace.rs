@@ -940,62 +940,94 @@ async fn cancelling_a_history_retry_restores_the_unsaved_task_and_its_identity(
     cx: &mut TestAppContext,
 ) {
     use shellune_core::{BatchEventKind, BatchRun, BatchRunId, BatchTask, HostState, RunState};
-    let dir = TempDir::new("history-retry-draft");
-    let hosts = batch_hosts();
-    let targets = hosts
-        .iter()
-        .map(|h| shellune_core::BatchTarget::snapshot(h, Default::default()).unwrap())
-        .collect();
-    seed(&dir.store(), hosts);
-    let store = shellune_storage::BatchStore::at(dir.store().root());
-    let steps = BatchTask::steps_from_commands(["uptime".to_owned()]).unwrap();
-    let mut saved = BatchTask::new(steps, targets, 2).unwrap();
-    saved.set_name(Some("Original"));
-    let mut book = store.load_tasks_upgrading().unwrap();
-    book.insert(saved.clone());
-    store.save_tasks(&book).unwrap();
-
-    let failed = saved_task(&["other"], &["build-01"]);
-    let mut run = BatchRun::planned(&failed.confirm(1).unwrap(), BatchRunId::new(), 1);
-    run.apply_kind(&BatchEventKind::HostFinished {
-        host: run.hosts()[0].target().host_id(),
-        state: HostState::Interrupted,
-        detail: None,
-    })
-    .unwrap();
-    run.move_to(RunState::Interrupted).unwrap();
-    store.save_run(&run).unwrap();
-
-    let (view, cx) = hosts_view(cx, dir.store());
-    cx.update(|_, app| {
-        app.bind_keys(key_bindings(Platform::current()));
-        view.update(app, |v, cx| v.capture_batch_library(cx));
-    });
-    cx.run_until_parked();
-    click(cx, "batch.library.edit.0");
-    clear_field(cx, "batch.step.field.0", 6);
-    type_into(cx, "batch.step.field.0", "echo unsaved");
-    let before = cx.update(|_, app| view.read(app).batch_panel().candidate(app).unwrap());
-    assert_eq!(before.id(), saved.id());
-    assert_eq!(before.steps()[0].command(), "echo unsaved");
-    for escape in [true, false] {
-        for key in ["f6", "enter", "r"] {
-            press_key(cx, key);
+    for saved_retry in [false, true] {
+        let dir = TempDir::new("history-retry-draft");
+        let hosts = batch_hosts();
+        let targets = hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let target = shellune_core::BatchTarget::snapshot(h, Default::default()).unwrap();
+                if saved_retry && i == 1 {
+                    target.with_start_step(1)
+                } else {
+                    target
+                }
+            })
+            .collect();
+        seed(&dir.store(), hosts);
+        let store = shellune_storage::BatchStore::at(dir.store().root());
+        let steps =
+            BatchTask::steps_from_commands(["uptime".to_owned(), "date".to_owned()]).unwrap();
+        let mut saved = BatchTask::new(steps, targets, 2).unwrap();
+        if saved_retry {
+            saved = saved.with_retry_origin(BatchRunId::new());
         }
-        cx.update(|_, app| assert!(view.read(app).batch_panel().is_retry()));
-        if escape {
-            press_key(cx, "escape");
-        } else {
-            click(cx, "batch.preview.cancel");
-        }
+        saved.set_name(Some("Original"));
+        let mut book = store.load_tasks_upgrading().unwrap();
+        book.insert(saved.clone());
+        store.save_tasks(&book).unwrap();
+
+        let failed = saved_task(&["other"], &["build-01"]);
+        let mut run = BatchRun::planned(&failed.confirm(1).unwrap(), BatchRunId::new(), 1);
+        run.apply_kind(&BatchEventKind::HostFinished {
+            host: run.hosts()[0].target().host_id(),
+            state: HostState::Interrupted,
+            detail: None,
+        })
+        .unwrap();
+        run.move_to(RunState::Interrupted).unwrap();
+        store.save_run(&run).unwrap();
+
+        let (view, cx) = hosts_view(cx, dir.store());
         cx.update(|_, app| {
-            let panel = view.read(app).batch_panel();
-            assert!(panel.is_previewing());
-            assert_eq!(panel.candidate(app).unwrap(), before);
-            assert!(!panel.has_active_run());
+            app.bind_keys(key_bindings(Platform::current()));
+            view.update(app, |v, cx| v.capture_batch_library(cx));
         });
+        cx.run_until_parked();
+        click(cx, "batch.library.edit.0");
+        if saved_retry {
+            clear_field(cx, "batch.name", 8);
+            type_into(cx, "batch.name", "Changed");
+            clear_field(cx, "batch.concurrency", 1);
+            type_into(cx, "batch.concurrency", "5");
+        } else {
+            clear_field(cx, "batch.step.field.0", 6);
+            type_into(cx, "batch.step.field.0", "echo unsaved");
+        }
+        let before = cx.update(|_, app| view.read(app).batch_panel().candidate(app).unwrap());
+        assert_eq!(before.id(), saved.id());
+        if saved_retry {
+            assert_eq!(before.name(), Some("Changed"));
+            assert_eq!(before.concurrency(), 5);
+            assert_eq!(before.retry_of(), saved.retry_of());
+            assert_eq!(before.targets()[1].starts_at(), 1);
+        } else {
+            assert_eq!(before.steps()[0].command(), "echo unsaved");
+        }
+        for escape in [true, false] {
+            for key in ["f6", "enter", "r"] {
+                press_key(cx, key);
+            }
+            cx.update(|_, app| {
+                let preview = view.read(app).batch_panel().candidate(app).unwrap();
+                assert_eq!(preview.retry_of(), Some(run.id()));
+                assert_ne!(preview.id(), before.id());
+            });
+            if escape {
+                press_key(cx, "escape");
+            } else {
+                click(cx, "batch.preview.cancel");
+            }
+            cx.update(|_, app| {
+                let panel = view.read(app).batch_panel();
+                assert!(panel.is_previewing());
+                assert_eq!(panel.candidate(app).unwrap(), before);
+                assert!(!panel.has_active_run());
+            });
+        }
+        assert_eq!(store.load_tasks_upgrading().unwrap().tasks(), &[saved]);
     }
-    assert_eq!(store.load_tasks_upgrading().unwrap().tasks(), &[saved]);
 }
 
 #[gpui::test]

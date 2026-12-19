@@ -1024,7 +1024,9 @@ pub type BatchPanel = BatchCenter;
 
 impl BatchCenter {
     fn pause_draft(&mut self) {
-        if self.before_retry.is_some() || self.concurrency.is_none() || self.is_retry() {
+        // A saved task can itself be a retry. Only a pending preview with
+        // an already suspended draft should keep the original snapshot.
+        if self.before_retry.is_some() || self.concurrency.is_none() {
             return;
         }
         self.before_retry = Some(Box::new(PausedDraft {
