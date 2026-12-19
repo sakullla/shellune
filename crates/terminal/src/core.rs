@@ -18,7 +18,7 @@
 //!   characters occupy two columns, and a selection is reported per cell.
 
 mod history_scan;
-pub use history_scan::{HistoryCursor, HistoryPattern, SearchLine};
+pub use history_scan::{HistoryCursor, HistoryPattern, SearchAnchor, SearchLine};
 
 use std::borrow::Cow;
 use std::collections::HashMap;

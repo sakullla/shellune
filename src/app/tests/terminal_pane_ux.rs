@@ -1819,13 +1819,29 @@ fn add_window_search_split(cx: &mut VisualTestContext, view: &Entity<ShelluneVie
 async fn window_search_reveals_a_hidden_split_without_reflowing_the_selected_match(
     cx: &mut TestAppContext,
 ) {
+    jump_to_wrapped_match_in_hidden_split(cx, false);
+}
+
+#[gpui::test]
+async fn window_search_follows_the_selected_match_when_a_hidden_split_reflows(
+    cx: &mut TestAppContext,
+) {
+    jump_to_wrapped_match_in_hidden_split(cx, true);
+}
+
+fn jump_to_wrapped_match_in_hidden_split(cx: &mut TestAppContext, widen: bool) {
     let dir = TempDir::new("window-search-zoom");
     let (view, cx, left, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
+    if widen {
+        cx.simulate_resize(narrow_window());
+        cx.run_until_parked();
+    }
     let right = add_window_search_split(cx, &view);
     let [origin, target] =
         cx.update(|_, app| [left, right].map(|id| view.read(app).pane_of(id).unwrap().clone()));
-    let cols = cx.update(|window, app| {
-        view.update(app, |view, cx| view.activate_in(left, window, cx));
+    cx.update(|window, app| view.update(app, |view, cx| view.activate_in(left, window, cx)));
+    cx.run_until_parked();
+    let cols = cx.update(|_, app| {
         target.update(app, |pane, cx| {
             let cols = pane.grid().cols;
             // Both hits start at column zero until a wider grid joins the wrapped rows.
@@ -1848,6 +1864,11 @@ async fn window_search_reveals_a_hidden_split_without_reflowing_the_selected_mat
         })
     };
     assert!(zoomed(cx).is_some());
+    if widen {
+        cx.simulate_resize(size(px(1120.0), px(720.0)));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, app| target.read(app).grid().cols), cols);
+    }
     let sent = sent_bytes(&origin, cx);
     cx.dispatch_action(crate::app::actions::TerminalSearch);
     cx.simulate_keystrokes("alt-w");
@@ -1866,7 +1887,12 @@ async fn window_search_reveals_a_hidden_split_without_reflowing_the_selected_mat
             total: 2
         }
     );
-    assert_eq!(cx.update(|_, app| target.read(app).grid().cols), cols);
+    let revealed_cols = cx.update(|_, app| target.read(app).grid().cols);
+    if widen {
+        assert!(revealed_cols >= cols + 3);
+    } else {
+        assert_eq!(revealed_cols, cols);
+    }
     assert_eq!(zoomed(cx), None);
     assert_eq!(sent_bytes(&origin, cx), sent);
 }

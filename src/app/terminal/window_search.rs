@@ -319,7 +319,8 @@ impl TerminalPane {
                 target.search_cursor = target.search_query.len();
                 target.search_selection = None;
                 target.search_options = options;
-                target.search_mark = Some(target.core.anchor_line(position.line, position.column));
+                target.search_mark =
+                    Some(target.core.anchor_search(position.line, position.column));
                 target.refresh_search(true);
                 window.focus(&target.focus);
                 cx.notify();

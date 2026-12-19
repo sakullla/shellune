@@ -37,7 +37,7 @@ use shellune_ssh::{
     ShellSession, X11Status,
 };
 use shellune_terminal::blocks::CommandBlockMeta;
-use shellune_terminal::core::{HistoryPosition, LineAnchor, SearchOptions};
+use shellune_terminal::core::{HistoryPosition, LineAnchor, SearchAnchor, SearchOptions};
 use shellune_terminal::highlight::{LinkRefusal, is_openable_http_url, osc8_target_allowed};
 use shellune_terminal::shell::ShellEnvironmentNote;
 use shellune_terminal::{
@@ -2352,9 +2352,8 @@ pub struct TerminalPane {
     search_hits: Vec<HistoryPosition>,
     /// Index of the match the viewport was last put on, counted from zero.
     search_at: usize,
-    /// The current hit as a stable row, so a recount can find it after the grid
-    /// has moved the raw line numbers.
-    search_mark: Option<LineAnchor>,
+    /// The current hit follows its text through scrolling and line wrapping.
+    search_mark: Option<SearchAnchor>,
     /// Literal, case and expression switches, shared by the scrollback and the blocks.
     search_options: SearchOptions,
     /// Top row of the viewport when the bar opened, put back when it closes.
@@ -9302,7 +9301,7 @@ impl TerminalPane {
                 .map(|range| (range.start.line.0, range.start.column.0));
             let mark = start.map(|(line, column)| {
                 let column = self.history_byte_column(line, column);
-                self.core.anchor_line(line, column)
+                self.core.anchor_search(line, column)
             });
             self.search_mark = mark;
             if !self.search_query.is_empty() {
@@ -9383,11 +9382,9 @@ impl TerminalPane {
         // Resolved after the grid has moved. Comparing the line number saved
         // before a scroll with the numbers after it skips the hit: those numbers
         // are more negative, so the old line now belongs to a later match.
-        let previous = self.search_mark.and_then(|anchor| {
-            self.core
-                .line_of(anchor)
-                .map(|line| (line, anchor.column()))
-        });
+        let previous = self
+            .search_mark
+            .and_then(|anchor| self.core.search_position(anchor));
         if self.search_mark.is_some() && previous.is_none() && !self.search_query.is_empty() {
             // The row the current match was on left the scrollback.
             self.search_evicted = true;
@@ -9433,12 +9430,12 @@ impl TerminalPane {
         }
     }
 
-    /// Remembers the current hit as a stable row.
+    /// Remembers the current hit in its logical line.
     fn note_search_hit(&mut self) {
         self.search_mark = self
             .search_hits
             .get(self.search_at)
-            .map(|hit| self.core.anchor_line(hit.line, hit.column));
+            .map(|hit| self.core.anchor_search(hit.line, hit.column));
     }
 
     /// The byte offset in `line`'s text where the cell at `column` starts.

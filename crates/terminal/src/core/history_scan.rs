@@ -17,6 +17,71 @@ pub struct SearchLine {
     hidden: bool,
 }
 
+/// A search hit's row and its position in the logical line. A resize can
+/// join two matching rows or split one row between two matches.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchAnchor {
+    row: LineAnchor,
+    cell: usize,
+    byte_in_cell: usize,
+}
+
+impl TerminalCore {
+    /// Remember a byte in a search row as a logical cell, keeping the offset
+    /// within that cell for a query starting on a combining character.
+    #[must_use]
+    pub fn anchor_search(&self, line: i32, column: usize) -> SearchAnchor {
+        let row = self.anchor_line(line, column);
+        let offsets = self.line_cell_offsets(line);
+        let index = offsets.partition_point(|range| range.end <= column);
+        let byte_in_cell = offsets.get(index).map_or(0, |range| column - range.start);
+        // A wide character moved to the next row may leave a leading spacer
+        // at the right edge. That spacer does not survive a reflow.
+        let grid = self.term.grid();
+        let mut start = line;
+        let mut cell = row.cell + index;
+        while start > grid.topmost_line().0 && start <= grid.bottommost_line().0 {
+            let last = grid[Line(start - 1)][grid.last_column()].flags;
+            if !last.contains(Flags::WRAPLINE) {
+                break;
+            }
+            cell -= usize::from(last.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+            start -= 1;
+        }
+        SearchAnchor {
+            row,
+            cell,
+            byte_in_cell,
+        }
+    }
+
+    /// Locate the search byte in the current grid after scrolling or reflow.
+    #[must_use]
+    pub fn search_position(&self, anchor: SearchAnchor) -> Option<(i32, usize)> {
+        if anchor.row.epoch == self.anchor_epoch || anchor.row.epoch < self.origin_epoch {
+            return Some((self.line_of(anchor.row)?, anchor.row.column()));
+        }
+        let tracked = self.tracked.lines.get(&anchor.row.line)?;
+        let mut cell = anchor.cell.checked_sub(tracked.skip)?;
+        let grid = self.term.grid();
+        for row in 0..tracked.rows {
+            let stable = tracked.first + row;
+            let Some(line) = self.line_from_stable(stable) else {
+                cell = cell.checked_sub(tracked.cols)?;
+                continue;
+            };
+            let last = grid[Line(line)][grid.last_column()].flags;
+            let width = tracked.cols - usize::from(last.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+            if cell < width {
+                let bytes = self.line_cell_offsets(line);
+                return Some((line, bytes.get(cell)?.start + anchor.byte_in_cell));
+            }
+            cell -= width;
+        }
+        None
+    }
+}
+
 impl HistoryCursor {
     /// Begin at the oldest retained row. Full-screen programs have no searchable grid.
     #[must_use]
@@ -136,6 +201,35 @@ impl HistoryPattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_anchor_tracks_the_same_occurrence_through_joins_and_splits() {
+        for (text, query) in [
+            ("ERRxxxxxERR", "ERR"),
+            ("ERRxxxx中ERR", "ERR"),
+            ("中e\u{301}xxxxx中e\u{301}", "\u{301}"),
+        ] {
+            let mut core = TerminalCore::new(8, 6, 20);
+            core.feed(text.as_bytes());
+            let second = |core: &TerminalCore| {
+                core.search_history_positions(query, SearchOptions::literal())
+                    .unwrap()[1]
+            };
+            let hit = second(&core);
+            let anchor = core.anchor_search(hit.line, hit.column);
+            for width in [20, 8, 7, 20] {
+                core.resize(GridSize::new(width, 6));
+                let expected = second(&core);
+                assert_eq!(
+                    core.search_position(anchor),
+                    Some((expected.line, expected.column)),
+                    "{text:?} at width {width}"
+                );
+            }
+            core.feed(&b"\r\n".repeat(30));
+            assert_eq!(core.search_position(anchor), None);
+        }
+    }
 
     #[test]
     fn history_cursor_uses_pane_matching_and_rejects_reused_or_evicted_rows() {
