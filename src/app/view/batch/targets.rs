@@ -14,6 +14,8 @@ impl ShelluneView {
     }
 
     pub(super) fn reset_target_browser(&mut self, cx: &mut Context<Self>) {
+        self.batch_editor_scroll = gpui::ScrollHandle::new();
+        self.batch_editor_reveal.take();
         self.batch_target_search
             .update(cx, |field, cx| field.set_text("", cx));
         self.batch_target_scroll = gpui::UniformListScrollHandle::new();
@@ -153,6 +155,7 @@ impl ShelluneView {
                 .child(self.toggle_target_browser(cx));
         }
         let search = self.batch_target_search.read(cx);
+        let search_field = self.editor_field(search.focus_handle(), cx);
         // The retry summary always lists the full selection even after a search.
         let visible = self
             .batch
@@ -261,7 +264,7 @@ impl ShelluneView {
         if !compact {
             column = column
                 .child(
-                    div()
+                    search_field
                         .w_full()
                         .debug_selector(|| "batch.targets.search".into())
                         .child(self.batch_target_search.clone()),

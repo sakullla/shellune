@@ -1019,6 +1019,12 @@ pub struct ShelluneView {
     batch: crate::app::batch::BatchPanel,
     /// Whether the batch page is already asking the runner what happened.
     batch_polling: bool,
+    batch_actions: [FocusHandle; 5],
+    batch_editor_scroll: gpui::ScrollHandle,
+    batch_editor_reveal: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakFocusHandle>>>,
+    #[cfg(test)]
+    pub(crate) batch_test_factory:
+        Option<std::sync::Arc<dyn shellune_ssh::batch::TransportFactory>>,
     batch_target_search: Entity<TextField>,
     batch_target_scroll: gpui::UniformListScrollHandle,
     batch_target_cursor: usize,
@@ -4075,6 +4081,11 @@ impl ShelluneView {
             hosts: HostsPanel::new(),
             batch: crate::app::batch::BatchPanel::new(),
             batch_polling: false,
+            batch_actions: std::array::from_fn(|_| cx.focus_handle()),
+            batch_editor_scroll: gpui::ScrollHandle::new(),
+            batch_editor_reveal: Default::default(),
+            #[cfg(test)]
+            batch_test_factory: None,
             batch_target_search,
             batch_target_scroll: gpui::UniformListScrollHandle::new(),
             batch_target_cursor: 0,
@@ -20600,6 +20611,7 @@ impl ShelluneView {
                 .template_browser
                 .as_ref()
                 .is_some_and(|browser| browser.owns_focus(handle))
+            || self.batch_actions.contains(handle)
             || handle == &self.snippet_focus
             || handle == &self.snippet_tag_focus
             || handle == &self.snippet_folder_focus

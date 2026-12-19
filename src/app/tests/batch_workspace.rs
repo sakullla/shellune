@@ -934,3 +934,142 @@ async fn history_limits_the_view_to_snapshot_matches_but_retries_all_unfinished_
     press_key(cx, "escape");
     assert!(!cx.update(|_, app| view.read(app).batch_panel().has_active_run()));
 }
+
+#[gpui::test]
+async fn cancelling_a_history_retry_restores_the_unsaved_task_and_its_identity(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::{BatchEventKind, BatchRun, BatchRunId, BatchTask, HostState, RunState};
+    let dir = TempDir::new("history-retry-draft");
+    let hosts = batch_hosts();
+    let targets = hosts
+        .iter()
+        .map(|h| shellune_core::BatchTarget::snapshot(h, Default::default()).unwrap())
+        .collect();
+    seed(&dir.store(), hosts);
+    let store = shellune_storage::BatchStore::at(dir.store().root());
+    let steps = BatchTask::steps_from_commands(["uptime".to_owned()]).unwrap();
+    let mut saved = BatchTask::new(steps, targets, 2).unwrap();
+    saved.set_name(Some("Original"));
+    let mut book = store.load_tasks_upgrading().unwrap();
+    book.insert(saved.clone());
+    store.save_tasks(&book).unwrap();
+
+    let failed = saved_task(&["other"], &["build-01"]);
+    let mut run = BatchRun::planned(&failed.confirm(1).unwrap(), BatchRunId::new(), 1);
+    run.apply_kind(&BatchEventKind::HostFinished {
+        host: run.hosts()[0].target().host_id(),
+        state: HostState::Interrupted,
+        detail: None,
+    })
+    .unwrap();
+    run.move_to(RunState::Interrupted).unwrap();
+    store.save_run(&run).unwrap();
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_, app| {
+        app.bind_keys(key_bindings(Platform::current()));
+        view.update(app, |v, cx| v.capture_batch_library(cx));
+    });
+    cx.run_until_parked();
+    click(cx, "batch.library.edit.0");
+    clear_field(cx, "batch.step.field.0", 6);
+    type_into(cx, "batch.step.field.0", "echo unsaved");
+    let before = cx.update(|_, app| view.read(app).batch_panel().candidate(app).unwrap());
+    assert_eq!(before.id(), saved.id());
+    assert_eq!(before.steps()[0].command(), "echo unsaved");
+    for escape in [true, false] {
+        for key in ["f6", "enter", "r"] {
+            press_key(cx, key);
+        }
+        cx.update(|_, app| assert!(view.read(app).batch_panel().is_retry()));
+        if escape {
+            press_key(cx, "escape");
+        } else {
+            click(cx, "batch.preview.cancel");
+        }
+        cx.update(|_, app| {
+            let panel = view.read(app).batch_panel();
+            assert!(panel.is_previewing());
+            assert_eq!(panel.candidate(app).unwrap(), before);
+            assert!(!panel.has_active_run());
+        });
+    }
+    assert_eq!(store.load_tasks_upgrading().unwrap().tasks(), &[saved]);
+}
+
+#[gpui::test]
+async fn batch_template_keyboard_selects_saves_and_requires_a_separate_review_confirmation(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::view::batch::fixture::{Factory, Gate, Plan};
+    use std::sync::Arc;
+    for size in [narrow_window(), size(px(1120.), px(720.))] {
+        let dir = TempDir::new("template-keyboard-confirmation");
+        seed(&dir.store(), batch_hosts());
+        let store = shellune_storage::BatchStore::at(dir.store().root());
+        let (view, cx) = hosts_view_at(cx, dir.store(), size);
+        let gate = Gate::new();
+        gate.release();
+        let factory = Arc::new(Factory::new(Arc::new(Plan::new()), &gate));
+        cx.update(|_, app| {
+            app.bind_keys(key_bindings(Platform::current()));
+            view.update(app, |v, cx| {
+                v.batch_test_factory = Some(factory.clone());
+                v.capture_batch_library(cx);
+            });
+        });
+        cx.run_until_parked();
+        for key in ["f4", "enter", "shift-tab", "enter"] {
+            press_key(cx, key);
+        }
+        cx.update(|_, app| {
+            let panel = view.read(app).batch_panel();
+            assert!(panel.template_browser.is_none());
+            assert!(panel.maintenance());
+            assert_eq!(panel.target_count(), 0);
+        });
+        press_key(cx, "tab");
+        cx.simulate_input("build-01");
+        press_key(cx, "enter");
+        cx.update(|_, app| {
+            let panel = view.read(app).batch_panel();
+            assert_eq!(panel.target_count(), 1);
+            assert_eq!(panel.targets()[0].label(), "build-01");
+            assert!(panel.review.is_none());
+            assert!(!panel.has_active_run());
+        });
+        assert_eq!(factory.opens(), 0);
+        for selector in ["batch.concurrency", "batch.name"] {
+            press_key(cx, "tab");
+            let field = bounds_of(cx, selector);
+            let body = bounds_of(cx, "batch.dialog.body");
+            assert!(
+                field.top() >= body.top() && field.bottom() <= body.bottom(),
+                "{selector} {field:?} should be visible within {body:?}"
+            );
+        }
+        press_key(cx, "tab");
+        press_key(cx, "enter");
+        assert_eq!(store.load_tasks_upgrading().unwrap().tasks().len(), 1);
+        for key in ["tab", "tab", "enter"] {
+            press_key(cx, key);
+        }
+        assert_fits_inside(bounds_of(cx, "batch.review.start"), size, "review");
+        press_key(cx, "enter");
+        cx.update(|_, app| {
+            let panel = view.read(app).batch_panel();
+            assert!(panel.review.is_some());
+            assert!(!panel.has_active_run());
+        });
+        assert_eq!(factory.opens(), 0);
+        for key in ["tab", "tab", "enter"] {
+            press_key(cx, key);
+        }
+        assert!(settle_batch(cx, &view, |v| v
+            .batch_panel()
+            .run()
+            .is_some_and(crate::app::batch::BatchRunPage::is_finished)));
+        assert_eq!(factory.opens(), 1);
+    }
+}

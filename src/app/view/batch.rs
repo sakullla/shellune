@@ -34,6 +34,15 @@ use crate::app::hosts::SelectionScope;
 use crate::app::icons::Icon;
 use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
 
+#[derive(Clone, Copy)]
+enum EditorAction {
+    Save,
+    Cancel,
+    Confirm,
+    Back,
+    Start,
+}
+
 /// Width of the batch dialog before the minimum window narrows it.
 ///
 /// Wide enough for a host row with its steps on one line and an output pane beside the
@@ -299,6 +308,7 @@ impl ShelluneView {
                 Ok(task) if self.batch.review.as_ref() == Some(&task) => {}
                 Ok(task) => {
                     self.batch.show_builtin_commands = false;
+                    self.field_focus_pending = Some(self.root_focus.clone());
                     self.batch.review = Some(task);
                     cx.notify();
                     return;
@@ -388,6 +398,8 @@ impl ShelluneView {
             std::sync::Arc::new(shellune_ssh::batch::SshTransports::new(
                 std::sync::Arc::new(routes),
             ));
+        #[cfg(test)]
+        let factory = self.batch_test_factory.clone().unwrap_or(factory);
         let result = match quick {
             Some(task) => self.batch.start_task(task, factory, false),
             None => self.batch.confirm(cx, factory),
@@ -420,6 +432,7 @@ impl ShelluneView {
         {
             match shellune_core::BatchTask::retry_after(&run) {
                 Ok(task) => {
+                    self.field_focus_pending = Some(self.root_focus.clone());
                     self.batch.review = Some(task);
                     self.batch.show_builtin_commands = false;
                 }
@@ -435,8 +448,22 @@ impl ShelluneView {
         cx.notify();
     }
 
+    fn return_from_retry(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.batch.restore_draft() {
+            return false;
+        }
+        self.batch.show_editor();
+        self.reset_target_browser(cx);
+        self.field_focus_pending = Some(self.root_focus.clone());
+        cx.notify();
+        true
+    }
+
     /// Puts the panel away.
     pub(super) fn close_batch(&mut self, cx: &mut Context<Self>) {
+        if self.return_from_retry(cx) {
+            return;
+        }
         if self.batch.close() {
             self.restore_focus_pending = true;
         }
@@ -598,6 +625,9 @@ impl ShelluneView {
         }
         if self.batch.review.take().is_some() {
             cx.notify();
+            return;
+        }
+        if self.return_from_retry(cx) {
             return;
         }
         // Only a run that is still going keeps its page. A run that has ended is in the
@@ -767,6 +797,152 @@ impl ShelluneView {
         cx.notify();
     }
 
+    fn editor_button(
+        &self,
+        button: Stateful<Div>,
+        action: EditorAction,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        button
+            .track_focus(&self.batch_actions[action as usize])
+            .focus(|s| {
+                s.border_1()
+                    .border_color(theme::swatch(palette::FOCUS_RING))
+            })
+            .on_click(cx.listener(move |this, event, _, cx| {
+                // Keyboard activation is handled on key-down. Ignore GPUI's
+                // synthesized key-up click, including after a page transition.
+                if matches!(event, gpui::ClickEvent::Mouse(_)) {
+                    this.editor_action(action, cx);
+                }
+            }))
+    }
+
+    fn editor_action(&mut self, action: EditorAction, cx: &mut Context<Self>) {
+        match action {
+            EditorAction::Cancel => self.close_batch(cx),
+            EditorAction::Save => self.save_batch_draft(cx),
+            EditorAction::Confirm | EditorAction::Start => self.confirm_batch(cx),
+            EditorAction::Back => {
+                self.batch.review = None;
+                self.field_focus_pending = Some(self.root_focus.clone());
+                cx.notify();
+            }
+        }
+    }
+
+    fn editor_field(&self, handle: &gpui::FocusHandle, cx: &Context<Self>) -> Div {
+        let reveal = self.batch_editor_reveal.clone();
+        let weak = handle.downgrade();
+        if reveal.borrow().as_ref() != Some(&weak) {
+            return div();
+        }
+        let scroll = self.batch_editor_scroll.clone();
+        let shell = cx.entity_id();
+        let margin = self.metrics().scale(spacing::TIGHT);
+        div().on_children_prepainted(move |children, _, app| {
+            let Some(field) = children.first() else {
+                return;
+            };
+            let area = scroll.bounds();
+            if area.size.height <= px(0.0) || reveal.borrow().as_ref() != Some(&weak) {
+                return;
+            }
+            reveal.take();
+            let mut offset = scroll.offset();
+            if field.top() < area.top() {
+                offset.y += area.top() - field.top() + margin;
+            } else if field.bottom() > area.bottom() {
+                offset.y -= field.bottom() - area.bottom() + margin;
+            } else {
+                return;
+            }
+            scroll.set_offset(offset);
+            app.defer(move |app| app.notify(shell));
+        })
+    }
+
+    fn editor_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use EditorAction::*;
+        let mods = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if mods.alt || mods.control || mods.platform || !matches!(key, "tab" | "enter" | "space") {
+            return false;
+        }
+        if key != "tab" && (mods.shift || !self.batch_actions.iter().any(|h| h.is_focused(window)))
+        {
+            return false;
+        }
+        let reviewing = self.batch.review.is_some();
+        let mut actions = if reviewing {
+            vec![Back, Start]
+        } else {
+            vec![Save, Cancel]
+        };
+        if !reviewing
+            && self.batch.target_count() > 0
+            && self.batch.second_run_refusal().is_none()
+            && self.unavailable_target().is_none()
+        {
+            actions.push(Confirm);
+        }
+        if key != "tab" {
+            let Some(action) = actions
+                .into_iter()
+                .find(|a| self.batch_actions[*a as usize].is_focused(window))
+            else {
+                return false;
+            };
+            if !event.is_held {
+                self.editor_action(action, cx);
+            }
+            return true;
+        }
+        let mut stops = Vec::new();
+        if !reviewing {
+            stops.push(self.batch_target_search.read(cx).focus_handle().clone());
+            if !self.batch.is_retry() {
+                for (i, field) in self.batch.steps().iter().enumerate() {
+                    if self.batch.operation(i).is_none() {
+                        stops.push(field.read(cx).focus_handle().clone());
+                    }
+                }
+            }
+            for field in [self.batch.concurrency(), self.batch.name()]
+                .into_iter()
+                .flatten()
+            {
+                stops.push(field.read(cx).focus_handle().clone());
+            }
+        }
+        stops.extend(
+            actions
+                .iter()
+                .map(|a| self.batch_actions[*a as usize].clone()),
+        );
+        let next = stops.iter().position(|h| h.is_focused(window)).map_or_else(
+            || if mods.shift { stops.len() - 1 } else { 0 },
+            |i| crate::app::palette::step(i, if mods.shift { -1 } else { 1 }, stops.len()),
+        );
+        // The footer stays fixed. Bring each field in the scrolling body into
+        // view after layout, including a search field just expanded by Tab.
+        self.batch_editor_reveal
+            .replace((next < stops.len() - actions.len()).then(|| stops[next].downgrade()));
+        if !reviewing && next == 0 && !self.batch_targets_expanded {
+            self.batch_targets_expanded = true;
+            self.field_focus_pending = Some(stops[next].clone());
+        } else {
+            window.focus(&stops[next]);
+        }
+        cx.notify();
+        true
+    }
+
     /// The keys the task centre's lists read while they are on screen.
     ///
     /// Up and Down move the mark, Enter opens the marked row: a saved task opens in the
@@ -783,6 +959,12 @@ impl ShelluneView {
         use crate::app::batch::BatchCenterView;
         if self.batch.template_browser.is_some() {
             return self.template_key(event, window, cx);
+        }
+        if (self.batch.view() == BatchCenterView::Editor
+            || (self.batch.view() == BatchCenterView::ActiveRun && self.batch.review.is_some()))
+            && self.editor_key(event, window, cx)
+        {
+            return true;
         }
         if self.batch.view().is_open()
             && self.batch.review.is_none()
@@ -2513,20 +2695,26 @@ impl ShelluneView {
                     // Saving is the other half of the editor: it writes the
                     // definition and starts nothing, which is what makes a task
                     // reusable after a restart (R12).
-                    components::compact_button(ux.batch_save_draft, Variant::Secondary, metrics)
+                    self.editor_button(
+                        components::compact_button(
+                            ux.batch_save_draft,
+                            Variant::Secondary,
+                            metrics,
+                        )
                         .id("batch.preview.save")
-                        .debug_selector(|| "batch.preview.save".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.save_batch_draft(cx);
-                        })),
+                        .debug_selector(|| "batch.preview.save".to_owned()),
+                        EditorAction::Save,
+                        cx,
+                    ),
                 )
                 .child(
-                    components::compact_button(ux.batch_cancel, Variant::Ghost, metrics)
-                        .id("batch.preview.cancel")
-                        .debug_selector(|| "batch.preview.cancel".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.close_batch(cx);
-                        })),
+                    self.editor_button(
+                        components::compact_button(ux.batch_cancel, Variant::Ghost, metrics)
+                            .id("batch.preview.cancel")
+                            .debug_selector(|| "batch.preview.cancel".to_owned()),
+                        EditorAction::Cancel,
+                        cx,
+                    ),
                 )
                 .child(
                     if self.batch.second_run_refusal().is_some()
@@ -2555,28 +2743,27 @@ impl ShelluneView {
                             }),
                         )))
                     } else {
-                        components::button(
-                            if self.batch.maintenance() {
-                                self.batch_label("Review task", "核对任务")
-                            } else {
-                                ux.batch_confirm
-                            },
-                            Variant::Primary,
-                            metrics,
+                        self.editor_button(
+                            components::button(
+                                if self.batch.maintenance() {
+                                    self.batch_label("Review task", "核对任务")
+                                } else {
+                                    ux.batch_confirm
+                                },
+                                Variant::Primary,
+                                metrics,
+                            )
+                            .id("batch.preview.confirm")
+                            .debug_selector(|| "batch.preview.confirm".to_owned())
+                            .tooltip(components::tooltip(ux.batch_preview_subtitle)),
+                            EditorAction::Confirm,
+                            cx,
                         )
-                        .id("batch.preview.confirm")
-                        .debug_selector(|| "batch.preview.confirm".to_owned())
-                        .tooltip(components::tooltip(ux.batch_preview_subtitle))
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.confirm_batch(cx);
-                            },
-                        ))
                     },
                 ),
             metrics,
         );
-        self.modal(
+        self.modal_with(
             window,
             "batch.dialog",
             BATCH_DIALOG_WIDTH,
@@ -2585,6 +2772,10 @@ impl ShelluneView {
                 subtitle,
                 body: body.into_any_element(),
                 footer: Some(footer),
+            },
+            components::ModalBehaviour {
+                scroll: Some(self.batch_editor_scroll.clone()),
+                ..Default::default()
             },
         )
     }
@@ -2644,7 +2835,7 @@ impl ShelluneView {
                     .child(
                         // The text field draws its own border; a frame around it drew a
                         // second one.
-                        div()
+                        self.editor_field(field.read(cx).focus_handle(), cx)
                             .flex()
                             .flex_1()
                             .min_w_0()
@@ -2836,7 +3027,7 @@ impl ShelluneView {
                             .flex_wrap()
                             .gap(metrics.scale(spacing::TIGHT))
                             .children(concurrency.map(|field| {
-                                div()
+                                self.editor_field(field.read(cx).focus_handle(), cx)
                                     .flex()
                                     .w(metrics.scale(CONCURRENCY_WIDTH))
                                     .debug_selector(|| "batch.concurrency".to_owned())
@@ -2856,7 +3047,7 @@ impl ShelluneView {
                     .child(components::form_field(
                         ux.batch_name,
                         div().flex().w_full().children(name.map(|field| {
-                            div()
+                            self.editor_field(field.read(cx).focus_handle(), cx)
                                 .flex()
                                 .flex_1()
                                 .min_w(metrics.scale(NAME_MIN_WIDTH))

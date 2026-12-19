@@ -498,35 +498,38 @@ impl ShelluneView {
         }
         let footer = components::modal_footer(metrics)
             .child(
-                components::button(
-                    if self.batch.view().is_active_run() {
-                        self.batch_label("Back to results", "返回结果")
-                    } else {
-                        self.batch_label("Back to editor", "返回编辑")
-                    },
-                    Variant::Secondary,
-                    metrics,
-                )
-                .id("batch.review.back")
-                .debug_selector(|| "batch.review.back".to_owned())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.batch.review = None;
-                    cx.notify();
-                })),
+                self.editor_button(
+                    components::button(
+                        if self.batch.view().is_active_run() {
+                            self.batch_label("Back to results", "返回结果")
+                        } else {
+                            self.batch_label("Back to editor", "返回编辑")
+                        },
+                        Variant::Secondary,
+                        metrics,
+                    )
+                    .id("batch.review.back")
+                    .debug_selector(|| "batch.review.back".to_owned()),
+                    EditorAction::Back,
+                    cx,
+                ),
             )
             .child(
-                components::button(
-                    if reboots {
-                        self.batch_label("Run with reboot", "确认执行并允许重启")
-                    } else {
-                        self.batch_label("Run task", "确认执行")
-                    },
-                    Variant::Primary,
-                    metrics,
-                )
-                .id("batch.review.start")
-                .debug_selector(|| "batch.review.start".to_owned())
-                .on_click(cx.listener(|this, _, _, cx| this.confirm_batch(cx))),
+                self.editor_button(
+                    components::button(
+                        if reboots {
+                            self.batch_label("Run with reboot", "确认执行并允许重启")
+                        } else {
+                            self.batch_label("Run task", "确认执行")
+                        },
+                        Variant::Primary,
+                        metrics,
+                    )
+                    .id("batch.review.start")
+                    .debug_selector(|| "batch.review.start".to_owned()),
+                    EditorAction::Start,
+                    cx,
+                ),
             );
         self.modal(
             window,

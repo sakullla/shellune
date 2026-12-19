@@ -925,6 +925,7 @@ impl BatchRunPage {
 pub struct BatchCenter {
     /// Which surface is drawn.
     view: BatchCenterView,
+    before_retry: Option<Box<PausedDraft>>,
     // --- the editor: one definition being written -----------------------------
     /// The identifier this definition keeps, so editing a saved task stays that task.
     task_id: BatchTaskId,
@@ -992,6 +993,29 @@ pub struct BatchCenter {
     run_host_filter: Option<BatchHostFilter>,
 }
 
+/// A retry borrows the editor, never the running task or its history.
+/// Keep the actual field entities so unsaved text, selections and invalid input survive.
+struct PausedDraft {
+    task_id: BatchTaskId,
+    scope: SelectionScope,
+    targets: Vec<BatchTarget>,
+    candidates: Vec<BatchTarget>,
+    current_results: HashSet<HostId>,
+    explicit_selection: bool,
+    template_targets: HashSet<HostId>,
+    selected_only: bool,
+    refused: Vec<(String, String)>,
+    steps: Vec<Entity<TextField>>,
+    operations: std::collections::HashMap<gpui::EntityId, MaintenanceStep>,
+    show_builtin_commands: bool,
+    templates_open: bool,
+    concurrency: Option<Entity<TextField>>,
+    name: Option<Entity<TextField>>,
+    on_failure: FailurePolicy,
+    note: Option<String>,
+    retry_of: Option<BatchRunId>,
+}
+
 /// The name this panel had when it was one page.
 ///
 /// The overlay, the capture fixtures and the existing tests still name the task centre
@@ -999,11 +1023,65 @@ pub struct BatchCenter {
 pub type BatchPanel = BatchCenter;
 
 impl BatchCenter {
+    fn pause_draft(&mut self) {
+        if self.before_retry.is_some() || self.concurrency.is_none() || self.is_retry() {
+            return;
+        }
+        self.before_retry = Some(Box::new(PausedDraft {
+            task_id: self.task_id,
+            scope: self.scope,
+            targets: std::mem::take(&mut self.targets),
+            candidates: std::mem::take(&mut self.candidates),
+            current_results: std::mem::take(&mut self.current_results),
+            explicit_selection: self.explicit_selection,
+            template_targets: std::mem::take(&mut self.template_targets),
+            selected_only: self.selected_only,
+            refused: std::mem::take(&mut self.refused),
+            steps: std::mem::take(&mut self.steps),
+            operations: std::mem::take(&mut self.operations),
+            show_builtin_commands: self.show_builtin_commands,
+            templates_open: self.templates_open,
+            concurrency: std::mem::take(&mut self.concurrency),
+            name: std::mem::take(&mut self.name),
+            on_failure: self.on_failure,
+            note: std::mem::take(&mut self.note),
+            retry_of: self.retry_of,
+        }));
+    }
+
+    pub(crate) fn restore_draft(&mut self) -> bool {
+        let Some(draft) = self.before_retry.take() else {
+            return false;
+        };
+        self.task_id = draft.task_id;
+        self.scope = draft.scope;
+        self.targets = draft.targets;
+        self.candidates = draft.candidates;
+        self.current_results = draft.current_results;
+        self.explicit_selection = draft.explicit_selection;
+        self.template_targets = draft.template_targets;
+        self.selected_only = draft.selected_only;
+        self.refused = draft.refused;
+        self.steps = draft.steps;
+        self.operations = draft.operations;
+        self.show_builtin_commands = draft.show_builtin_commands;
+        self.templates_open = draft.templates_open;
+        self.concurrency = draft.concurrency;
+        self.name = draft.name;
+        self.on_failure = draft.on_failure;
+        self.note = draft.note;
+        self.retry_of = draft.retry_of;
+        self.review = None;
+        self.problem = None;
+        true
+    }
+
     /// A task centre that shows nothing.
     #[must_use]
     pub fn new() -> Self {
         Self {
             view: BatchCenterView::Closed,
+            before_retry: None,
             task_id: BatchTaskId::new(),
             scope: SelectionScope::CurrentResults,
             targets: Vec::new(),
@@ -1151,6 +1229,7 @@ impl BatchCenter {
         refused: Vec<(String, String)>,
         store: Option<BatchStore>,
     ) {
+        self.before_retry = None;
         let ux = copy::ux();
         self.scope = scope;
         self.candidates = targets.clone();
@@ -1199,6 +1278,8 @@ impl BatchCenter {
         run: &BatchRun,
     ) -> Result<(), BatchProblem> {
         let task = BatchTask::retry_after(run)?;
+        self.pause_draft();
+        self.template_targets.clear();
         let ux = copy::ux();
         self.view = BatchCenterView::Editor;
         self.scope = SelectionScope::CurrentResults;
@@ -1246,6 +1327,7 @@ impl BatchCenter {
         if self.is_watching() {
             return false;
         }
+        self.before_retry = None;
         self.template_browser = None;
         self.view = BatchCenterView::Closed;
         self.problem = None;
@@ -1829,6 +1911,7 @@ impl BatchCenter {
             self.operations.clear();
             self.concurrency = None;
             self.name = None;
+            self.restore_draft();
         }
         self.active = Some(BatchRunPage::new(confirmed, run, runner));
         Ok(())
@@ -2498,6 +2581,7 @@ impl BatchCenter {
         let Some(task) = self.library.task(id).cloned() else {
             return Err(self.library_missing_reason(id));
         };
+        self.before_retry = None;
         let ux = copy::ux();
         self.view = BatchCenterView::Editor;
         self.task_id = task.id();
