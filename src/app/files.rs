@@ -999,6 +999,7 @@ impl FileViews {
             files.note = FollowNote::Manual;
             return false;
         }
+        files.bookmarks.cancel(FileSource::Remote);
         files.follow = true;
         match files.reported.clone() {
             Some(path) => follow_to(files, &path),

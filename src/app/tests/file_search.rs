@@ -770,3 +770,129 @@ async fn bookmarks_check_the_saved_endpoint_before_opening_and_fit_small_windows
     assert_eq!(Bookmark::load(&dir.path(), &location).unwrap(), vec![entry]);
     assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
 }
+
+#[test]
+fn resuming_follow_supersedes_a_bookmark_even_if_no_new_listing_is_needed() {
+    let (mut files, id, remote, _) = open_session();
+    files.note_terminal_directory(id, "/home", true);
+    assert!(files.open_bookmark(id, FileSource::Remote, "/other".into()));
+    let old = requested(&remote, "/other");
+    assert!(!files.set_follow(id, true));
+    remote.reply(old, "/other", &[]);
+    files.pump();
+    assert!(files.follows(id));
+    assert_eq!(
+        files.browser(id).unwrap().current_directory(),
+        Some("/home")
+    );
+}
+
+fn fixture_bookmark(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, dir: &TempDir) {
+    use shellune_storage::templates::bookmarks::{Bookmark, Location};
+    let location = cx.update(|_, app| Location::ssh(&view.read(app).book_for_test().hosts()[0]));
+    Bookmark::update(
+        &dir.path(),
+        &location,
+        None,
+        Some(Bookmark {
+            name: "Other".into(),
+            path: "/other".into(),
+        }),
+    )
+    .unwrap();
+    click(cx, "files.bookmarks");
+    click(cx, "bookmarks.open");
+}
+
+#[gpui::test]
+async fn an_entry_question_cancels_a_late_bookmark_with_a_same_named_folder(
+    cx: &mut TestAppContext,
+) {
+    for deleting in [true, false] {
+        let dir = TempDir::new("bookmarks-confirm");
+        seed(
+            &dir.store(),
+            vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+        );
+        let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
+        let id = live_remote(cx, &view);
+        let remote = open_files(cx, &view, id);
+        fixture_bookmark(cx, &view, &dir);
+        let old = requested(&remote, "/other");
+        if deleting {
+            click(cx, "files.delete.1");
+        } else {
+            click(cx, "files.rename.1");
+            clear_field(cx, "files.question.input", "notes.txt".len());
+            type_into(cx, "files.question.input", "new.txt");
+        }
+        remote.reply(old, "/other", &[("notes.txt", Directory)]);
+        pump_files(cx, &view);
+        assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
+        click(cx, "files.question.confirm");
+        match remote.requests().last().unwrap() {
+            BrowseRequest::Delete {
+                path, kind: File, ..
+            } if deleting => assert_eq!(path, "/home/deploy/notes.txt"),
+            BrowseRequest::Rename { from, to, .. } if !deleting => {
+                assert_eq!(from, "/home/deploy/notes.txt");
+                assert_eq!(to, "/home/deploy/new.txt");
+            }
+            request => panic!("unexpected operation {request:?}"),
+        }
+    }
+}
+
+#[gpui::test]
+async fn an_upload_finishing_during_bookmark_navigation_refreshes_the_resulting_folder(
+    cx: &mut TestAppContext,
+) {
+    for succeeds in [true, false] {
+        let dir = TempDir::new("bookmarks-transfer");
+        seed(
+            &dir.store(),
+            vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+        );
+        let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
+        let id = live_remote(cx, &view);
+        let (remote, transfers) = open_transfers(cx, &view, id);
+        click(cx, "files.upload");
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.files_question_set_text_for_test("C:/work/report.txt");
+                view.submit_files_change_for_test(cx);
+            })
+        });
+        cx.run_until_parked();
+        fixture_bookmark(cx, &view, &dir);
+        let bookmark = requested(&remote, "/other");
+        let transfer = transfers.starts()[0].transfer;
+        transfers.push(shellune_core::TransferEvent::started(transfer));
+        transfers.push(shellune_core::TransferEvent {
+            transfer,
+            update: shellune_core::TransferUpdate::Completed { bytes: 128 },
+        });
+        pump_files(cx, &view);
+        assert_eq!(requested(&remote, "/other"), bookmark);
+        let failure = BrowseFailure::PermissionDenied {
+            path: "/other".into(),
+        };
+        let expected = if succeeds {
+            remote.reply(bookmark, "/other", &[]);
+            "/other"
+        } else {
+            remote.fail(bookmark, failure.clone());
+            "/home/deploy"
+        };
+        pump_files(cx, &view);
+        if !succeeds {
+            assert_eq!(toasts_titled(&view, cx, &failure.to_string()), [None]);
+        }
+        assert_eq!(remote_path(cx, &view, id).as_deref(), Some(expected));
+        let refresh = requested(&remote, expected);
+        assert_ne!(refresh, bookmark);
+        remote.reply(refresh, expected, &[("fresh", File)]);
+        pump_files(cx, &view);
+        assert_eq!(listed_names(cx, &view, id), names(&["fresh"]));
+    }
+}

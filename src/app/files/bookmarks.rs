@@ -2,11 +2,16 @@
 use super::*;
 use shellune_storage::templates::bookmarks::{Bookmark, Location};
 
+struct Probe {
+    number: u64,
+    refresh_after: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ConnectionBookmarks {
     location: Option<Location>,
     temporary: Vec<Bookmark>,
-    pending: HashMap<FileSource, u64>,
+    pending: HashMap<FileSource, Probe>,
     errors: Vec<(FileSource, BrowseFailure)>,
 }
 
@@ -51,25 +56,33 @@ impl FileViews {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
-        let Some(browser) = side_mut(files, source) else {
-            return false;
-        };
-        if browser.is_waiting() {
+        if !files.probe_directory(source, path) {
             return false;
         }
-        let request = browser.background_list(path);
-        let number = request.request();
-        let channel = match source {
-            FileSource::Local => &mut files.local,
-            FileSource::Remote => &mut files.remote,
-        };
-        files.bookmarks.cancel(source);
-        if !channel.send(request) {
-            return false;
-        }
-        files.bookmarks.pending.insert(source, number);
         self.stop_following(session, source);
         true
+    }
+
+    /// The visible directory and its entries must stay bound to a newly
+    /// opened action, even when the user has already requested a bookmark.
+    pub(crate) fn cancel_bookmark(&mut self, session: SessionId, source: FileSource) {
+        if let Some(files) = self.sessions.get_mut(&session) {
+            files.bookmarks.cancel(source);
+        }
+    }
+
+    /// A completed transfer is not a user navigation. Coalesce refreshes
+    /// until we know which directory the panel will actually display.
+    pub(crate) fn refresh_after_write(&mut self, session: SessionId, source: FileSource) {
+        if let Some(probe) = self
+            .sessions
+            .get_mut(&session)
+            .and_then(|files| files.bookmarks.pending.get_mut(&source))
+        {
+            probe.refresh_after = true;
+        } else {
+            self.refresh_in(session, source);
+        }
     }
 
     pub(crate) fn take_bookmark_errors(&mut self) -> Vec<(FileSource, BrowseFailure)> {
@@ -81,15 +94,59 @@ impl FileViews {
 }
 
 impl SessionFiles {
+    fn probe_directory(&mut self, source: FileSource, path: String) -> bool {
+        let Some(browser) = side_mut(self, source) else {
+            return false;
+        };
+        if browser.is_waiting() {
+            return false;
+        }
+        let request = browser.background_list(path);
+        let number = request.request();
+        let channel = match source {
+            FileSource::Local => &mut self.local,
+            FileSource::Remote => &mut self.remote,
+        };
+        self.bookmarks.cancel(source);
+        if !channel.send(request) {
+            return false;
+        }
+        self.bookmarks.pending.insert(
+            source,
+            Probe {
+                number,
+                refresh_after: false,
+            },
+        );
+        true
+    }
+
     pub(super) fn resolve_bookmark(
         &mut self,
         source: FileSource,
         response: BrowseResponse,
     ) -> Option<BrowseResponse> {
-        if self.bookmarks.pending.get(&source) != Some(&response.request()) {
+        let Some(probe) = self
+            .bookmarks
+            .pending
+            .get(&source)
+            .filter(|probe| probe.number == response.request())
+        else {
             return Some(response);
-        }
+        };
+        let refresh_after = probe.refresh_after;
         self.bookmarks.cancel(source);
+        if refresh_after {
+            let path = match &response {
+                BrowseResponse::Listed { path, .. } => Some(path.clone()),
+                _ => side_mut(self, source)?
+                    .current_directory()
+                    .map(str::to_owned),
+            };
+            if let Some(path) = path {
+                self.probe_directory(source, path);
+            }
+        }
         match response {
             BrowseResponse::Listed { path, entries, .. } => {
                 // A successful probe replaces the listing via the browser's

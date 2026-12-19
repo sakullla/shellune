@@ -25686,7 +25686,7 @@ impl ShelluneView {
         for (session, source, response) in responses {
             match response {
                 shellune_ssh::FileOpResponse::EmptyFileCreated { path, .. } => {
-                    self.files.refresh_in(session, source);
+                    self.files.refresh_after_write(session, source);
                     self.toast(
                         Tone::Positive,
                         if zh {
@@ -25754,7 +25754,7 @@ impl ShelluneView {
                         let synced = self.active_remote_edits.remove(pos);
                         let _ = std::fs::remove_file(&synced.local_temp_path);
                     }
-                    self.files.refresh_in(session, FileSource::Remote);
+                    self.files.refresh_after_write(session, FileSource::Remote);
                     self.toast(
                         Tone::Positive,
                         if zh {
@@ -25922,6 +25922,7 @@ impl ShelluneView {
         if entries.is_empty() || self.files.browser_in(id, source).is_none() {
             return;
         }
+        self.files.cancel_bookmark(id, source);
         self.files_dialog = Some(FilesDialog::Delete {
             session: id,
             source,
@@ -25965,6 +25966,8 @@ impl ShelluneView {
         self.files_rows
             .borrow_mut()
             .retain(|(at, _, _)| *at != dialog.source());
+        self.files
+            .cancel_bookmark(dialog.session(), dialog.source());
         self.files_dialog = Some(dialog);
         let view = cx.entity().downgrade();
         field.update(cx, |text_field, _cx| {
@@ -26345,10 +26348,12 @@ impl ShelluneView {
                 // again so the list cannot show a file the refresh does not return.
                 match task.direction() {
                     TransferDirection::Upload => {
-                        self.files.refresh(task.session());
+                        self.files
+                            .refresh_after_write(task.session(), FileSource::Remote);
                     }
                     TransferDirection::Download => {
-                        self.files.refresh_in(task.session(), FileSource::Local);
+                        self.files
+                            .refresh_after_write(task.session(), FileSource::Local);
                     }
                 }
             }

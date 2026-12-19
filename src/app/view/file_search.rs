@@ -13,6 +13,7 @@ impl ShelluneView {
         if self.active != Some(id) || !self.files.prepare_search(id) {
             return;
         }
+        self.files.cancel_bookmark(id, FileSource::Remote);
         self.close_files_question_for(id, FileSource::Remote);
         let placeholder = copy::file_search::for_locale(self.workspace.locale()).name;
         let filter = self
