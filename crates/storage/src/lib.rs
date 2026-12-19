@@ -88,6 +88,7 @@ pub mod session_logs;
 mod snippets;
 mod ssh_config;
 mod store;
+pub mod templates;
 mod trust;
 mod vault;
 mod workspace;

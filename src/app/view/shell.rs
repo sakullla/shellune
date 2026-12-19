@@ -484,6 +484,15 @@ impl ShelluneView {
             metrics,
         );
 
+        let templates = components::activity_rail_slot(
+            false,
+            components::activity_rail_button(Icon::Grid, false, metrics)
+                .id("nav.templates")
+                .debug_selector(|| "nav.templates".to_owned())
+                .tooltip(components::tooltip(self.templates_title()))
+                .on_click(cx.listener(|view, _, _, cx| view.open_templates(cx))),
+            metrics,
+        );
         let top_group = div()
             .flex()
             .flex_col()
@@ -491,6 +500,7 @@ impl ShelluneView {
             .w_full()
             .gap(metrics.scale(spacing::HAIRLINE))
             .child(hosts_slot)
+            .child(templates)
             .children(ai_slot)
             .children(notes_slot);
 

@@ -904,3 +904,237 @@ fn the_copy_shortcut_stays_the_terminals_while_it_has_the_keys(cx: &mut TestAppC
         "the terminal keeps the shortcut; the read-only text is not copied over it"
     );
 }
+
+#[gpui::test]
+async fn layout_templates_open_a_fresh_pending_copy_and_preserve_the_source(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::{PaneTarget, SplitAxis};
+    use shellune_storage::templates::Templates;
+    let dir = TempDir::new("layout-templates");
+    let mut first = stored_host("api", "192.0.2.2", 22, "dev", None);
+    first.set_startup_command(Some("DO_NOT_CAPTURE_COMMAND"));
+    let second = stored_host("api", "192.0.2.3", 22, "dev", None);
+    let mut book = seed(&dir.store(), vec![first.clone(), second.clone()]);
+    let handle = cx.add_window(|_, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            Arc::new(shellune_storage::MemorySecrets::new()),
+        )
+    });
+    let mut main = VisualTestContext::from_window(handle.into(), cx);
+    main.simulate_resize(design_window());
+    main.run_until_parked();
+    let source = handle.root(&mut main).unwrap();
+    let source_tab = main.update(|window, app| {
+        source.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"DO_NOT_CAPTURE_OUTPUT", Some(window), cx);
+            view.attach_local_session_for_test(b"DO_NOT_CAPTURE_DRAFT", Some(window), cx);
+            let ws = view.workspace_mut_for_test();
+            let active = ws.layout().active_tab_id().unwrap();
+            ws.rename_tab(active, Some("Release".into()));
+            ws.layout_mut()
+                .split_pending(SplitAxis::LeftRight, PaneTarget::remote(first.id()))
+                .unwrap();
+            ws.layout_mut()
+                .split_pending(SplitAxis::TopBottom, PaneTarget::remote(second.id()))
+                .unwrap();
+            view.set_capture_locale(Locale::Chinese, cx);
+            view.set_zoom_for_test(theme::Zoom::Comfortable, cx);
+            active
+        })
+    });
+    main.run_until_parked();
+    click(&mut main, "nav.hosts");
+    click(&mut main, "nav.templates");
+
+    let manager = cx
+        .windows()
+        .into_iter()
+        .find(|w| w.window_id() != handle.window_id())
+        .expect("template manager");
+    let mut library = VisualTestContext::from_window(manager, cx);
+    library.simulate_resize(size(px(720.), px(480.)));
+    library.run_until_parked();
+    click(&mut library, "templates.new");
+    library.simulate_input("release");
+    click(&mut library, "templates.save");
+    assert_eq!(
+        Templates::load(&dir.path()).unwrap().entries()[0].name,
+        "release"
+    );
+    let raw = std::fs::read_to_string(dir.path().join("layout_templates.json")).unwrap();
+    assert!(!raw.contains("DO_NOT_CAPTURE"));
+    assert!(!raw.contains("192.0.2."));
+    click(&mut library, "templates.preview.0");
+    assert!(bounds_of(&mut library, "templates.open").right() <= px(720.));
+    click(&mut library, "templates.rename");
+    library.simulate_input(" 2");
+    library.simulate_keystrokes("enter");
+    library.run_until_parked();
+    assert_eq!(
+        Templates::load(&dir.path()).unwrap().entries()[0].name,
+        "release 2"
+    );
+    click(&mut library, "templates.back");
+
+    // The second saved host disappears between capture and opening.
+    book.remove(second.id()).unwrap();
+    dir.store().save(&book).unwrap();
+    click(&mut main, "nav.templates");
+    let manager = cx
+        .windows()
+        .into_iter()
+        .find(|w| w.window_id() != handle.window_id())
+        .unwrap();
+    let mut library = VisualTestContext::from_window(manager, cx);
+    library.simulate_resize(design_window());
+    library.run_until_parked();
+    click(&mut library, "templates.preview.0");
+    click(&mut library, "templates.open");
+    let other = main.update(|_, app| {
+        crate::app::AppHub::sibling_windows(Some(handle.window_id()), &dir.path(), app)[0].2
+    });
+    let mut target = VisualTestContext::from_window(other.into(), cx);
+    target.run_until_parked();
+    let view = other.root(&mut target).unwrap();
+    target.update(|_, app| {
+        let view = view.read(app);
+        assert!(view.open_sessions().is_empty());
+        let layout = view.workspace().layout();
+        assert_eq!(layout.tabs().len(), 2);
+        let tab = layout.active_tab().unwrap();
+        assert_ne!(tab.id(), source_tab);
+        assert_eq!(tab.custom_title(), Some("Release"));
+        assert_eq!(tab.pane_count(), 3);
+        let leaves = layout.leaves();
+        assert!(leaves.iter().all(|leaf| leaf.is_pending()));
+        assert_eq!(
+            leaves.iter().filter(|leaf| leaf.mark().is_some()).count(),
+            1
+        );
+        assert!(
+            leaves
+                .iter()
+                .any(|leaf| leaf.target().host() == Some(first.id()) && leaf.mark().is_none())
+        );
+        assert!(
+            leaves
+                .iter()
+                .any(|leaf| Some(leaf.id()) == layout.active_pane()
+                    && leaf.target().host() == Some(second.id()))
+        );
+        assert_eq!(source.read(app).open_sessions().len(), 2);
+    });
+    let snapshot = shellune_storage::WorkspaceStore::at(dir.path())
+        .load()
+        .unwrap();
+    assert_eq!(
+        snapshot.windows().len(),
+        2,
+        "the two windows do not share pane ids"
+    );
+
+    click(&mut main, "nav.templates");
+    let manager = cx
+        .windows()
+        .into_iter()
+        .find(|w| w.window_id() != handle.window_id() && w.window_id() != other.window_id())
+        .unwrap();
+    let mut library = VisualTestContext::from_window(manager, cx);
+    library.simulate_resize(design_window());
+    library.run_until_parked();
+    click(&mut library, "templates.preview.0");
+    click(&mut library, "templates.delete");
+    click(&mut library, "templates.confirm-delete");
+    assert!(Templates::load(&dir.path()).unwrap().entries().is_empty());
+    main.update(|_, app| {
+        assert_eq!(source.read(app).open_sessions().len(), 2);
+        assert_eq!(view.read(app).workspace().layout().tabs().len(), 2);
+    });
+}
+
+#[gpui::test]
+async fn layout_templates_require_explicit_empty_slots_and_allow_a_one_time_choice(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::{HostId, PaneTarget, SplitAxis};
+    use shellune_storage::templates::Templates;
+    let dir = TempDir::new("template-empty-slots");
+    let host = stored_host("replacement", "192.0.2.4", 22, "dev", None);
+    seed(&dir.store(), vec![host.clone()]);
+    let handle = cx.add_window(|_, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            Arc::new(shellune_storage::MemorySecrets::new()),
+        )
+    });
+    let mut main = VisualTestContext::from_window(handle.into(), cx);
+    main.simulate_resize(size(px(720.), px(480.)));
+    main.run_until_parked();
+    let source = handle.root(&mut main).unwrap();
+    let temporary = HostId::new();
+    let slot = main.update(|window, app| {
+        source.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"", Some(window), cx);
+            view.workspace_mut_for_test()
+                .layout_mut()
+                .split_pending(SplitAxis::LeftRight, PaneTarget::remote(temporary))
+                .unwrap()
+        })
+    });
+    main.run_until_parked();
+    click(&mut main, "nav.hosts");
+    click(&mut main, "nav.templates");
+    let manager = cx
+        .windows()
+        .into_iter()
+        .find(|w| w.window_id() != handle.window_id())
+        .unwrap();
+    let mut library = VisualTestContext::from_window(manager, cx);
+    library.simulate_resize(size(px(720.), px(480.)));
+    library.run_until_parked();
+    click(&mut library, "templates.new");
+    assert!(library.debug_bounds("templates.omitted").is_some());
+    library.simulate_input("cancel");
+    library.simulate_keystrokes("enter");
+    click(&mut library, "templates.back");
+    assert!(Templates::load(&dir.path()).unwrap().entries().is_empty());
+    click(&mut library, "templates.new");
+    library.simulate_input("with slots");
+    click(&mut library, "templates.save");
+    let path = dir.path().join("layout_templates.json");
+    let original = std::fs::read_to_string(&path).unwrap();
+    assert!(!original.contains(&temporary.to_string()));
+    click(&mut library, "templates.preview.0");
+    click(
+        &mut library,
+        Box::leak(format!("templates.choose.{slot}").into_boxed_str()),
+    );
+    click(&mut library, "templates.assign.0");
+    click(&mut library, "templates.open");
+    let other = main.update(|_, app| {
+        crate::app::AppHub::sibling_windows(Some(handle.window_id()), &dir.path(), app)[0].2
+    });
+    let mut target = VisualTestContext::from_window(other.into(), cx);
+    target.run_until_parked();
+    let view = other.root(&mut target).unwrap();
+    target.update(|_, app| {
+        let view = view.read(app);
+        assert!(view.open_sessions().is_empty());
+        let layout = view.workspace().layout();
+        assert!(
+            layout
+                .leaves()
+                .iter()
+                .any(|leaf| leaf.target().host() == Some(host.id())
+                    && Some(leaf.id()) == layout.active_pane()
+                    && leaf.mark().is_none())
+        );
+    });
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}

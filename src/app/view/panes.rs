@@ -5,6 +5,8 @@
 //! forward is started here. Input is given to the active pane. Closing one leaf
 //! leaves the others in place.
 
+mod templates;
+
 use gpui::prelude::*;
 use gpui::{
     Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
