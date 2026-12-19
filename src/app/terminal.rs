@@ -15272,7 +15272,7 @@ impl TerminalPane {
                     .text_size(px(self.font_size))
                     .text_color(theme::swatch(shell_palette::TEXT_MUTED))
                     .debug_selector(|| "terminal.history-completion".to_owned())
-                    .child(SharedString::from(format!("{suffix}  →"))),
+                    .child(SharedString::from(suffix.to_owned())),
             );
         }
 
@@ -17978,6 +17978,37 @@ mod completion_tests {
         cx.simulate_mouse_move(viewport.center(), None, gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(cursor(cx), gpui::CursorStyle::IBeam);
+    }
+
+    #[gpui::test]
+    async fn blank_history_completion_leaves_right_and_escape_to_the_shell(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, cx) = cx.add_window_view(|_, cx| {
+            TerminalPane::without_process(
+                LocalShell::new("Test shell", "test-shell"),
+                EventTag::new(shellune_core::SessionId::new(), 0),
+                GridSize::new(80, 24),
+                shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Light,
+                Locale::Chinese,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            window.focus(pane.read(app).focus_handle());
+            pane.update(app, |pane, cx| {
+                pane.feed_for_test(b"\x1b]133;B\x07\x1b]633;E;ls \x07\x1b]133;C\x07\x1b]133;D;0\x07\r\n$ \x1b]133;B\x07ls", cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("terminal.history-completion").is_none());
+        cx.simulate_keystrokes("right escape");
+        assert_eq!(
+            cx.update(|_, app| pane.read(app).sent().to_vec()),
+            b"\x1b[C\x1b"
+        );
     }
 
     #[gpui::test]

@@ -1185,7 +1185,9 @@ impl BlockBook {
                 return None;
             }
             let suffix = block.command.strip_prefix(prefix)?;
-            (!suffix.is_empty() && !suffix.chars().any(char::is_control)).then_some(suffix)
+            // A blank hint would silently intercept Right and Escape. Keep
+            // whitespace in a visible suggestion exactly as the shell sent it.
+            (!suffix.trim().is_empty() && !suffix.chars().any(char::is_control)).then_some(suffix)
         })
     }
 
@@ -1754,6 +1756,32 @@ mod tests {
     fn run(book: &mut BlockBook, command: &str, output: &str, code: i32) {
         start(book, command);
         finish_with(book, output, code);
+    }
+
+    #[test]
+    fn history_completion_skips_blank_suffixes_and_preserves_visible_text() {
+        let mut book = BlockBook::new();
+        // Exercise the suggestion filter independently of command capture,
+        // which currently trims trailing whitespace before recording.
+        let record = |book: &mut BlockBook, command: &str| {
+            book.record(CommandBlock {
+                id: CommandBlockId(book.finished.len() as u64),
+                command: command.to_owned(),
+                output: String::new(),
+                output_omitted: false,
+                status: BlockStatus::Exited(0),
+                duration: None,
+                cwd: None,
+            });
+        };
+        record(&mut book, "ls ");
+        record(&mut book, "ls\u{3000}");
+        assert_eq!(book.history_suffix("ls"), None);
+        record(&mut book, "ls -la ");
+        record(&mut book, "ls  ");
+        assert_eq!(book.history_suffix("ls"), Some(" -la "));
+        run(&mut book, "echo 'A → B'", "", 0);
+        assert_eq!(book.history_suffix("echo"), Some(" 'A → B'"));
     }
 
     #[test]

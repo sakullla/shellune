@@ -447,6 +447,163 @@ async fn escape_closes_the_session_submenu_before_the_telnet_question(cx: &mut T
     );
 }
 
+#[gpui::test]
+async fn host_card_shortcuts_follow_hover_and_the_keyboard_without_starting_a_session(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("host-card-tools");
+    let mut book = seed(
+        &dir.store(),
+        vec![
+            stored_host("edge", "192.0.2.1", 22, "ops", None),
+            stored_host("edge", "192.0.2.2", 22, "ops", None),
+        ],
+    );
+    let telnet = shellune_core::TelnetConfig::new("switch", "192.0.2.3").unwrap();
+    let telnet_id = telnet.id();
+    book.insert_connection(shellune_core::ConnectionRecord::Telnet(telnet))
+        .unwrap();
+    dir.store().save(&book).unwrap();
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_grid_columns()),
+        Some(2)
+    );
+    let ids = cx.update(|_, app| view.read(app).connectable_host_rows());
+    hover(cx, "hosts.search");
+    assert!(cx.debug_bounds("hosts.edit.0").is_none());
+    hover(cx, "hosts.row.0");
+    let edit = bounds_of(cx, "hosts.edit.0").center();
+    hover(cx, "hosts.edit.0");
+    click(cx, "hosts.edit.0");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_state().draft().unwrap().editing()),
+        Some(ids[0].1)
+    );
+    click(cx, "hosts.cancel");
+    hover(cx, "hosts.row.1");
+    click(cx, "hosts.duplicate.1");
+    cx.update(|_, app| {
+        let view = view.read(app);
+        let copy = view.hosts_state().draft().unwrap();
+        assert_eq!(copy.editing(), None);
+        assert_eq!(
+            copy.text(crate::app::hosts::HostField::Address),
+            view.book().host(ids[1].1).unwrap().address()
+        );
+    });
+    click(cx, "hosts.cancel");
+    hover(cx, "hosts.connection.0");
+    assert!(cx.debug_bounds("hosts.connection.edit.0").is_some());
+    assert!(cx.debug_bounds("hosts.connection.duplicate.0").is_some());
+    click(cx, "hosts.connection.delete.0");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_state().pending_delete()),
+        Some(telnet_id)
+    );
+    click(cx, "hosts.confirm.cancel");
+    hover(cx, "hosts.search");
+    click(cx, "hosts.search");
+    cx.simulate_keystrokes("down right");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let view = view.read(app);
+        assert!(view.book().connection(telnet_id).is_some());
+        assert_eq!(view.hosts_cursor(), Some(ids[1].1));
+        assert!(view.open_tabs().is_empty());
+    });
+    // GPUI retains old debug bounds. A press without a preceding mouse
+    // move tests the hidden button's actual event handler instead.
+    cx.simulate_click(edit, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| view.read(app).hosts_state().draft().is_none()));
+}
+
+#[gpui::test]
+async fn host_card_shortcuts_collapse_into_more_on_tight_cards(cx: &mut TestAppContext) {
+    let (view, cx) = chrome_window(cx, narrow_window(), Locale::Chinese, Zoom::Comfortable);
+    // Even a single column can fall below its usual minimum with the
+    // sidebar pinned open. The primary action and More must still fit.
+    click(cx, "home.sidebar.toggle");
+    hover(cx, "hosts.row.0");
+    assert!(!cx.update(|_, app| view.read(app).home_sidebar_folded()));
+    assert!(cx.debug_bounds("hosts.edit.0").is_none());
+    assert_apart(
+        cx,
+        &[
+            "hosts.more.0",
+            "hosts.connect.0",
+            "hosts.credential-missing.0",
+        ],
+        "tight card",
+    );
+    click(cx, "hosts.more.0");
+    assert!(cx.debug_bounds("host.menu.edit").is_some());
+}
+
+#[gpui::test]
+async fn host_card_shortcuts_appear_on_keyboard_focus_without_hover(cx: &mut TestAppContext) {
+    let (_view, cx) = chrome_window(cx, design_window(), Locale::English, Zoom::Regular);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    hover(cx, "hosts.search");
+    click(cx, "hosts.search");
+    assert!(cx.debug_bounds("hosts.edit.0").is_none());
+    press_key(cx, "down");
+    for tool in ["hosts.edit.0", "hosts.duplicate.0", "hosts.delete.0"] {
+        assert!(cx.debug_bounds(tool).is_some(), "{tool} on keyboard focus");
+    }
+}
+
+#[gpui::test]
+async fn host_card_shortcuts_leave_facts_warnings_and_identity_in_place(cx: &mut TestAppContext) {
+    let dir = TempDir::new("card-tools-layout");
+    let mut host = stored_host("edge", "192.0.2.1", 22, "ops", Some("Production"));
+    host.set_auth(Some(shellune_core::AuthMethodKind::ManagedKey));
+    host.set_managed_key_id(Some(shellune_core::KeyId::new()));
+    host.set_identity_file(Some(dir.path().join("missing").display().to_string()));
+    let mut book = seed(&dir.store(), vec![host.clone()]);
+    book.record_connection(host.id(), 1_700_000_000).unwrap();
+    dir.store().save(&book).unwrap();
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    for appearance in [theme::Appearance::Light, theme::Appearance::Dark] {
+        theme::set_appearance(appearance);
+        for (window, locale, zoom) in chrome_matrix() {
+            cx.simulate_resize(window);
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.set_capture_locale(locale, cx);
+                    view.workspace_mut_for_test().set_zoom(zoom);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            redraw(cx);
+            let what = format!("card shortcuts {window:?} {locale:?} {zoom:?} {appearance:?}");
+            hover(cx, "hosts.search");
+            let card = bounds_of(cx, "hosts.row.0");
+            let text = bounds_of(cx, "hosts.card.text.0");
+            hover(cx, "hosts.row.0");
+            assert_eq!(card, bounds_of(cx, "hosts.row.0"), "{what}");
+            assert_eq!(text, bounds_of(cx, "hosts.card.text.0"), "{what}");
+            let footer = [
+                "hosts.tag.0",
+                "hosts.last.0",
+                "hosts.key-missing.0",
+                "hosts.vault-missing.0",
+                "hosts.edit.0",
+                "hosts.duplicate.0",
+                "hosts.delete.0",
+                "hosts.connect.0",
+            ];
+            for selector in footer {
+                assert_inside_box(bounds_of(cx, selector), card, &what);
+            }
+            assert_apart(cx, &footer, &what);
+        }
+    }
+}
+
 /// The whole host list is the one result surface, even when many records
 /// have history. A hovered action cannot push its neighbours to another column.
 #[gpui::test]
