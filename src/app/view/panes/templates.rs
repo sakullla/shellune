@@ -442,7 +442,8 @@ impl Manager {
         let view = source.read(cx);
         let book = view.store.load().map_err(|err| err.to_string())?;
         let snapshot = instantiate(&entry.layout, &self.replacements, &book)?;
-        if view.layout_persist {
+        let persist = view.layout_persist;
+        if persist {
             view.publish_own_workspace_to_hub();
         }
         let secrets = view.secrets.clone();
@@ -452,6 +453,15 @@ impl Manager {
             crate::app::open_additional_window(cx, self.root.clone(), Some(secrets), None, online)?;
         handle
             .update(cx, |view, window, cx| {
+                if !persist {
+                    // Keep unreadable startup data intact across edits and quit.
+                    // Registration publishes an empty layout for a new window.
+                    // AppHub uses that fallback on quit even with persistence off.
+                    view.layout_persist = false;
+                    view.hub_workspaces
+                        .borrow_mut()
+                        .retain(|(_, id, _)| *id != handle.window_id());
+                }
                 view.apply_hub_broadcast(
                     crate::app::hub::HubBroadcast::Preferences(Box::new(prefs)),
                     cx,
