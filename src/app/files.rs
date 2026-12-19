@@ -17,6 +17,7 @@
 //! A change is answered by a report, then the same source is listed again. The report
 //! says what happened; only the next listing says what the directory holds now.
 
+mod bookmarks;
 pub(crate) mod search;
 
 use std::cmp::Ordering;
@@ -234,6 +235,7 @@ pub(crate) struct SessionFiles {
     open: bool,
     remote_browser: FileBrowser,
     local_browser: FileBrowser,
+    bookmarks: bookmarks::ConnectionBookmarks,
     search: Option<search::FileSearch>,
     reveal: Option<search::Reveal>,
     local_last_good: Option<String>,
@@ -354,6 +356,7 @@ impl FileViews {
                 open: false,
                 remote_browser: FileBrowser::new(session, host, target),
                 local_browser: FileBrowser::new(session, machine_name(), "local"),
+                bookmarks: Default::default(),
                 search: None,
                 reveal: None,
                 local_last_good: None,
@@ -898,6 +901,7 @@ impl FileViews {
     pub fn close(&mut self, session: SessionId) {
         if let Some(files) = self.sessions.get_mut(&session) {
             files.open = false;
+            files.bookmarks.cancel_all();
             files.remote_browser.clear_view();
             files.local_browser.clear_view();
             files.follow_target = None;
@@ -1509,6 +1513,10 @@ fn pump_side(files: &mut SessionFiles, source: FileSource) -> bool {
             changed = true;
             continue;
         }
+        let Some(response) = files.resolve_bookmark(source, response) else {
+            changed = true;
+            continue;
+        };
         let number = response.request();
         let is_change = response.outcome().is_some();
         let applied = side_mut(files, source).is_some_and(|browser| browser.apply(response));
@@ -1596,6 +1604,7 @@ fn forget_missing_selection(files: &mut SessionFiles, source: FileSource) {
 /// remote wording stays the one the connection already uses, so a lost SSH session
 /// is not described as a problem with this computer.
 fn deliver(files: &mut SessionFiles, source: FileSource, request: BrowseRequest) -> bool {
+    files.bookmarks.cancel(source);
     let sent = match source {
         FileSource::Local => files.local.send(request.clone()),
         FileSource::Remote => files.remote.send(request.clone()),

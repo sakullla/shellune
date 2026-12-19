@@ -109,6 +109,7 @@ mod block_draft;
 pub(crate) mod broadcast;
 mod data_guard;
 mod desktop;
+mod file_bookmarks;
 mod file_search;
 mod files_menu;
 mod forwarding;
@@ -1215,6 +1216,7 @@ pub struct ShelluneView {
     trust_error: Option<String>,
     /// The file views of the remote sessions, one per browsable connection.
     files: FileViews,
+    file_bookmarks: Option<file_bookmarks::Dialog>,
     /// The transfers of the remote sessions and how far each one is (R10, R17).
     transfers: TransferViews,
     /// Saved forwarding rules and the listeners a connection is actually running.
@@ -4177,6 +4179,7 @@ impl ShelluneView {
             secrets,
             security: security::SecurityPage::new(&data_root, cx),
             files: FileViews::new(),
+            file_bookmarks: None,
             transfers: TransferViews::new(),
             forwards: ForwardCenter::new(),
             snippets: SnippetLibrary::load(snippet_store),
@@ -16292,6 +16295,9 @@ impl ShelluneView {
                 pane.read(cx).connected_target(),
                 Box::new(link),
             );
+            if !ephemeral {
+                self.files.bind_bookmark_host(id, &host);
+            }
         }
         if let Some(link) = transfer_link {
             self.transfers.attach(id, Box::new(link));
@@ -20582,9 +20588,13 @@ impl ShelluneView {
 
     /// Whether `handle` belongs to a persistent overlay/modal control rather than page content.
     pub(super) fn is_overlay_internal_focus(&self, handle: &FocusHandle, cx: &gpui::App) -> bool {
-        self.log_browser
+        self.file_bookmarks
             .as_ref()
-            .is_some_and(|dialog| dialog.search.read(cx).focus_handle() == handle)
+            .is_some_and(|dialog| dialog.field.read(cx).focus_handle() == handle)
+            || self
+                .log_browser
+                .as_ref()
+                .is_some_and(|dialog| dialog.search.read(cx).focus_handle() == handle)
             || handle == &self.snippet_focus
             || handle == &self.snippet_tag_focus
             || handle == &self.snippet_folder_focus
@@ -20702,6 +20712,7 @@ impl ShelluneView {
     /// close when one appears.
     fn dialog_over_pickers_open(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
+            || self.file_bookmarks.is_some()
             || self.log_browser.is_some()
             || self.update_confirm_open()
             || self.sync_dialog_open()
@@ -20715,6 +20726,7 @@ impl ShelluneView {
     /// Whether a modal dialog or tool overlay currently isolates keyboard input over the page.
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
+            || self.file_bookmarks.is_some()
             || self.log_browser.is_some()
             || self.chat_models.is_some()
             || self.tool.is_some()
@@ -20761,6 +20773,9 @@ impl ShelluneView {
         }
         if let Some(field) = self.palette.as_ref() {
             return field.read(cx).focus_handle().clone();
+        }
+        if let Some(dialog) = &self.file_bookmarks {
+            return dialog.focus(&self.root_focus, cx);
         }
         if let Some(dialog) = &self.log_browser {
             return dialog.focus(&self.root_focus, cx);
@@ -21303,6 +21318,10 @@ impl ShelluneView {
         }
         if self.palette.is_some() {
             self.close_palette(window, cx);
+            return true;
+        }
+        if self.file_bookmarks.is_some() {
+            self.close_file_bookmarks(cx);
             return true;
         }
         if self.log_browser.is_some() {
@@ -25038,6 +25057,14 @@ impl ShelluneView {
         self.close_files_question(id);
         self.forget_files_filters(id);
         self.files_on_close();
+        if self
+            .file_bookmarks
+            .as_ref()
+            .is_some_and(|dialog| dialog.session == id)
+        {
+            self.file_bookmarks = None;
+            self.restore_focus_pending = true;
+        }
         self.files.detach(id);
         self.cleanup_remote_edits_for_session(id);
         // A transfer of this session has nowhere left to go: its connection is the one
@@ -26283,6 +26310,10 @@ impl ShelluneView {
         let ops_handled = self.process_file_op_responses(cx);
         if listed {
             self.sync_file_listings(cx);
+            for (source, failure) in self.files.take_bookmark_errors() {
+                let reason = browse_failure_text(&failure, source, self.strings());
+                self.toast(Tone::Warning, reason, None, cx);
+            }
             self.announce_file_changes(&outcomes_before, cx);
         }
         let listed = listed || ops_handled;
@@ -26548,6 +26579,15 @@ impl ShelluneView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         // Handle file-specific shortcuts only inside the focused column.
+        if key == "b"
+            && (modifiers.control || modifiers.platform)
+            && !modifiers.alt
+            && !modifiers.shift
+            && self.files_dialog.is_none()
+        {
+            self.show_file_bookmarks(id, source, cx);
+            return true;
+        }
         if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
             let delta = if modifiers.shift { -1 } else { 1 };
             self.files_step_stop(id, delta, window, cx);
@@ -27867,10 +27907,13 @@ impl ShelluneView {
                 let path_id = path_id.clone();
                 move || path_id.to_string()
             })
-            .child(icons::icon(
-                Icon::Folder,
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_MUTED),
+            .child(self.row_icon_button(
+                files_element_id(source, "bookmarks"),
+                Icon::Star,
+                copy::file_search::for_locale(self.workspace.locale()).bookmarks_hint,
+                false,
+                cx,
+                move |view, cx| view.show_file_bookmarks(id, source, cx),
             ));
         let last = crumbs.len().saturating_sub(1);
         let folded = if crumbs.len() > CRUMBS_SHOWN_WHOLE {
@@ -30448,6 +30491,12 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.files.attach(id, host, target, channel);
+        if let Some(SessionKind::Remote { host }) = self.workspace.session(id).map(Session::kind)
+            && let Some(saved) = self.book.host(*host)
+            && saved.target() == target
+        {
+            self.files.bind_bookmark_host(id, saved);
+        }
         cx.notify();
     }
 
@@ -33419,6 +33468,7 @@ impl Render for ShelluneView {
             window.focus(&handle);
         }
         let any_form_modal_open = self.host_fields.is_some()
+            || self.file_bookmarks.is_some()
             || self.log_browser.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -33785,6 +33835,12 @@ impl Render for ShelluneView {
                         _ => {}
                     }
                     cx.stop_propagation();
+                    return;
+                }
+                if !mcp_banner_focused && !this.palette_open() && this.file_bookmarks.is_some() {
+                    if this.file_bookmark_key(event, window, cx) {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 if !mcp_banner_focused && !this.palette_open() && this.log_browser.is_some() {
@@ -34235,6 +34291,7 @@ impl Render for ShelluneView {
         push_layer(self.session_security_popover_overlay(window, cx));
         push_layer(self.mcp_status_popover_overlay(window, cx));
         push_layer(self.session_logs_overlay(window, cx));
+        push_layer(self.file_bookmarks_overlay(window, cx));
         push_layer(self.palette_overlay(window, cx));
         push_layer(self.key_capture_overlay(window, cx));
         if self.block_draft.is_some() {

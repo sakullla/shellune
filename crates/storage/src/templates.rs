@@ -1,5 +1,7 @@
 //! Device-local layout templates. Separate from both startup recovery and portable data.
 
+pub mod bookmarks;
+
 use crate::{StorageLock, store};
 use serde::{Deserialize, Serialize};
 use shellune_core::WorkspaceSnapshot;

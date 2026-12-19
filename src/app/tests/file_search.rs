@@ -551,3 +551,222 @@ async fn reopen_preserves_narrow_side_and_following_clears_the_visible_filter(
         Some("f".into())
     );
 }
+
+#[test]
+fn bookmarks_only_commit_a_successful_current_request() {
+    let (mut files, id, remote, local) = open_session();
+    let side = FileSource::Remote;
+    files.select(id, side, Some("logs".into()));
+    files.mark_all(id, side, true);
+    assert!(files.follows(id));
+    assert!(files.open_bookmark(id, side, "/gone".into()));
+    assert!(!files.follows(id));
+    assert_eq!(
+        files.browser(id).unwrap().current_directory(),
+        Some("/home")
+    );
+    remote.fail(
+        requested(&remote, "/gone"),
+        BrowseFailure::PermissionDenied {
+            path: "/gone".into(),
+        },
+    );
+    files.pump();
+    assert_eq!(
+        files.browser(id).unwrap().current_directory(),
+        Some("/home")
+    );
+    assert_eq!(files.selected(id, side), Some("logs"));
+    assert_eq!(files.marked(id, side), ["logs"]);
+    assert!(matches!(
+        files.take_bookmark_errors().as_slice(),
+        [(FileSource::Remote, BrowseFailure::PermissionDenied { .. })]
+    ));
+    assert!(files.open_bookmark(id, side, "/old".into()));
+    let late = requested(&remote, "/old");
+    assert!(files.list_at(id, side, "/new"));
+    let active = requested(&remote, "/new");
+    remote.reply(active, "/new", &[("logs", Directory)]);
+    remote.reply(late, "/old", &[]);
+    files.pump();
+    assert_eq!(files.browser(id).unwrap().current_directory(), Some("/new"));
+    assert!(files.open_bookmark(id, FileSource::Local, "/项目 甲".into()));
+    assert!(files.open_bookmark(id, side, "/var".into()));
+    remote.reply(requested(&remote, "/var"), "/var", &[("logs", Directory)]);
+    local.reply(requested(&local, "/项目 甲"), "/项目 甲", &[]);
+    files.pump();
+    assert_eq!(files.browser(id).unwrap().current_directory(), Some("/var"));
+    assert_eq!(
+        files
+            .browser_in(id, FileSource::Local)
+            .unwrap()
+            .current_directory(),
+        Some("/项目 甲")
+    );
+    assert_eq!(files.selected(id, side), None);
+    assert!(files.marked(id, side).is_empty());
+    assert!(files.open_bookmark(id, side, "/lost".into()));
+    remote.fail(
+        requested(&remote, "/lost"),
+        BrowseFailure::ConnectionLost {
+            reason: "offline".into(),
+        },
+    );
+    files.pump();
+    assert_eq!(files.browser(id).unwrap().current_directory(), Some("/var"));
+    assert!(matches!(
+        files.take_bookmark_errors().as_slice(),
+        [(FileSource::Remote, BrowseFailure::ConnectionLost { .. })]
+    ));
+}
+
+#[test]
+fn temporary_bookmarks_live_only_as_long_as_the_connection() {
+    use shellune_storage::templates::bookmarks::Bookmark;
+    let (mut files, id, remote, _) = open_session();
+    assert!(files.bookmark_host(id).is_none());
+    files.temporary_bookmarks(id).unwrap().push(Bookmark {
+        name: "Logs".into(),
+        path: "/var/log".into(),
+    });
+    files.open_bookmark(id, FileSource::Remote, "/var/log".into());
+    let pending = requested(&remote, "/var/log");
+    files.close(id);
+    files.open(id);
+    remote.reply(requested(&remote, "/home"), "/home", &[]);
+    remote.reply(pending, "/var/log", &[]);
+    files.pump();
+    assert_eq!(
+        files.browser(id).unwrap().current_directory(),
+        Some("/home")
+    );
+    assert_eq!(files.temporary_bookmarks(id).unwrap().len(), 1);
+    files.detach(id);
+    files.attach(id, "host", "target", Box::new(FileAnswers::accepting()));
+    assert!(files.temporary_bookmarks(id).unwrap().is_empty());
+}
+
+#[gpui::test]
+async fn bookmarks_manage_and_navigate_only_on_explicit_open(cx: &mut TestAppContext) {
+    use shellune_storage::templates::bookmarks::{Bookmark, Location};
+    let dir = TempDir::new("bookmarks-gpui");
+    let host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    let location = Location::ssh(&host);
+    seed(&dir.store(), vec![host]);
+    let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
+    let id = live_remote(cx, &view);
+    let (remote, local) = open_both_sources(cx, &view, id, "/本机 目录", &[]);
+    click(cx, "files.local.bookmarks");
+    click(cx, "bookmarks.add");
+    click(cx, "bookmarks.save");
+    click(cx, "bookmarks.close");
+    assert_eq!(
+        Bookmark::load(&dir.path(), &Location::Local).unwrap()[0].path,
+        "/本机 目录"
+    );
+    assert_eq!(local.requests().len(), 1);
+    click(cx, "files.bookmarks");
+    press_key(cx, "enter");
+    clear_field(cx, "bookmarks.name", 6);
+    press_key(cx, "enter");
+    assert!(cx.debug_bounds("bookmarks.problem").is_some());
+    type_here(cx, "日志");
+    press_key(cx, "enter");
+    assert_eq!(
+        Bookmark::load(&dir.path(), &location).unwrap()[0].name,
+        "日志"
+    );
+    click(cx, "bookmarks.rename");
+    clear_field(cx, "bookmarks.name", 2);
+    type_here(cx, "Logs");
+    click(cx, "bookmarks.save");
+    assert_eq!(
+        Bookmark::load(&dir.path(), &location).unwrap()[0].name,
+        "Logs"
+    );
+    press_key(cx, "escape");
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::Body))
+    );
+    assert_eq!(remote.requests().len(), 1);
+    click(cx, "files.up");
+    remote.reply(requested(&remote, "/home"), "/home", &[]);
+    pump_files(cx, &view);
+    press_key(cx, "ctrl-b");
+    press_key(cx, "enter");
+    let request = requested(&remote, "/home/deploy");
+    assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home"));
+    remote.reply(request, "/home/deploy", &[("docs", Directory)]);
+    pump_files(cx, &view);
+    assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
+    click(cx, "files.bookmarks");
+    click(cx, "bookmarks.remove");
+    assert!(Bookmark::load(&dir.path(), &location).unwrap().is_empty());
+    assert_eq!(remote.requests().len(), 3);
+    assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
+}
+
+#[gpui::test]
+async fn bookmarks_check_the_saved_endpoint_before_opening_and_fit_small_windows(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::templates::bookmarks::{Bookmark, Location};
+    let dir = TempDir::new("bookmarks-change");
+    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    let location = Location::ssh(&host);
+    let mut book = seed(&dir.store(), vec![host.clone()]);
+    let entry = Bookmark {
+        name: "日志目录".repeat(24),
+        path: format!("/var/{}", "项目目录/".repeat(24)) + "logs",
+    };
+    Bookmark::update(&dir.path(), &location, None, Some(entry.clone())).unwrap();
+    let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
+    let id = live_remote(cx, &view);
+    let remote = open_files(cx, &view, id);
+    click(cx, "files.bookmarks");
+    let size = narrow_window();
+    cx.simulate_resize(size);
+    for (locale, choice) in [
+        (Locale::English, theme::ThemeChoice::Light),
+        (Locale::Chinese, theme::ThemeChoice::Dark),
+    ] {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_locale(locale);
+                view.set_zoom_for_test(Zoom::Comfortable, cx);
+                view.set_theme_choice_for_test(choice, cx);
+            })
+        });
+        redraw(cx);
+        for selector in [
+            "bookmarks.close",
+            "bookmarks.add",
+            "bookmarks.open",
+            "bookmarks.remove",
+            "bookmarks.rename",
+        ] {
+            assert_fits_inside(bounds_of(cx, selector), size, selector);
+        }
+        press_key(cx, "tab");
+        press_key(cx, "tab");
+        press_key(cx, "enter");
+        redraw(cx);
+        for selector in ["bookmarks.name", "bookmarks.save", "bookmarks.cancel"] {
+            assert_fits_inside(bounds_of(cx, selector), size, selector);
+        }
+        press_key(cx, "escape");
+    }
+    host.set_user("different").unwrap();
+    book.update_connection(
+        shellune_core::ConnectionRecord::Ssh(host.clone()),
+        host.id(),
+    )
+    .unwrap();
+    cx.update(|_, app| view.update(app, |view, cx| view.adopt_hosts_for_test(book, cx)));
+    cx.run_until_parked();
+    press_key(cx, "enter");
+    assert_eq!(remote.requests().len(), 1);
+    assert_eq!(Bookmark::load(&dir.path(), &location).unwrap(), vec![entry]);
+    assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
+}
