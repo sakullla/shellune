@@ -6,6 +6,8 @@ use shellune_terminal::core::{HistoryCursor, HistoryPattern, SearchLine};
 use std::rc::Rc;
 use std::sync::Arc;
 
+const RESULT_ROW_HEIGHT: f32 = 34.0;
+
 pub(crate) struct SearchSource {
     pub pane: WeakEntity<TerminalPane>,
     pub tag: EventTag,
@@ -353,7 +355,7 @@ impl TerminalPane {
             return region;
         }
         let weak = cx.entity().downgrade();
-        let height = metrics.scale(34.0);
+        let height = metrics.scale(RESULT_ROW_HEIGHT);
         let list_height = height * state.total.min(3) as f32;
         let list = uniform_list(
             "terminal.window.results",

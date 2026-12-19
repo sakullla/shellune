@@ -3,6 +3,8 @@ use super::*;
 use Action::*;
 use Variant::{Danger, Ghost, Primary, Secondary};
 
+const TEMPLATE_CONCURRENCY_WIDTH: f32 = 80.0;
+
 fn row(metrics: Metrics) -> Div {
     div()
         .flex()
@@ -665,7 +667,7 @@ impl ShelluneView {
             .child(components::section_label(l("Concurrency", "并发"), m))
             .child(
                 b.input("batch.templates.concurrency", &ed.concurrency, cx)
-                    .w(m.scale(80.)),
+                    .w(m.scale(TEMPLATE_CONCURRENCY_WIDTH)),
             );
         for failure in FailurePolicy::ALL {
             let id = match failure {

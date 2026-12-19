@@ -113,6 +113,8 @@ const SEARCH_PANEL_MAX_HEIGHT_CAP: f32 = 260.0;
 const SEARCH_QUERY_MIN_WIDTH: f32 = 80.0;
 /// The widest the find bar's query field grows on a wide pane.
 const SEARCH_FIELD_MAX_WIDTH: f32 = 360.0;
+const SEARCH_COMPACT_BREAKPOINT: f32 = 700.0;
+const SEARCH_HINT_MIN_WIDTH: f32 = 38.0;
 
 /// The width of the return-to-bottom pill's edge, on each side.
 const PILL_BORDER_WIDTH: f32 = 1.0;
@@ -14480,9 +14482,10 @@ impl TerminalPane {
         //
         // A wrapped hint must never turn into a column of individual characters:
         // that pushes the actual switches below the panel in narrow splits.
-        let compact = self.overlay_frame_size(metrics).0 < f32::from(metrics.scale(700.0));
+        let compact = self.overlay_frame_size(metrics).0
+            < f32::from(metrics.scale(SEARCH_COMPACT_BREAKPOINT));
         let hint = div()
-            .min_w(metrics.scale(38.0))
+            .min_w(metrics.scale(SEARCH_HINT_MIN_WIDTH))
             .flex_1()
             .truncate()
             .debug_selector(move || {
