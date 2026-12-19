@@ -212,7 +212,8 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::CycleTextSize => "action:cycle_text_size".to_owned(),
         Command::CycleTheme => "action:cycle_theme".to_owned(),
         Command::CycleMotion => "action:cycle_motion".to_owned(),
-        Command::Switch(_)
+        Command::PreviewBatchTemplate(_)
+        | Command::Switch(_)
         | Command::QuickConnectDirect
         | Command::CloseTab(_)
         | Command::Reconnect(_)
@@ -297,6 +298,8 @@ pub enum Command {
     OpenTransfers,
     /// Opens the batch tasks centre.
     OpenBatchTasks,
+    /// Opens a preview of the template snapshot taken when the palette opened.
+    PreviewBatchTemplate(shellune_core::batch_templates::TemplateId),
     /// Closes the session on screen.
     CloseTab(SessionId),
     /// Starts the ended session of the pane on screen again, in its own tab (R8).

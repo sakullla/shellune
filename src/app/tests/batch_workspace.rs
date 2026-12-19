@@ -306,3 +306,267 @@ async fn update_results_select_only_successful_hosts_and_keep_draft(cx: &mut Tes
         )
     });
 }
+
+fn parameterized_template() -> shellune_core::batch_templates::BatchTemplate {
+    use shellune_core::{
+        FailurePolicy,
+        batch_templates::{BatchTemplate, Step},
+    };
+    BatchTemplate {
+        id: Default::default(),
+        name: "Health probe".into(),
+        description: "UniqueServiceReview".into(),
+        steps: [
+            "systemctl status {{service}}",
+            "journalctl -u {{service}} -n {{lines:50}}",
+        ]
+        .into_iter()
+        .map(|s| Step::Command {
+            text: s.into(),
+            parameters: true,
+        })
+        .collect(),
+        concurrency: 3,
+        on_failure: FailurePolicy::SkipHost,
+    }
+}
+
+#[gpui::test]
+async fn batch_template_without_hosts_copies_edits_and_deletes_only_the_personal_copy(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::{FailurePolicy, MaintenanceStep as Op, batch_templates::Step};
+    use shellune_storage::batch_templates::Library;
+    let dir = TempDir::new("batch-template-empty");
+    let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(880.)));
+    cx.update(|_, app| view.update(app, |v, cx| v.capture_batch_library(cx)));
+    cx.run_until_parked();
+    click(cx, "batch.library.new");
+    click(cx, "batch.templates.row.1");
+    click(cx, "batch.templates.copy");
+    type_into(cx, "batch.templates.name", "weekend");
+    click(cx, "batch.templates.add.3");
+    click(cx, "batch.templates.up.3");
+    click(cx, "batch.templates.add");
+    type_into(cx, "batch.templates.command.4", "uptime");
+    click(cx, "batch.templates.save");
+    let library = Library::load(dir.store().root()).unwrap();
+    assert_eq!(library.entries().len(), 1);
+    let saved = &library.entries()[0];
+    assert_eq!(saved.name, "weekend");
+    assert_eq!(saved.concurrency, 1);
+    assert_eq!(saved.on_failure, FailurePolicy::StopAfterFailure);
+    assert_eq!(saved.steps[2], Step::Maintenance(Op::RebootIfNeeded));
+    assert_eq!(saved.steps[3], Step::Maintenance(Op::Verify));
+    assert_eq!(
+        saved.steps[4],
+        Step::Command {
+            text: "uptime".into(),
+            parameters: false
+        }
+    );
+    click(cx, "batch.templates.row.3");
+    click(cx, "batch.templates.edit");
+    let editor_name = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            view.read(app)
+                .batch_panel()
+                .template_browser
+                .as_ref()
+                .and_then(|b| b.editing_name(app))
+                .map(str::to_owned)
+        })
+    };
+    assert_eq!(editor_name(cx).as_deref(), Some("weekend"));
+    clear_field(cx, "batch.templates.name", 7);
+    type_into(cx, "batch.templates.name", "night");
+    assert_eq!(editor_name(cx).as_deref(), Some("night"));
+    click(cx, "batch.templates.save");
+    assert_eq!(
+        Library::load(dir.store().root()).unwrap().entries()[0].name,
+        "night"
+    );
+    click(cx, "batch.templates.row.3");
+    click(cx, "batch.templates.delete");
+    press_key(cx, "escape");
+    assert_eq!(
+        Library::load(dir.store().root()).unwrap().entries().len(),
+        1
+    );
+    click(cx, "batch.templates.delete");
+    click(cx, "batch.templates.delete.yes");
+    assert!(
+        Library::load(dir.store().root())
+            .unwrap()
+            .entries()
+            .is_empty()
+    );
+    click(cx, "batch.templates.row.1");
+    click(cx, "batch.templates.apply");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert_eq!(panel.target_count(), 0);
+        assert_eq!(panel.steps().len(), 3);
+        assert_eq!(panel.operation(2), Some(Op::Verify));
+        assert!(!panel.has_active_run());
+    });
+}
+
+#[gpui::test]
+async fn batch_template_preview_keeps_only_explicit_hosts_and_cancellation_keeps_input(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::batch_templates::Library;
+    let dir = TempDir::new("batch-template-params");
+    seed(&dir.store(), batch_hosts());
+    Library::update(dir.store().root(), None, Some(parameterized_template())).unwrap();
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_batch(cx, &view, 1);
+    write_commands(cx, &["uptime"]);
+    let prior = cx.update(|window, app| window.focused(app));
+    press_key(cx, "f4");
+    type_into(cx, "batch.templates.search", "uniqueservicereview");
+    press_key(cx, "enter");
+    click(cx, "batch.templates.apply");
+    assert!(cx.debug_bounds("batch.templates.error").is_some());
+    press_key(cx, "escape");
+    press_key(cx, "escape");
+    cx.update(|_, app| assert_eq!(view.read(app).batch_panel().commands(app), ["uptime"]));
+    assert!(prior.is_some() && cx.update(|window, app| window.focused(app)) == prior);
+    press_key(cx, "f4");
+    click(cx, "batch.templates.row.3");
+    type_into(cx, "batch.templates.value.0", "nginx");
+    click(cx, "batch.templates.apply");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert_eq!(panel.target_count(), 1);
+        let task = panel.candidate(app).unwrap();
+        assert_eq!(task.concurrency(), 3);
+        assert_eq!(task.steps()[0].command(), "systemctl status nginx");
+        assert_eq!(task.steps()[1].command(), "journalctl -u nginx -n 50");
+        assert!(!panel.has_active_run());
+    });
+    assert_eq!(
+        Library::load(dir.store().root()).unwrap().entries()[0].steps,
+        parameterized_template().steps
+    );
+    preview_batch(cx, &view, 0);
+    cx.update(|_, app| assert_eq!(view.read(app).batch_panel().target_count(), 3));
+    click(cx, "batch.templates");
+    click(cx, "batch.templates.row.0");
+    click(cx, "batch.templates.apply");
+    cx.update(|_, app| assert_eq!(view.read(app).batch_panel().target_count(), 0));
+}
+
+#[gpui::test]
+async fn batch_template_palette_checks_for_changed_entries_and_never_runs(cx: &mut TestAppContext) {
+    use shellune_storage::batch_templates::Library;
+    let dir = TempDir::new("batch-template-palette");
+    seed(&dir.store(), batch_hosts());
+    let t = parameterized_template();
+    Library::update(dir.store().root(), None, Some(t.clone())).unwrap();
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|window, app| view.update(app, |v, cx| v.toggle_palette(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_input("UniqueServiceReview");
+    press_key(cx, "enter");
+    type_into(cx, "batch.templates.value.0", "httpd");
+    Library::update(dir.store().root(), Some(&t), None).unwrap();
+    click(cx, "batch.templates.apply");
+    assert!(cx.debug_bounds("batch.templates.error").is_some());
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert!(!panel.has_active_run());
+        assert!(panel.template_browser.is_some());
+    });
+    press_key(cx, "escape");
+    cx.update(|_, app| assert!(!view.read(app).batch_panel().view().is_open()));
+}
+
+#[gpui::test]
+async fn batch_template_actions_fit_small_windows_and_remain_keyboard_reachable(
+    cx: &mut TestAppContext,
+) {
+    for (locale, mode) in [
+        (Locale::Chinese, theme::ThemeChoice::Light),
+        (Locale::English, theme::ThemeChoice::Dark),
+    ] {
+        let dir = TempDir::new("batch-template-narrow");
+        let mut workspace = Workspace::new();
+        workspace.set_locale(locale);
+        let store = dir.store();
+        let (view, cx) =
+            cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
+        let size = size(px(720.), px(480.));
+        cx.simulate_resize(size);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.set_theme_choice_for_test(mode, cx);
+                v.set_zoom_for_test(*Zoom::ALL.last().unwrap(), cx);
+                v.capture_batch_library(cx);
+            })
+        });
+        cx.run_until_parked();
+        press_key(cx, "f4");
+        for id in [
+            "batch.templates.search",
+            "batch.templates.blank",
+            "batch.templates.back",
+        ] {
+            assert_fits_inside(bounds_of(cx, id), size, id);
+        }
+        press_key(cx, "down");
+        press_key(cx, "enter");
+        assert_fits_inside(bounds_of(cx, "batch.templates.apply"), size, "apply");
+        press_key(cx, "escape");
+        press_key(cx, "tab");
+        press_key(cx, "enter");
+        assert_fits_inside(bounds_of(cx, "batch.templates.save"), size, "save");
+        press_key(cx, "escape");
+        press_key(cx, "escape");
+        cx.update(|_, app| assert!(view.read(app).batch_panel().template_browser.is_none()));
+    }
+}
+
+#[gpui::test]
+async fn batch_template_saved_from_a_task_keeps_the_definition_but_never_its_targets(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::batch_templates::Step;
+    use shellune_storage::batch_templates::Library;
+    let dir = TempDir::new("batch-template-saved");
+    let store = shellune_storage::BatchStore::at(dir.store().root());
+    let mut book = store.load_tasks_upgrading().unwrap();
+    let mut saved = saved_task(&["echo {{literal}}", "date"], &["api-02", "build-01"]);
+    saved.set_name(Some("Two machines"));
+    book.insert(saved.clone());
+    store.save_tasks(&book).unwrap();
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_, a| view.update(a, |v, cx| v.capture_batch_library(cx)));
+    cx.run_until_parked();
+    click(cx, "batch.library.edit.0");
+    click(cx, "batch.templates");
+    click(cx, "batch.templates.from_draft");
+    click(cx, "batch.templates.save");
+    let library = Library::load(dir.store().root()).unwrap();
+    assert_eq!(library.entries().len(), 1);
+    let definition = &library.entries()[0];
+    assert_eq!(definition.name, "Two machines");
+    assert_eq!(
+        definition.steps[0],
+        Step::Command {
+            text: "echo {{literal}}".into(),
+            parameters: false
+        }
+    );
+    click(cx, "batch.templates.row.3");
+    click(cx, "batch.templates.apply");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert_eq!(panel.target_count(), 0);
+        assert_eq!(panel.name().unwrap().read(app).text(), "Two machines");
+        assert_eq!(panel.commands(app), ["echo {{literal}}", "date"]);
+        assert!(!panel.has_active_run());
+    });
+    assert_eq!(store.load_tasks_upgrading().unwrap().tasks(), &[saved]);
+}

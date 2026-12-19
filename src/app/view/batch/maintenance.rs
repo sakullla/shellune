@@ -35,6 +35,28 @@ impl ShelluneView {
             .to_owned()
     }
 
+    pub(super) fn maintenance_presets(
+        &self,
+    ) -> [(&'static str, &'static str, &'static [Op]); templates::BUILTIN_COUNT] {
+        [
+            (
+                "batch.template.check",
+                self.batch_label("Add preview steps", "添加预览步骤"),
+                &[Op::Inspect, Op::Preview],
+            ),
+            (
+                "batch.template.update",
+                self.batch_label("System update", "系统更新"),
+                &[Op::Inspect, Op::Upgrade, Op::Verify],
+            ),
+            (
+                "batch.template.reboot",
+                self.batch_label("Reboot & verify", "重启并验证"),
+                &[Op::Reboot],
+            ),
+        ]
+    }
+
     pub(super) fn maintenance_controls(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let mut group = div().flex().flex_col().gap(metrics.scale(spacing::TIGHT));
@@ -75,6 +97,22 @@ impl ShelluneView {
                         b.on_click(cx.listener(|this, _, _, cx| this.check_batch_updates(cx)))
                     }),
                 )
+                .child(
+                    components::compact_button(
+                        self.batch_label("Templates", "任务模板"),
+                        Variant::Secondary,
+                        metrics,
+                    )
+                    .id("batch.templates")
+                    .debug_selector(|| "batch.templates".into())
+                    .tooltip(components::tooltip(self.batch_label(
+                        "Use or manage task templates · F4",
+                        "使用或管理任务模板 · F4",
+                    )))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.browse_batch_templates(window, cx)),
+                    ),
+                )
                 .when(operations.is_empty(), |row| {
                     row.child(
                         components::compact_button(toggle, Variant::Ghost, metrics)
@@ -101,23 +139,7 @@ impl ShelluneView {
                 ""
             };
             let mut choices = components::segmented(metrics).flex_wrap();
-            for (id, label, steps) in [
-                (
-                    "batch.template.check",
-                    self.batch_label("Add preview steps", "添加预览步骤"),
-                    &[Op::Inspect, Op::Preview][..],
-                ),
-                (
-                    "batch.template.update",
-                    self.batch_label("System update", "系统更新"),
-                    &[Op::Inspect, Op::Upgrade, Op::Verify][..],
-                ),
-                (
-                    "batch.template.reboot",
-                    self.batch_label("Reboot & verify", "重启并验证"),
-                    &[Op::Reboot][..],
-                ),
-            ] {
+            for (id, label, steps) in self.maintenance_presets() {
                 choices = choices.child(
                     components::segment(label, active == id, metrics)
                         .id(id)

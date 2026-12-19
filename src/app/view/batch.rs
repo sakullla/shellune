@@ -16,6 +16,7 @@
 
 mod maintenance;
 mod targets;
+pub(crate) mod templates;
 
 use gpui::prelude::*;
 use gpui::{
@@ -591,6 +592,10 @@ impl ShelluneView {
     /// Every other surface is a list or a question, so it goes.
     pub(super) fn dismiss_batch(&mut self, cx: &mut Context<Self>) {
         use crate::app::batch::BatchCenterView;
+        if self.batch.template_browser.is_some() {
+            self.back_from_template(cx);
+            return;
+        }
         if self.batch.review.take().is_some() {
             cx.notify();
             return;
@@ -731,6 +736,21 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> bool {
         use crate::app::batch::BatchCenterView;
+        if self.batch.template_browser.is_some() {
+            return self.template_key(event, window, cx);
+        }
+        if !event.keystroke.modifiers.modified() && event.keystroke.key == "f4" {
+            match self.batch.view() {
+                BatchCenterView::Library => self.new_batch_from_templates(window, cx),
+                BatchCenterView::Editor
+                    if !self.batch.is_retry() && self.batch.review.is_none() =>
+                {
+                    self.browse_batch_templates(window, cx)
+                }
+                _ => return false,
+            }
+            return true;
+        }
         match self.batch.view() {
             BatchCenterView::Editor | BatchCenterView::ActiveRun if self.batch.review.is_some() => {
                 false
@@ -946,6 +966,9 @@ impl ShelluneView {
     /// The batch dialog, when one is open.
     pub(super) fn batch_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         use crate::app::batch::BatchCenterView;
+        if let Some(browser) = &self.batch.template_browser {
+            return Some(self.template_dialog(browser, window, cx));
+        }
         match self.batch.view() {
             BatchCenterView::Closed => None,
             BatchCenterView::Editor => Some(self.batch_preview_dialog(window, cx)),
@@ -1205,8 +1228,8 @@ impl ShelluneView {
                     components::compact_button(ux.batch_library_new, Variant::Primary, metrics)
                         .id("batch.library.new")
                         .debug_selector(|| "batch.library.new".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.open_batch_preview(cx);
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.new_batch_from_templates(window, cx);
                         })),
                 ),
             metrics,

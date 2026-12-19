@@ -266,6 +266,7 @@ impl ShelluneView {
         window.focus(field.read(cx).focus_handle());
         self.palette = Some(field);
         self.palette_query.clear();
+        self.batch.palette_templates = self.batch_palette_templates();
         self.palette_cache = self.palette_entries();
         self.palette_selected = 0;
         self.palette_pointer_locked = false;
@@ -819,6 +820,7 @@ impl ShelluneView {
             icon: Icon::Layers,
             current: false,
         });
+        entries.extend(self.batch_template_entries());
         entries.push(Entry {
             command: Command::OpenVault,
             group: Group::Navigate,
@@ -1562,6 +1564,7 @@ impl ShelluneView {
             Command::CopyMcpConfig => self.mcp_copy_active_config_or_warn(cx),
             Command::OpenTransfers => self.open_tool(super::shell::Tool::Transfers, cx),
             Command::OpenBatchTasks => self.open_batch_tool(cx),
+            Command::PreviewBatchTemplate(id) => self.preview_palette_template(id, window, cx),
             Command::CloseTab(id) => self.request_close_session(id, cx),
             Command::Reconnect(id) => {
                 if self.may_reconnect_session(id) {

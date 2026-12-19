@@ -936,6 +936,10 @@ pub struct BatchCenter {
     candidates: Vec<BatchTarget>,
     current_results: HashSet<HostId>,
     explicit_selection: bool,
+    // A checked box in an implicit scope isn't evidence of an explicit choice.
+    template_targets: HashSet<HostId>,
+    pub(crate) template_browser: Option<crate::app::view::batch::templates::Browser>,
+    pub(crate) palette_templates: Vec<shellune_core::batch_templates::BatchTemplate>,
     selected_only: bool,
     /// The hosts that could not be included, with the reason.
     refused: Vec<(String, String)>,
@@ -1004,6 +1008,9 @@ impl BatchCenter {
             candidates: Vec::new(),
             current_results: HashSet::new(),
             explicit_selection: false,
+            template_targets: HashSet::new(),
+            template_browser: None,
+            palette_templates: Vec::new(),
             selected_only: false,
             refused: Vec::new(),
             steps: Vec::new(),
@@ -1146,6 +1153,8 @@ impl BatchCenter {
         self.targets = targets;
         self.current_results.clear();
         self.explicit_selection = false;
+        self.template_targets.clear();
+        self.template_browser = None;
         self.selected_only = false;
         self.refused = refused;
         self.on_failure = FailurePolicy::default();
@@ -1233,6 +1242,7 @@ impl BatchCenter {
         if self.is_watching() {
             return false;
         }
+        self.template_browser = None;
         self.view = BatchCenterView::Closed;
         self.problem = None;
         self.note = None;
@@ -1437,6 +1447,11 @@ impl BatchCenter {
         } else {
             self.candidates = all;
         }
+        self.template_targets.clear();
+        if explicit && !saved {
+            self.template_targets
+                .extend(self.targets.iter().map(BatchTarget::host_id));
+        }
         self.current_results = current;
         self.explicit_selection = explicit;
     }
@@ -1519,8 +1534,10 @@ impl BatchCenter {
     pub fn toggle_target(&mut self, id: HostId) {
         if let Some(i) = self.targets.iter().position(|t| t.host_id() == id) {
             self.targets.remove(i);
+            self.template_targets.remove(&id);
         } else if let Some(t) = self.candidates.iter().find(|t| t.host_id() == id) {
             self.targets.push(t.clone());
+            self.template_targets.insert(id);
         }
         self.explicit_selection = true;
         self.problem = None;
@@ -1528,6 +1545,8 @@ impl BatchCenter {
 
     pub fn select_matching(&mut self, query: &str) {
         for (index, checked) in self.visible_targets(query) {
+            self.template_targets
+                .insert(self.candidates[index].host_id());
             if !checked {
                 self.targets.push(self.candidates[index].clone());
             }
@@ -1537,10 +1556,49 @@ impl BatchCenter {
     }
 
     pub fn clear_targets(&mut self) {
+        self.template_targets.clear();
         self.explicit_selection = true;
         self.selected_only = false;
         self.targets.clear();
         self.problem = None;
+    }
+
+    pub(crate) fn template_targets(&self) -> impl Iterator<Item = &BatchTarget> {
+        self.targets
+            .iter()
+            .filter(|t| self.template_targets.contains(&t.host_id()))
+    }
+
+    /// Commit an already validated preview as one change. Never carry over
+    /// implicit scope, confirmation, or any reference to the template.
+    pub(crate) fn apply_template(
+        &mut self,
+        steps: &[BatchStep],
+        concurrency: u32,
+        policy: FailurePolicy,
+        cx: &mut Context<ShelluneView>,
+    ) {
+        self.targets
+            .retain(|t| self.template_targets.contains(&t.host_id()));
+        self.explicit_selection = true;
+        self.selected_only = false;
+        self.steps.clear();
+        self.operations.clear();
+        for step in steps {
+            self.append_step(step, cx);
+            if step.operation().is_none()
+                && let Some(field) = self.steps.last()
+            {
+                field.update(cx, |f, cx| f.set_keeps_line_breaks(true, cx));
+            }
+        }
+        self.concurrency = Some(cx.new(|cx| TextField::with_text("", concurrency.to_string(), cx)));
+        self.on_failure = policy;
+        self.review = None;
+        self.problem = None;
+        self.note = None;
+        self.show_builtin_commands = false;
+        self.templates_open = false;
     }
 
     /// Sets what a failure does to the rest of the task.
@@ -2306,6 +2364,7 @@ impl BatchCenter {
         if !self.view.is_open() {
             return false;
         }
+        self.template_browser = None;
         self.view = BatchCenterView::Closed;
         true
     }

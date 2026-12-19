@@ -16,6 +16,7 @@ mod ai;
 mod auth;
 mod automation;
 mod batch;
+pub mod batch_templates;
 mod connection;
 mod error;
 mod files;

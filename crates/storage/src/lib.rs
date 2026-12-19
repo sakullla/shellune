@@ -71,6 +71,7 @@ mod ai_history;
 mod ai_providers;
 mod audit;
 mod batch;
+pub mod batch_templates;
 mod biometric;
 mod book;
 mod credentials;
