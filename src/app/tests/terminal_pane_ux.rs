@@ -1770,3 +1770,237 @@ async fn the_grid_size_is_stated_by_the_font_size_and_its_press_does_nothing_at_
     );
     assert_eq!(sent_bytes(&pane, cx), before, "and writes nothing");
 }
+
+#[gpui::test]
+async fn window_search_jumps_to_the_exact_split_and_preserves_other_queries(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("window-search-split");
+    let (view, cx, first, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
+    let left = live_remote_second(cx, &view, first);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.split_active_for_test(SplitAxis::LeftRight, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    let waiting = cx.update(|_, app| {
+        let view = view.read(app);
+        view.leaf_ids_for_test()
+            .into_iter()
+            .find(|id| view.leaf_snapshot_for_test(*id).unwrap().0)
+            .unwrap()
+    });
+    assert_eq!(
+        cx.update(|_, app| view.read(app).search_sources(app).len()),
+        2
+    );
+    cx.update(|_, app| view.update(app, |view, cx| view.connect_leaf_for_test(waiting, cx)));
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![
+                    shellune_ssh::RemoteEvent::Connected,
+                    shellune_ssh::RemoteEvent::Data(b"right process\r\n".to_vec()),
+                ],
+                cx,
+            );
+            view.pump_remote_once(cx);
+        })
+    });
+    cx.run_until_parked();
+    let right = cx.update(|_, app| {
+        view.read(app)
+            .leaf_snapshot_for_test(waiting)
+            .unwrap()
+            .2
+            .unwrap()
+    });
+    let [origin, target, other] = cx.update(|_, app| {
+        [first, left, right].map(|id| view.read(app).pane_of(id).unwrap().clone())
+    });
+    cx.update(|window, app| {
+        for pane in [&origin, &target, &other] {
+            pane.update(app, |pane, cx| pane.feed_for_test(b"\r\ntrace42\r\n", cx));
+        }
+        view.update(app, |view, cx| view.activate_in(right, window, cx));
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.simulate_input("right");
+    cx.run_until_parked();
+    let before = search_state_of(&other, cx).query;
+    show_remote_terminal(cx, &view, first);
+    let sent = sent_bytes(&origin, cx);
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.simulate_keystrokes("alt-w");
+    cx.simulate_input("trace42");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 3
+        }
+    );
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(first)
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(left)
+    );
+    assert!(cx.update(|window, app| target.read(app).focus_handle().is_focused(window)));
+    assert_eq!(
+        search_state_of(&target, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 1
+        }
+    );
+    assert_eq!(search_state_of(&other, cx).query, before);
+    assert_eq!(sent_bytes(&origin, cx), sent);
+}
+
+#[gpui::test]
+async fn window_search_cancels_replaced_scans_and_rejects_disappeared_sources(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("window-search-stale");
+    let (view, cx, first, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
+    let second = live_remote_second(cx, &view, first);
+    let [origin, target] =
+        cx.update(|_, app| [first, second].map(|id| view.read(app).pane_of(id).unwrap().clone()));
+    cx.update(|_, app| {
+        origin.update(app, |pane, cx| {
+            pane.feed_for_test(&b"\r\nfragment ".repeat(1600), cx)
+        });
+        target.update(app, |pane, cx| {
+            pane.feed_for_test(b"\r\nTraceXYZ\r\n\x1b[?1049hTraceXYZ", cx)
+        });
+    });
+    show_remote_terminal(cx, &view, first);
+    let sent = sent_bytes(&origin, cx);
+    click(cx, "terminal.search");
+    click(cx, "terminal.search.window");
+    cx.simulate_input("fragment");
+    cx.simulate_keystrokes("ctrl-u");
+    cx.simulate_input("tracexyz");
+    cx.run_until_parked();
+    assert_eq!(search_state_of(&origin, cx).note, SearchNote::Empty);
+    cx.update(|_, app| target.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049l", cx)));
+    click(cx, "terminal.search.case");
+    assert_eq!(search_state_of(&origin, cx).note, SearchNote::Empty);
+    click(cx, "terminal.search.case");
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 1
+        }
+    );
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let tab = view.workspace().tab_of_session(second).unwrap();
+            view.close_tab_for_test(tab, cx);
+        })
+    });
+    cx.run_until_parked();
+    let replacement = live_remote_second(cx, &view, first);
+    assert_ne!(replacement, second);
+    show_remote_terminal(cx, &view, first);
+    click(cx, "terminal.window.row.0");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(first)
+    );
+    assert!(cx.debug_bounds("terminal.window.stale").is_some());
+    click(cx, "terminal.search.clear");
+    click(cx, "terminal.search.regex");
+    cx.simulate_input("[");
+    cx.run_until_parked();
+    assert!(matches!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Invalid(_)
+    ));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!search_state_of(&origin, cx).open);
+    assert_eq!(sent_bytes(&origin, cx), sent);
+}
+
+#[gpui::test]
+async fn window_search_layout_and_repeated_matches_follow_the_selected_result(
+    cx: &mut TestAppContext,
+) {
+    for locale in [Locale::Chinese, Locale::English] {
+        let dir = TempDir::new("window-search-layout");
+        seed(
+            &dir.store(),
+            vec![stored_host(
+                "long search target label",
+                "192.0.2.10",
+                22,
+                "deploy",
+                None,
+            )],
+        );
+        let mut workspace = Workspace::new();
+        workspace.set_locale(locale);
+        workspace.select(Destination::Hosts);
+        let store = dir.store();
+        let (view, cx) =
+            cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
+        cx.simulate_resize(design_window());
+        cx.run_until_parked();
+        let id = live_remote(cx, &view);
+        let pane = cx.update(|_, app| view.read(app).pane_of(id).unwrap().clone());
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.feed_for_test("\r\n探针探针\r\n".as_bytes(), cx)
+            });
+            view.update(app, |view, cx| {
+                view.set_zoom_for_test(Zoom::Comfortable, cx)
+            });
+        });
+        cx.run_until_parked();
+        click(cx, "terminal.search");
+        click(cx, "terminal.search.window");
+        cx.simulate_input("探针");
+        cx.run_until_parked();
+        for theme in [theme::ThemeChoice::Light, theme::ThemeChoice::Dark] {
+            cx.update(|_, app| {
+                view.update(app, |view, cx| view.set_theme_choice_for_test(theme, cx))
+            });
+            for size in [design_window(), narrow_window()] {
+                cx.simulate_resize(size);
+                cx.run_until_parked();
+                for item in [
+                    "terminal.search.window",
+                    "terminal.search.close",
+                    "terminal.window.row.0",
+                    "terminal.window.row.1",
+                ] {
+                    assert_fits_inside(bounds_of(cx, item), size, item);
+                }
+            }
+        }
+        // Resizing may reflow the text. Re-run to select in the latest grid.
+        click(cx, "terminal.search.window");
+        click(cx, "terminal.search.window");
+        click(cx, "terminal.window.row.1");
+        assert_eq!(
+            search_state_of(&pane, cx).note,
+            SearchNote::Position {
+                position: 2,
+                total: 2
+            }
+        );
+        assert!(!cx.update(|_, app| pane.read(app).window_search_active()));
+    }
+}

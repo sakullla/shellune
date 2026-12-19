@@ -70,6 +70,7 @@ use crate::app::theme::{self, Metrics, Tone, palette as shell_palette, radius, s
 /// the strip above the grid (R8).
 pub(crate) mod inband;
 pub(crate) mod inline_ai;
+pub(crate) mod window_search;
 
 /// How often the pane looks for output from the shell.
 ///
@@ -2308,6 +2309,7 @@ pub struct TerminalPane {
     /// measured viewport was laid out under this padding (R2).
     failure_hint_strip: Option<f32>,
     notes_enabled: bool,
+    window_search: Option<window_search::WindowSearch>,
     search_open: bool,
     /// When set, typed text edits the search query instead of the shell.
     ///
@@ -2671,6 +2673,8 @@ pub enum SearchPart {
     Case,
     /// The regex switch.
     Regex,
+    /// Toggle between this pane and the current window.
+    Window,
     /// The clear button, present only while the query holds text.
     Clear,
     /// The close button.
@@ -3066,6 +3070,7 @@ impl TerminalPane {
             inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
+            window_search: None,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -3232,6 +3237,7 @@ impl TerminalPane {
             inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
+            window_search: None,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -3398,6 +3404,7 @@ impl TerminalPane {
             inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
+            window_search: None,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -3561,6 +3568,7 @@ impl TerminalPane {
             inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
+            window_search: None,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -3759,6 +3767,7 @@ impl TerminalPane {
             inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
+            window_search: None,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -4017,6 +4026,7 @@ impl TerminalPane {
             inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
+            window_search: None,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -4590,6 +4600,7 @@ impl TerminalPane {
             inline_ai_next: 0,
             failure_hint_strip: None,
             notes_enabled: true,
+            window_search: None,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -6606,6 +6617,7 @@ impl TerminalPane {
             && plain
             && !modifiers.shift
             && !self.state.accepts_input()
+            && !self.search_captures_keyboard()
             && let Some(focus) = self.banner_focus.borrow().clone()
         {
             window.focus(&focus);
@@ -6651,6 +6663,11 @@ impl TerminalPane {
             let secondary_only = ((modifiers.control && !modifiers.platform)
                 || (modifiers.platform && !modifiers.control))
                 && !modifiers.alt;
+            if bar_alt && keystroke.key == "w" && !event.is_held {
+                self.toggle_window_search(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             // Escape closes the bar from any of its parts, one layer at a time (ADR-5).
             if keystroke.key == "escape" && plain {
                 self.close_search(window, cx);
@@ -6665,6 +6682,7 @@ impl TerminalPane {
             if keystroke.key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform
             {
                 if !modifiers.shift
+                    && self.window_search.is_none()
                     && self.search_part == SearchPart::Close
                     && self.core.shows_command_blocks()
                 {
@@ -6687,6 +6705,18 @@ impl TerminalPane {
                 return;
             }
             match keystroke.key.as_str() {
+                "enter" if plain && !modifiers.shift && self.window_search.is_some() => {
+                    if !event.is_held {
+                        self.choose_window_result(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" | "down" if plain && self.window_search.is_some() => {
+                    self.step_window_result(if keystroke.key == "up" { -1 } else { 1 }, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 "enter" if plain => {
                     if modifiers.shift {
                         self.previous_search_hit(cx);
@@ -7815,6 +7845,7 @@ impl TerminalPane {
             SearchPart::Next,
             SearchPart::Case,
             SearchPart::Regex,
+            SearchPart::Window,
         ];
         if !self.search_query.is_empty() {
             parts.push(SearchPart::Clear);
@@ -7849,6 +7880,7 @@ impl TerminalPane {
             SearchPart::Next => self.next_search_hit(cx),
             SearchPart::Case => self.toggle_case_sensitive(cx),
             SearchPart::Regex => self.toggle_regex(cx),
+            SearchPart::Window => self.toggle_window_search(window, cx),
             SearchPart::Clear => self.clear_search_query(window, cx),
             SearchPart::Close => self.close_search(window, cx),
         }
@@ -9294,6 +9326,7 @@ impl TerminalPane {
     /// was counted is dropped, so nothing stale is drawn or recounted while the bar is
     /// shut (R1).
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_search = None;
         self.search_open = false;
         self.search_focused = false;
         self.search_part = SearchPart::Query;
@@ -9331,6 +9364,10 @@ impl TerminalPane {
     /// open only recounts, so the numbers stay true without moving the viewport the
     /// reader is looking at.
     fn refresh_search(&mut self, reveal: bool) {
+        if self.window_search.is_some() {
+            self.invalidate_window_query();
+            return;
+        }
         // A full-screen program's grid is not this pane's history: nothing on it is
         // scanned. What was counted on the primary screen stays, marked as waiting,
         // and the switch back counts again (R1).
@@ -9714,6 +9751,10 @@ impl TerminalPane {
 
     /// Steps through the matches, wrapping at either end.
     fn step_search(&mut self, step: i32, cx: &mut Context<Self>) {
+        if self.window_search.is_some() {
+            self.step_window_result(step, cx);
+            return;
+        }
         let count = i32::try_from(self.search_hits.len()).unwrap_or(0);
         if count == 0 {
             return;
@@ -9766,6 +9807,9 @@ impl TerminalPane {
         }
         if self.search_query.is_empty() {
             return SearchNote::Silent;
+        }
+        if let Some(state) = &self.window_search {
+            return state.note();
         }
         let total = self.search_hits.len();
         let position = if total > 0 { self.search_at + 1 } else { 0 };
@@ -13395,7 +13439,11 @@ impl TerminalPane {
         viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        self.refresh_listed_ids();
+        if self.window_search.is_some() {
+            self.start_window_query(cx);
+        } else {
+            self.refresh_listed_ids();
+        }
         let strings = self.locale.strings();
         let frame = layout.panel.unwrap_or_default();
         let at_top = layout.panel_side == OverlayPanelSide::Top;
@@ -13438,6 +13486,9 @@ impl TerminalPane {
             .when(self.search_open, |panel| {
                 panel.child(self.search_bar(metrics, cx))
             });
+        if self.window_search.is_some() {
+            return panel.child(self.window_results(metrics, cx));
+        }
         // Rows belong to a working integration only: a failed one is reported by the
         // bar's note and nothing else, and classic mode draws no headerless rows (R2).
         if self.core.shows_command_blocks() {
@@ -14377,11 +14428,13 @@ impl TerminalPane {
         // key map is in the tooltips of the controls it belongs to, so the bar is not a
         // line of instructions.
         //
-        // The line may be narrower than its words: in a pane of a split tab it takes its own
-        // line and wraps there, and the buttons stay whole (R4).
+        // A wrapped hint must never turn into a column of individual characters:
+        // that pushes the actual switches below the panel in narrow splits.
+        let compact = self.overlay_frame_size(metrics).0 < f32::from(metrics.scale(700.0));
         let hint = div()
-            .min_w_0()
+            .min_w(metrics.scale(38.0))
             .flex_1()
+            .truncate()
             .debug_selector(move || {
                 if focused {
                     "terminal.search.keys".to_owned()
@@ -14396,7 +14449,18 @@ impl TerminalPane {
                 theme::swatch(shell_palette::TEXT_SECONDARY)
             })
             .child(SharedString::from(
-                if focused {
+                if focused && compact {
+                    if self.window_search.is_some() {
+                        "↑↓ ↵"
+                    } else {
+                        "Esc"
+                    }
+                } else if focused && self.window_search.is_some() {
+                    match self.locale {
+                        Locale::Chinese => "↑↓ 选择 · Enter 定位",
+                        Locale::English => "↑↓ Select · Enter Jump",
+                    }
+                } else if focused {
                     strings.terminal_search_keys
                 } else {
                     strings.terminal_search_keyboard_terminal
@@ -14419,7 +14483,11 @@ impl TerminalPane {
                         .debug_selector(|| "terminal.search.previous".to_owned())
                         .tooltip(components::tooltip(with_key(
                             strings.terminal_search_previous,
-                            "Shift+Enter",
+                            if self.window_search.is_some() {
+                                "↑"
+                            } else {
+                                "Shift+Enter"
+                            },
                         )))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.previous_search_hit(cx);
@@ -14432,7 +14500,11 @@ impl TerminalPane {
                         .debug_selector(|| "terminal.search.next".to_owned())
                         .tooltip(components::tooltip(with_key(
                             strings.terminal_search_next,
-                            "Enter",
+                            if self.window_search.is_some() {
+                                "↓"
+                            } else {
+                                "Enter"
+                            },
                         )))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.next_search_hit(cx);
@@ -14468,6 +14540,24 @@ impl TerminalPane {
                     )
                     .shadow(part_ring(SearchPart::Regex)),
                 ),
+        )
+        .child(
+            components::segment(
+                match self.locale {
+                    Locale::Chinese => "当前窗口",
+                    Locale::English => "This window",
+                },
+                self.window_search.is_some(),
+                metrics,
+            )
+            .shadow(part_ring(SearchPart::Window))
+            .id("terminal.search.window")
+            .debug_selector(|| "terminal.search.window".into())
+            .tooltip(components::tooltip(match self.locale {
+                Locale::Chinese => "切换窗格或窗口查找 (Alt+W)",
+                Locale::English => "Switch between pane and window search (Alt+W)",
+            }))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_window_search(window, cx))),
         )
         .child(hint)
         .child(
@@ -15586,6 +15676,7 @@ impl TerminalPane {
             .on_action(cx.listener(|this, _: &TerminalFocusBlocks, _window, cx| {
                 if this.overlay_owns_keyboard()
                     || this.alternate_screen()
+                    || this.window_search.is_some()
                     || !this.core.shows_command_blocks()
                 {
                     cx.stop_propagation();
@@ -16618,6 +16709,7 @@ fn flush_shapes(
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_search_window(window);
         // The frame around the grid, the bar under it and the overlays all follow the
         // window's text size: larger text means larger captions, padding and pointer
         // targets rather than a find bar frozen at 100%. Widths and heights are not

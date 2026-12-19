@@ -3293,3 +3293,77 @@ impl ShelluneView {
         true
     }
 }
+
+impl ShelluneView {
+    /// Include terminal leaves in visual order, including the siblings of a
+    /// zoomed split. Never turn pending connections into active sessions.
+    pub(crate) fn search_sources(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<crate::app::terminal::window_search::SearchSource> {
+        use crate::app::terminal::window_search::SearchSource;
+        let mut sources = Vec::new();
+        for (tab_index, tab) in self.workspace.layout().tabs().iter().enumerate() {
+            let mut leaves = Vec::new();
+            collect_leaves(tab.root(), &mut leaves);
+            for (index, leaf) in leaves.into_iter().enumerate() {
+                let Some(pane) = leaf.session().and_then(|id| self.pane_for(id)) else {
+                    continue;
+                };
+                let terminal = pane.read(cx);
+                if terminal.can_search() {
+                    sources.push(SearchSource {
+                        pane: pane.downgrade(),
+                        tag: terminal.tag(),
+                        label: format!(
+                            "{}.{} · {} · {}",
+                            tab_index + 1,
+                            index + 1,
+                            tab.display_title(),
+                            terminal.connected_target()
+                        ),
+                    });
+                }
+            }
+        }
+        sources
+    }
+
+    pub(crate) fn contains_search_source(
+        &self,
+        source: &crate::app::terminal::window_search::SearchSource,
+        cx: &gpui::App,
+    ) -> bool {
+        self.pane_for(source.tag.session).is_some_and(|pane| {
+            let terminal = pane.read(cx);
+            pane.entity_id() == source.pane.entity_id()
+                && terminal.tag() == source.tag
+                && terminal.can_search()
+        })
+    }
+
+    pub(crate) fn activate_search_source(
+        &mut self,
+        source: &crate::app::terminal::window_search::SearchSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = source.tag.session;
+        if !self.contains_search_source(source, cx) {
+            return false;
+        }
+        let Some(pane_id) = self.workspace.layout().tabs().iter().find_map(|tab| {
+            let mut leaves = Vec::new();
+            collect_leaves(tab.root(), &mut leaves);
+            leaves
+                .into_iter()
+                .find(|leaf| leaf.session() == Some(id))
+                .map(|leaf| leaf.id())
+        }) else {
+            return false;
+        };
+        self.activate_in(id, window, cx);
+        // Route zoom to a previously hidden sibling as well.
+        self.active == Some(id) && self.workspace.layout_mut().focus_pane(pane_id)
+    }
+}

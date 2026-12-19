@@ -17,6 +17,9 @@
 //! * a snapshot is a faithful picture of the grid: hidden cells stay hidden, wide
 //!   characters occupy two columns, and a selection is reported per cell.
 
+mod history_scan;
+pub use history_scan::{HistoryCursor, HistoryPattern, SearchLine};
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};

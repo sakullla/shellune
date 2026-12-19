@@ -1,0 +1,167 @@
+//! Bounded reads for window-wide search. Each pane supplies its own scrollback
+//! cursor. Only the short copy step needs the grid, regex work can run off-thread.
+use super::*;
+
+/// A stable slice of primary-screen rows, ending where the scan started.
+/// Output arriving later cannot keep extending the search.
+pub struct HistoryCursor {
+    epoch: u64,
+    remaining: Range<i64>,
+}
+
+/// A snapshot of one row. Several matches share the text and the row identity.
+pub struct SearchLine {
+    epoch: u64,
+    stable: i64,
+    text: String,
+    hidden: bool,
+}
+
+impl HistoryCursor {
+    /// Begin at the oldest retained row. Full-screen programs have no searchable grid.
+    #[must_use]
+    pub fn new(core: &TerminalCore) -> Option<Self> {
+        let grid = core.term.grid();
+        (!core.on_alternate_screen()).then(|| Self {
+            epoch: core.anchor_epoch,
+            remaining: core.stable_line(grid.topmost_line().0)
+                ..core.stable_line(grid.bottommost_line().0) + 1,
+        })
+    }
+
+    /// Copy the next batch without moving the viewport. Reflow or a change of screen
+    /// ends this scan, and a ring rotation skips any discarded rows.
+    pub fn read(&mut self, core: &TerminalCore) -> Vec<SearchLine> {
+        const BATCH: i64 = 128;
+        if self.epoch != core.anchor_epoch || core.on_alternate_screen() {
+            return Vec::new();
+        }
+        let grid = core.term.grid();
+        let mut start = self
+            .remaining
+            .start
+            .max(core.stable_line(grid.topmost_line().0));
+        let end = (start + BATCH).min(self.remaining.end);
+        self.remaining.start = end;
+        let mut rows = Vec::new();
+        while start < end {
+            let Some(line) = core.line_from_stable(start) else {
+                break;
+            };
+            rows.push(SearchLine {
+                epoch: self.epoch,
+                stable: start,
+                text: core.line_text(Line(line)),
+                hidden: (0..grid.columns())
+                    .any(|c| grid[Line(line)][Column(c)].flags.contains(Flags::HIDDEN)),
+            });
+            start += 1;
+        }
+        rows
+    }
+}
+
+/// Compiled with the same case, regex and empty-match rules as the pane's own search.
+pub struct HistoryPattern(Matcher);
+
+impl HistoryPattern {
+    /// Compile once for all the panes.
+    ///
+    /// # Errors
+    /// Returns the pane's diagnostic for invalid regular expressions.
+    pub fn new(query: &str, options: SearchOptions) -> Result<Self, SearchFailure> {
+        Matcher::compile(query, options).map(Self)
+    }
+
+    /// Keep just one copy of a matching row, even for a pattern like `.`.
+    #[must_use]
+    pub fn matches(&self, rows: Vec<SearchLine>) -> Vec<(SearchLine, usize)> {
+        rows.into_iter()
+            .filter_map(|row| {
+                let count = self.0.find_all(&row.text).count();
+                (count > 0).then_some((row, count))
+            })
+            .collect()
+    }
+
+    /// Give a little preceding context and the matching text, without revealing
+    /// a concealed cell in a different pane.
+    #[must_use]
+    pub fn excerpt(&self, row: &SearchLine, index: usize) -> String {
+        if row.hidden {
+            return "•••".into();
+        }
+        let Some((column, _)) = self.0.find_all(&row.text).nth(index) else {
+            return String::new();
+        };
+        let start = row.text[..column]
+            .char_indices()
+            .rev()
+            .nth(11)
+            .map_or(0, |(at, _)| at);
+        let mut display = if start == 0 {
+            String::new()
+        } else {
+            "…".into()
+        };
+        display.extend(row.text[start..].chars().take(160));
+        display
+    }
+
+    /// Locate the exact occurrence again. Rotation can move it, while overwrites,
+    /// erasure or eviction must never redirect a jump to an unrelated row.
+    #[must_use]
+    pub fn resolve(
+        &self,
+        core: &TerminalCore,
+        row: &SearchLine,
+        index: usize,
+    ) -> Option<HistoryPosition> {
+        if core.on_alternate_screen() || core.anchor_epoch != row.epoch {
+            return None;
+        }
+        let line = core.line_from_stable(row.stable)?;
+        if core.line_text(Line(line)) != row.text {
+            return None;
+        }
+        let (column, end) = self.0.find_all(&row.text).nth(index)?;
+        Some(HistoryPosition {
+            line,
+            column,
+            length: end - column,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_cursor_uses_pane_matching_and_rejects_reused_or_evicted_rows() {
+        let mut core = TerminalCore::new(40, 6, 160);
+        core.feed("a中文 AA a\r\n".as_bytes());
+        core.feed(b"\x1b[8mhide a\x1b[0m\r\n");
+        let pattern = HistoryPattern::new("a", SearchOptions::literal()).unwrap();
+        let mut cursor = HistoryCursor::new(&core).unwrap();
+        let rows = pattern.matches(cursor.read(&core));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, 4);
+        assert_eq!(pattern.excerpt(&rows[1].0, 0), "•••");
+        assert!(cursor.read(&core).is_empty());
+        core.feed(&b"line\r\n".repeat(150));
+        let found = pattern.resolve(&core, &rows[0].0, 2).unwrap();
+        assert_eq!(
+            core.search_history_positions("a", SearchOptions::literal())
+                .unwrap()[2],
+            found
+        );
+        core.feed(&b"line\r\n".repeat(20));
+        assert!(pattern.resolve(&core, &rows[0].0, 0).is_none());
+        let mut cursor = HistoryCursor::new(&core).unwrap();
+        assert_eq!(cursor.read(&core).len(), 128);
+        core.feed(b"\x1b[?1049h");
+        assert!(cursor.read(&core).is_empty());
+        assert!(HistoryCursor::new(&core).is_none());
+    }
+}
