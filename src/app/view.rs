@@ -26309,7 +26309,15 @@ impl ShelluneView {
         // A directory report that arrived while this session was in the background is
         // followed now that it is the one on screen (R15).
         let caught_up = self.files.catch_up_follow(self.active);
-        let listed = self.files.pump() || caught_up;
+        let listed = self.files.pump_preserving(|id, source| {
+            self.files_menu
+                .as_ref()
+                .is_some_and(|menu| menu.session == id && menu.source == source)
+                || self
+                    .files_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.session() == id && dialog.source() == source)
+        }) || caught_up;
         let ops_handled = self.process_file_op_responses(cx);
         if listed {
             self.sync_file_listings(cx);

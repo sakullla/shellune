@@ -896,3 +896,36 @@ async fn an_upload_finishing_during_bookmark_navigation_refreshes_the_resulting_
         assert_eq!(listed_names(cx, &view, id), names(&["fresh"]));
     }
 }
+
+#[test]
+fn cancelling_a_bookmark_for_a_menu_preserves_the_upload_refresh() {
+    let (mut files, id, remote, _) = open_session();
+    let source = FileSource::Remote;
+    assert!(files.open_bookmark(id, source, "/other".into()));
+    let late = requested(&remote, "/other");
+    files.refresh_after_write(id, source);
+    files.cancel_bookmark(id, source);
+    let menu_open = |session, side| session == id && side == source;
+    files.pump_preserving(menu_open);
+    assert_eq!(requested(&remote, "/other"), late);
+    files.pump();
+    let refresh = requested(&remote, "/home");
+    assert_ne!(refresh, late);
+    // The pending refresh itself may also be interrupted by a new menu.
+    files.cancel_bookmark(id, source);
+    remote.reply(refresh, "/home", &[("stale", File)]);
+    files.pump_preserving(menu_open);
+    assert_eq!(requested(&remote, "/home"), refresh);
+    files.pump();
+    let resumed = requested(&remote, "/home");
+    assert_ne!(resumed, refresh);
+    remote.reply(resumed, "/home", &[("uploaded.txt", File)]);
+    remote.reply(late, "/other", &[]);
+    files.pump();
+    assert_eq!(
+        files.browser(id).unwrap().current_directory(),
+        Some("/home")
+    );
+    assert!(files.browser(id).unwrap().entry("uploaded.txt").is_some());
+    assert_eq!(requested(&remote, "/home"), resumed);
+}

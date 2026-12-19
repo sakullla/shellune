@@ -1354,7 +1354,17 @@ impl FileViews {
     /// Each source is applied on its own. A change is followed by a fresh listing of
     /// that same source, so a remote failure cannot replace the local directory and a
     /// local change is not treated as something the server confirmed.
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn pump(&mut self) -> bool {
+        self.pump_preserving(|_, _| false)
+    }
+
+    /// While an action references a visible row, delay the refresh owed by
+    /// a cancelled bookmark until that action has released the row.
+    pub(crate) fn pump_preserving(
+        &mut self,
+        in_use: impl Fn(SessionId, FileSource) -> bool,
+    ) -> bool {
         let mut changed = false;
         for (&session_id, files) in &mut self.sessions {
             if pump_side(files, FileSource::Remote) {
@@ -1386,6 +1396,11 @@ impl FileViews {
             }
             if settle_follow(files) {
                 changed = true;
+            }
+            for source in [FileSource::Remote, FileSource::Local] {
+                if !in_use(session_id, source) {
+                    files.flush_bookmark_refresh(source);
+                }
             }
         }
         changed
