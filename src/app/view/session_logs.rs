@@ -6,11 +6,32 @@ use shellune_terminal::{LogFormat, LogReport, PlainText};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+mod find;
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+struct BodySearch {
+    list_field: Entity<TextField>,
+    query: String,
+    cancel: Arc<AtomicBool>,
+    result: Option<Result<Option<find::Hit>, find::Failure>>,
+}
+
+impl Drop for BodySearch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 const PAGE_BYTES: u64 = 4096;
 const PAGE_ROWS: usize = 5;
 
 struct Preview {
     entry: LogEntry,
+    stamp: Option<find::Stamp>,
     offset: u64,
     more: bool,
     text: Result<String, String>,
@@ -52,12 +73,16 @@ fn read_page(
 enum Page {
     List,
     Options,
-    Preview(Preview),
+    Preview(Box<Preview>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Filter,
+    Find,
+    EndFind,
+    PrevHit,
+    NextHit,
     Options,
     Back,
     ChooseFolder,
@@ -76,8 +101,11 @@ struct LogTarget {
 
 pub(super) struct LogBrowser {
     pub(super) opened_after_toast: u64,
+    // The overlay focus guard always checks this handle. While searching a log,
+    // retain the original list field and its caret in BodySearch.
     pub(super) search: Entity<TextField>,
     query: String,
+    find: Option<BodySearch>,
     target: Option<LogTarget>,
     filter: bool,
     logs: SessionLogs,
@@ -90,7 +118,7 @@ pub(super) struct LogBrowser {
 
 impl LogBrowser {
     pub(super) fn focus(&self, root: &FocusHandle, cx: &gpui::App) -> FocusHandle {
-        if matches!(self.page, Page::List) {
+        if matches!(self.page, Page::List) || self.find.is_some() {
             self.search.read(cx).focus_handle().clone()
         } else {
             root.clone()
@@ -133,6 +161,13 @@ impl LogBrowser {
                 ]);
             }
             Page::Preview(preview) => {
+                if let Some(find) = &self.find {
+                    if matches!(&find.result, Some(Ok(Some(hit))) if hit.total > 1) {
+                        actions.extend([Action::PrevHit, Action::NextHit]);
+                    }
+                    actions.extend([Action::EndFind, Action::Back]);
+                    return actions;
+                }
                 if preview.offset > 0 {
                     actions.push(Action::Previous);
                 }
@@ -140,7 +175,7 @@ impl LogBrowser {
                     actions.push(Action::Next);
                 }
                 if preview.text.is_ok() {
-                    actions.extend([Action::Open, Action::Reveal]);
+                    actions.extend([Action::Find, Action::Open, Action::Reveal]);
                 }
                 actions.push(Action::Forget);
                 actions.push(Action::Back);
@@ -160,22 +195,33 @@ impl LogBrowser {
             }
             _ => (Box::default(), false),
         };
+        let stamp = find::Stamp::at(&entry.path);
         let (text, more) = match read_page(&entry.path, offset, &mut parser, resume) {
             Ok((text, more)) => (Ok(text), more),
             Err(error) => (Err(error.to_string()), false),
         };
-        self.page = Page::Preview(Preview {
+        self.page = Page::Preview(Box::new(Preview {
             entry,
+            stamp,
             offset,
             more,
             text,
             parser,
-        });
+        }));
         self.scroll.set_offset(Default::default());
         self.button = None;
     }
 
+    fn end_find(&mut self) {
+        if let Some(find) = self.find.take() {
+            self.search = find.list_field.clone();
+            self.button = None;
+            self.scroll.set_offset(Default::default());
+        }
+    }
+
     fn back(&mut self) {
+        self.end_find();
         self.page = Page::List;
         self.button = None;
         self.reveal.set(true);
@@ -366,7 +412,9 @@ impl ShelluneView {
             field
         });
         cx.observe(&search, |view, field, cx| {
-            if let Some(browser) = view.log_browser.as_mut() {
+            if let Some(browser) = view.log_browser.as_mut()
+                && browser.search == field
+            {
                 let query = field.read(cx).text().trim().to_lowercase();
                 if browser.query != query {
                     browser.query = query;
@@ -385,6 +433,7 @@ impl ShelluneView {
         self.toasts_hovered = false;
         self.toast_cards_hovered.clear();
         self.log_browser = Some(LogBrowser {
+            find: None,
             opened_after_toast: self.next_toast,
             search,
             query: String::new(),
@@ -398,6 +447,24 @@ impl ShelluneView {
             button: None,
         });
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_preview_unavailable_for_test(&self) -> bool {
+        self.log_browser.as_ref().is_some_and(|browser| {
+            matches!(&browser.page, Page::Preview(p) if p.text.is_err())
+                && !browser
+                    .actions()
+                    .iter()
+                    .any(|a| matches!(a, Action::Find | Action::Open | Action::Reveal))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_match_for_test(&self) -> Option<(usize, usize, u64)> {
+        let find = self.log_browser.as_ref()?.find.as_ref()?;
+        let hit = find.result.as_ref()?.as_ref().ok()?.as_ref()?;
+        Some((hit.index, hit.total, hit.page))
     }
 
     #[cfg(test)]
@@ -417,6 +484,47 @@ impl ShelluneView {
         cx.notify();
     }
 
+    fn find_in_log(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(browser) = &mut self.log_browser else {
+            return;
+        };
+        let (Page::Preview(preview), Some(find)) = (&browser.page, &mut browser.find) else {
+            return;
+        };
+        find.cancel.store(true, Ordering::Relaxed);
+        find.cancel = Arc::new(AtomicBool::new(false));
+        find.result = None;
+        browser.scroll.set_offset(Default::default());
+        browser.button = None;
+        cx.notify();
+        if find.query.is_empty() {
+            return;
+        }
+        let Some(stamp) = preview.stamp.clone() else {
+            find.result = Some(Err(find::Failure::Unavailable));
+            return;
+        };
+        let path = preview.entry.path.clone();
+        let query = find.query.clone();
+        let token = find.cancel.clone();
+        let cancel = token.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { find::scan(&path, &stamp, &query, index, &cancel) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(find) = view.log_browser.as_mut().and_then(|b| b.find.as_mut())
+                    && Arc::ptr_eq(&token, &find.cancel)
+                {
+                    find.result = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn session_log_action(&mut self, action: Action, cx: &mut Context<Self>) {
         let Some(browser) = self.log_browser.as_mut() else {
             return;
@@ -424,6 +532,55 @@ impl ShelluneView {
         browser.button = None;
         let strings = copy::session_logs_for(self.workspace.locale());
         match action {
+            Action::Find => {
+                if browser.find.is_some()
+                    || !matches!(&browser.page, Page::Preview(p) if p.text.is_ok())
+                {
+                    return;
+                }
+                let prompt = if self.workspace.locale() == copy::Locale::Chinese {
+                    "查找正文"
+                } else {
+                    "Find in log"
+                };
+                let field = cx.new(|cx| {
+                    let mut field = TextField::new(prompt, cx);
+                    field.set_clearable(true, cx);
+                    field.set_clear_on_escape(false, cx);
+                    field.set_leading_icon(Icon::Search, cx);
+                    field
+                });
+                cx.observe(&field, |view, field, cx| {
+                    if let Some(browser) = &mut view.log_browser
+                        && browser.search == field
+                        && let Some(find) = &mut browser.find
+                        && find.query != field.read(cx).text()
+                    {
+                        find.query = field.read(cx).text().to_owned();
+                        view.find_in_log(0, cx);
+                    }
+                })
+                .detach();
+                browser.find = Some(BodySearch {
+                    list_field: std::mem::replace(&mut browser.search, field),
+                    query: String::new(),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    result: None,
+                });
+                browser.scroll.set_offset(Default::default());
+            }
+            Action::EndFind => browser.end_find(),
+            Action::PrevHit | Action::NextHit => {
+                if let Some(Ok(Some(hit))) = browser.find.as_ref().and_then(|f| f.result.as_ref()) {
+                    let step = if action == Action::NextHit {
+                        1
+                    } else {
+                        hit.total - 1
+                    };
+                    let index = (hit.index + step) % hit.total;
+                    self.find_in_log(index, cx);
+                }
+            }
             Action::Filter => {
                 browser.filter = !browser.filter;
                 browser.cursor = 0;
@@ -535,6 +692,13 @@ impl ShelluneView {
         let list = matches!(browser.page, Page::List);
         let key = event.keystroke.key.as_str();
         match key {
+            "escape" if browser.find.is_some() => self.session_log_action(Action::EndFind, cx),
+            "f" if event.keystroke.modifiers.secondary()
+                && event.keystroke.modifiers.number_of_modifiers() == 1
+                && matches!(browser.page, Page::Preview(_)) =>
+            {
+                self.session_log_action(Action::Find, cx)
+            }
             "escape" if list => self.close_session_logs(cx),
             "escape" => self.session_log_action(Action::Back, cx),
             "tab" => {
@@ -554,6 +718,13 @@ impl ShelluneView {
             }
             "enter" if !event.is_held => {
                 if let Some(action) = browser.button {
+                    self.session_log_action(action, cx);
+                } else if browser.find.is_some() {
+                    let action = if event.keystroke.modifiers.shift {
+                        Action::PrevHit
+                    } else {
+                        Action::NextHit
+                    };
                     self.session_log_action(action, cx);
                 } else if list {
                     let index = browser.cursor;
@@ -579,7 +750,10 @@ impl ShelluneView {
                 scroll_by_key(&browser.scroll, key);
                 cx.notify();
             }
-            _ => return !list || !browser.search.read(cx).focus_handle().is_focused(window),
+            _ => {
+                return (!list && browser.find.is_none())
+                    || !browser.search.read(cx).focus_handle().is_focused(window);
+            }
         }
         true
     }
@@ -619,8 +793,29 @@ impl ShelluneView {
         };
         let mut footer = components::modal_footer(metrics);
         let actions = browser.actions();
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
         let button = |action: Action| {
             let (id, label, active) = match action {
+                Action::Find => (
+                    "logs.find",
+                    if zh { "查找正文" } else { "Find in log" },
+                    false,
+                ),
+                Action::EndFind => (
+                    "logs.end_find",
+                    if zh { "取消查找" } else { "Cancel search" },
+                    false,
+                ),
+                Action::PrevHit => (
+                    "logs.prev_hit",
+                    if zh { "上一处" } else { "Previous match" },
+                    false,
+                ),
+                Action::NextHit => (
+                    "logs.next_hit",
+                    if zh { "下一处" } else { "Next match" },
+                    false,
+                ),
                 Action::Filter => (
                     "logs.scope",
                     if browser.filter {
@@ -831,7 +1026,106 @@ impl ShelluneView {
                     );
                 footer = footer.child(button(Action::Back));
             }
+            Page::Preview(preview) if browser.find.is_some() => {
+                let find = browser.find.as_ref().unwrap();
+                body = body
+                    .child(caption().truncate().child(format!(
+                        "{} · {}",
+                        preview.entry.source, preview.entry.target
+                    )))
+                    .child(
+                        div()
+                            .w_full()
+                            .debug_selector(|| "logs.find_field".into())
+                            .child(browser.search.clone()),
+                    );
+                let label = match &find.result {
+                    None if find.query.is_empty() => {
+                        if zh {
+                            "仅查找当前记录的可见正文"
+                        } else {
+                            "Search visible text in this log only"
+                        }
+                    }
+                    None => {
+                        if zh {
+                            "正在查找…"
+                        } else {
+                            "Searching…"
+                        }
+                    }
+                    Some(Ok(None)) => {
+                        if zh {
+                            "没有匹配的正文"
+                        } else {
+                            "No matching text"
+                        }
+                    }
+                    Some(Err(find::Failure::Unavailable)) => {
+                        if zh {
+                            "文件已更改或不可用，请重新打开"
+                        } else {
+                            "File changed or unavailable. Reopen the log."
+                        }
+                    }
+                    Some(Err(find::Failure::Interrupted)) => {
+                        if zh {
+                            "读取中断，请重试"
+                        } else {
+                            "Reading interrupted. Try again."
+                        }
+                    }
+                    Some(Ok(Some(_))) => "",
+                };
+                if let Some(Ok(Some(hit))) = &find.result {
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(metrics.scale(spacing::HALF))
+                        .child(caption().mr_auto().child(format!(
+                            "{} / {} · #{}",
+                            hit.index + 1,
+                            hit.total,
+                            hit.page
+                        )));
+                    if hit.total > 1 {
+                        row = row
+                            .child(button(Action::PrevHit))
+                            .child(button(Action::NextHit));
+                    }
+                    body = body.child(row).child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p(metrics.scale(spacing::TIGHT))
+                            .bg(theme::swatch(palette::CANVAS))
+                            .rounded(px(radius::MEDIUM))
+                            .text_size(metrics.label_size())
+                            .font_family(terminal::monospace_family())
+                            .whitespace_normal()
+                            .debug_selector(|| "logs.hit".into())
+                            .child(components::highlighted_text(
+                                hit.text.clone(),
+                                vec![hit.highlight.clone()],
+                            )),
+                    );
+                } else {
+                    body = body.child(
+                        caption()
+                            .whitespace_normal()
+                            .debug_selector(|| "logs.find_status".into())
+                            .child(label),
+                    );
+                }
+                footer = footer
+                    .child(button(Action::Back))
+                    .child(button(Action::EndFind));
+            }
             Page::Preview(preview) => {
+                if preview.text.is_ok() {
+                    body = body.child(div().flex().child(button(Action::Find)));
+                }
                 let location = preview.entry.path.display().to_string();
                 body = body
                     .child(

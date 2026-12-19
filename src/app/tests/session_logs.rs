@@ -575,3 +575,101 @@ async fn session_logs_show_write_and_index_failures_together(cx: &mut TestAppCon
     click(cx, "logs.options");
     click(cx, "logs.back");
 }
+
+#[gpui::test]
+async fn log_search_navigates_decoded_matches_and_preserves_the_list(cx: &mut TestAppContext) {
+    for locale in [Locale::Chinese, Locale::English] {
+        let dir = TempDir::new("logs-body");
+        let path = dir.path().join("raw.log");
+        std::fs::write(
+            &path,
+            format!(
+                "{}中文报错\x1b]0;中文报错\x07{}中文报错",
+                "a".repeat(4095),
+                "b".repeat(4096)
+            ),
+        )
+        .unwrap();
+        SessionLogs::update(&dir.path(), |logs| {
+            for target in ["alpha", "beta"] {
+                logs.entries.push(LogEntry {
+                    proxy_host_id: None,
+                    source: "shell".into(),
+                    target: target.into(),
+                    started_at: 1_700_000_000,
+                    path: if target == "alpha" {
+                        path.clone()
+                    } else {
+                        dir.path().join("missing.log")
+                    },
+                    raw: true,
+                    outcome: LogOutcome::Saved,
+                });
+            }
+        })
+        .unwrap();
+        let mut workspace = Workspace::new();
+        workspace.set_locale(locale);
+        let store = dir.store();
+        let (view, cx) =
+            cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
+        cx.simulate_resize(narrow_window());
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                let theme = if locale == Locale::Chinese {
+                    theme::ThemeChoice::Dark
+                } else {
+                    theme::ThemeChoice::Light
+                };
+                view.set_theme_choice_for_test(theme, cx);
+                view.set_zoom_for_test(Zoom::Comfortable, cx);
+                view.open_session_logs(None, cx);
+            })
+        });
+        cx.run_until_parked();
+        type_into(cx, "logs.search", "alpha");
+        press_key(cx, "enter");
+        click(cx, "logs.find");
+        type_into(cx, "logs.find_field", "中文报错");
+        let selected =
+            |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).log_match_for_test());
+        assert_eq!(selected(cx), Some((0, 2, 2)));
+        assert_fits_inside(
+            bounds_of(cx, "logs.browser"),
+            narrow_window(),
+            "body search",
+        );
+        for id in [
+            "logs.find_field",
+            "logs.next_hit",
+            "logs.prev_hit",
+            "logs.end_find",
+            "logs.back",
+        ] {
+            assert_fits_inside(bounds_of(cx, id), narrow_window(), id);
+        }
+        press_key(cx, "enter");
+        assert_eq!(selected(cx), Some((1, 2, 3)));
+        click(cx, "logs.prev_hit");
+        assert_eq!(selected(cx), Some((0, 2, 2)));
+        std::fs::rename(&path, path.with_extension("moved")).unwrap();
+        click(cx, "logs.next_hit");
+        assert!(selected(cx).is_none());
+        assert!(cx.debug_bounds("logs.find_status").is_some());
+        press_key(cx, "escape");
+        assert!(cx.update(|_, app| view.read(app).session_logs_for_test().unwrap().1.is_some()));
+        press_key(cx, "escape");
+        assert_eq!(
+            cx.update(|_, app| {
+                let (count, preview) = view.read(app).session_logs_for_test().unwrap();
+                (count, preview.is_none())
+            }),
+            (1, true),
+            "Esc should return to the filtered list"
+        );
+        press_key(cx, "enter");
+        // Recycled GPUI frames can retain old debug bounds. Check the actions
+        // the preview actually offers after reopening the removed file.
+        assert!(cx.update(|_, app| view.read(app).log_preview_unavailable_for_test()));
+    }
+}
