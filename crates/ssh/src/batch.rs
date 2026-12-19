@@ -15,9 +15,8 @@
 //! * **Trust is still the user's decision.** An unknown host identity or a
 //!   ProxyCommand stops *that host* and asks; the question travels to the caller as
 //!   an event and the answer comes back through `BatchRunner::answer_trust`. Nothing
-//!   is accepted on the user's behalf, and the other hosts keep going: a host waiting
-//!   for an answer does not hold a connection slot, so even a run limited to one
-//!   connection at a time keeps its other hosts moving.
+//!   is accepted on the user's behalf. Changed keys require the exact reviewed
+//!   fingerprint. Maintenance keeps the slot through login and reboot verification.
 //! * **Pause and cancel are not the same as "stopped".** A pause starts no new step
 //!   and leaves a running command alone. A cancel asks the remote side to stop, marks
 //!   the run `cancelling`, and only records a step as cancelled after the channel has
@@ -30,6 +29,8 @@
 //! one that reuses the existing direct and chain connections, their trust decisions,
 //! their authentication and their resolved connection policy.
 
+mod reboot;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -37,13 +38,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::ChannelMsg;
 use shellune_core::{
-    BatchEvent, BatchEventKind, BatchTarget, ConfirmedBatch, FailurePolicy, HostId, HostState,
-    OutputStream, RunState, StepState,
+    BatchEvent, BatchEventKind, BatchStep, BatchTarget, ConfirmedBatch, FailurePolicy, HostId,
+    HostState, MaintenanceStep, OutputStream, RunState, StepState,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::chain::{ChainEvent, ChainRequest, ChainSession, HopAuth};
-use crate::error::ChainFailure;
+use crate::error::{ChainFailure, ConnectError, HopLocation};
 use crate::hostkey::KnownHostKey;
 use crate::session::{ConnectRequest, PtySize, RemoteEvent, RemoteSession};
 use crate::sftp::ChannelFailure;
@@ -141,6 +142,17 @@ pub enum TrustQuestion {
         /// The SHA-256 fingerprint to compare.
         fingerprint: String,
     },
+    /// A previously known key changed. Only the exact presented key may be approved.
+    ChangedKey {
+        /// Hop and destination shown to the operator.
+        label: String,
+        /// Old host fingerprint.
+        previous: String,
+        /// New key algorithm.
+        algorithm: String,
+        /// New host fingerprint.
+        fingerprint: String,
+    },
     /// A ProxyCommand would run on this machine and is waiting for confirmation.
     ProxyCommand {
         /// The host name, for the question the caller shows.
@@ -183,6 +195,11 @@ pub trait HostTransport: Send {
         output: &mut dyn FnMut(OutputStream, &[u8]),
     ) -> Result<Option<u32>, StepFailure>;
 
+    /// Only network failures may be retried while waiting for a reboot.
+    fn transient_failure(&self) -> bool {
+        false
+    }
+
     /// Ends the connection, whatever state it is in.
     fn disconnect(&mut self);
 }
@@ -193,11 +210,18 @@ pub trait HostTransport: Send {
 /// reaches the run's log, the cancel flag and the user's decisions.
 #[derive(Clone)]
 pub struct HostControl {
+    deadline: Option<std::time::Instant>,
+    maintenance: bool,
     host: HostId,
     control: Arc<Control>,
 }
 
 impl HostControl {
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+
     /// The host this control belongs to.
     #[must_use]
     pub fn host(&self) -> HostId {
@@ -222,20 +246,32 @@ impl HostControl {
     /// lets the window show it. `None` means the run was cancelled or ended while the
     /// question was still open; a transport must treat that as "do not proceed".
     ///
-    /// Waiting is not work, so the host gives its connection slot back while the
-    /// question is open and takes it again before the connection continues. One host
-    /// waiting for the user therefore cannot stop the other hosts of a run with a
-    /// concurrency limit of one.
+    /// Ordinary commands release the slot while waiting. Maintenance keeps it
+    /// until this host is verified or has failed, to bound service outages.
     pub fn ask(&self, question: TrustQuestion) -> Option<bool> {
         let pending = match &question {
             TrustQuestion::HostKey {
                 label,
+                host,
+                port,
                 algorithm,
                 fingerprint,
-                ..
+            } => BatchEventKind::TrustPending {
+                host: self.host,
+                previous: None,
+                label: format!("{label} · {host}:{port}"),
+                algorithm: algorithm.clone(),
+                fingerprint: fingerprint.clone(),
+            },
+            TrustQuestion::ChangedKey {
+                label,
+                previous,
+                algorithm,
+                fingerprint,
             } => BatchEventKind::TrustPending {
                 host: self.host,
                 label: label.clone(),
+                previous: Some(previous.clone()),
                 algorithm: algorithm.clone(),
                 fingerprint: fingerprint.clone(),
             },
@@ -244,17 +280,17 @@ impl HostControl {
                 command: format!("{label}: {command}"),
             },
         };
-        self.control.drop_slot(self.host);
-        self.control.emit(pending);
-        let answer = self
-            .control
-            .trust
-            .ask(self.host, question, &self.control.cancel);
+        // A rolling upgrade holds its slot even during identity review. A second
+        // machine must not go offline while the first is still unverified.
+        if !self.maintenance {
+            self.control.drop_slot(self.host);
+        }
+        let answer = self.control.trust.ask(self, question, pending);
         self.control.emit(BatchEventKind::TrustDecided {
             host: self.host,
             accepted: answer == Some(true),
         });
-        if !self.control.take_slot(self.host) {
+        if !self.maintenance && !self.control.take_slot(self.host) {
             // The run ended while the question was open: this host stops here and holds
             // no slot to give back.
             return None;
@@ -402,8 +438,7 @@ pub struct RunnerOptions {
     ///
     /// It is the task's own concurrency unless the caller lowers it, so the promise in
     /// the confirmation dialog is the promise the run keeps. A host that is only
-    /// waiting for the user's answer to a trust question is not counted, because it is
-    /// doing nothing that another host could need the slot for.
+    /// waiting for a trust answer is counted during maintenance only.
     pub concurrency: u32,
 }
 
@@ -467,28 +502,34 @@ impl BatchRunner {
             concurrency,
         });
 
-        let mut workers = Vec::new();
-        for target in task.targets() {
-            let worker = Arc::clone(&control);
-            let factory = Arc::clone(&factory);
-            let host = target.host_id();
-            let target = target.clone();
-            let steps: Vec<String> = task
-                .steps()
-                .iter()
-                .map(|step| step.command().to_owned())
-                .collect();
-            let handle = std::thread::Builder::new()
-                .name(format!("shellune-batch-{}", target.label()))
-                .spawn(move || run_host(worker, factory, target, steps))
-                .expect("the batch worker thread can be created");
-            workers.push((host, handle));
-        }
-
         let coordinator_control = Arc::clone(&control);
         let coordinator = std::thread::Builder::new()
             .name("shellune-batch-run".to_owned())
             .spawn(move || {
+                // Preserve reviewed order and avoid hundreds of blocked threads
+                // for the default one-at-a-time maintenance rollout.
+                let serial =
+                    concurrency == 1 && task.steps().iter().any(|step| step.operation().is_some());
+                let mut workers = Vec::new();
+                for target in task.targets() {
+                    let worker = Arc::clone(&coordinator_control);
+                    let factory = Arc::clone(&factory);
+                    let host = target.host_id();
+                    let target = target.clone();
+                    let steps = task.steps().to_vec();
+                    let handle = std::thread::Builder::new()
+                        .name(format!("shellune-batch-{}", target.label()))
+                        .spawn(move || run_host(worker, factory, target, steps));
+                    match handle {
+                        Ok(handle) if !serial => workers.push((host, handle)),
+                        Ok(handle) => {
+                            if handle.join().is_err() {
+                                coordinator_control.worker_failed(host);
+                            }
+                        }
+                        Err(_) => coordinator_control.worker_failed(host),
+                    }
+                }
                 for (host, worker) in workers {
                     // A worker that panicked never wrote how its host ended. That is
                     // not a success: the host is marked failed here, and the run cannot
@@ -544,7 +585,15 @@ impl BatchRunner {
     /// record can tell an answer that was used from one that was not.
     #[must_use]
     pub fn answer_trust(&self, host: HostId, accept: bool) -> bool {
-        self.control.trust.answer(host, accept)
+        self.control.trust.answer(host, accept, None)
+    }
+
+    /// Accept the reviewed replacement only while this exact question is pending.
+    #[must_use]
+    pub fn confirm_changed_key(&self, host: HostId, label: &str, fingerprint: &str) -> bool {
+        self.control
+            .trust
+            .answer(host, true, Some((label, fingerprint)))
     }
 
     /// The next event, when one has arrived.
@@ -674,21 +723,28 @@ impl TrustGate {
         }
     }
 
-    fn ask(&self, host: HostId, question: TrustQuestion, cancel: &CancelToken) -> Option<bool> {
+    fn ask(
+        &self,
+        control: &HostControl,
+        question: TrustQuestion,
+        pending: BatchEventKind,
+    ) -> Option<bool> {
+        let host = control.host;
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if cancel.is_cancelled() {
+        if control.is_cancelled() || control.expired() {
             return None;
         }
         state.pending.insert(host, question);
+        control.control.emit(pending);
         loop {
             if let Some(answer) = state.answers.remove(&host) {
                 state.pending.remove(&host);
                 return Some(answer);
             }
-            if cancel.is_cancelled() {
+            if control.is_cancelled() || control.expired() {
                 state.pending.remove(&host);
                 return None;
             }
@@ -700,12 +756,21 @@ impl TrustGate {
         }
     }
 
-    fn answer(&self, host: HostId, accept: bool) -> bool {
+    fn answer(&self, host: HostId, accept: bool, reviewed: Option<(&str, &str)>) -> bool {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if !state.pending.contains_key(&host) {
+        let Some(question) = state.pending.get(&host) else {
+            return false;
+        };
+        let expected = match question {
+            TrustQuestion::ChangedKey {
+                label, fingerprint, ..
+            } => Some((label.as_str(), fingerprint.as_str())),
+            _ => None,
+        };
+        if (accept && reviewed != expected) || state.answers.contains_key(&host) {
             return false;
         }
         state.answers.insert(host, accept);
@@ -941,6 +1006,9 @@ impl Control {
     /// finish. A host that had already recorded its own end keeps that end; the run is
     /// still failed.
     fn worker_failed(&self, host: HostId) {
+        if self.on_failure == FailurePolicy::StopAfterFailure {
+            self.stop_scheduling();
+        }
         self.any_failed.store(true, Ordering::SeqCst);
         self.finish_host(
             host,
@@ -1037,10 +1105,12 @@ fn run_host(
     control: Arc<Control>,
     factory: Arc<dyn TransportFactory>,
     target: BatchTarget,
-    steps: Vec<String>,
+    steps: Vec<BatchStep>,
 ) {
     let host = target.host_id();
     let host_control = HostControl {
+        maintenance: steps.iter().any(|step| step.operation().is_some()),
+        deadline: None,
         host,
         control: Arc::clone(&control),
     };
@@ -1077,11 +1147,25 @@ fn run_host(
         host,
     };
 
+    if control.should_stop_scheduling() || matches!(control.scheduler.wait_turn(), Turn::Stop) {
+        control.any_stopped.store(true, Ordering::SeqCst);
+        let state = if control.cancel.is_cancelled() {
+            HostState::Cancelled
+        } else {
+            HostState::Skipped
+        };
+        finish_host(
+            &control,
+            host,
+            state,
+            Some("Stopped before connecting".to_owned()),
+        );
+        return;
+    }
     let mut transport = match factory.open(&target) {
         Ok(transport) => transport,
         Err(reason) => {
-            control.any_failed.store(true, Ordering::SeqCst);
-            finish_host(&control, host, HostState::Failed, Some(reason));
+            fail_host(&control, host, reason);
             return;
         }
     };
@@ -1090,7 +1174,9 @@ fn run_host(
         host,
         state: HostState::Connecting,
     });
-    if let Err(reason) = transport.connect(&host_control) {
+    if target.resume_boot().is_none()
+        && let Err(reason) = transport.connect(&host_control)
+    {
         if control.cancel.is_cancelled() {
             control.any_stopped.store(true, Ordering::SeqCst);
             finish_host(&control, host, HostState::Cancelled, Some(reason));
@@ -1098,8 +1184,7 @@ fn run_host(
             control.any_stopped.store(true, Ordering::SeqCst);
             finish_host(&control, host, HostState::Skipped, Some(reason));
         } else {
-            control.any_failed.store(true, Ordering::SeqCst);
-            finish_host(&control, host, HostState::Failed, Some(reason));
+            fail_host(&control, host, reason);
         }
         transport.disconnect();
         return;
@@ -1138,7 +1223,32 @@ fn run_host(
                 });
             }
         };
-        match transport.exec(command, &host_control, &mut sink) {
+        let check = steps[index + 1..]
+            .iter()
+            .filter_map(BatchStep::operation)
+            .find_map(MaintenanceStep::reboot_check);
+        let result = match (command.operation(), check) {
+            (Some(MaintenanceStep::Upgrade), Some(check)) => {
+                match transport.exec(check, &host_control, &mut sink) {
+                    Ok(Some(0)) if host_control.is_cancelled() => Err(StepFailure::Cancelled),
+                    Ok(Some(0)) => transport.exec(command.command(), &host_control, &mut sink),
+                    Ok(_) => Err(StepFailure::Failed(
+                        "Reboot policy unsupported. Check systemd and the package manager before upgrading.".into(),
+                    )),
+                    Err(error) => Err(error),
+                }
+            }
+            (Some(kind), _) if kind.reboots() => reboot::run(
+                transport.as_mut(),
+                &host_control,
+                step,
+                kind,
+                target.resume_boot().filter(|_| index == start),
+                &mut sink,
+            ),
+            _ => transport.exec(command.command(), &host_control, &mut sink),
+        };
+        match result {
             Ok(Some(0)) => {
                 control.emit(BatchEventKind::StepFinished {
                     host,
@@ -1226,6 +1336,9 @@ struct SshHostTransport {
     routes: Arc<dyn RouteSource>,
     live: Option<Live>,
     runtime: Option<tokio::runtime::Runtime>,
+    // Per-run approvals never replace the vault's trusted keys.
+    pins: HashMap<(HostId, String, u16), String>,
+    failed: Option<(Option<HopLocation>, ConnectError)>,
 }
 
 enum Live {
@@ -1240,6 +1353,8 @@ impl SshHostTransport {
             routes,
             live: None,
             runtime: None,
+            pins: HashMap::new(),
+            failed: None,
         }
     }
 
@@ -1247,6 +1362,9 @@ impl SshHostTransport {
     fn wait_connected(&mut self, control: &HostControl) -> Result<(), String> {
         let label = self.target.label().to_owned();
         loop {
+            if control.expired() {
+                return Err("Timed out waiting for SSH after reboot".into());
+            }
             if control.is_cancelled() {
                 return Err("cancelled by the user".to_owned());
             }
@@ -1266,6 +1384,10 @@ impl SshHostTransport {
                                 if !accepted {
                                     return Err("the server identity was not accepted".to_owned());
                                 }
+                                self.pins.insert(
+                                    (self.target.host_id(), prompt.host.clone(), prompt.port),
+                                    prompt.fingerprint().to_owned(),
+                                );
                                 if !session.answer_host_key(true) {
                                     return Err(
                                         "the identity question was already closed".to_owned()
@@ -1280,7 +1402,10 @@ impl SshHostTransport {
                                 );
                             }
                             RemoteEvent::Connected => return Ok(()),
-                            RemoteEvent::Failed(error) => return Err(error.to_string()),
+                            RemoteEvent::Failed(error) => {
+                                self.failed = Some((None, error.clone()));
+                                return Err(error.to_string());
+                            }
                             RemoteEvent::Data(_)
                             | RemoteEvent::Exited { .. }
                             | RemoteEvent::X11(_)
@@ -1307,6 +1432,10 @@ impl SshHostTransport {
                                         hop.number()
                                     ));
                                 }
+                                self.pins.insert(
+                                    (hop.host_id, hop.address.clone(), hop.port),
+                                    prompt.fingerprint().to_owned(),
+                                );
                                 if !session.answer_host_key(hop.host_id, true) {
                                     return Err(
                                         "the identity question was already closed".to_owned()
@@ -1340,6 +1469,9 @@ impl SshHostTransport {
                             }
                             ChainEvent::Connected { .. } => return Ok(()),
                             ChainEvent::Failed(failure) => {
+                                self.failed = failure
+                                    .connect_error()
+                                    .map(|error| (failure.hop().cloned(), error.clone()));
                                 return Err(chain_failure_text(&failure));
                             }
                             ChainEvent::HopStarted(_)
@@ -1385,9 +1517,17 @@ fn channel_failure_text(failure: &ChannelFailure) -> String {
     }
 }
 
-impl HostTransport for SshHostTransport {
-    fn connect(&mut self, control: &HostControl) -> Result<(), String> {
+impl SshHostTransport {
+    fn open_route(&mut self, control: &HostControl) -> Result<(), String> {
+        self.failed = None;
         let route = self.routes.take_route(&self.target)?;
+        let pin = |host: &shellune_core::HostConfig| {
+            self.pins
+                .get(&(host.id(), host.address().to_owned(), host.port().get()))
+                .map(|fingerprint| KnownHostKey::Trusted {
+                    fingerprint: fingerprint.clone(),
+                })
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1401,7 +1541,7 @@ impl HostTransport for SshHostTransport {
                     host.user(),
                     auth,
                     PtySize::default(),
-                    known,
+                    pin(&host).unwrap_or(known),
                 )
                 .without_shell()
                 .with_connection_policy(policy);
@@ -1412,6 +1552,18 @@ impl HostTransport for SshHostTransport {
                 target,
                 auth,
             } => {
+                let auth = auth
+                    .into_iter()
+                    .map(|hop| {
+                        if let Some(known) =
+                            hosts.iter().find(|h| h.id() == hop.host_id).and_then(pin)
+                        {
+                            hop.with_known_keys(known.into())
+                        } else {
+                            hop
+                        }
+                    })
+                    .collect();
                 let request = ChainRequest::new(hosts, target, auth, PtySize::default())
                     .without_shell()
                     .with_connection_policy(policy);
@@ -1421,6 +1573,53 @@ impl HostTransport for SshHostTransport {
         self.runtime = Some(runtime);
         self.live = Some(live);
         self.wait_connected(control)
+    }
+}
+
+impl HostTransport for SshHostTransport {
+    fn transient_failure(&self) -> bool {
+        self.failed.as_ref().is_some_and(|(_, error)| {
+            error.is_transport_failure() || matches!(error, ConnectError::Disconnected { .. })
+        })
+    }
+
+    fn connect(&mut self, control: &HostControl) -> Result<(), String> {
+        loop {
+            if control.is_cancelled() || control.expired() {
+                return Err("SSH login cancelled or timed out".into());
+            }
+            let Err(reason) = self.open_route(control) else {
+                return Ok(());
+            };
+            let Some((hop, ConnectError::HostKeyChanged { stored, presented })) = &self.failed
+            else {
+                return Err(reason);
+            };
+            let (id, address, port, label) = if let Some(hop) = hop {
+                (hop.host_id, hop.address.clone(), hop.port, hop.to_string())
+            } else {
+                (
+                    self.target.host_id(),
+                    self.target.address().to_owned(),
+                    self.target.port(),
+                    self.target.destination(),
+                )
+            };
+            let question = TrustQuestion::ChangedKey {
+                label,
+                previous: stored.clone(),
+                algorithm: presented.algorithm.clone(),
+                fingerprint: presented.fingerprint.clone(),
+            };
+            let fingerprint = presented.fingerprint.clone();
+            self.disconnect();
+            if control.ask(question) != Some(true) {
+                return Err("Changed SSH host key was not confirmed".to_owned());
+            }
+            // The failed handshake did not authenticate. A fresh connection must
+            // present exactly the reviewed key, including on a jump host.
+            self.pins.insert((id, address, port), fingerprint);
+        }
     }
 
     fn exec(
@@ -1452,8 +1651,16 @@ impl HostTransport for SshHostTransport {
                 Live::Chain(session) => session.open_exec(command.to_owned()),
             };
             let answer = open.map_err(StepFailure::Failed)?;
-            handle
-                .block_on(answer)
+            let reply = handle.block_on(async {
+                if let Some(deadline) = control.deadline {
+                    tokio::time::timeout_at(deadline.into(), answer)
+                        .await
+                        .map_err(|_| StepFailure::Failed("Reboot check timed out".into()))
+                } else {
+                    Ok(answer.await)
+                }
+            })?;
+            reply
                 .map_err(|_| {
                     StepFailure::Failed(
                         "the connection ended before the command started".to_owned(),
@@ -1465,6 +1672,9 @@ impl HostTransport for SshHostTransport {
         let mut exit = None;
         let mut asked_to_close = false;
         loop {
+            if control.expired() {
+                return Err(StepFailure::Failed("Reboot check timed out".into()));
+            }
             if control.is_cancelled() && !asked_to_close {
                 // The remote side is asked to stop, and the step stays "cancelling"
                 // until the channel really ends: closing it is not the same as the

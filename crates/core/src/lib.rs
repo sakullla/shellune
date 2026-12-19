@@ -63,7 +63,7 @@ pub use batch::{
     BatchRunId, BatchStep, BatchTarget, BatchTask, BatchTaskId, ConfirmedBatch,
     DEFAULT_BATCH_CONCURRENCY, FailurePolicy, HostRun, HostState, MAX_BATCH_CONCURRENCY,
     MAX_BATCH_DETAIL_CHARS, MAX_BATCH_STEPS, MAX_BATCH_TARGETS, MAX_STEP_COMMAND_CHARS,
-    MAX_TARGET_LABEL_CHARS, OutputStream, RunState, StepRun, StepState,
+    MAX_TARGET_LABEL_CHARS, MaintenanceStep, OutputStream, RunState, StepRun, StepState,
 };
 pub use connection::{
     ConnectionDefaults, ConnectionPolicy, ConnectionValueError, DEFAULT_CONNECT_TIMEOUT_SECS,

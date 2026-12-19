@@ -47,9 +47,9 @@ use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Context, Entity};
 use shellune_core::{
-    BatchBook, BatchEvent, BatchEventKind, BatchProblem, BatchRun, BatchRunId, BatchTarget,
-    BatchTask, BatchTaskId, ConfirmedBatch, FailurePolicy, HostConfig, HostId, HostState,
-    OutputStream, RunState,
+    BatchBook, BatchEvent, BatchEventKind, BatchProblem, BatchRun, BatchRunId, BatchStep,
+    BatchTarget, BatchTask, BatchTaskId, ConfirmedBatch, FailurePolicy, HostConfig, HostId,
+    HostState, MaintenanceStep, OutputStream, RunState,
 };
 use shellune_ssh::batch::{BatchRunner, HostRoute, RouteSource, RunnerOptions, TransportFactory};
 use shellune_storage::{BatchStore, HostBook, HostTrust, SecretStore};
@@ -351,6 +351,10 @@ impl StoredDetail {
 pub enum BatchQuestion {
     /// The host presented an identity that is not the trusted one.
     HostKey {
+        /// The actual host or intermediate hop.
+        label: String,
+        /// A mismatch needs explicit review of both fingerprints.
+        previous: Option<String>,
         /// The key algorithm.
         algorithm: String,
         /// The SHA-256 fingerprint to compare.
@@ -369,11 +373,16 @@ impl BatchQuestion {
     pub fn text(&self, ux: &copy::UxStrings) -> String {
         match self {
             Self::HostKey {
+                label,
                 algorithm,
                 fingerprint,
-            } => copy::fill(
-                ux.batch_trust_question,
-                &[("algorithm", algorithm), ("fingerprint", fingerprint)],
+                ..
+            } => format!(
+                "{label} · {}",
+                copy::fill(
+                    ux.batch_trust_question,
+                    &[("algorithm", algorithm), ("fingerprint", fingerprint)],
+                )
             ),
             Self::ProxyCommand { command } => {
                 copy::fill(ux.batch_proxy_question, &[("command", command)])
@@ -792,15 +801,21 @@ impl BatchRunPage {
                     .or_default()
                     .push(*stream, chunk.as_str());
             }
+            BatchEventKind::RebootWaiting { host, .. } => {
+                self.questions.remove(host);
+            }
             BatchEventKind::TrustPending {
                 host,
+                label,
+                previous,
                 algorithm,
                 fingerprint,
-                ..
             } => {
                 self.questions.insert(
                     *host,
                     BatchQuestion::HostKey {
+                        label: label.clone(),
+                        previous: previous.clone(),
                         algorithm: algorithm.clone(),
                         fingerprint: fingerprint.clone(),
                     },
@@ -879,6 +894,10 @@ pub struct BatchCenter {
     refused: Vec<(String, String)>,
     /// The command fields, in the order the steps will run.
     steps: Vec<Entity<TextField>>,
+    // Entity identity keeps operations attached through reordering.
+    operations: std::collections::HashMap<gpui::EntityId, MaintenanceStep>,
+    pub(crate) review: Option<BatchTask>,
+    pub(crate) show_builtin_commands: bool,
     /// The concurrency field, present while the editor is open.
     concurrency: Option<Entity<TextField>>,
     /// The name field, present while the editor is open.
@@ -940,6 +959,9 @@ impl BatchCenter {
             selected_only: false,
             refused: Vec::new(),
             steps: Vec::new(),
+            operations: Default::default(),
+            review: None,
+            show_builtin_commands: false,
             concurrency: None,
             name: None,
             on_failure: FailurePolicy::default(),
@@ -1087,7 +1109,9 @@ impl BatchCenter {
         // and keeps its page.
         self.view = BatchCenterView::Editor;
         self.store = store;
-        self.steps = Vec::new();
+        self.steps.clear();
+        self.operations.clear();
+        self.review = None;
         self.add_step_quietly(cx, ux.batch_step_placeholder);
         self.concurrency = Some(cx.new(|cx| {
             TextField::with_text("", shellune_core::DEFAULT_BATCH_CONCURRENCY.to_string(), cx)
@@ -1127,12 +1151,11 @@ impl BatchCenter {
         self.retry_of = task.retry_of();
         // The retry is a new definition: it is confirmed again before anything runs.
         self.task_id = task.id();
-        self.steps = Vec::new();
+        self.steps.clear();
+        self.operations.clear();
+        self.review = None;
         for step in task.steps() {
-            let command = step.command().to_owned();
-            self.steps.push(cx.new(move |cx| {
-                TextField::with_text(ux.batch_step_placeholder, command.clone(), cx)
-            }));
+            self.append_step(step, cx);
         }
         if self.steps.is_empty() {
             self.add_step_quietly(cx, ux.batch_step_placeholder);
@@ -1164,6 +1187,8 @@ impl BatchCenter {
         self.problem = None;
         self.note = None;
         self.steps.clear();
+        self.operations.clear();
+        self.review = None;
         self.concurrency = None;
         self.name = None;
         self.retry_of = None;
@@ -1178,6 +1203,125 @@ impl BatchCenter {
         self.history_host = None;
         self.history_detail = None;
         true
+    }
+
+    fn append_step(&mut self, step: &BatchStep, cx: &mut Context<ShelluneView>) {
+        let field = cx.new(|cx| {
+            TextField::with_text(
+                copy::ux().batch_step_placeholder,
+                step.command().to_owned(),
+                cx,
+            )
+        });
+        if let Some(operation) = step.operation() {
+            self.operations.insert(field.entity_id(), operation);
+        }
+        self.steps.push(field);
+    }
+
+    pub(crate) fn operation(&self, index: usize) -> Option<MaintenanceStep> {
+        self.operations
+            .get(&self.steps.get(index)?.entity_id())
+            .copied()
+    }
+
+    pub(crate) fn maintenance(&self) -> bool {
+        !self.operations.is_empty()
+    }
+
+    pub(crate) fn add_maintenance(
+        &mut self,
+        steps: &[MaintenanceStep],
+        cx: &mut Context<ShelluneView>,
+    ) {
+        let blank = self.steps.len() == 1 && self.steps[0].read(cx).text().trim().is_empty();
+        let replace = self.maintenance();
+        let count =
+            self.steps.len() - usize::from(blank) - if replace { self.operations.len() } else { 0 }
+                + steps.len();
+        if count > shellune_core::MAX_BATCH_STEPS {
+            self.problem = Some(
+                BatchProblem::TooManySteps {
+                    max: shellune_core::MAX_BATCH_STEPS,
+                    found: count,
+                }
+                .to_string(),
+            );
+            return;
+        }
+        if blank {
+            self.steps.clear();
+        }
+        let insertion = (0..self.steps.len())
+            .find(|&at| self.operation(at).is_some())
+            .unwrap_or(self.steps.len());
+        if replace {
+            self.steps
+                .retain(|field| !self.operations.contains_key(&field.entity_id()));
+            self.operations.clear();
+        } else {
+            self.on_failure = FailurePolicy::StopAfterFailure;
+            if let Some(field) = &self.concurrency {
+                field.update(cx, |field, cx| field.set_text("1", cx));
+            }
+        }
+        for &kind in steps {
+            self.append_step(&BatchStep::maintenance(kind), cx);
+        }
+        self.steps[insertion..].rotate_right(steps.len());
+        self.problem = None;
+    }
+
+    pub(crate) fn remove_operation(&mut self, index: usize, cx: &mut Context<ShelluneView>) {
+        if self.operation(index).is_none() {
+            return;
+        }
+        if self.steps.len() == 1 {
+            self.add_step_quietly(cx, copy::ux().batch_step_placeholder);
+        }
+        let _ = self.remove_step(index);
+    }
+
+    pub(crate) fn set_reboot(
+        &mut self,
+        kind: Option<MaintenanceStep>,
+        cx: &mut Context<ShelluneView>,
+    ) {
+        if let Some(index) = self.steps.iter().position(|field| {
+            self.operations
+                .get(&field.entity_id())
+                .is_some_and(|op| op.reboots())
+        }) {
+            let field = self.steps.remove(index);
+            self.operations.remove(&field.entity_id());
+            if let Some(kind) = kind {
+                self.append_step(&BatchStep::maintenance(kind), cx);
+                let step = self.steps.pop().expect("appended step");
+                self.steps.insert(index, step);
+            } else if self.steps.is_empty() {
+                self.add_step_quietly(cx, copy::ux().batch_step_placeholder);
+            }
+        } else if let Some(kind) = kind {
+            let verify = (0..self.steps.len())
+                .find(|&at| self.operation(at) == Some(MaintenanceStep::Verify));
+            let count = self.steps.len();
+            if count >= shellune_core::MAX_BATCH_STEPS {
+                self.problem = Some(
+                    BatchProblem::TooManySteps {
+                        max: shellune_core::MAX_BATCH_STEPS,
+                        found: count + 1,
+                    }
+                    .to_string(),
+                );
+                return;
+            }
+            self.append_step(&BatchStep::maintenance(kind), cx);
+            self.problem = None;
+            if let Some(index) = verify {
+                let step = self.steps.pop().expect("appended step");
+                self.steps.insert(index, step);
+            }
+        }
     }
 
     fn add_step_quietly(&mut self, cx: &mut Context<ShelluneView>, placeholder: &'static str) {
@@ -1217,7 +1361,8 @@ impl BatchCenter {
             self.problem = Some(BatchProblem::NoSteps.to_string());
             return Err(BatchProblem::NoSteps);
         }
-        self.steps.remove(index);
+        let removed = self.steps.remove(index);
+        self.operations.remove(&removed.entity_id());
         self.problem = None;
         Ok(())
     }
@@ -1372,12 +1517,20 @@ impl BatchCenter {
     /// Returns the first [BatchProblem] the task has, such as an empty command with its
     /// one-based step number.
     pub fn candidate(&self, cx: &App) -> Result<BatchTask, BatchProblem> {
-        let steps = BatchTask::steps_from_commands(self.commands(cx))?;
+        let mut steps = BatchTask::steps_from_commands(self.commands(cx))?;
+        for (index, step) in steps.iter_mut().enumerate() {
+            if let Some(operation) = self.operation(index) {
+                *step = BatchStep::maintenance(operation);
+            }
+        }
         let concurrency = self.concurrency_value(cx)?;
         // The identity is the editor's, not a fresh one: editing a saved task and
         // confirming or saving it again must stay that task.
         let mut task =
             BatchTask::new(steps, self.targets.clone(), concurrency)?.with_id(self.task_id);
+        if let Some(origin) = self.retry_of {
+            task = task.with_retry_origin(origin);
+        }
         task.set_failure_policy(self.on_failure);
         let name = self
             .name
@@ -1471,6 +1624,8 @@ impl BatchCenter {
         self.view = BatchCenterView::ActiveRun;
         self.run_host_filter = None;
         self.steps.clear();
+        self.operations.clear();
+        self.review = None;
         self.concurrency = None;
         self.name = None;
         self.active = Some(BatchRunPage::new(confirmed, run, runner));
@@ -1565,6 +1720,13 @@ impl BatchCenter {
             Some(runner) => runner.answer_trust(host, accept),
             None => false,
         }
+    }
+
+    pub(crate) fn confirm_changed_key(&self, host: HostId, label: &str, fingerprint: &str) -> bool {
+        self.active
+            .as_ref()
+            .and_then(BatchRunPage::runner)
+            .is_some_and(|runner| runner.confirm_changed_key(host, label, fingerprint))
     }
 
     /// Shows one host's output in the page.
@@ -2122,12 +2284,11 @@ impl BatchCenter {
         self.retry_of = task.retry_of();
         self.problem = None;
         self.note = None;
-        self.steps = Vec::new();
+        self.steps.clear();
+        self.operations.clear();
+        self.review = None;
         for step in task.steps() {
-            let command = step.command().to_owned();
-            self.steps.push(cx.new(move |cx| {
-                TextField::with_text(ux.batch_step_placeholder, command.clone(), cx)
-            }));
+            self.append_step(step, cx);
         }
         if self.steps.is_empty() {
             self.add_step_quietly(cx, ux.batch_step_placeholder);

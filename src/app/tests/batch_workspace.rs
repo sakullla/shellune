@@ -108,3 +108,103 @@ async fn batch_library_previews_the_last_match_before_editing(cx: &mut TestAppCo
         assert!(!panel.has_active_run());
     });
 }
+
+#[gpui::test]
+async fn batch_maintenance_templates_preserve_custom_steps_and_require_review(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::{FailurePolicy, MaintenanceStep as Op};
+    let dir = TempDir::new("batch-maintenance");
+    seed(&dir.store(), batch_hosts());
+    let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(734.)));
+    preview_batch(cx, &view, 2);
+    write_commands(cx, &["uptime"]);
+    click(cx, "batch.template.check");
+    click(cx, "batch.template.update");
+    click(cx, "batch.reboot.auto");
+    click(cx, "batch.reboot.always");
+    let task = cx.update(|_, app| view.read(app).batch_panel().candidate(app).unwrap());
+    assert_eq!(task.steps()[0].command(), "uptime");
+    assert_eq!(
+        task.steps()
+            .iter()
+            .filter_map(shellune_core::BatchStep::operation)
+            .collect::<Vec<_>>(),
+        [Op::Inspect, Op::Upgrade, Op::Reboot, Op::Verify]
+    );
+    assert_eq!(task.concurrency(), 1);
+    assert_eq!(task.on_failure(), FailurePolicy::StopAfterFailure);
+    click(cx, "batch.preview.confirm");
+    assert!(cx.debug_bounds("batch.review.start").is_some());
+    click(cx, "batch.review.commands");
+    click(cx, "batch.review.commands");
+    cx.update(|_, app| assert!(!view.read(app).batch_panel().has_active_run()));
+    click(cx, "batch.review.back");
+    click(cx, "batch.preview.save");
+    let book = shellune_storage::BatchStore::at(dir.store().root())
+        .load_tasks_upgrading()
+        .unwrap();
+    assert_eq!(book.tasks(), &[task]);
+}
+
+#[gpui::test]
+async fn batch_maintenance_keeps_review_reachable_on_small_windows(cx: &mut TestAppContext) {
+    let dir = TempDir::new("batch-maintenance-small");
+    seed(&dir.store(), batch_hosts());
+    let (view, cx) = hosts_view_at(cx, dir.store(), size(px(720.), px(480.)));
+    preview_batch(cx, &view, 2);
+    click(cx, "batch.template.update");
+    click(cx, "batch.reboot.always");
+    click(cx, "batch.preview.confirm");
+    assert!(bounds_of(cx, "batch.review.start").bottom() <= px(480.));
+    click(cx, "batch.review.back");
+    click(cx, "batch.reboot.none");
+    cx.update(|_, app| {
+        let task = view.read(app).batch_panel().candidate(app).unwrap();
+        assert_eq!(task.steps().len(), 3);
+        assert!(
+            task.steps()
+                .iter()
+                .all(|step| !step.operation().unwrap().reboots())
+        );
+    });
+}
+
+#[gpui::test]
+async fn batch_reboot_waits_for_explicit_changed_key_review(cx: &mut TestAppContext) {
+    use crate::app::view::batch::fixture::{HostScript, StepScript};
+    let dir = TempDir::new("batch-reboot-key");
+    seed(&dir.store(), batch_hosts());
+    let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(734.)));
+    preview_batch(cx, &view, 1);
+    click(cx, "batch.template.reboot");
+    let script = HostScript {
+        changed_key: true,
+        steps: vec![
+            StepScript::ok("743d1f03-02ce-44cc-9545-b321e7d1d6b0"),
+            StepScript::ok(""),
+            StepScript::ok("c10eec0e-5e0d-4d61-94d2-e3055afdc47a"),
+        ],
+    };
+    let _gate = cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.capture_batch_start(fixture_plan(&["build-01"], script), cx)
+                .1
+        })
+    });
+    assert!(settle_batch(cx, &view, |view| view
+        .batch_panel()
+        .run()
+        .unwrap()
+        .pending_trust_hosts()
+        == 1));
+    cx.run_until_parked();
+    assert!(bounds_of(cx, "batch.key.accept").bottom() <= px(734.));
+    click(cx, "batch.key.accept");
+    assert!(settle_batch(cx, &view, |view| view
+        .batch_panel()
+        .run()
+        .unwrap()
+        .state()
+        == shellune_core::RunState::Completed));
+}

@@ -14,6 +14,7 @@
 //! * cancel is not drawn as a stop: while the remote command has not ended the page says
 //!   cancelling, and the run's own end is what turns it into cancelled.
 
+mod maintenance;
 mod targets;
 
 use gpui::prelude::*;
@@ -283,7 +284,25 @@ impl ShelluneView {
     /// interactive connection does. Nothing here dials: the runner does, one host at a
     /// time, and only after this returns.
     pub(super) fn confirm_batch(&mut self, cx: &mut Context<Self>) {
+        if self.batch.maintenance() {
+            match self.batch.candidate(cx) {
+                Ok(task) if self.batch.review.as_ref() == Some(&task) => {}
+                Ok(task) => {
+                    self.batch.show_builtin_commands = false;
+                    self.batch.review = Some(task);
+                    cx.notify();
+                    return;
+                }
+                Err(problem) => {
+                    self.batch.review = None;
+                    self.batch.set_problem(problem.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         if let Some(problem) = self.unavailable_target() {
+            self.batch.review = None;
             self.batch.set_problem(problem);
             cx.notify();
             return;
@@ -325,6 +344,7 @@ impl ShelluneView {
                 std::sync::Arc::new(routes),
             ));
         if self.batch.confirm(cx, factory).is_err() {
+            self.batch.review = None;
             cx.notify();
             return;
         }
@@ -505,6 +525,10 @@ impl ShelluneView {
     /// Every other surface is a list or a question, so it goes.
     pub(super) fn dismiss_batch(&mut self, cx: &mut Context<Self>) {
         use crate::app::batch::BatchCenterView;
+        if self.batch.review.take().is_some() {
+            cx.notify();
+            return;
+        }
         // Only a run that is still going keeps its page. A run that has ended is in the
         // history, so its page can be dropped like any other surface: gating this on
         // "a page exists" would leave a finished run with no way out through Escape or
@@ -635,6 +659,7 @@ impl ShelluneView {
     ) -> bool {
         use crate::app::batch::BatchCenterView;
         match self.batch.view() {
+            BatchCenterView::Editor if self.batch.review.is_some() => false,
             BatchCenterView::Editor => self.target_key(event, window, cx),
             BatchCenterView::Library => {
                 let query = self.batch_library_search.read(cx).text().to_owned();
@@ -1218,7 +1243,7 @@ impl ShelluneView {
                             .text_size(metrics.label_size())
                             .font_family(crate::app::terminal::monospace_family())
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(step.command().to_owned()),
+                            .child(self.step_label(step)),
                     ),
             );
         }
@@ -1933,7 +1958,7 @@ impl ShelluneView {
                     .task()
                     .steps()
                     .get(index)
-                    .map(|step| step.command().to_owned())
+                    .map(|step| self.step_label(step))
                     .unwrap_or_default();
                 let offsets = detail
                     .and_then(|detail| detail.time_of(step.index()))
@@ -2076,6 +2101,9 @@ impl ShelluneView {
     }
 
     fn batch_preview_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        if let Some(task) = self.batch.review.as_ref() {
+            return self.review_maintenance(task, window, cx);
+        }
         let ux = copy::ux();
         let metrics = self.metrics();
         let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
@@ -2106,6 +2134,9 @@ impl ShelluneView {
                     components::form_hint(ux.batch_retry_confirm, metrics)
                         .debug_selector(|| "batch.retry.confirm_note".to_owned()),
                 );
+        }
+        if !self.batch.is_retry() {
+            editor = editor.child(self.maintenance_controls(cx));
         }
         let settings = self.batch_limits_section(cx);
         editor = editor.child(self.batch_steps_section(cx)).child(settings);
@@ -2210,13 +2241,23 @@ impl ShelluneView {
                             }),
                         )))
                     } else {
-                        components::button(ux.batch_confirm, Variant::Primary, metrics)
-                            .id("batch.preview.confirm")
-                            .debug_selector(|| "batch.preview.confirm".to_owned())
-                            .tooltip(components::tooltip(ux.batch_preview_subtitle))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
+                        components::button(
+                            if self.batch.maintenance() {
+                                self.batch_label("Review task", "核对任务")
+                            } else {
+                                ux.batch_confirm
+                            },
+                            Variant::Primary,
+                            metrics,
+                        )
+                        .id("batch.preview.confirm")
+                        .debug_selector(|| "batch.preview.confirm".to_owned())
+                        .tooltip(components::tooltip(ux.batch_preview_subtitle))
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
                                 this.confirm_batch(cx);
-                            }))
+                            },
+                        ))
                     },
                 ),
             metrics,
@@ -2247,6 +2288,10 @@ impl ShelluneView {
                 .gap(metrics.scale(spacing::TIGHT))
                 .child(components::section_label(ux.batch_steps_section, metrics));
             for (i, command) in self.batch.commands(cx).into_iter().enumerate() {
+                let command = self
+                    .batch
+                    .operation(i)
+                    .map_or(command, |kind| self.operation_name(kind).to_owned());
                 review = review.child(
                     div()
                         .font_family(crate::app::terminal::monospace_family())
@@ -2263,6 +2308,10 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "batch.steps".to_owned());
         for (index, field) in self.batch.steps().iter().enumerate() {
+            if let Some(op) = self.batch.operation(index) {
+                fields = fields.child(self.operation_row(index, op, cx));
+                continue;
+            }
             let number = format!("{}", index + 1);
             fields = fields.child(
                 div()
@@ -2548,7 +2597,19 @@ impl ShelluneView {
                     .child(SharedString::from(problem.to_owned())),
             );
         }
-        body = body.child(if self.batch_output_expanded {
+        let reviewing_key = page
+            .selected()
+            .and_then(|id| page.question(id))
+            .is_some_and(|q| {
+                matches!(
+                    q,
+                    crate::app::batch::BatchQuestion::HostKey {
+                        previous: Some(_),
+                        ..
+                    }
+                )
+            });
+        body = body.child(if self.batch_output_expanded || (!wide && reviewing_key) {
             div()
                 .flex()
                 .flex_col()
@@ -2942,7 +3003,22 @@ impl ShelluneView {
                         .flex_wrap()
                         .gap(metrics.scale(spacing::HAIRLINE))
                         .debug_selector(move || format!("batch.run.steps.{index}"));
+                    let shell = view.read(app);
                     for step in host.steps() {
+                        if let Some(kind) = page
+                            .run()
+                            .task()
+                            .steps()
+                            .get(step.index() as usize)
+                            .and_then(shellune_core::BatchStep::operation)
+                        {
+                            steps = steps.child(components::chip(
+                                shell.operation_short_name(kind),
+                                step_state_tone(step.state()),
+                                metrics,
+                            ));
+                            continue;
+                        }
                         let exit = step
                             .exit()
                             .map(|code| copy::fill(ux.batch_exit, &[("code", &code.to_string())]))
@@ -2958,10 +3034,49 @@ impl ShelluneView {
                             metrics,
                         ));
                     }
-                    let reason = host
-                        .detail()
-                        .map(str::to_owned)
-                        .or_else(|| question.as_ref().map(|q| q.text(ux)));
+                    let changed = matches!(
+                        question,
+                        Some(crate::app::batch::BatchQuestion::HostKey {
+                            previous: Some(_),
+                            ..
+                        })
+                    );
+                    let active = host
+                        .steps()
+                        .iter()
+                        .find(|step| step.state() == StepState::Running)
+                        .and_then(|step| page.run().task().steps().get(step.index() as usize))
+                        .filter(|step| step.operation().is_some());
+                    let reason = if changed {
+                        Some(
+                            shell
+                                .batch_label(
+                                    "Key changed · select to review",
+                                    "指纹已变化 · 选择主机核对",
+                                )
+                                .to_owned(),
+                        )
+                    } else if question.is_none()
+                        && host.state() == HostState::Connecting
+                        && active.is_some_and(|step| {
+                            step.operation()
+                                .is_some_and(shellune_core::MaintenanceStep::reboots)
+                        })
+                    {
+                        Some(
+                            shell
+                                .batch_label(
+                                    "Reconnecting · verifying boot ID",
+                                    "正在重新登录并核对启动标识",
+                                )
+                                .to_owned(),
+                        )
+                    } else {
+                        host.detail()
+                            .map(str::to_owned)
+                            .or_else(|| question.as_ref().map(|q| q.text(ux)))
+                            .or_else(|| active.map(|step| shell.step_label(step)))
+                    };
                     let weak_select = weak.clone();
                     let mut top_row = div()
                         .flex()
@@ -3004,7 +3119,7 @@ impl ShelluneView {
                                 metrics,
                             ))
                         });
-                    if question.is_some() {
+                    if question.is_some() && !changed {
                         let weak_accept = weak.clone();
                         let weak_decline = weak.clone();
                         top_row = top_row.child(
@@ -3194,11 +3309,21 @@ impl ShelluneView {
                 el.flex_1().min_w(metrics.scale(RUN_SIDE_MIN_WIDTH))
             })
             .gap(metrics.scale(spacing::TIGHT))
-            .debug_selector(|| "batch.run.side".to_owned())
-            .child(heading);
+            .debug_selector(|| "batch.run.side".to_owned());
         let Some(host) = page.selected() else {
-            return column;
+            return column.child(heading);
         };
+        let changed = matches!(
+            page.question(host),
+            Some(crate::app::batch::BatchQuestion::HostKey {
+                previous: Some(_),
+                ..
+            })
+        );
+        let mut heading = Some(heading);
+        if !changed {
+            column = column.children(heading.take());
+        }
         if let Some(record) = page.run().host(host) {
             column = column.child(
                 components::form_hint(
@@ -3215,7 +3340,17 @@ impl ShelluneView {
                 column = column.child(components::form_hint(redact_batch_text(reason), metrics));
             }
         }
-        if let Some(question) = page.question(host) {
+        if let Some(crate::app::batch::BatchQuestion::HostKey {
+            label,
+            previous: Some(previous),
+            algorithm,
+            fingerprint,
+        }) = page.question(host)
+        {
+            column = column
+                .child(self.changed_key_review(host, label, previous, algorithm, fingerprint, cx))
+                .children(heading);
+        } else if let Some(question) = page.question(host) {
             column = column.child(
                 components::banner(Tone::Warning, metrics)
                     .debug_selector(|| "batch.run.side.question".to_owned())
@@ -3346,7 +3481,7 @@ impl ShelluneView {
                 .task()
                 .steps()
                 .get(index)
-                .map(|step| step.command().to_owned())
+                .map(|step| self.step_label(step))
                 .unwrap_or_default();
             let offsets = match (time.started, time.finished) {
                 (Some(started), Some(finished)) => format!(
@@ -3638,13 +3773,18 @@ pub mod fixture {
     pub struct HostScript {
         /// Its steps.
         pub steps: Vec<StepScript>,
+        /// Present a changed identity on the first reconnection.
+        pub changed_key: bool,
     }
 
     impl HostScript {
         /// A host that runs the given steps.
         #[must_use]
         pub fn new(steps: Vec<StepScript>) -> Self {
-            Self { steps }
+            Self {
+                steps,
+                changed_key: false,
+            }
         }
     }
 
@@ -3729,7 +3869,18 @@ pub mod fixture {
     }
 
     impl HostTransport for Transport {
-        fn connect(&mut self, _control: &HostControl) -> Result<(), String> {
+        fn connect(&mut self, control: &HostControl) -> Result<(), String> {
+            if self.at > 0
+                && std::mem::take(&mut self.script.changed_key)
+                && control.ask(shellune_ssh::batch::TrustQuestion::ChangedKey {
+                    label: "build-01 · 192.0.2.11:22".to_owned(),
+                    previous: "SHA256:DU0H8deV72i0ZwQxZScRwZ9bFtPb1jLuQrCk4NG8m7M".to_owned(),
+                    algorithm: "ssh-ed25519".to_owned(),
+                    fingerprint: "SHA256:dI44ZYAsaQ2ZpPY8ZArH5KnDH28UfPh1YEu6e97ZwCs".to_owned(),
+                }) != Some(true)
+            {
+                return Err("Key rejected".into());
+            }
             Ok(())
         }
 

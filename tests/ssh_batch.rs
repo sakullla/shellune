@@ -1440,3 +1440,6 @@ fn the_end_of_a_finished_runs_log_reads_back_bounded() {
         last.kind()
     );
 }
+
+#[path = "support/batch_maintenance.rs"]
+mod maintenance;

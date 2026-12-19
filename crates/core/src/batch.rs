@@ -28,6 +28,9 @@
 //! how the append-only log is read back: the summary and the log are the same
 //! sequence of statements, so they cannot disagree.
 
+mod maintenance;
+pub use maintenance::MaintenanceStep;
+
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -405,6 +408,9 @@ pub enum BatchProblem {
         /// How many hosts were given.
         found: usize,
     },
+    /// The stored operation differs from the command being reviewed.
+    #[error("maintenance step has changed; recreate it before running")]
+    InvalidMaintenance,
     /// A step's command is empty or only spaces.
     #[error("step {step} has no command; a step that runs nothing cannot be confirmed")]
     EmptyCommand {
@@ -505,6 +511,8 @@ fn short_detail(reason: &str) -> String {
 #[serde(deny_unknown_fields)]
 pub struct BatchStep {
     command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    maintenance: Option<MaintenanceStep>,
 }
 
 impl BatchStep {
@@ -517,7 +525,25 @@ impl BatchStep {
     pub fn new(command: impl Into<String>) -> Result<Self, BatchProblem> {
         let command = command.into();
         check_command(0, &command)?;
-        Ok(Self { command })
+        Ok(Self {
+            command,
+            maintenance: None,
+        })
+    }
+
+    /// Build a named step with a fixed, reviewable command.
+    #[must_use]
+    pub fn maintenance(kind: MaintenanceStep) -> Self {
+        Self {
+            command: kind.command(),
+            maintenance: Some(kind),
+        }
+    }
+
+    /// The selected maintenance action, if this is not a free-form command.
+    #[must_use]
+    pub fn operation(&self) -> Option<MaintenanceStep> {
+        self.maintenance
     }
 
     /// The command line this step runs.
@@ -548,6 +574,8 @@ pub struct BatchTarget {
     connection: ConnectionDefaults,
     #[serde(default, skip_serializing_if = "is_zero")]
     starts_at: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_boot: Option<Uuid>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -590,6 +618,7 @@ impl BatchTarget {
             jumps: host.jumps().to_vec(),
             connection,
             starts_at: 0,
+            resume_boot: None,
         })
     }
 
@@ -619,6 +648,7 @@ impl BatchTarget {
             jumps,
             connection,
             starts_at: 0,
+            resume_boot: None,
         };
         target.validate()?;
         Ok(target)
@@ -706,9 +736,18 @@ impl BatchTarget {
         self.starts_at
     }
 
+    /// When retrying an interrupted reboot, only verify its outcome.
+    #[must_use]
+    pub fn resume_boot(&self) -> Option<Uuid> {
+        self.resume_boot
+    }
+
     /// The same target starting at another step.
     #[must_use]
     pub fn with_start_step(mut self, step: u32) -> Self {
+        if self.starts_at != step {
+            self.resume_boot = None;
+        }
         self.starts_at = step;
         self
     }
@@ -775,7 +814,10 @@ impl BatchTask {
             .enumerate()
             .map(|(index, command)| {
                 check_command(index + 1, &command)?;
-                Ok(BatchStep { command })
+                Ok(BatchStep {
+                    command,
+                    maintenance: None,
+                })
             })
             .collect()
     }
@@ -812,6 +854,12 @@ impl BatchTask {
         }
         for (index, step) in self.steps.iter().enumerate() {
             check_command(index + 1, step.command())?;
+            if step
+                .operation()
+                .is_some_and(|kind| kind.command() != step.command())
+            {
+                return Err(BatchProblem::InvalidMaintenance);
+            }
         }
         let mut seen = std::collections::BTreeSet::new();
         for target in &self.targets {
@@ -828,6 +876,14 @@ impl BatchTask {
                     step: start,
                     steps: self.steps.len(),
                 });
+            }
+            if let Some(id) = target.resume_boot()
+                && (id.is_nil()
+                    || !self.steps[start as usize]
+                        .operation()
+                        .is_some_and(MaintenanceStep::reboots))
+            {
+                return Err(BatchProblem::InvalidMaintenance);
             }
         }
         Ok(())
@@ -879,6 +935,13 @@ impl BatchTask {
     #[must_use]
     pub fn on_failure(&self) -> FailurePolicy {
         self.on_failure
+    }
+
+    /// Preserve the source run when rebuilding a retry in the editor.
+    #[must_use]
+    pub fn with_retry_origin(mut self, origin: BatchRunId) -> Self {
+        self.retry_of = Some(origin);
+        self
     }
 
     /// The earlier run this task retries, when it is a retry.
@@ -956,7 +1019,9 @@ impl BatchTask {
             let Some(first) = host.first_unfinished_step() else {
                 continue;
             };
-            targets.push(host.target().clone().with_start_step(first));
+            let mut target = host.target().clone().with_start_step(first);
+            target.resume_boot = host.steps()[first as usize].boot_id;
+            targets.push(target);
         }
         if targets.is_empty() {
             return Err(BatchProblem::NothingToRetry);
@@ -1008,6 +1073,8 @@ impl ConfirmedBatch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<Uuid>,
     index: u32,
     state: StepState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1119,6 +1186,9 @@ impl BatchRun {
                     .iter()
                     .enumerate()
                     .map(|(index, _)| StepRun {
+                        boot_id: (index as u32 == target.starts_at())
+                            .then(|| target.resume_boot())
+                            .flatten(),
                         index: index as u32,
                         state: if (index as u32) < target.starts_at() {
                             StepState::AlreadyDone
@@ -1268,6 +1338,32 @@ impl BatchRun {
                     .find(|record| record.target.host_id() == *host)
                     .ok_or(BatchProblem::UnknownTarget)?;
                 record.state = *state;
+            }
+            BatchEventKind::RebootWaiting {
+                host,
+                step,
+                boot_id,
+            } => {
+                if boot_id.is_nil()
+                    || !self
+                        .task
+                        .steps()
+                        .get(*step as usize)
+                        .and_then(BatchStep::operation)
+                        .is_some_and(MaintenanceStep::reboots)
+                {
+                    return Err(BatchProblem::InvalidMaintenance);
+                }
+                let record = self
+                    .hosts
+                    .iter_mut()
+                    .find(|record| record.target.host_id() == *host)
+                    .ok_or(BatchProblem::UnknownTarget)?;
+                record
+                    .step_mut(*step)
+                    .ok_or(BatchProblem::UnknownTarget)?
+                    .boot_id = Some(*boot_id);
+                record.state = HostState::Connecting;
             }
             BatchEventKind::TrustPending { host, .. } => {
                 let record = self
@@ -1539,6 +1635,7 @@ impl BatchEvent {
     pub fn host(&self) -> Option<HostId> {
         match &self.kind {
             BatchEventKind::HostState { host, .. }
+            | BatchEventKind::RebootWaiting { host, .. }
             | BatchEventKind::TrustPending { host, .. }
             | BatchEventKind::ProxyPending { host, .. }
             | BatchEventKind::TrustDecided { host, .. }
@@ -1576,8 +1673,20 @@ pub enum BatchEventKind {
         /// The state it moved to.
         state: HostState,
     },
+    /// A reboot has been requested. Save the old ID so retries never issue it twice.
+    RebootWaiting {
+        /// Target host.
+        host: HostId,
+        /// Reboot step.
+        step: u32,
+        /// The boot observed before the reboot.
+        boot_id: Uuid,
+    },
     /// An unknown host identity is waiting for the user. Only this host waits.
     TrustPending {
+        /// Previous fingerprint for a changed key. Missing for a new key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<String>,
         /// Which host.
         host: HostId,
         /// The host name, for a reader of the log.
@@ -1671,6 +1780,50 @@ mod tests {
 
     fn event(seq: u64, kind: BatchEventKind) -> BatchEvent {
         BatchEvent::new(seq, 1_700_000_000, kind)
+    }
+
+    #[test]
+    fn ordinary_commands_never_inherit_reboot_or_checkpoint_semantics() {
+        let legacy: BatchStep = serde_json::from_str(r#"{"command":"systemctl reboot"}"#).unwrap();
+        assert_eq!(legacy.operation(), None);
+        let mut task = task(&["uptime"], &[&host("alpha")]);
+        task.steps[0].maintenance = Some(MaintenanceStep::Reboot);
+        assert_eq!(task.validate(), Err(BatchProblem::InvalidMaintenance));
+        task.steps[0] = legacy;
+        task.targets[0].resume_boot = Some(Uuid::from_u128(1));
+        assert_eq!(task.validate(), Err(BatchProblem::InvalidMaintenance));
+        assert!(
+            task.targets[0]
+                .clone()
+                .with_start_step(1)
+                .resume_boot()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn maintenance_commands_parse_in_a_posix_shell() {
+        use MaintenanceStep::*;
+        for op in [Inspect, Preview, Upgrade, RebootIfNeeded, Reboot, Verify] {
+            let command = op.command();
+            let body = command
+                .rsplit_once(" '")
+                .unwrap()
+                .1
+                .strip_suffix(char::from(39))
+                .unwrap();
+            for text in [command.as_str(), body] {
+                assert!(
+                    std::process::Command::new("/bin/sh")
+                        .args(["-n", "-c", text])
+                        .status()
+                        .unwrap()
+                        .success(),
+                    "{op:?}"
+                );
+            }
+        }
     }
 
     #[test]

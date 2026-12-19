@@ -1,0 +1,573 @@
+//! Linux maintenance templates, final review, and per-hop key changes.
+use super::*;
+use shellune_core::{BatchStep, BatchTask, MaintenanceStep as Op};
+
+impl ShelluneView {
+    pub(super) fn operation_name(&self, kind: Op) -> &'static str {
+        match kind {
+            Op::Inspect => self.batch_label("Inspect OS, kernel and disk", "检查系统、内核和磁盘"),
+            Op::Preview => self.batch_label("List available updates", "列出可用更新"),
+            Op::Upgrade => {
+                self.batch_label("Refresh and upgrade packages", "刷新软件源并升级软件包")
+            }
+            Op::Reboot => self.batch_label("Reboot and verify SSH", "重启并验证 SSH 登录"),
+            Op::RebootIfNeeded => {
+                self.batch_label("Reboot if requested by APT", "按需重启并验证登录")
+            }
+            Op::Verify => self.batch_label("Check packages and kernel", "检查软件包状态和运行内核"),
+        }
+    }
+
+    pub(super) fn operation_short_name(&self, kind: Op) -> &'static str {
+        match kind {
+            Op::Inspect => self.batch_label("Inspect", "检查"),
+            Op::Preview => self.batch_label("Preview", "预览"),
+            Op::Upgrade => self.batch_label("Update", "升级"),
+            Op::Reboot | Op::RebootIfNeeded => self.batch_label("Reboot", "重启"),
+            Op::Verify => self.batch_label("Verify", "验证"),
+        }
+    }
+
+    pub(super) fn step_label(&self, step: &BatchStep) -> String {
+        step.operation()
+            .map(|kind| self.operation_name(kind))
+            .unwrap_or(step.command())
+            .to_owned()
+    }
+
+    pub(super) fn maintenance_controls(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let mut group = div().flex().flex_col().gap(metrics.scale(spacing::TIGHT));
+        let operations = (0..self.batch.steps().len())
+            .filter_map(|i| self.batch.operation(i))
+            .collect::<Vec<_>>();
+        {
+            let mut templates = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .child(components::section_label(
+                    self.batch_label("Linux templates", "Linux 模板"),
+                    metrics,
+                ));
+            let active = if operations.contains(&Op::Upgrade) {
+                "batch.template.update"
+            } else if operations.contains(&Op::Preview) {
+                "batch.template.check"
+            } else if operations.len() == 1 && operations[0].reboots() {
+                "batch.template.reboot"
+            } else {
+                ""
+            };
+            let mut choices = components::segmented(metrics).flex_wrap();
+            for (id, label, steps) in [
+                (
+                    "batch.template.check",
+                    self.batch_label("Check updates", "检查更新"),
+                    &[Op::Inspect, Op::Preview][..],
+                ),
+                (
+                    "batch.template.update",
+                    self.batch_label("System update", "系统更新"),
+                    &[Op::Inspect, Op::Upgrade, Op::Verify][..],
+                ),
+                (
+                    "batch.template.reboot",
+                    self.batch_label("Reboot & verify", "重启并验证"),
+                    &[Op::Reboot][..],
+                ),
+            ] {
+                choices = choices.child(
+                    components::segment(label, active == id, metrics)
+                        .id(id)
+                        .debug_selector(move || id.to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if active != id {
+                                this.batch.add_maintenance(steps, cx);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            templates = templates.child(choices);
+            group = group.child(templates);
+            if operations.is_empty() {
+                return group;
+            }
+        }
+        let reboot = operations.iter().copied().find(|op| op.reboots());
+        if operations.contains(&Op::Upgrade) {
+            let mut choices = components::segmented(metrics).flex_wrap();
+            for (id, label, kind) in [
+                (
+                    "batch.reboot.none",
+                    self.batch_label("Skip", "不重启"),
+                    None,
+                ),
+                (
+                    "batch.reboot.auto",
+                    self.batch_label("If needed · APT", "按需 · APT"),
+                    Some(Op::RebootIfNeeded),
+                ),
+                (
+                    "batch.reboot.always",
+                    self.batch_label("Always", "始终重启"),
+                    Some(Op::Reboot),
+                ),
+            ] {
+                choices = choices.child(
+                    components::segment(label, kind == reboot, metrics)
+                        .id(id)
+                        .debug_selector(move || id.to_owned())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if kind != reboot {
+                                this.batch.set_reboot(kind, cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            group = group.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(metrics.scale(spacing::SNUG))
+                    .child(components::section_label(
+                        self.batch_label("Reboot", "重启策略"),
+                        metrics,
+                    ))
+                    .child(choices),
+            );
+        }
+        let hint = match reboot {
+            Some(Op::RebootIfNeeded) => self.batch_label(
+                "APT only. Check /run/reboot-required and verify the new boot ID within 10 min.",
+                "仅适用 APT。检查 /run/reboot-required，重启后 10 分钟内验证新启动标识。",
+            ),
+            Some(_) => self.batch_label(
+                "Requires systemd. Verify SSH and a new boot ID within 10 min.",
+                "需要 systemd，服务将中断。重启后 10 分钟内重新登录并核对启动标识。",
+            ),
+            None if operations.contains(&Op::Upgrade) => self.batch_label(
+                "APT or DNF · root or passwordless sudo. No reboot requested.",
+                "APT 或 DNF · 需要 root 或免密 sudo。不会主动重启。",
+            ),
+            _ => self.batch_label(
+                "APT uses the local index. DNF checks available updates. No packages installed.",
+                "APT 使用本地索引，DNF 查询可用更新。检查步骤不会安装软件包。",
+            ),
+        };
+        group.child(components::form_hint(hint, metrics))
+    }
+
+    pub(super) fn operation_row(&self, index: usize, op: Op, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::HALF))
+            .bg(theme::swatch(palette::SURFACE))
+            .rounded(px(radius::MEDIUM))
+            .debug_selector(move || format!("batch.operation.{index}"))
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(format!("{:02}", index + 1)),
+            )
+            .child(crate::app::icons::icon(
+                match op {
+                    Op::Inspect | Op::Preview => Icon::Search,
+                    Op::Upgrade => Icon::Download,
+                    Op::Verify => Icon::Check,
+                    _ => Icon::Refresh,
+                },
+                metrics.small_icon_size(),
+                theme::swatch(palette::ACCENT),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(self.operation_name(op)),
+            )
+            .child(
+                components::icon_only_button(Icon::Trash, metrics)
+                    .id(SharedString::from(format!(
+                        "batch.operation.remove.{index}"
+                    )))
+                    .debug_selector(move || format!("batch.operation.remove.{index}"))
+                    .tooltip(components::tooltip(copy::ux().batch_step_remove))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.batch.remove_operation(index, cx);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(super) fn review_maintenance(
+        &self,
+        task: &BatchTask,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let (header, subtitle) = self.modal_header_with_trailing(
+            Some(Icon::Server),
+            self.batch_label("Review maintenance", "核对维护任务")
+                .to_owned(),
+            None,
+            None,
+            "batch.review.close",
+            cx,
+            |this, cx| {
+                this.batch.review = None;
+                cx.notify();
+            },
+        );
+        // A resumed reboot only reads the boot ID. Do not ask for another
+        // reboot when every selected host has already reached that checkpoint.
+        let first = task
+            .targets()
+            .iter()
+            .map(|host| host.starts_at() as usize)
+            .min()
+            .unwrap_or(0);
+        let pending = |index: usize| {
+            task.targets().iter().any(|host| {
+                let start = host.starts_at() as usize;
+                index > start || (index == start && host.resume_boot().is_none())
+            })
+        };
+        let reboots = task
+            .steps()
+            .iter()
+            .enumerate()
+            .any(|(index, step)| pending(index) && step.operation().is_some_and(Op::reboots));
+        let resuming = task
+            .targets()
+            .iter()
+            .any(|host| host.resume_boot().is_some());
+        let policy = match task.on_failure() {
+            FailurePolicy::StopAfterFailure => copy::ux().batch_failure_stop,
+            FailurePolicy::SkipHost => copy::ux().batch_failure_skip,
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .px(metrics.scale(spacing::LOOSE))
+            .pb(metrics.scale(spacing::LOOSE))
+            .gap(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "batch.review".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(components::chip(
+                        format!(
+                            "{} {}",
+                            task.targets().len(),
+                            self.batch_label("hosts", "台主机")
+                        ),
+                        Tone::Neutral,
+                        metrics,
+                    ))
+                    .child(components::chip(
+                        format!(
+                            "{} {}",
+                            self.batch_label("Concurrent", "并发"),
+                            task.concurrency()
+                        ),
+                        if task.concurrency() > 1 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                        metrics,
+                    ))
+                    .child(components::form_hint(policy, metrics)),
+            );
+        if task.steps()[first..]
+            .iter()
+            .any(|s| s.operation() == Some(Op::Upgrade))
+        {
+            let warning=self.batch_label(
+                "Package updates may restart services. Check backups and maintenance windows. Requires root or passwordless sudo.",
+                "软件包升级可能重启服务。请确认备份和维护窗口，登录用户需要 root 或免密 sudo 权限。",
+            );
+            body = body.child(components::form_hint(warning, metrics));
+        }
+        if reboots || resuming {
+            let warning = if reboots {
+                self.batch_label(
+                    "Hosts may reboot. Verify changed keys independently. Pending reboot checks never repeat a recorded request.",
+                    "主机可能重启。指纹变化后请通过独立渠道核对。重试只验证已发出的重启请求。",
+                )
+            } else {
+                self.batch_label(
+                    "Verify the previous reboot and continue the remaining steps. No new reboot will be requested.",
+                    "重新登录并核对上次重启结果，再继续剩余步骤。不会再次请求重启。",
+                )
+            };
+            body = body.child(components::banner(Tone::Warning, metrics).child(warning));
+        }
+        body = body.child(components::section_label(
+            self.batch_label("Destinations", "目标主机"),
+            metrics,
+        ));
+        let mut targets = div()
+            .id("batch.review.targets")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(metrics.scale(HOSTS_MAX_HEIGHT))
+            .overflow_y_scroll();
+        for target in task.targets() {
+            let resume = if target.resume_boot().is_some() {
+                self.batch_label(" · Verify previous reboot", " · 先验证上次重启")
+            } else {
+                ""
+            };
+            targets = targets.child(div().flex_none().text_size(metrics.label_size()).child(
+                format!(
+                    "{}   {}   ·   {} {}{resume}",
+                    target.label(),
+                    target.destination(),
+                    self.batch_label("From step", "起始步骤"),
+                    target.starts_at() + 1
+                ),
+            ));
+        }
+        let expanded = self.batch.show_builtin_commands;
+        body = body.child(targets).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics.scale(spacing::SNUG))
+                .child(components::section_label(
+                    self.batch_label("Execution order", "执行顺序"),
+                    metrics,
+                ))
+                .child(
+                    components::compact_button(
+                        if expanded {
+                            self.batch_label("Hide built-in commands", "收起内置命令")
+                        } else {
+                            self.batch_label("Show built-in commands", "查看内置命令")
+                        },
+                        Variant::Secondary,
+                        metrics,
+                    )
+                    .id("batch.review.commands")
+                    .debug_selector(|| "batch.review.commands".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.batch.show_builtin_commands = !this.batch.show_builtin_commands;
+                        cx.notify();
+                    })),
+                ),
+        );
+
+        for (i, step) in task.steps().iter().enumerate().skip(first) {
+            if !pending(i) {
+                body = body.child(div().text_size(metrics.label_size()).child(format!(
+                    "{:02}   {}",
+                    i + 1,
+                    self.batch_label(
+                        "Reconnect and verify the previous reboot",
+                        "重新登录并验证上次重启"
+                    )
+                )));
+                continue;
+            }
+            let label = step
+                .operation()
+                .map(|op| self.operation_name(op))
+                .unwrap_or(self.batch_label("Custom command", "自定义命令"));
+            let mut command = step.command().to_owned();
+            if step.operation() == Some(Op::Upgrade)
+                && let Some(check) = task.steps()[i + 1..]
+                    .iter()
+                    .filter_map(BatchStep::operation)
+                    .find_map(Op::reboot_check)
+            {
+                command = format!("{check}\n{command}");
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(
+                        div()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{:02}   {label}", i + 1)),
+                    )
+                    .when(expanded || step.operation().is_none(), |item| {
+                        item.child(
+                            div()
+                                .p(metrics.scale(spacing::TIGHT))
+                                .rounded(px(radius::SMALL))
+                                .bg(theme::swatch(palette::SURFACE_SUNKEN))
+                                .whitespace_normal()
+                                .font_family(crate::app::terminal::monospace_family())
+                                .text_size(metrics.caption_size())
+                                .child(command),
+                        )
+                    }),
+            );
+        }
+        let footer = components::modal_footer(metrics)
+            .child(
+                components::button(
+                    self.batch_label("Back to editor", "返回编辑"),
+                    Variant::Secondary,
+                    metrics,
+                )
+                .id("batch.review.back")
+                .debug_selector(|| "batch.review.back".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.batch.review = None;
+                    cx.notify();
+                })),
+            )
+            .child(
+                components::button(
+                    if reboots {
+                        self.batch_label("Run with reboot", "确认执行并允许重启")
+                    } else {
+                        self.batch_label("Run task", "确认执行")
+                    },
+                    Variant::Primary,
+                    metrics,
+                )
+                .id("batch.review.start")
+                .debug_selector(|| "batch.review.start".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| this.confirm_batch(cx))),
+            );
+        self.modal(
+            window,
+            "batch.dialog",
+            BATCH_DIALOG_WIDTH,
+            ModalContent {
+                header,
+                subtitle,
+                body: body.into_any_element(),
+                footer: Some(footer),
+            },
+        )
+    }
+}
+
+impl ShelluneView {
+    pub(super) fn changed_key_review(
+        &self,
+        host: HostId,
+        label: &str,
+        previous: &str,
+        algorithm: &str,
+        fingerprint: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let fingerprint_box = |title: &'static str, value: &str| {
+            let mut lines = div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .child(components::section_label(title, metrics));
+            for bytes in value.as_bytes().chunks(52) {
+                lines = lines.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .font_family(crate::app::terminal::monospace_family())
+                        .child(String::from_utf8_lossy(bytes).into_owned()),
+                );
+            }
+            lines
+        };
+        let name = label.to_owned();
+        let key = fingerprint.to_owned();
+        let copy_key = key.clone();
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                components::compact_button(
+                    self.batch_label("Copy new key", "复制新指纹"),
+                    Variant::Ghost,
+                    metrics,
+                )
+                .id("batch.key.copy")
+                .debug_selector(|| "batch.key.copy".into())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_key.clone()))
+                })),
+            )
+            .child(
+                components::compact_button(
+                    self.batch_label("Reject", "拒绝登录"),
+                    Variant::Secondary,
+                    metrics,
+                )
+                .id("batch.key.reject")
+                .debug_selector(|| "batch.key.reject".into())
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.answer_batch_trust(host, false, cx)),
+                ),
+            )
+            .child(
+                components::compact_button(
+                    self.batch_label("Verified · sign in", "已核对，继续登录"),
+                    Variant::Secondary,
+                    metrics,
+                )
+                .id("batch.key.accept")
+                .debug_selector(|| "batch.key.accept".into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.batch.confirm_changed_key(host, &name, &key) {
+                        this.watch_batch(cx);
+                    }
+                    cx.notify();
+                })),
+            );
+        let warning=self.batch_label(
+            "Check the new key through another trusted channel. This approval applies only to this run. Saved trust is unchanged.",
+            "请通过控制台或管理员独立核对新指纹。仅本次任务使用，不修改已保存的信任记录。",
+        );
+        components::banner(Tone::Danger, metrics)
+            .flex_col()
+            .items_start()
+            .gap(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "batch.run.key.changed".to_owned())
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.batch_label("SSH host key changed", "SSH 主机指纹已变化")),
+            )
+            .child(format!("{label} · {algorithm}"))
+            .child(components::form_hint(warning, metrics))
+            .child(fingerprint_box(
+                self.batch_label("Previously trusted", "原指纹"),
+                previous,
+            ))
+            .child(fingerprint_box(
+                self.batch_label("Presented now", "新指纹"),
+                fingerprint,
+            ))
+            .child(actions)
+    }
+}
