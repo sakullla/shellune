@@ -157,8 +157,10 @@ impl ShelluneView {
                 return group;
             }
         }
-        let reboot = operations.iter().copied().find(|op| op.reboots());
-        if operations.contains(&Op::Upgrade) {
+        let mut reboots = operations.iter().copied().filter(|op| op.reboots());
+        let reboot = reboots.next();
+        let multiple = reboots.next().is_some();
+        if operations.contains(&Op::Upgrade) || multiple {
             let mut choices = components::segmented(metrics).flex_wrap();
             for (id, label, kind) in [
                 (
@@ -178,11 +180,11 @@ impl ShelluneView {
                 ),
             ] {
                 choices = choices.child(
-                    components::segment(label, kind == reboot, metrics)
+                    components::segment(label, !multiple && kind == reboot, metrics)
                         .id(id)
                         .debug_selector(move || id.to_owned())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if kind != reboot {
+                            if multiple || kind != reboot {
                                 this.batch.set_reboot(kind, cx);
                                 cx.notify();
                             }
@@ -203,6 +205,10 @@ impl ShelluneView {
             );
         }
         let hint = match reboot {
+            _ if multiple => self.batch_label(
+                "Multiple reboot steps. A policy replaces them all at the first reboot position. Skip removes them all.",
+                "有多个重启步骤。选择策略会将它们合并到首次重启的位置。选择「不重启」会全部移除。",
+            ),
             Some(Op::RebootIfNeeded) => self.batch_label(
                 "APT only. Check /run/reboot-required and verify the new boot ID within 10 min.",
                 "仅适用 APT。检查 /run/reboot-required，重启后 10 分钟内验证新启动标识。",

@@ -188,7 +188,7 @@ impl ShelluneView {
             l("Delete template?", "删除模板？")
         } else if b.preview.is_some() {
             l("Preview task template", "预览任务模板")
-        } else if b.origin == Origin::Draft {
+        } else if b.origin.is_draft() {
             l("Manage task templates", "管理任务模板")
         } else {
             l("New task", "新建任务")
@@ -276,7 +276,7 @@ impl ShelluneView {
                     m,
                     cx,
                 ));
-                let label = if b.origin == Origin::Draft {
+                let label = if b.origin.is_draft() {
                     l("Replace steps & settings", "确认替换步骤与策略")
                 } else {
                     l("Create draft", "创建草稿")
@@ -294,7 +294,7 @@ impl ShelluneView {
                 m,
                 cx,
             ));
-            if b.origin == Origin::Draft {
+            if b.origin.is_draft() {
                 footer = footer.child(b.button(
                     "batch.templates.from_draft",
                     l("Save draft as template", "将草稿另存为模板"),
@@ -497,7 +497,7 @@ impl ShelluneView {
                 ));
         }
         body = body.child(manage);
-        if b.origin == Origin::Draft {
+        if b.origin.is_draft() {
             body = body.child(components::form_hint(
                 format!(
                     "{} · {} · {}",
@@ -540,7 +540,7 @@ impl ShelluneView {
             }
             body = body.child(components::section_label(l("New steps", "替换为"), m));
         }
-        let targets: Vec<_> = if b.origin == Origin::Draft {
+        let targets: Vec<_> = if b.origin.is_draft() {
             self.batch.template_targets().collect()
         } else {
             Vec::new()
@@ -578,34 +578,38 @@ impl ShelluneView {
         {
             body = body.child(self.commands_button(b, cx));
         }
-        match p.expand(entry, cx) {
-            Ok(steps) => {
-                for (i, step) in steps.iter().enumerate() {
-                    let label = step
-                        .operation()
-                        .map_or(l("Command", "命令"), |op| self.operation_name(op));
-                    body = body.child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(format!("{:02}   {label}", i + 1)),
-                    );
-                    if b.expanded || step.operation().is_none() {
-                        body = body.child(
-                            command_text(step.command().into(), m)
-                                .debug_selector(move || format!("batch.templates.preview.{i}")),
-                        );
-                    }
-                }
-            }
+        let expanded = match p.expand(entry, cx) {
+            Ok(steps) => Some(steps),
             Err(err) => {
                 body = body.child(components::form_hint(self.definition_error(err), m));
-                for (i, step) in entry.steps.iter().enumerate() {
-                    let original = match step {
-                        Step::Command { text, .. } => text.clone(),
-                        Step::Maintenance(op) => self.operation_name(*op).into(),
-                    };
-                    body = body.child(command_text(format!("{:02}   {original}", i + 1), m));
+                None
+            }
+        };
+        for (i, step) in entry.steps.iter().enumerate() {
+            let (label, command) = match step {
+                Step::Command { text, .. } => (
+                    l("Command", "命令"),
+                    Some(
+                        expanded
+                            .as_ref()
+                            .map_or(text.as_str(), |steps| steps[i].command())
+                            .to_owned(),
+                    ),
+                ),
+                Step::Maintenance(op) => {
+                    (self.operation_name(*op), b.expanded.then(|| op.command()))
                 }
+            };
+            body = body.child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("{:02}   {label}", i + 1)),
+            );
+            if let Some(command) = command {
+                body = body.child(
+                    command_text(command, m)
+                        .debug_selector(move || format!("batch.templates.preview.{i}")),
+                );
             }
         }
         body

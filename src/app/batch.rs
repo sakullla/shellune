@@ -1252,6 +1252,10 @@ impl BatchCenter {
         self.concurrency = None;
         self.name = None;
         self.retry_of = None;
+        self.targets.clear();
+        self.candidates.clear();
+        self.current_results.clear();
+        self.template_targets.clear();
         self.active = None;
         self.store = None;
         self.refused.clear();
@@ -1352,8 +1356,16 @@ impl BatchCenter {
                 .get(&field.entity_id())
                 .is_some_and(|op| op.reboots())
         }) {
-            let field = self.steps.remove(index);
-            self.operations.remove(&field.entity_id());
+            // Personal templates can include multiple restart steps. The policy
+            // applies to the entire task, preserving the first restart position.
+            self.steps.retain(|field| {
+                let id = field.entity_id();
+                if self.operations.get(&id).is_some_and(|op| op.reboots()) {
+                    self.operations.remove(&id);
+                    return false;
+                }
+                true
+            });
             if let Some(kind) = kind {
                 self.append_step(&BatchStep::maintenance(kind), cx);
                 let step = self.steps.pop().expect("appended step");

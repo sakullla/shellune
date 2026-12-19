@@ -465,10 +465,18 @@ async fn batch_template_palette_checks_for_changed_entries_and_never_runs(cx: &m
     seed(&dir.store(), batch_hosts());
     let t = parameterized_template();
     Library::update(dir.store().root(), None, Some(t.clone())).unwrap();
-    let (view, cx) = hosts_view(cx, dir.store());
-    cx.update(|window, app| view.update(app, |v, cx| v.toggle_palette(window, cx)));
+    let (view, cx) = snippet_view(cx, &dir);
+    let session = live_remote(cx, &view);
+    cx.simulate_input("echo unfinished");
     cx.run_until_parked();
+    let pending = snippet_sent(cx, &view, session);
+    assert!(pending.ends_with(b"echo unfinished"));
+    let terminal_focus = cx.update(|window, app| window.focused(app));
+    go(cx, crate::app::actions::OpenPalette);
     cx.simulate_input("UniqueServiceReview");
+    press_key(cx, "enter");
+    press_key(cx, "escape");
+    cx.update(|_, app| assert!(view.read(app).palette_open()));
     press_key(cx, "enter");
     type_into(cx, "batch.templates.value.0", "httpd");
     Library::update(dir.store().root(), Some(&t), None).unwrap();
@@ -480,7 +488,164 @@ async fn batch_template_palette_checks_for_changed_entries_and_never_runs(cx: &m
         assert!(panel.template_browser.is_some());
     });
     press_key(cx, "escape");
-    cx.update(|_, app| assert!(!view.read(app).batch_panel().view().is_open()));
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert!(!v.batch_panel().view().is_open());
+        assert!(v.palette_open());
+        assert!(
+            v.palette_titles().is_empty(),
+            "refresh the original search after deletion"
+        );
+    });
+    press_key(cx, "escape");
+    cx.update(|window, app| {
+        assert!(!view.read(app).palette_open());
+        assert!(terminal_focus.is_some() && window.focused(app) == terminal_focus);
+    });
+    assert_eq!(snippet_sent(cx, &view, session), pending);
+}
+
+#[gpui::test]
+async fn batch_palette_preview_returns_to_filtered_results_then_the_draft(cx: &mut TestAppContext) {
+    use shellune_storage::batch_templates::Library;
+    let dir = TempDir::new("batch-template-palette-draft");
+    seed(&dir.store(), batch_hosts());
+    let t = parameterized_template();
+    let mut other = parameterized_template();
+    other.name = "Second probe".into();
+    Library::update(dir.store().root(), None, Some(t)).unwrap();
+    Library::update(dir.store().root(), None, Some(other)).unwrap();
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_batch(cx, &view, 1);
+    write_commands(cx, &["uptime"]);
+    let draft_focus = cx.update(|window, app| window.focused(app));
+    cx.update(|window, app| view.update(app, |v, cx| v.toggle_palette(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_input("UniqueServiceReview");
+    press_key(cx, "down");
+    let palette_focus = cx.update(|window, app| window.focused(app));
+    let chosen = cx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.palette_titles().len(), 2);
+        v.palette_selected_title().unwrap()
+    });
+    for _ in 0..2 {
+        press_key(cx, "enter");
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert!(!v.palette_open());
+            assert!(v.batch_panel().template_browser.is_some());
+        });
+        press_key(cx, "escape");
+        cx.update(|window, app| {
+            let v = view.read(app);
+            assert!(v.palette_open());
+            assert!(v.batch_panel().template_browser.is_none());
+            assert_eq!(v.palette_titles().len(), 2);
+            assert_eq!(v.palette_selected_title().unwrap(), chosen);
+            assert!(palette_focus.is_some() && window.focused(app) == palette_focus);
+        });
+    }
+    cx.simulate_input("ZZZZZZZZ");
+    cx.run_until_parked();
+    cx.update(|_, app| assert!(view.read(app).palette_titles().is_empty()));
+    press_key(cx, "escape");
+    cx.update(|window, app| {
+        let v = view.read(app);
+        assert!(!v.palette_open());
+        assert!(draft_focus.is_some() && window.focused(app) == draft_focus);
+        assert_eq!(v.batch_panel().commands(app), ["uptime"]);
+        assert_eq!(v.batch_panel().target_count(), 1);
+        assert!(!v.batch_panel().has_active_run());
+    });
+}
+
+#[gpui::test]
+async fn cancelling_retry_at_second_step_restores_palette_templates(cx: &mut TestAppContext) {
+    use crate::app::view::batch::fixture::{HostScript, StepScript};
+    use shellune_storage::batch_templates::Library;
+    let dir = TempDir::new("batch-template-palette-retry");
+    seed(&dir.store(), batch_hosts());
+    Library::update(dir.store().root(), None, Some(parameterized_template())).unwrap();
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_batch(cx, &view, 1);
+    write_commands(cx, &["uptime", "date"]);
+    let script = HostScript::new(vec![StepScript::ok("up"), StepScript::failing(1, "failed")]);
+    let _gate = cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.capture_batch_start(fixture_plan(&["build-01"], script), cx)
+                .1
+        })
+    });
+    assert!(settle_batch(cx, &view, |v| v
+        .batch_panel()
+        .run()
+        .is_some_and(crate::app::batch::BatchRunPage::is_finished)));
+    click(cx, "batch.run.retry");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert!(panel.is_retry());
+        assert_eq!(panel.candidates()[0].starts_at(), 1);
+    });
+    click(cx, "batch.preview.cancel");
+    cx.update(|window, app| view.update(app, |v, cx| v.toggle_palette(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_input("UniqueServiceReview");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert!(!v.batch_panel().is_retry());
+        assert_eq!(v.palette_titles().len(), 1);
+    });
+    press_key(cx, "enter");
+    cx.update(|_, app| assert!(view.read(app).batch_panel().template_browser.is_some()));
+}
+
+#[gpui::test]
+async fn batch_mixed_template_exposes_commands_before_input_and_skip_removes_all_reboots(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::{MaintenanceStep as Op, batch_templates::Step};
+    use shellune_storage::batch_templates::Library;
+    let dir = TempDir::new("batch-template-reboots");
+    seed(&dir.store(), batch_hosts());
+    let mut t = parameterized_template();
+    t.steps.splice(
+        1..1,
+        [
+            Step::Maintenance(Op::Upgrade),
+            Step::Maintenance(Op::RebootIfNeeded),
+        ],
+    );
+    t.steps
+        .extend([Step::Maintenance(Op::Reboot), Step::Maintenance(Op::Verify)]);
+    Library::update(dir.store().root(), None, Some(t)).unwrap();
+    let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(880.)));
+    preview_batch(cx, &view, 1);
+    press_key(cx, "f4");
+    click(cx, "batch.templates.row.3");
+    assert!(cx.debug_bounds("batch.templates.preview.1").is_none());
+    click(cx, "batch.templates.commands");
+    assert!(cx.debug_bounds("batch.templates.preview.1").is_some());
+    click(cx, "batch.templates.commands");
+    type_into(cx, "batch.templates.value.0", "sshd");
+    click(cx, "batch.templates.apply");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert_eq!(panel.operation(2), Some(Op::RebootIfNeeded));
+        assert_eq!(panel.operation(4), Some(Op::Reboot));
+    });
+    click(cx, "batch.reboot.none");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert!(!panel.has_active_run());
+        let task = panel.candidate(app).unwrap();
+        assert_eq!(task.steps().len(), 4);
+        assert_eq!(task.steps()[0].command(), "systemctl status sshd");
+        assert_eq!(task.steps()[1].operation(), Some(Op::Upgrade));
+        assert_eq!(task.steps()[2].command(), "journalctl -u sshd -n 50");
+        assert_eq!(task.steps()[3].operation(), Some(Op::Verify));
+    });
 }
 
 #[gpui::test]

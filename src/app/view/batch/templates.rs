@@ -1,6 +1,7 @@
 //! Separate, target-free editing and preview. The live task is left untouched
 //! until the user accepts a fully rendered, still-current template.
 use super::*;
+use crate::app::view::overlays::PaletteReturn;
 use crate::app::{palette as menu, text_field::TextField};
 use gpui::{App, Entity, FocusHandle, KeyDownEvent, ScrollAnchor, ScrollHandle};
 use shellune_core::{
@@ -14,11 +15,19 @@ mod dialog;
 
 pub(super) const BUILTIN_COUNT: usize = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Origin {
     New,
     Draft,
-    Palette,
+    Palette {
+        search: PaletteReturn,
+        opened_batch: bool,
+    },
+}
+
+impl Origin {
+    fn is_draft(&self) -> bool {
+        matches!(self, Self::Draft)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -306,6 +315,7 @@ impl ShelluneView {
     pub(in crate::app::view) fn preview_palette_template(
         &mut self,
         id: TemplateId,
+        search: PaletteReturn,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -318,16 +328,15 @@ impl ShelluneView {
         let Some(index) = self.batch.palette_templates.iter().position(|e| e.id == id) else {
             return;
         };
-        let from_palette = !self.batch.view().is_open();
-        if from_palette {
+        let opened_batch = !self.batch.view().is_open();
+        if opened_batch {
             self.close_tools_for_modal(cx);
             self.close_editors_for_replacement(cx);
             self.open_batch_library(cx);
         }
-        let origin = if from_palette {
-            Origin::Palette
-        } else {
-            Origin::New
+        let origin = Origin::Palette {
+            search,
+            opened_batch,
         };
         let entries = std::mem::take(&mut self.batch.palette_templates);
         self.open_batch_template_browser(origin, entries, None, window, cx);
@@ -473,14 +482,20 @@ impl ShelluneView {
                 {
                     p.deleting = false;
                     b.error = None;
-                } else if b.preview.take().is_some() && b.origin != Origin::Palette {
+                } else if let Origin::Palette {
+                    search,
+                    opened_batch,
+                } = &b.origin
+                {
+                    if *opened_batch {
+                        self.dismiss_batch(cx);
+                    }
+                    self.resume_template_palette(search, cx);
+                    return Ok(false);
+                } else if b.preview.take().is_some() {
                     (b.entries, b.error) = self.catalog();
                 } else {
-                    if b.origin == Origin::Palette {
-                        self.dismiss_batch(cx);
-                    } else {
-                        self.field_focus_pending = Some(b.return_focus.clone());
-                    }
+                    self.field_focus_pending = Some(b.return_focus.clone());
                     return Ok(false);
                 }
                 focus = Some(b.preview.as_ref().map_or_else(
@@ -533,10 +548,10 @@ impl ShelluneView {
                 let steps = preview
                     .expand(entry, cx)
                     .map_err(|e| self.definition_error(e))?;
-                if self.batch.is_retry() && b.origin == Origin::Draft {
+                if self.batch.is_retry() && b.origin.is_draft() {
                     return Err(copy::ux().batch_retry_note.into());
                 }
-                if b.origin != Origin::Draft {
+                if !b.origin.is_draft() {
                     let task_name = self
                         .batch
                         .name()

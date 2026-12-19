@@ -31,6 +31,14 @@ use crate::app::theme::{self, Metrics, Tone, palette as colors, radius, spacing}
 use crate::app::workspace::UnreadNotices;
 use shellune_terminal::paste_preview;
 
+/// A template preview temporarily covers the palette. Keep its actual field so
+/// the query, selection and caret survive while the result catalogue is refreshed.
+pub(super) struct PaletteReturn {
+    field: gpui::Entity<TextField>,
+    focus: Option<gpui::WeakFocusHandle>,
+    command: Command,
+}
+
 /// The tallest the palette's list grows before it scrolls, in logical pixels.
 const PALETTE_LIST_MAX_HEIGHT: f32 = 380.0;
 
@@ -226,6 +234,9 @@ impl ShelluneView {
             field
         });
         cx.observe(&field, |view, field, cx| {
+            if view.palette.as_ref() != Some(&field) {
+                return;
+            }
             let query = field.read(cx).text().to_owned();
             if view.palette_query != query {
                 view.palette_query = query;
@@ -272,6 +283,26 @@ impl ShelluneView {
         self.palette_pointer_locked = false;
         self.palette_last_mouse = None;
         cx.notify();
+    }
+
+    pub(super) fn resume_template_palette(
+        &mut self,
+        search: &PaletteReturn,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette = Some(search.field.clone());
+        self.palette_query = search.field.read(cx).text().to_owned();
+        self.palette_focus_return = search.focus.clone();
+        self.batch.palette_templates = self.batch_palette_templates();
+        self.palette_cache = self.palette_entries();
+        let results = self.palette_results();
+        self.palette_selected = results
+            .iter()
+            .position(|entry| entry.command == search.command)
+            .unwrap_or(0);
+        self.palette_pointer_locked = true;
+        self.palette_reveal(&results, cx);
+        self.field_focus_pending = Some(search.field.read(cx).focus_handle().clone());
     }
 
     fn palette_log_state(&self, cx: &gpui::App) -> (Option<SessionId>, Option<Command>) {
@@ -1439,6 +1470,15 @@ impl ShelluneView {
     /// Closes the palette and does what the entry says.
     fn run_palette(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_frecency.record(command);
+        let search = if matches!(command, Command::PreviewBatchTemplate(_)) {
+            self.palette.clone().map(|field| PaletteReturn {
+                field,
+                focus: self.palette_focus_return.clone(),
+                command,
+            })
+        } else {
+            None
+        };
         if let Some(handle) = self
             .palette_focus_return
             .as_ref()
@@ -1564,7 +1604,11 @@ impl ShelluneView {
             Command::CopyMcpConfig => self.mcp_copy_active_config_or_warn(cx),
             Command::OpenTransfers => self.open_tool(super::shell::Tool::Transfers, cx),
             Command::OpenBatchTasks => self.open_batch_tool(cx),
-            Command::PreviewBatchTemplate(id) => self.preview_palette_template(id, window, cx),
+            Command::PreviewBatchTemplate(id) => {
+                if let Some(search) = search {
+                    self.preview_palette_template(id, search, window, cx);
+                }
+            }
             Command::CloseTab(id) => self.request_close_session(id, cx),
             Command::Reconnect(id) => {
                 if self.may_reconnect_session(id) {
