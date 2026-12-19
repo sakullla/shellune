@@ -21404,7 +21404,13 @@ impl ShelluneView {
         // see, while the commands it started go on, and the page's own background
         // action is what leaves it (R19, R13).
         if self.batch.view().is_open() {
-            self.dismiss_batch(cx);
+            if self.batch.view() == crate::app::batch::BatchCenterView::History
+                && self.batch.stored_open().is_some()
+            {
+                self.back_to_history_list(cx);
+            } else {
+                self.dismiss_batch(cx);
+            }
             return true;
         }
         if self.custom_shell_open {

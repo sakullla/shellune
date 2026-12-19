@@ -693,6 +693,24 @@ impl ShelluneView {
         cx.notify();
     }
 
+    pub(super) fn back_to_history_list(&mut self, cx: &mut Context<Self>) {
+        self.batch.close_history_entry();
+        self.field_focus_pending = Some(self.batch_history_search.read(cx).focus_handle().clone());
+        cx.notify();
+    }
+
+    fn preview_history_retry(&mut self, id: shellune_core::BatchRunId, cx: &mut Context<Self>) {
+        // View filters never restrict the original set of unfinished steps.
+        match self.batch.retry_saved(cx, id) {
+            Ok(()) => {
+                self.reset_target_browser(cx);
+                self.field_focus_pending = Some(self.root_focus.clone());
+            }
+            Err(problem) => self.batch.set_problem(problem),
+        }
+        cx.notify();
+    }
+
     fn set_history_host_filter(&mut self, clear: bool, cx: &mut Context<Self>) {
         let query = if clear {
             String::new()
@@ -765,6 +783,17 @@ impl ShelluneView {
         use crate::app::batch::BatchCenterView;
         if self.batch.template_browser.is_some() {
             return self.template_key(event, window, cx);
+        }
+        if self.batch.view().is_open()
+            && self.batch.review.is_none()
+            && !event.keystroke.modifiers.modified()
+            && event.keystroke.key == "f6"
+        {
+            self.batch.close_history_entry();
+            self.open_batch_history(cx);
+            self.field_focus_pending =
+                Some(self.batch_history_search.read(cx).focus_handle().clone());
+            return true;
         }
         if !event.keystroke.modifiers.modified() && event.keystroke.key == "f4" {
             match self.batch.view() {
@@ -847,16 +876,17 @@ impl ShelluneView {
                 }
             }
             BatchCenterView::History => {
-                if self.batch.stored_open().is_some() {
+                if let Some(id) = self.batch.stored_open() {
                     if event.keystroke.modifiers.modified() {
                         return false;
                     }
                     return match event.keystroke.key.as_str() {
                         "escape" => {
-                            self.batch.close_history_entry();
-                            self.field_focus_pending =
-                                Some(self.batch_history_search.read(cx).focus_handle().clone());
-                            cx.notify();
+                            self.back_to_history_list(cx);
+                            true
+                        }
+                        "r" if !event.is_held => {
+                            self.preview_history_retry(id, cx);
                             true
                         }
                         "f" if !event.is_held => {
@@ -889,6 +919,19 @@ impl ShelluneView {
                         }
                         _ => false,
                     };
+                }
+                if event.keystroke.key == "f7" && !event.keystroke.modifiers.modified() {
+                    let next = self
+                        .batch
+                        .history_filter()
+                        .and_then(|state| HISTORY_FILTERS.iter().position(|&item| item == state))
+                        .map_or(0, |i| i + 1);
+                    self.batch
+                        .set_history_filter(HISTORY_FILTERS.get(next).copied());
+                    self.batch_history_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                    return true;
                 }
                 let query = self.batch_history_search.read(cx).text().to_owned();
                 let visible: Vec<_> = self
@@ -1067,6 +1110,9 @@ impl ShelluneView {
                 components::segment(label, selected, metrics)
                     .id(id)
                     .debug_selector(move || id.to_owned())
+                    .when(surface == BatchCenterView::History, |segment| {
+                        segment.tooltip(components::tooltip(format!("{label} · F6")))
+                    })
                     .when(!selected, |segment| {
                         segment.cursor_pointer().on_click(cx.listener(
                             move |this, _event, _window, cx| {
@@ -1569,7 +1615,10 @@ impl ShelluneView {
                     .items_center()
                     .flex_wrap()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .child(components::section_label(ux.batch_history_filter, metrics))
+                    .child(components::section_label(
+                        format!("{} · F7", ux.batch_history_filter),
+                        metrics,
+                    ))
                     .child(filters)
                     .child(
                         div()
@@ -1586,6 +1635,28 @@ impl ShelluneView {
             .into_iter()
             .map(crate::app::batch::HistoryEntry::id)
             .collect();
+        let unreadable = self
+            .batch
+            .history()
+            .entries()
+            .iter()
+            .filter(|entry| entry.summary().is_none())
+            .count();
+        if unreadable > 0 {
+            column = column.child(
+                components::form_hint(
+                    format!(
+                        "{} · {unreadable}",
+                        self.batch_label(
+                            "Unreadable summaries excluded from host search",
+                            "摘要无法读取，未参与主机搜索"
+                        )
+                    ),
+                    metrics,
+                )
+                .debug_selector(|| "batch.history.unreadable_count".into()),
+            );
+        }
         if entries.is_empty() {
             let has_filter = !query.trim().is_empty() || self.batch.history_filter().is_some();
             if has_filter && !self.batch.history().entries().is_empty() {
@@ -1792,8 +1863,7 @@ impl ShelluneView {
                             .id("batch.history.back")
                             .debug_selector(|| "batch.history.back".to_owned())
                             .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.batch.close_history_entry();
-                                cx.notify();
+                                this.back_to_history_list(cx);
                             })),
                     )
                     .when(!self.batch.history_host_query.is_empty(), |bar| {
@@ -1879,17 +1949,12 @@ impl ShelluneView {
                         )
                         .id("batch.history.retry")
                         .debug_selector(|| "batch.history.retry".to_owned())
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                // The retry is a new definition and goes through the
-                                // editor and its confirmation; nothing starts here (R22).
-                                match this.batch.retry_saved(cx, id) {
-                                    Ok(()) => this.reset_target_browser(cx),
-                                    Err(problem) => this.batch.set_problem(problem),
-                                }
-                                cx.notify();
-                            },
-                        )),
+                        .tooltip(components::tooltip(
+                            self.batch_label("Preview retry (R)", "预览重试 (R)"),
+                        ))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.preview_history_retry(id, cx)),
+                        ),
                     ),
             );
         column = column.children(selected.and_then(|host| run.host(host)).and_then(|record| {

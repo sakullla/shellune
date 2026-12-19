@@ -75,16 +75,23 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> bool {
         let field = self.batch_target_search.read(cx);
-        if !field.focus_handle().is_focused(window) || event.keystroke.modifiers.modified() {
+        let reviewing = self.batch.is_retry() && self.root_focus.is_focused(window);
+        if !(reviewing || field.focus_handle().is_focused(window))
+            || event.keystroke.modifiers.modified()
+        {
             return false;
         }
         let delta = match event.keystroke.key.as_str() {
             "up" => -1,
             "down" => 1,
-            "enter" => 0,
+            "enter" if !reviewing => 0,
             _ => return false,
         };
-        let visible = self.batch.visible_targets(field.text());
+        let compact = !self.batch_targets_expanded
+            && window.viewport_size().width < self.metrics().scale(TWO_COLUMN_MIN_WIDTH);
+        let visible = self
+            .batch
+            .visible_targets(if compact { "" } else { field.text() });
         if visible.is_empty() {
             return true;
         }
@@ -128,7 +135,9 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let count = self.batch.target_count();
-        if !wide && !self.batch_targets_expanded {
+        let retry = self.batch.is_retry();
+        let compact = !wide && !self.batch_targets_expanded;
+        if compact && !retry {
             return div()
                 .flex()
                 .items_center()
@@ -140,22 +149,18 @@ impl ShelluneView {
                     components::badge(count, Tone::Accent, metrics)
                         .debug_selector(|| "batch.targets.count".into()),
                 )
-                .child(components::form_hint(
-                    if self.batch.is_retry() {
-                        ux.batch_run_retry
-                    } else {
-                        self.batch.scope().label(ux)
-                    },
-                    metrics,
-                ))
+                .child(components::form_hint(self.batch.scope().label(ux), metrics))
                 .child(self.toggle_target_browser(cx));
         }
         let search = self.batch_target_search.read(cx);
-        let visible = self.batch.visible_targets(search.text());
-        let focused = search.focus_handle().is_focused(window);
+        // The retry summary always lists the full selection even after a search.
+        let visible = self
+            .batch
+            .visible_targets(if compact { "" } else { search.text() });
+        let focused = search.focus_handle().is_focused(window)
+            || (retry && self.root_focus.is_focused(window));
         let hidden = count.saturating_sub(visible.iter().filter(|(_, checked)| *checked).count());
         let only = self.batch.selected_only();
-        let retry = self.batch.is_retry();
         let mut column = div()
             .flex()
             .flex_col()
@@ -253,23 +258,25 @@ impl ShelluneView {
             this.batch.clear_targets();
             cx.notify();
         }));
-        column = column
-            .child(
-                div()
-                    .w_full()
-                    .debug_selector(|| "batch.targets.search".into())
-                    .child(self.batch_target_search.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .justify_between()
-                    .child(toggle)
-                    .child(selected_only)
-                    .child(clear),
-            );
+        if !compact {
+            column = column
+                .child(
+                    div()
+                        .w_full()
+                        .debug_selector(|| "batch.targets.search".into())
+                        .child(self.batch_target_search.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .justify_between()
+                        .child(toggle)
+                        .child(selected_only)
+                        .child(clear),
+                );
+        }
         if hidden > 0 {
             column = column.child(
                 components::form_hint(
@@ -304,15 +311,17 @@ impl ShelluneView {
                         let weak = weak.clone();
                         let destination = target.destination();
                         let missing = view.book.host(id).is_none();
-                        let reason = if missing {
-                            Some(ux.batch_reason_missing_host.to_owned())
-                        } else if retry {
-                            Some(copy::fill(
-                                ux.batch_run_step,
-                                &[("index", &(target.starts_at() + 1).to_string())],
-                            ))
+                        let start = target.starts_at() + 1;
+                        let reason = if retry {
+                            let step =
+                                copy::fill(ux.batch_run_step, &[("index", &start.to_string())]);
+                            Some(if missing {
+                                format!("{} · {step}", ux.batch_reason_missing_host)
+                            } else {
+                                step
+                            })
                         } else {
-                            None
+                            missing.then(|| ux.batch_reason_missing_host.to_owned())
                         };
                         let label = target.label().to_owned();
                         let tooltip = format!("{label} · {destination}");
@@ -371,6 +380,11 @@ impl ShelluneView {
                                         if missing { Tone::Warning } else { Tone::Accent },
                                         metrics,
                                     )
+                                    .when(retry, |chip| {
+                                        chip.debug_selector(move || {
+                                            format!("batch.retry.target.{index}.step.{start}")
+                                        })
+                                    })
                                 }))
                                 .into_any_element(),
                         )

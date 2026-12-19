@@ -831,12 +831,41 @@ async fn history_limits_the_view_to_snapshot_matches_but_retries_all_unfinished_
     }
     run.move_to(RunState::Interrupted).unwrap();
     store.save_run(&run).unwrap();
+    std::fs::write(store.run_path(BatchRunId::new()), b"broken").unwrap();
     let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(720.)));
-    cx.update(|_, app| view.update(app, |view, cx| view.capture_batch_history(cx)));
+    cx.update(|_, app| {
+        app.bind_keys(key_bindings(Platform::current()));
+        view.update(app, |v, cx| v.set_capture_locale(Locale::English, cx));
+    });
     cx.run_until_parked();
+    press_key(cx, palette_keystroke());
+    cx.simulate_input("Batch task");
+    press_key(cx, "enter");
+    press_key(cx, "f6");
+    cx.simulate_input("BUILD-01");
+    press_key(cx, "f7");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert_eq!(panel.history_filter(), Some(RunState::Completed));
+        assert!(panel.history_filtered("BUILD-01").is_empty());
+    });
+    assert_fits_inside(
+        bounds_of(cx, "batch.history.unreadable_count"),
+        size(px(1120.), px(720.)),
+        "unreadable summaries",
+    );
+    for _ in 0..3 {
+        press_key(cx, "f7");
+    }
+    cx.update(|_, app| {
+        assert_eq!(
+            view.read(app).batch_panel().history_filter(),
+            Some(RunState::Interrupted)
+        )
+    });
     let chosen =
         |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).batch_panel().stored_host());
-    type_into(cx, "batch.history.search", "BUILD-01");
+
     press_key(cx, "enter");
     assert_eq!(chosen(cx), Some(ids[0]));
     click(cx, "batch.history.failed_only");
@@ -873,7 +902,15 @@ async fn history_limits_the_view_to_snapshot_matches_but_retries_all_unfinished_
     press_key(cx, "escape");
     press_key(cx, "enter");
     assert_eq!(chosen(cx), Some(ids[1]));
-    click(cx, "batch.history.retry");
+    press_key(cx, "r");
+    for id in ["batch.retry.target.0.step.2", "batch.retry.target.1.step.1"] {
+        let chip = bounds_of(cx, id);
+        assert_fits_inside(chip, narrow_window(), id);
+        assert!(
+            chip.bottom() <= bounds_of(cx, "batch.dialog.body").bottom(),
+            "{id} is visible"
+        );
+    }
     cx.update(|_, app| {
         let panel = view.read(app).batch_panel();
         let pending: Vec<_> = panel
@@ -882,6 +919,16 @@ async fn history_limits_the_view_to_snapshot_matches_but_retries_all_unfinished_
             .map(|t| (t.host_id(), t.starts_at()))
             .collect();
         assert_eq!(pending, [(ids[1], 1), (ids[2], 0)]);
+        assert!(!panel.has_active_run());
+    });
+    // Return to the same snapshot through the keyboard and check the click path too.
+    press_key(cx, "f6");
+    press_key(cx, "enter");
+    assert_eq!(chosen(cx), Some(ids[1]));
+    click(cx, "batch.history.retry");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert_eq!(panel.target_count(), 2);
         assert!(!panel.has_active_run());
     });
     press_key(cx, "escape");

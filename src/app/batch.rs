@@ -2320,6 +2320,7 @@ impl BatchCenter {
 
     /// Closes the detail of a stored run and goes back to the list.
     pub fn close_history_entry(&mut self) {
+        self.problem = None;
         self.history_open = None;
         self.history_host = None;
         self.history_detail = None;
