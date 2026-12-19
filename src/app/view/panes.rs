@@ -3352,18 +3352,30 @@ impl ShelluneView {
         if !self.contains_search_source(source, cx) {
             return false;
         }
-        let Some(pane_id) = self.workspace.layout().tabs().iter().find_map(|tab| {
+        let Some((pane_id, hidden)) = self.workspace.layout().tabs().iter().find_map(|tab| {
             let mut leaves = Vec::new();
             collect_leaves(tab.root(), &mut leaves);
             leaves
                 .into_iter()
                 .find(|leaf| leaf.session() == Some(id))
-                .map(|leaf| leaf.id())
+                .map(|leaf| {
+                    (
+                        leaf.id(),
+                        tab.zoomed().is_some_and(|zoomed| zoomed != leaf.id()),
+                    )
+                })
         }) else {
             return false;
         };
         self.activate_in(id, window, cx);
-        // Route zoom to a previously hidden sibling as well.
-        self.active == Some(id) && self.workspace.layout_mut().focus_pane(pane_id)
+        if self.active != Some(id) || !self.workspace.layout_mut().focus_pane(pane_id) {
+            return false;
+        }
+        // focus_pane transfers zoom. Restore the hidden pane's split width so
+        // reflow cannot move the selected match to a different column.
+        if hidden {
+            self.workspace.layout_mut().toggle_zoom();
+        }
+        true
     }
 }

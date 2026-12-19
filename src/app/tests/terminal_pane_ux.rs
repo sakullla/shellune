@@ -1771,13 +1771,8 @@ async fn the_grid_size_is_stated_by_the_font_size_and_its_press_does_nothing_at_
     assert_eq!(sent_bytes(&pane, cx), before, "and writes nothing");
 }
 
-#[gpui::test]
-async fn window_search_jumps_to_the_exact_split_and_preserves_other_queries(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("window-search-split");
-    let (view, cx, first, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
-    let left = live_remote_second(cx, &view, first);
+fn add_window_search_split(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> SessionId {
+    let sources = cx.update(|_, app| view.read(app).search_sources(app).len());
     cx.update(|window, app| {
         view.update(app, |view, cx| {
             view.split_active_for_test(SplitAxis::LeftRight, window, cx);
@@ -1793,7 +1788,8 @@ async fn window_search_jumps_to_the_exact_split_and_preserves_other_queries(
     });
     assert_eq!(
         cx.update(|_, app| view.read(app).search_sources(app).len()),
-        2
+        sources,
+        "a waiting split is excluded from window search"
     );
     cx.update(|_, app| view.update(app, |view, cx| view.connect_leaf_for_test(waiting, cx)));
     cx.run_until_parked();
@@ -1810,13 +1806,79 @@ async fn window_search_jumps_to_the_exact_split_and_preserves_other_queries(
         })
     });
     cx.run_until_parked();
-    let right = cx.update(|_, app| {
+    cx.update(|_, app| {
         view.read(app)
             .leaf_snapshot_for_test(waiting)
             .unwrap()
             .2
             .unwrap()
+    })
+}
+
+#[gpui::test]
+async fn window_search_reveals_a_hidden_split_without_reflowing_the_selected_match(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("window-search-zoom");
+    let (view, cx, left, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
+    let right = add_window_search_split(cx, &view);
+    let [origin, target] =
+        cx.update(|_, app| [left, right].map(|id| view.read(app).pane_of(id).unwrap().clone()));
+    let cols = cx.update(|window, app| {
+        view.update(app, |view, cx| view.activate_in(left, window, cx));
+        target.update(app, |pane, cx| {
+            let cols = pane.grid().cols;
+            // Both hits start at column zero until a wider grid joins the wrapped rows.
+            let line = format!("\r\nERR{}ERR\r\n", "x".repeat(cols - 3));
+            pane.feed_for_test(line.as_bytes(), cx);
+            cols
+        })
     });
+    cx.run_until_parked();
+    cx.dispatch_action(crate::app::actions::ZoomPane);
+    cx.run_until_parked();
+    let zoomed = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            view.read(app)
+                .workspace()
+                .layout()
+                .active_tab()
+                .unwrap()
+                .zoomed()
+        })
+    };
+    assert!(zoomed(cx).is_some());
+    let sent = sent_bytes(&origin, cx);
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.simulate_keystrokes("alt-w");
+    cx.simulate_input("ERR");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(right)
+    );
+    assert_eq!(
+        search_state_of(&target, cx).note,
+        SearchNote::Position {
+            position: 2,
+            total: 2
+        }
+    );
+    assert_eq!(cx.update(|_, app| target.read(app).grid().cols), cols);
+    assert_eq!(zoomed(cx), None);
+    assert_eq!(sent_bytes(&origin, cx), sent);
+}
+
+#[gpui::test]
+async fn window_search_jumps_to_the_exact_split_and_preserves_other_queries(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("window-search-split");
+    let (view, cx, first, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
+    let left = live_remote_second(cx, &view, first);
+    let right = add_window_search_split(cx, &view);
     let [origin, target, other] = cx.update(|_, app| {
         [first, left, right].map(|id| view.read(app).pane_of(id).unwrap().clone())
     });
