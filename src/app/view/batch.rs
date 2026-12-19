@@ -685,12 +685,39 @@ impl ShelluneView {
         id: shellune_core::BatchRunId,
         cx: &mut Context<Self>,
     ) {
-        self.batch_history_hosts_scroll
-            .scroll_to_item(0, ScrollStrategy::Top);
-        if let Err(problem) = self.batch.open_history_entry(id) {
+        let query = self.batch_history_search.read(cx).text();
+        if let Err(problem) = self.batch.open_history_entry(id, query) {
             self.batch.set_problem(problem);
         }
+        self.reveal_stored_host();
         cx.notify();
+    }
+
+    fn set_history_host_filter(&mut self, clear: bool, cx: &mut Context<Self>) {
+        let query = if clear {
+            String::new()
+        } else {
+            self.batch.history_host_query.clone()
+        };
+        let failed = self.batch.history_failed_only;
+        self.batch
+            .filter_stored_hosts(&query, if clear { failed } else { !failed });
+        self.reveal_stored_host();
+        cx.notify();
+    }
+
+    fn reveal_stored_host(&self) {
+        let Some(run) = self.batch.stored_summary() else {
+            return;
+        };
+        let index = run
+            .hosts()
+            .iter()
+            .filter(|h| self.batch.includes_stored_host(h))
+            .position(|h| Some(h.target().host_id()) == self.batch.stored_host())
+            .unwrap_or_default();
+        self.batch_history_hosts_scroll
+            .scroll_to_item(index, ScrollStrategy::Center);
     }
 
     /// Reads one host's output of the stored run that is open.
@@ -825,6 +852,21 @@ impl ShelluneView {
                         return false;
                     }
                     return match event.keystroke.key.as_str() {
+                        "escape" => {
+                            self.batch.close_history_entry();
+                            self.field_focus_pending =
+                                Some(self.batch_history_search.read(cx).focus_handle().clone());
+                            cx.notify();
+                            true
+                        }
+                        "f" if !event.is_held => {
+                            self.set_history_host_filter(false, cx);
+                            true
+                        }
+                        "backspace" if !self.batch.history_host_query.is_empty() => {
+                            self.set_history_host_filter(true, cx);
+                            true
+                        }
                         "down" => {
                             if let Some((host, next)) = self.batch.next_stored_host_index(1) {
                                 self.select_stored_host(host, cx);
@@ -1680,12 +1722,16 @@ impl ShelluneView {
             )],
         );
         let selected = self.batch.stored_host();
-        let failed: Vec<_> = run
-            .hosts()
+        let rows = self.batch.stored_rows();
+        let failed: Vec<_> = rows
             .iter()
             .enumerate()
-            .filter(|(_, host)| BatchHostFilter::Failed.matches(host.state()))
-            .map(|(index, host)| (index, host.target().host_id()))
+            .filter_map(|(position, &index)| {
+                let host = &run.hosts()[index];
+                BatchHostFilter::Failed
+                    .matches(host.state())
+                    .then_some((position, host.target().host_id()))
+            })
             .collect();
         let next_failure = (!failed.is_empty()).then(|| {
             let i = failed
@@ -1750,6 +1796,55 @@ impl ShelluneView {
                                 cx.notify();
                             })),
                     )
+                    .when(!self.batch.history_host_query.is_empty(), |bar| {
+                        bar.child(
+                            components::compact_button(
+                                format!(
+                                    "{} · {} ×",
+                                    self.batch_label("Host", "主机"),
+                                    self.batch
+                                        .history_host_query
+                                        .chars()
+                                        .take(24)
+                                        .collect::<String>()
+                                ),
+                                Variant::Secondary,
+                                metrics,
+                            )
+                            .id("batch.history.clear_host")
+                            .tooltip(components::tooltip(format!(
+                                "{} · {}",
+                                self.batch_label(
+                                    "Clear host filter (Backspace)",
+                                    "清除主机筛选 (Backspace)"
+                                ),
+                                self.batch.history_host_query
+                            )))
+                            .debug_selector(|| "batch.history.clear_host".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_history_host_filter(true, cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        components::compact_button(
+                            self.batch_label("Failed or interrupted hosts", "失败或中断的主机"),
+                            if self.batch.history_failed_only {
+                                Variant::Primary
+                            } else {
+                                Variant::Secondary
+                            },
+                            metrics,
+                        )
+                        .id("batch.history.failed_only")
+                        .tooltip(components::tooltip(
+                            self.batch_label("Toggle host filter (F)", "切换主机筛选 (F)"),
+                        ))
+                        .debug_selector(|| "batch.history.failed_only".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_history_host_filter(false, cx);
+                        })),
+                    )
                     .children(next_failure.map(|(index, host)| {
                         components::compact_button(
                             format!(
@@ -1769,10 +1864,23 @@ impl ShelluneView {
                         }))
                     }))
                     .child(
-                        components::compact_button(ux.batch_run_retry, Variant::Secondary, metrics)
-                            .id("batch.history.retry")
-                            .debug_selector(|| "batch.history.retry".to_owned())
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                        components::compact_button(
+                            format!(
+                                "{} · {}",
+                                ux.batch_run_retry,
+                                run.hosts()
+                                    .iter()
+                                    .filter(|host| host.state() != HostState::Succeeded
+                                        && host.first_unfinished_step().is_some())
+                                    .count()
+                            ),
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("batch.history.retry")
+                        .debug_selector(|| "batch.history.retry".to_owned())
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
                                 // The retry is a new definition and goes through the
                                 // editor and its confirmation; nothing starts here (R22).
                                 match this.batch.retry_saved(cx, id) {
@@ -1780,10 +1888,55 @@ impl ShelluneView {
                                     Err(problem) => this.batch.set_problem(problem),
                                 }
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     ),
             );
-        let count = run.hosts().len();
+        column = column.children(selected.and_then(|host| run.host(host)).and_then(|record| {
+            if !BatchHostFilter::Failed.matches(record.state()) {
+                return None;
+            }
+            let step = record
+                .steps()
+                .iter()
+                .find(|step| matches!(step.state(), StepState::Failed | StepState::Interrupted))
+                .or_else(|| {
+                    record
+                        .steps()
+                        .iter()
+                        .find(|step| !step.state().is_successful())
+                })?;
+            let index = step.index();
+            let mut label = vec![
+                record.target().label().to_owned(),
+                copy::fill(ux.batch_run_step, &[("index", &(index + 1).to_string())]),
+                host_state_text(record.state(), ux).to_owned(),
+            ];
+            if let Some(code) = step.exit() {
+                label.push(copy::fill(ux.batch_exit, &[("code", &code.to_string())]));
+            }
+            if let Some(reason) = step.detail().or_else(|| record.detail()) {
+                label.push(redact_batch_text(reason));
+            }
+            Some(
+                div()
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::DANGER))
+                    .whitespace_normal()
+                    .debug_selector(move || format!("batch.history.problem_step.{index}"))
+                    .child(label.join(" · ")),
+            )
+        }));
+        let count = rows.len();
+        if count == 0 {
+            return column.child(
+                components::form_hint(
+                    self.batch_label("No hosts match these filters", "没有符合筛选条件的主机"),
+                    metrics,
+                )
+                .debug_selector(|| "batch.history.no_matching_hosts".into()),
+            );
+        }
         let row_height = metrics.scale(HISTORY_HOST_ROW_HEIGHT);
         let list_height =
             (row_height * count as f32).min(metrics.scale(if self.batch_output_expanded {
@@ -1800,10 +1953,8 @@ impl ShelluneView {
                 return Vec::new();
             };
             let mut items: Vec<AnyElement> = Vec::with_capacity(range.len());
-            for index in range {
-                let Some(host) = run.hosts().get(index) else {
-                    continue;
-                };
+            for &index in &rows[range] {
+                let host = &run.hosts()[index];
                 let host_id = host.target().host_id();
                 let mut steps = div()
                     .flex()
@@ -4575,6 +4726,7 @@ fn batch_history_row_element(
                 .debug_selector(move || format!("batch.history.open.{index}"))
                 .on_click(move |_event, _window, cx| {
                     let _ = weak_open.update(cx, |this, cx| {
+                        this.batch.select_history_row(index);
                         this.open_stored_batch(id, cx);
                     });
                 }),

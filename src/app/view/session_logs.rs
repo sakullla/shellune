@@ -466,6 +466,32 @@ impl ShelluneView {
             Some(Ok(Some(hit))) if hit.highlight.start == 0 && &hit.text[hit.highlight.clone()] == expected)
     }
 
+    /// Keep the completion queued until both transitions have run in one update.
+    #[cfg(test)]
+    pub(crate) fn switch_during_log_search_for_test(&mut self, cx: &mut Context<Self>) {
+        self.preview_session_log(0, cx);
+        self.session_log_action(Action::Find, cx);
+        self.log_browser
+            .as_mut()
+            .unwrap()
+            .find
+            .as_mut()
+            .unwrap()
+            .query = "error".into();
+        self.find_in_log(0, cx);
+        self.session_log_action(Action::Back, cx);
+        self.preview_session_log(1, cx);
+        self.session_log_action(Action::Find, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_search_is_empty_for_test(&self) -> bool {
+        self.log_browser
+            .as_ref()
+            .and_then(|b| b.find.as_ref())
+            .is_some_and(|f| f.result.is_none() && f.query.is_empty())
+    }
+
     #[cfg(test)]
     pub(crate) fn log_match_for_test(&self) -> Option<(usize, usize, u64)> {
         let find = self.log_browser.as_ref()?.find.as_ref()?;

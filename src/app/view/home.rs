@@ -2831,6 +2831,20 @@ impl ShelluneView {
                             },
                         )),
                     )
+                    .child(
+                        components::menu_entry(
+                            self.templates_title(),
+                            "hosts.more.templates",
+                            Some(Icon::Grid),
+                            true,
+                            false,
+                            metrics,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_home_menu(cx);
+                            this.open_templates(cx);
+                        })),
+                    )
                     .child(components::menu_divider(metrics))
                     .child(
                         components::menu_entry(

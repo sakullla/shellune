@@ -770,3 +770,120 @@ async fn batch_template_saved_from_a_task_keeps_the_definition_but_never_its_tar
     });
     assert_eq!(store.load_tasks_upgrading().unwrap().tasks(), &[saved]);
 }
+
+#[gpui::test]
+async fn history_limits_the_view_to_snapshot_matches_but_retries_all_unfinished_work(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::{
+        BatchEventKind as E, BatchRun, BatchRunId, HostState, RunState, StepState,
+    };
+    let dir = TempDir::new("history-host-filter");
+    let mut hosts = batch_hosts();
+    let targets = hosts
+        .iter()
+        .map(|host| shellune_core::BatchTarget::snapshot(host, Default::default()).unwrap())
+        .collect();
+    hosts[0].set_name("renamed").unwrap();
+    hosts[1].set_address("192.0.2.99").unwrap();
+    seed(&dir.store(), hosts);
+    let store = shellune_storage::BatchStore::at(dir.store().root());
+    let steps =
+        shellune_core::BatchTask::steps_from_commands(["uptime".to_owned(), "df -h /".to_owned()])
+            .unwrap();
+    let task = shellune_core::BatchTask::new(steps, targets, 2).unwrap();
+    let mut run = BatchRun::planned(&task.confirm(1).unwrap(), BatchRunId::new(), 1);
+    let ids: Vec<_> = run.hosts().iter().map(|h| h.target().host_id()).collect();
+
+    for (i, state) in [
+        HostState::Succeeded,
+        HostState::Failed,
+        HostState::Interrupted,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let host = ids[i];
+        if i < 2 {
+            for step in 0..2 {
+                let failed = i == 1 && step == 1;
+                run.apply_kind(&E::StepStarted { host, step }).unwrap();
+                run.apply_kind(&E::StepFinished {
+                    host,
+                    step,
+                    state: if failed {
+                        StepState::Failed
+                    } else {
+                        StepState::Succeeded
+                    },
+                    exit: Some(if failed { 3 } else { 0 }),
+                    detail: None,
+                })
+                .unwrap();
+            }
+        }
+        run.apply_kind(&E::HostFinished {
+            host,
+            state,
+            detail: (i == 2).then(|| "Session interrupted".to_owned()),
+        })
+        .unwrap();
+    }
+    run.move_to(RunState::Interrupted).unwrap();
+    store.save_run(&run).unwrap();
+    let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(720.)));
+    cx.update(|_, app| view.update(app, |view, cx| view.capture_batch_history(cx)));
+    cx.run_until_parked();
+    let chosen =
+        |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).batch_panel().stored_host());
+    type_into(cx, "batch.history.search", "BUILD-01");
+    press_key(cx, "enter");
+    assert_eq!(chosen(cx), Some(ids[0]));
+    click(cx, "batch.history.failed_only");
+    assert_eq!(chosen(cx), None);
+    press_key(cx, "f");
+    assert_eq!(chosen(cx), Some(ids[0]));
+    click(cx, "batch.history.back");
+    clear_field(cx, "batch.history.search", 8);
+    type_into(cx, "batch.history.search", "192.0.2.24");
+    press_key(cx, "enter");
+    assert_eq!(chosen(cx), Some(ids[1]));
+    assert!(cx.debug_bounds("batch.history.problem_step.1").is_some());
+    cx.simulate_resize(narrow_window());
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_capture_locale(Locale::Chinese, cx);
+            v.set_theme_choice_for_test(theme::ThemeChoice::Dark, cx);
+            v.set_zoom_for_test(theme::Zoom::Comfortable, cx);
+        })
+    });
+    cx.run_until_parked();
+    for selector in [
+        "batch.history.problem_step.1",
+        "batch.history.retry",
+        "batch.history.clear_host",
+    ] {
+        assert_fits_inside(bounds_of(cx, selector), narrow_window(), selector);
+    }
+    click(cx, "batch.history.clear_host");
+    click(cx, "batch.history.next_failure");
+    assert_eq!(chosen(cx), Some(ids[2]));
+    press_key(cx, "up");
+    assert_eq!(chosen(cx), Some(ids[1]));
+    press_key(cx, "escape");
+    press_key(cx, "enter");
+    assert_eq!(chosen(cx), Some(ids[1]));
+    click(cx, "batch.history.retry");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        let pending: Vec<_> = panel
+            .targets()
+            .iter()
+            .map(|t| (t.host_id(), t.starts_at()))
+            .collect();
+        assert_eq!(pending, [(ids[1], 1), (ids[2], 0)]);
+        assert!(!panel.has_active_run());
+    });
+    press_key(cx, "escape");
+    assert!(!cx.update(|_, app| view.read(app).batch_panel().has_active_run()));
+}

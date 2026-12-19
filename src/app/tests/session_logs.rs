@@ -687,3 +687,44 @@ async fn log_search_navigates_decoded_matches_and_preserves_the_list(cx: &mut Te
         assert!(cx.update(|_, app| view.read(app).log_preview_unavailable_for_test()));
     }
 }
+
+#[gpui::test]
+async fn switching_records_discards_a_pending_log_search(cx: &mut TestAppContext) {
+    let dir = TempDir::new("logs-switch-pending");
+    SessionLogs::update(&dir.path(), |logs| {
+        for (target, text) in [("a", "error error"), ("b", "new output")] {
+            let path = dir.path().join(format!("{target}.log"));
+            std::fs::write(&path, text).unwrap();
+            logs.entries.push(LogEntry {
+                proxy_host_id: None,
+                source: "session".into(),
+                target: target.into(),
+                started_at: 1_700_000_000,
+                path,
+                raw: false,
+                outcome: LogOutcome::Saved,
+            });
+        }
+    })
+    .unwrap();
+    let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.open_session_logs(None, cx);
+            view.switch_during_log_search_for_test(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(view.read(app).log_search_is_empty_for_test());
+        assert_eq!(
+            view.read(app).session_logs_for_test().unwrap().1,
+            Some("new output")
+        );
+    });
+    type_into(cx, "logs.find_field", "new");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).log_match_for_test()),
+        Some((0, 1, 1))
+    );
+}

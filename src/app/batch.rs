@@ -978,6 +978,8 @@ pub struct BatchCenter {
     history_open: Option<BatchRunId>,
     /// The host of that run whose output is on screen.
     history_host: Option<HostId>,
+    pub(crate) history_host_query: String,
+    pub(crate) history_failed_only: bool,
     /// That host's output and step times, read once from the log.
     history_detail: Option<StoredDetail>,
     /// The saved task the user asked to delete, waiting for the answer.
@@ -1031,6 +1033,8 @@ impl BatchCenter {
             history_filter: None,
             history_open: None,
             history_host: None,
+            history_host_query: String::new(),
+            history_failed_only: false,
             history_detail: None,
             library_confirm: None,
             library_selected: 0,
@@ -2023,33 +2027,54 @@ impl BatchCenter {
         Some(next)
     }
 
-    /// Steps the selected host in an open stored run up or down.
-    #[allow(dead_code)]
-    pub fn next_stored_host(&self, delta: isize, limit: usize) -> Option<HostId> {
-        let run = self.stored_summary()?;
-        let ids: Vec<HostId> = run
-            .hosts()
-            .iter()
-            .take(limit)
-            .map(|host| host.target().host_id())
-            .collect();
-        if ids.is_empty() {
-            return None;
+    /// Derive the detail selection from the historical targets, never the current host book.
+    /// The task list query stays untouched when a host constraint is cleared.
+    pub(crate) fn filter_stored_hosts(&mut self, query: &str, failed_only: bool) {
+        self.history_host_query = query.trim().to_lowercase();
+        self.history_failed_only = failed_only;
+        let Some(run) = self.stored_summary() else {
+            return;
+        };
+        let mut candidates = run.hosts().iter().filter(|h| self.includes_stored_host(h));
+        let first = candidates.next();
+        let selected = first
+            .filter(|h| BatchHostFilter::Failed.matches(h.state()))
+            .or_else(|| candidates.find(|h| BatchHostFilter::Failed.matches(h.state())))
+            .or(first)
+            .map(|h| h.target().host_id());
+        self.history_host = None;
+        self.history_detail = None;
+        self.problem = None;
+        if let Some(host) = selected
+            && let Err(error) = self.open_stored_host(host)
+        {
+            self.problem = Some(error);
         }
-        let at = self
-            .history_host
-            .and_then(|sel| ids.iter().position(|id| *id == sel))
-            .unwrap_or(0);
-        let next = crate::app::palette::step(at, delta, ids.len());
-        Some(ids[next])
     }
 
-    /// Steps the selected host in an open stored run across all hosts, returning `(host_id, index)`.
+    pub(crate) fn includes_stored_host(&self, host: &shellune_core::HostRun) -> bool {
+        (!self.history_failed_only || BatchHostFilter::Failed.matches(host.state()))
+            && (self.history_host_query.is_empty()
+                || matches_stored_target(host.target(), &self.history_host_query))
+    }
+
+    pub(crate) fn stored_rows(&self) -> Vec<usize> {
+        self.stored_summary().map_or_else(Vec::new, |run| {
+            run.hosts()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| self.includes_stored_host(h).then_some(i))
+                .collect()
+        })
+    }
+
+    /// Returns the next matching host and its position in the filtered list.
     pub fn next_stored_host_index(&self, delta: isize) -> Option<(HostId, usize)> {
         let run = self.stored_summary()?;
         let ids: Vec<HostId> = run
             .hosts()
             .iter()
+            .filter(|host| self.includes_stored_host(host))
             .map(|host| host.target().host_id())
             .collect();
         if ids.is_empty() {
@@ -2092,6 +2117,11 @@ impl BatchCenter {
             .filter(|entry| {
                 needle.is_empty()
                     || entry.id().to_string().to_lowercase().contains(&needle)
+                    || entry.summary().is_some_and(|run| {
+                        run.hosts()
+                            .iter()
+                            .any(|host| matches_stored_target(host.target(), &needle))
+                    })
                     || entry
                         .summary()
                         .and_then(|run| run.task().name())
@@ -2104,6 +2134,11 @@ impl BatchCenter {
     pub fn set_problem(&mut self, problem: impl Into<String>) {
         self.problem = Some(problem.into());
     }
+}
+
+fn matches_stored_target(target: &BatchTarget, needle: &str) -> bool {
+    target.label().to_lowercase().contains(needle)
+        || target.address().to_lowercase().contains(needle)
 }
 
 impl Default for BatchCenter {
@@ -2264,31 +2299,22 @@ impl BatchCenter {
     ///
     /// Returns the reason the run is not in the history, or the reason its summary
     /// could not be read.
-    pub fn open_history_entry(&mut self, id: BatchRunId) -> Result<(), String> {
+    pub fn open_history_entry(&mut self, id: BatchRunId, query: &str) -> Result<(), String> {
         let Some(entry) = self.history.entry(id) else {
             return Err(format!("the stored run {id} is not in the history"));
         };
         if let Some(problem) = entry.problem() {
             return Err(problem.to_owned());
         }
+        let needle = query.trim().to_lowercase();
+        let by_host = !needle.is_empty()
+            && entry.summary().is_some_and(|run| {
+                run.hosts()
+                    .iter()
+                    .any(|host| matches_stored_target(host.target(), &needle))
+            });
         self.history_open = Some(id);
-        // The first host is chosen for the user, because the page has to show something
-        // in its output pane and an empty pane reads as "this host printed nothing".
-        self.history_host = entry
-            .summary()
-            .and_then(|run| run.hosts().first())
-            .map(|host| host.target().host_id());
-        self.history_detail = None;
-        self.problem = None;
-        if let Some(host) = self.history_host {
-            // The first host is chosen for the user before the log is read, so a read
-            // that fails has to be said here: dropping it would leave the detail empty,
-            // and an empty detail reads as "this host printed nothing" when the truth is
-            // that the log could not be read.
-            if let Err(error) = self.open_stored_host(host) {
-                self.problem = Some(error);
-            }
-        }
+        self.filter_stored_hosts(if by_host { query } else { "" }, false);
         Ok(())
     }
 
@@ -2330,8 +2356,10 @@ impl BatchCenter {
         let Some(run) = self.history_open else {
             return Err("no stored run is open".to_owned());
         };
-        let detail = self.stored_detail(run, host, MAX_HISTORY_LOG_BYTES)?;
         self.history_host = Some(host);
+        self.history_detail = None;
+        self.problem = None;
+        let detail = self.stored_detail(run, host, MAX_HISTORY_LOG_BYTES)?;
         self.history_detail = Some(detail);
         Ok(())
     }

@@ -966,6 +966,15 @@ impl ShelluneView {
             current: false,
         });
         entries.push(Entry {
+            command: Command::OpenLayoutTemplates,
+            group: Group::Actions,
+            title: self.templates_title().to_owned(),
+            detail: strings.nav_hosts.to_owned(),
+            shortcut: None,
+            icon: Icon::Grid,
+            current: false,
+        });
+        entries.push(Entry {
             command: Command::NewWindow,
             group: Group::Actions,
             title: strings.new_window.to_owned(),
@@ -1603,6 +1612,7 @@ impl ShelluneView {
             Command::ToggleMcpServer => self.set_mcp_enabled(!self.mcp.is_running(), cx),
             Command::CopyMcpConfig => self.mcp_copy_active_config_or_warn(cx),
             Command::OpenTransfers => self.open_tool(super::shell::Tool::Transfers, cx),
+            Command::OpenLayoutTemplates => self.open_templates(cx),
             Command::OpenBatchTasks => self.open_batch_tool(cx),
             Command::PreviewBatchTemplate(id) => {
                 if let Some(search) = search {

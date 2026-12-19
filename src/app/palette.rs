@@ -200,6 +200,7 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::ToggleMcpServer => "action:toggle_mcp_server".to_owned(),
         Command::CopyMcpConfig => "action:copy_mcp_config".to_owned(),
         Command::OpenTransfers => "action:open_transfers".to_owned(),
+        Command::OpenLayoutTemplates => "action:layout_templates".to_owned(),
         Command::OpenBatchTasks => "action:open_batch_tasks".to_owned(),
         Command::SplitRight => "action:split_right".to_owned(),
         Command::SplitDown => "action:split_down".to_owned(),
@@ -303,6 +304,8 @@ pub enum Command {
     CopyMcpConfig,
     /// Opens the global file transfers dialog.
     OpenTransfers,
+    /// Opens the layout manager without restoring any sessions.
+    OpenLayoutTemplates,
     /// Opens the batch tasks centre.
     OpenBatchTasks,
     /// Opens a preview of the template snapshot taken when the palette opened.

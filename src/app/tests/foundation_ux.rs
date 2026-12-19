@@ -948,7 +948,8 @@ async fn layout_templates_open_a_fresh_pending_copy_and_preserve_the_source(
     });
     main.run_until_parked();
     click(&mut main, "nav.hosts");
-    click(&mut main, "nav.templates");
+    click(&mut main, "hosts.more");
+    click(&mut main, "hosts.more.templates");
 
     let manager = cx
         .windows()
@@ -983,7 +984,8 @@ async fn layout_templates_open_a_fresh_pending_copy_and_preserve_the_source(
     // The second saved host disappears between capture and opening.
     book.remove(second.id()).unwrap();
     dir.store().save(&book).unwrap();
-    click(&mut main, "nav.templates");
+    click(&mut main, "hosts.more");
+    click(&mut main, "hosts.more.templates");
     let manager = cx
         .windows()
         .into_iter()
@@ -1037,7 +1039,8 @@ async fn layout_templates_open_a_fresh_pending_copy_and_preserve_the_source(
         "the two windows do not share pane ids"
     );
 
-    click(&mut main, "nav.templates");
+    click(&mut main, "hosts.more");
+    click(&mut main, "hosts.more.templates");
     let manager = cx
         .windows()
         .into_iter()
@@ -1089,7 +1092,8 @@ async fn layout_templates_require_explicit_empty_slots_and_allow_a_one_time_choi
     });
     main.run_until_parked();
     click(&mut main, "nav.hosts");
-    click(&mut main, "nav.templates");
+    click(&mut main, "hosts.more");
+    click(&mut main, "hosts.more.templates");
     let manager = cx
         .windows()
         .into_iter()
@@ -1179,7 +1183,8 @@ fn check_protected_workspace(cx: &mut TestAppContext, original: &[u8]) {
     main.run_until_parked();
     let source = handle.root(&mut main).unwrap();
     main.update(|_, app| assert!(source.read(app).layout_error_for_test().is_some()));
-    click(&mut main, "nav.templates");
+    click(&mut main, "hosts.more");
+    click(&mut main, "hosts.more.templates");
     let manager = cx
         .windows()
         .into_iter()
@@ -1228,4 +1233,48 @@ fn check_protected_workspace(cx: &mut TestAppContext, original: &[u8]) {
         original,
         "closing the windows"
     );
+}
+
+#[gpui::test]
+async fn layout_templates_share_the_hosts_more_menu_at_large_text(app_cx: &mut TestAppContext) {
+    app_cx.update(|app| app.bind_keys(key_bindings(Platform::current())));
+    for (locale, theme) in [
+        (Locale::Chinese, theme::ThemeChoice::Dark),
+        (Locale::English, theme::ThemeChoice::Light),
+    ] {
+        let dir = TempDir::new("layout-menu");
+        seed(&dir.store(), batch_hosts());
+        let (view, cx) = hosts_view_at(app_cx, dir.store(), narrow_window());
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.set_capture_locale(locale, cx);
+                view.set_zoom_for_test(theme::Zoom::Comfortable, cx);
+                view.set_theme_choice_for_test(theme, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("nav.templates").is_none());
+        click(cx, "hosts.more");
+        let entry = bounds_of(cx, "hosts.more.templates");
+        assert_fits_inside(entry, narrow_window(), "layout menu item");
+        assert!(bounds_of(cx, "hosts.more.new_window").bottom() <= entry.top());
+        assert!(entry.bottom() <= bounds_of(cx, "hosts.import").top());
+        press_key(cx, "escape");
+        click(cx, "hosts.more");
+        if locale == Locale::Chinese {
+            click(cx, "hosts.more.templates");
+            cx.update(|_, app| assert!(!view.read(app).home_menu_open()));
+        } else {
+            press_key(cx, "escape");
+            press_key(cx, palette_keystroke());
+            assert!(cx.update(|_, app| view.read(app).palette_open()));
+            cx.simulate_input("Layout templates");
+            cx.run_until_parked();
+            cx.update(|_, app| assert_eq!(view.read(app).palette_titles(), ["Layout templates"]));
+            press_key(cx, "enter");
+            cx.update(|_, app| assert!(!view.read(app).palette_open()));
+        }
+        assert_eq!(app_cx.windows().len(), 2);
+        close_test_windows(app_cx);
+    }
 }

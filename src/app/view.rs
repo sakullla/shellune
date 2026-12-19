@@ -20595,6 +20595,11 @@ impl ShelluneView {
                 .log_browser
                 .as_ref()
                 .is_some_and(|dialog| dialog.search.read(cx).focus_handle() == handle)
+            || self
+                .batch
+                .template_browser
+                .as_ref()
+                .is_some_and(|browser| browser.owns_focus(handle))
             || handle == &self.snippet_focus
             || handle == &self.snippet_tag_focus
             || handle == &self.snippet_folder_focus
@@ -20875,6 +20880,10 @@ impl ShelluneView {
     pub(super) fn retire_batch_focus(&mut self, cx: &gpui::App) {
         self.retired_overlay_focus
             .retain(|weak| weak.upgrade().is_some());
+        if let Some(browser) = &self.batch.template_browser {
+            self.retired_overlay_focus
+                .extend(browser.handles().map(|focus| focus.downgrade()));
+        }
         for field in self.batch.steps() {
             self.retired_overlay_focus
                 .push(field.read(cx).focus_handle().downgrade());
