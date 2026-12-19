@@ -448,7 +448,7 @@ async fn escape_closes_the_session_submenu_before_the_telnet_question(cx: &mut T
 }
 
 #[gpui::test]
-async fn host_card_shortcuts_follow_hover_and_the_keyboard_without_starting_a_session(
+async fn host_card_shortcuts_are_always_available_without_starting_a_session(
     cx: &mut TestAppContext,
 ) {
     let dir = TempDir::new("host-card-tools");
@@ -472,10 +472,15 @@ async fn host_card_shortcuts_follow_hover_and_the_keyboard_without_starting_a_se
     );
     let ids = cx.update(|_, app| view.read(app).connectable_host_rows());
     hover(cx, "hosts.search");
-    assert!(cx.debug_bounds("hosts.edit.0").is_none());
-    hover(cx, "hosts.row.0");
-    let edit = bounds_of(cx, "hosts.edit.0").center();
-    hover(cx, "hosts.edit.0");
+    for key in [
+        "hosts.edit.0",
+        "hosts.duplicate.0",
+        "hosts.delete.0",
+        "hosts.connect.0",
+        "hosts.connection.edit.0",
+    ] {
+        assert!(cx.debug_bounds(key).is_some(), "{key} without hover");
+    }
     click(cx, "hosts.edit.0");
     assert_eq!(
         cx.update(|_, app| view.read(app).hosts_state().draft().unwrap().editing()),
@@ -513,11 +518,11 @@ async fn host_card_shortcuts_follow_hover_and_the_keyboard_without_starting_a_se
         assert_eq!(view.hosts_cursor(), Some(ids[1].1));
         assert!(view.open_tabs().is_empty());
     });
-    // GPUI retains old debug bounds. A press without a preceding mouse
-    // move tests the hidden button's actual event handler instead.
-    cx.simulate_click(edit, Modifiers::default());
-    cx.run_until_parked();
-    assert!(cx.update(|_, app| view.read(app).hosts_state().draft().is_none()));
+    click(cx, "hosts.edit.0");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_state().draft().unwrap().editing()),
+        Some(ids[0].1)
+    );
 }
 
 #[gpui::test]
@@ -575,18 +580,20 @@ async fn host_card_shortcuts_copy_without_credentials_or_history(cx: &mut TestAp
 }
 
 #[gpui::test]
-async fn host_card_shortcuts_collapse_into_more_on_tight_cards(cx: &mut TestAppContext) {
+async fn host_card_shortcuts_stay_visible_on_tight_cards(cx: &mut TestAppContext) {
     let (view, cx) = chrome_window(cx, narrow_window(), Locale::Chinese, Zoom::Comfortable);
     // Even a single column can fall below its usual minimum with the
     // sidebar pinned open. The primary action and More must still fit.
     click(cx, "home.sidebar.toggle");
     hover(cx, "hosts.row.0");
     assert!(!cx.update(|_, app| view.read(app).home_sidebar_folded()));
-    assert!(cx.debug_bounds("hosts.edit.0").is_none());
     assert_apart(
         cx,
         &[
             "hosts.more.0",
+            "hosts.edit.0",
+            "hosts.duplicate.0",
+            "hosts.delete.0",
             "hosts.connect.0",
             "hosts.credential-missing.0",
         ],
@@ -602,7 +609,7 @@ async fn host_card_shortcuts_appear_on_keyboard_focus_without_hover(cx: &mut Tes
     cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
     hover(cx, "hosts.search");
     click(cx, "hosts.search");
-    assert!(cx.debug_bounds("hosts.edit.0").is_none());
+    assert!(cx.debug_bounds("hosts.edit.0").is_some());
     press_key(cx, "down");
     for tool in ["hosts.edit.0", "hosts.duplicate.0", "hosts.delete.0"] {
         assert!(cx.debug_bounds(tool).is_some(), "{tool} on keyboard focus");
@@ -691,9 +698,12 @@ async fn host_rows_keep_their_columns_and_manage_records_through_more(cx: &mut T
         click(cx, "hosts.layout");
     }
     assert!(cx.debug_bounds("hosts.recent.strip").is_none());
-    assert!(cx.debug_bounds("hosts.edit.0").is_none());
-    assert!(cx.debug_bounds("hosts.delete.0").is_none());
-    assert!(cx.debug_bounds("hosts.duplicate.0").is_none());
+    // GPUI retains the old card's debug bounds after the layout switch.
+    // Check the live layout and the list's own action targets below.
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_grid_columns()),
+        None
+    );
     for appearance in [theme::Appearance::Light, theme::Appearance::Dark] {
         theme::set_appearance(appearance);
         for (window, locale, zoom) in chrome_matrix() {

@@ -28226,7 +28226,7 @@ impl UpdateFixture {
             "latest.json",
             shellune_update::testing::manifest_json(
                 NEXT_VERSION,
-                Some("- Faster tabs\n- Signed updates"),
+                Some("## Changes\n\n- **Faster** tabs\n- Signed updates\n\n```sh\nshellune --version\n```"),
                 &[(key, self.server.url(name), signature)],
             ),
         );
@@ -28335,6 +28335,8 @@ async fn the_automatic_check_offers_a_new_release_and_its_chip_opens_the_card(
         "settings.card.update",
         "settings.update.available",
         "settings.update.notes",
+        "settings.update.md.0",
+        "settings.update.code_block.0",
         "settings.update.download",
         "settings.update.release-page",
     ] {
@@ -44649,7 +44651,10 @@ fn ai_provider_dirty_guard_covers_cancel_add_edit_and_main_navigation(cx: &mut T
         "Keep must restore the field focus"
     );
 
-    click(cx, "settings.ai.add");
+    // The editor now replaces the list. A second add or edit request must still
+    // respect the unsaved form, including requests from outside the page.
+    cx.update(|_, app| view.update(app, |v, cx| v.open_new_ai_provider(cx)));
+    redraw(cx);
     click(cx, "settings.ai.editor.discard");
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_provider_editor_id_for_test()),
@@ -44679,7 +44684,13 @@ fn ai_provider_dirty_guard_covers_cancel_add_edit_and_main_navigation(cx: &mut T
             );
         });
     });
-    click(cx, "settings.ai.edit.0");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let id = v.ai_providers_book_for_test().providers()[0].id();
+            v.open_edit_ai_provider(id, cx);
+        })
+    });
+    redraw(cx);
     click(cx, "settings.ai.editor.discard");
     let existing =
         cx.update(|_window, app| view.read(app).ai_providers_book_for_test().providers()[0].id());
@@ -44761,7 +44772,7 @@ fn ai_provider_pending_save_blocks_races_and_stale_completion_keeps_new_editor(
         "a pending save must not accept a different protocol"
     );
     let first = cx.update(|_window, app| view.read(app).ai_provider_editor_generation_for_test());
-    click(cx, "settings.ai.add");
+    cx.update(|_, app| view.update(app, |v, cx| v.open_new_ai_provider(cx)));
     click(cx, "nav.hosts");
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_provider_editor_generation_for_test()),

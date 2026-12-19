@@ -4035,3 +4035,133 @@ fn workspace_ux_orphan_rule_keeps_keyboard_navigation_after_cancel_and_save(
         press_key(cx, "shift-tab");
     }
 }
+
+#[gpui::test]
+fn chat_manages_and_switches_five_thousand_models_without_losing_the_draft(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-model-catalog");
+    seed(
+        &dir.store(),
+        vec![stored_host("Alpha", "10.0.0.1", 22, "qa", None)],
+    );
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let id = seed_plain_ai_providers(&dir, &["Gateway"], &server.base_url("/v1"))[0];
+    let store = shellune_storage::AiProviderStore::at(dir.path());
+    let mut book = store.load().unwrap();
+    book.set_provider_models(id, (1..5000).map(|i| format!("model-{i:04}")))
+        .unwrap();
+    store.save(&book).unwrap();
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let _session = live_remote(cx, &view);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.attach_selection_text_to_ai("attached bytes".to_owned(), cx);
+            v.set_ai_prompt_for_test("unsent", cx);
+        })
+    });
+    redraw(cx);
+    click(cx, "ai.provider.trigger");
+    assert!(cx.debug_bounds("ai.provider.pick.0").is_some());
+    assert!(cx.debug_bounds("ai.provider.pick.4999").is_none());
+    click(cx, "ai.model.manage");
+    assert!(cx.debug_bounds("ai.models.body").is_some());
+    click(cx, "settings.ai.models.toggle");
+    assert!(cx.debug_bounds("settings.ai.model.pick.4999").is_none());
+    click(cx, "settings.ai.models.filter");
+    type_here(cx, "4999");
+    click(cx, "settings.ai.model.pick.0");
+    click(cx, "settings.ai.models.toggle");
+    scroll_wholly_into_view(cx, "ai.models.body", "settings.ai.editor.extra_input");
+    click(cx, "settings.ai.editor.extra_input");
+    type_here(cx, "extra-a, extra-b");
+    scroll_wholly_into_view(cx, "ai.models.body", "settings.ai.editor.save");
+    click(cx, "settings.ai.editor.save");
+    redraw(cx);
+    let book = store.load().unwrap();
+    let provider = book.get(id).unwrap();
+    assert_eq!(provider.model(), "model-4999");
+    assert_eq!(provider.all_models().len(), 5002);
+    assert!(provider.has_model("Gateway-model"));
+    assert!(cx.update(|_, app| view.read(app).picker_open_for_test()));
+    type_here(cx, "extra-b");
+    press_key(cx, "enter");
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert!(v.ai_model_tooltip_for_test().unwrap().contains("extra-b"));
+        assert_eq!(v.ai_prompt_text_for_test(app).as_deref(), Some("unsent"));
+        assert_eq!(v.ai_context_len_for_test(), 1);
+    });
+    click(cx, "ai.provider.trigger");
+    click(cx, "ai.model.add");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_ai_provider_form_for_test(
+                "Second",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                &server.base_url("/v1"),
+                "other-model",
+                "",
+                cx,
+            )
+        })
+    });
+    redraw(cx);
+    scroll_wholly_into_view(cx, "ai.models.body", "settings.ai.editor.save");
+    click(cx, "settings.ai.editor.save");
+    redraw(cx);
+    assert_eq!(store.load().unwrap().providers().len(), 2);
+    type_here(cx, "other-model");
+    press_key(cx, "enter");
+    assert!(
+        cx.update(|_, app| view.read(app).ai_model_tooltip_for_test().unwrap())
+            .contains("other-model")
+    );
+}
+
+#[gpui::test]
+fn model_discovery_bulk_selection_is_limited_to_matching_ids(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-model-discovery-bulk");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let id = seed_plain_ai_providers(&dir, &["Gateway"], &server.base_url("/v1"))[0];
+    let data: Vec<_> = (0..5000)
+        .map(|i| serde_json::json!({"id":format!("model-{i:04}")}))
+        .collect();
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: serde_json::json!({"data":data}).to_string(),
+    });
+    let (_view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.edit.0");
+    click(cx, "settings.ai.editor.fetch_models");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cx.debug_bounds("settings.ai.models.filter").is_none()
+        && std::time::Instant::now() < deadline
+    {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(cx.debug_bounds("settings.ai.model.pick.0").is_some());
+    assert!(cx.debug_bounds("settings.ai.model.pick.4999").is_none());
+    click(cx, "settings.ai.models.filter");
+    type_here(cx, "model-49");
+    click(cx, "settings.ai.models.all");
+    click(cx, "settings.ai.model.toggle.0");
+    click(cx, "settings.ai.models.toggle");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.editor.save");
+    click(cx, "settings.ai.editor.save");
+    let book = shellune_storage::AiProviderStore::at(dir.path())
+        .load()
+        .unwrap();
+    let provider = book.get(id).unwrap();
+    assert_eq!(provider.models().len(), 99);
+    assert!(provider.has_model("model-4999"));
+    assert!(!provider.has_model("model-4900"));
+    assert!(!provider.has_model("model-4899"));
+    assert_eq!(provider.model(), "Gateway-model");
+}

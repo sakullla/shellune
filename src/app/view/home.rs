@@ -3968,8 +3968,7 @@ impl ShelluneView {
             px(0.0)
         };
         let search_query = SharedString::from(self.hosts.search().trim().to_owned());
-        let card_width =
-            grid.map(|columns| (self.home_records_width() + gap) / columns as f32 - gap);
+        let card = grid.is_some();
         let record = move |row: &SnapshotRow, height: Pixels| -> AnyElement {
             match row {
                 SnapshotRow::Host(host) => host_row_element(
@@ -3978,7 +3977,7 @@ impl ShelluneView {
                     height,
                     prefix,
                     search_query.as_ref(),
-                    card_width,
+                    card,
                     metrics,
                     strings,
                     ux,
@@ -3989,7 +3988,7 @@ impl ShelluneView {
                     &weak,
                     height,
                     search_query.as_ref(),
-                    card_width,
+                    card,
                     metrics,
                     strings,
                     ux,
@@ -5192,7 +5191,7 @@ fn record_action(
         (strings.remote_connect, copy::ux().hosts_connect_hint)
     };
     let view = weak.clone();
-    components::row_action_button(label, open || emphasized, metrics)
+    components::row_action_button(label, card || open || emphasized, metrics)
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .when(card, |btn| {
@@ -5238,12 +5237,11 @@ fn host_row_element(
     row_height: Pixels,
     prefix: &'static str,
     query: &str,
-    card_width: Option<Pixels>,
+    card: bool,
     metrics: Metrics,
     strings: &'static Strings,
     ux: &'static UxStrings,
 ) -> Stateful<Div> {
-    let card = card_width.is_some();
     let number = host.number;
     let id = host.id;
     let selected = host.selected;
@@ -5463,19 +5461,16 @@ fn host_row_element(
     .when(card, |btn| btn.size(card_tool_size));
     let more = record_more_button(format!("hosts.more.{number}"), id, weak, metrics)
         .when(card, |btn| btn.size(card_tool_size));
-    if let Some(width) = card_width {
-        let tools = (width >= metrics.scale(HOST_CARD_MIN_WIDTH)).then(|| {
-            card_tools(
-                id,
-                number,
-                "hosts",
-                cursor,
-                weak,
-                metrics,
-                strings,
-                strings.host_delete,
-            )
-        });
+    if card {
+        let tools = card_tools(
+            id,
+            number,
+            "hosts",
+            weak,
+            metrics,
+            strings,
+            strings.host_delete,
+        );
         return frame
             .child(card_head(
                 leading,
@@ -5541,12 +5536,11 @@ fn connection_row_element(
     weak: &WeakEntity<ShelluneView>,
     row_height: Pixels,
     query: &str,
-    card_width: Option<Pixels>,
+    card: bool,
     metrics: Metrics,
     strings: &'static Strings,
     ux: &'static UxStrings,
 ) -> Stateful<Div> {
-    let card = card_width.is_some();
     let number = connection.number;
     let id = connection.id;
     let cursor = connection.cursor;
@@ -5748,19 +5742,16 @@ fn connection_row_element(
     .when(card, |btn| btn.size(card_tool_size));
     let more = record_more_button(format!("hosts.connection.more.{number}"), id, weak, metrics)
         .when(card, |btn| btn.size(card_tool_size));
-    if let Some(width) = card_width {
-        let tools = (width >= metrics.scale(HOST_CARD_MIN_WIDTH)).then(|| {
-            card_tools(
-                id,
-                number,
-                "hosts.connection",
-                cursor,
-                weak,
-                metrics,
-                strings,
-                strings.connection_delete,
-            )
-        });
+    if card {
+        let tools = card_tools(
+            id,
+            number,
+            "hosts.connection",
+            weak,
+            metrics,
+            strings,
+            strings.connection_delete,
+        );
         return frame
             .child(card_head(
                 leading,
@@ -5919,14 +5910,11 @@ fn card_head(
         )
 }
 
-/// Keep space for all three actions through hover changes. Hiding their
-/// parent also suppresses the child buttons' event handlers while at rest.
-#[allow(clippy::too_many_arguments)]
+/// Cards keep their actions visible even when the pointer is elsewhere.
 fn card_tools(
     id: HostId,
     number: usize,
     prefix: &'static str,
-    cursor: bool,
     weak: &WeakEntity<ShelluneView>,
     metrics: Metrics,
     strings: &'static Strings,
@@ -5941,11 +5929,6 @@ fn card_tools(
         .flex_none()
         .items_center()
         .gap(metrics.scale(spacing::HAIRLINE))
-        .when(!cursor, |tools| {
-            tools
-                .invisible()
-                .group_hover(components::ROW_GROUP, |style| style.visible())
-        })
         .child(
             components::icon_only_button(Icon::Pencil, metrics)
                 .size(size)
@@ -5988,7 +5971,7 @@ fn card_tools(
 fn card_foot(
     facts: Div,
     hint: Option<Stateful<Div>>,
-    tools: Option<Div>,
+    tools: Div,
     connect: Stateful<Div>,
     metrics: Metrics,
 ) -> Div {
@@ -5999,7 +5982,7 @@ fn card_foot(
         .justify_end()
         .gap(metrics.scale(spacing::HAIRLINE))
         .children(hint)
-        .children(tools)
+        .child(tools)
         .child(connect);
     div()
         .flex()

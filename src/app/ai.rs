@@ -793,6 +793,37 @@ pub struct AiProviderEditor {
 }
 
 impl AiProviderEditor {
+    pub fn add_models(&mut self, ids: impl IntoIterator<Item = String>, cx: &mut gpui::App) {
+        let mut primary = self.model.read(cx).text().trim().to_owned();
+        let mut seen: std::collections::HashSet<_> = self.models.iter().cloned().collect();
+        for id in ids {
+            if id.is_empty() || id == primary || !seen.insert(id.clone()) {
+                continue;
+            }
+            if primary.is_empty() {
+                primary = id;
+                self.model
+                    .update(cx, |field, cx| field.set_text(&primary, cx));
+            } else {
+                self.models.push(id)
+            }
+        }
+    }
+
+    pub fn accept_model_input(&mut self, cx: &mut gpui::App) {
+        let raw = self.custom_model_input.read(cx).text().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        self.add_models(
+            raw.split([',', '，', '\n', ';', '；'])
+                .map(|s| s.trim().to_owned()),
+            cx,
+        );
+        self.custom_model_input
+            .update(cx, |field, cx| field.set_text("", cx));
+    }
+
     /// Whether this opening differs from its non-secret baseline or holds a new key.
     pub fn is_dirty(&self, cx: &gpui::App) -> bool {
         self.name.read(cx).text() != self.original.name
@@ -800,6 +831,7 @@ impl AiProviderEditor {
             || self.base_url.read(cx).text() != self.original.base_url
             || self.model.read(cx).text() != self.original.model
             || self.models != self.original.models
+            || !self.custom_model_input.read(cx).text().trim().is_empty()
             || self.max_output_limit.read(cx).text() != self.original.max_output_limit
             || self.reasoning_effort != self.original.reasoning_effort
             || self.clear_api_key != self.original.clear_api_key

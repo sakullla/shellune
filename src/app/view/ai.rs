@@ -88,6 +88,8 @@ const AI_SIDEBAR_BREAKPOINT: f32 = 760.0;
 const AI_SIDEBAR_ROW_ACTION_SIZE: f32 = 22.0;
 const AI_FULLSCREEN_CONTENT_MAX_WIDTH: f32 = 760.0;
 const AI_MODEL_DROPDOWN_MAX_HEIGHT: f32 = 200.0;
+const AI_MODEL_ROW_HEIGHT: f32 = 30.0;
+const AI_PROVIDER_DIALOG_WIDTH: f32 = 660.0;
 const AI_RULE_AREA_MAX_HEIGHT: f32 = 120.0;
 const AI_APPROVAL_PAYLOAD_MAX_HEIGHT: f32 = 140.0;
 const AI_APPROVAL_BODY_MAX_HEIGHT: f32 = 160.0;
@@ -236,11 +238,16 @@ fn reveal_settings_row(scroll: &gpui::ScrollHandle, row: gpui::Bounds<gpui::Pixe
     scroll.set_offset(gpui::point(offset.x, offset.y + dy));
 }
 
+pub(super) struct ModelCatalog {
+    items: Rc<Vec<PickerItem>>,
+    targets: Rc<Vec<(AiProviderId, String)>>,
+}
+
 /// Resolved `(provider, model)` binding for one conversation plus any gentle
 /// fallback notice when a previously bound provider or model was removed (R2).
 #[derive(Clone, Debug)]
-struct AiResolvedModel {
-    provider: AiProviderConfig,
+struct AiResolvedModel<'a> {
+    provider: &'a AiProviderConfig,
     model: String,
     fallback_notice: Option<String>,
 }
@@ -276,10 +283,10 @@ impl ShelluneView {
         format!("#{code} {} · {host}", provider.name())
     }
 
-    fn ai_model_label(&self, resolved: &AiResolvedModel) -> String {
+    fn ai_model_label(&self, resolved: &AiResolvedModel<'_>) -> String {
         format!(
             "{} · {}",
-            self.ai_provider_label(&resolved.provider),
+            self.ai_provider_label(resolved.provider),
             resolved.model
         )
     }
@@ -710,7 +717,7 @@ impl ShelluneView {
             deliver(Err(InlineAiFailure::NoProvider), cx);
             return;
         };
-        let provider = resolved.provider;
+        let provider = resolved.provider.clone();
         let api_key: Option<SecretString> = if provider.has_api_key() {
             match self.ai_api_key(provider.id()) {
                 Ok(key) => key,
@@ -1027,12 +1034,12 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> bool {
         use super::settings::Item;
-        if self.workspace.destination() != Destination::Settings {
+        if self.chat_models.is_none() && self.workspace.destination() != Destination::Settings {
             return false;
         }
         // Rules may have several open forms. Escape returns to navigation;
         // only each form's own Save or Cancel should consume its draft.
-        if !self.settings_nav.shows_item(Item::AiProviders) {
+        if self.chat_models.is_none() && !self.settings_nav.shows_item(Item::AiProviders) {
             return false;
         }
         if self.ai_provider_leave.is_some() {
@@ -1044,6 +1051,11 @@ impl ShelluneView {
         {
             editor.model_dropdown_open = false;
             cx.notify();
+            return true;
+        }
+        if self.chat_models.is_some() {
+            self.remember_ai_provider_editor_focus(window, cx);
+            self.leave_chat_models(cx);
             return true;
         }
         if self.ai_provider_editor.is_some() {
@@ -1374,7 +1386,7 @@ impl ShelluneView {
 
     /// Resolves the effective `(provider, model)` for `conv_id` with graceful fallback
     /// notice if a previously persisted provider or model was removed (R2).
-    fn ai_resolve_model_for(&self, conv_id: &str) -> Option<AiResolvedModel> {
+    fn ai_resolve_model_for(&self, conv_id: &str) -> Option<AiResolvedModel<'_>> {
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
         let stored_conv = self.ai_history.get(conv_id);
@@ -1391,11 +1403,10 @@ impl ShelluneView {
 
         if let Some(pid) = preferred_pid {
             if let Some(provider) = self.ai_providers.get(pid) {
-                let all_models = provider.all_models();
                 if let Some(model) = preferred_model {
-                    if all_models.iter().any(|m| m == &model) {
+                    if provider.has_model(&model) {
                         return Some(AiResolvedModel {
-                            provider: provider.clone(),
+                            provider,
                             model,
                             fallback_notice: None,
                         });
@@ -1410,13 +1421,13 @@ impl ShelluneView {
                         ],
                     );
                     return Some(AiResolvedModel {
-                        provider: provider.clone(),
+                        provider,
                         model: fallback,
                         fallback_notice: Some(notice),
                     });
                 }
                 return Some(AiResolvedModel {
-                    provider: provider.clone(),
+                    provider,
                     model: provider.model().to_owned(),
                     fallback_notice: None,
                 });
@@ -1432,7 +1443,7 @@ impl ShelluneView {
                 ],
             );
             return Some(AiResolvedModel {
-                provider: default_provider.clone(),
+                provider: default_provider,
                 model: fallback_model,
                 fallback_notice: Some(notice),
             });
@@ -1440,10 +1451,10 @@ impl ShelluneView {
 
         let default_provider = self.ai_providers.default_provider()?;
         let model = preferred_model
-            .filter(|m| default_provider.all_models().iter().any(|cand| cand == m))
+            .filter(|m| default_provider.has_model(m))
             .unwrap_or_else(|| default_provider.model().to_owned());
         Some(AiResolvedModel {
-            provider: default_provider.clone(),
+            provider: default_provider,
             model,
             fallback_notice: None,
         })
@@ -2539,7 +2550,7 @@ impl ShelluneView {
             cx.notify();
             return Err(context);
         };
-        let provider = resolved.provider;
+        let provider = resolved.provider.clone();
         let model_name = resolved.model;
         let assistant_mode = self.ai_assistant_mode_for(&conv_id);
 
@@ -5680,7 +5691,8 @@ impl ShelluneView {
         // Keep composer draft strictly isolated per conversation even after tab switches (R4).
         self.ai_sync_composer_draft(&conv_id, cx);
         let resolved_model = self.ai_resolve_model_for(&conv_id);
-        let active_provider = resolved_model.as_ref().map(|r| r.provider.clone());
+        let active_provider = resolved_model.as_ref().map(|r| r.provider.has_api_key());
+        let fallback_notice = resolved_model.and_then(|r| r.fallback_notice);
         self.ai_panel
             .sync_transcript(&conv_id, metrics.scale(AI_FOLLOW_SLACK));
         let in_chat_find_query = self.ai_in_chat_find_query(cx);
@@ -5754,10 +5766,7 @@ impl ShelluneView {
         }
 
         // Gentle non-blocking notice when a conversation's persisted provider/model was removed (R2).
-        if let Some(notice) = resolved_model
-            .as_ref()
-            .and_then(|r| r.fallback_notice.clone())
-        {
+        if let Some(notice) = fallback_notice {
             banners.push(
                 components::callout_frame(Tone::Info, "ai.model_fallback", metrics)
                     .child(
@@ -5865,10 +5874,7 @@ impl ShelluneView {
         }
 
         // Vault locked guidance when selected provider requires an encrypted API key (R5).
-        if let Some(ref provider) = active_provider
-            && provider.has_api_key()
-            && self.vault_locked()
-        {
+        if active_provider == Some(true) && self.vault_locked() {
             banners.push(
                 components::callout_frame(Tone::Warning, "ai.vault_locked", metrics)
                     .flex_wrap()
@@ -7041,8 +7047,8 @@ impl ShelluneView {
                         .id("ai.open_settings")
                         .debug_selector(|| "ai.open_settings".to_owned())
                         .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.open_ai_provider_settings(cx);
+                            |this, _event, window, cx| {
+                                this.open_chat_models(true, window, cx);
                             },
                         )),
                     ),
@@ -7059,38 +7065,59 @@ impl ShelluneView {
             let model_detail = resolved
                 .as_ref()
                 .filter(|_| multiple)
-                .map(|r| SharedString::from(self.ai_provider_label(&r.provider)));
+                .map(|r| SharedString::from(self.ai_provider_label(r.provider)));
             let model_tooltip = resolved
                 .as_ref()
                 .map(|r| SharedString::from(self.ai_model_label(r)));
 
-            let mut items: Vec<PickerItem> = Vec::new();
-            let mut targets: Vec<(AiProviderId, String)> = Vec::new();
-            for provider in self.ai_providers.providers() {
-                let all_models = provider.all_models();
-                let source = self.ai_provider_label(provider);
+            // A catalog belongs to one opening. Reuse its strings while typing or scrolling.
+            let (items, targets) = self
+                .open_picker
+                .as_ref()
+                .filter(|_| self.picker_is_open(PickerKind::AiProvider))
+                .map(|picker| {
+                    let catalog = picker.model_catalog.get_or_init(|| {
+                        let mut items: Vec<PickerItem> = Vec::new();
+                        let mut targets: Vec<(AiProviderId, String)> = Vec::new();
 
-                for (m_idx, model_name) in all_models.into_iter().enumerate() {
-                    let pick_idx = targets.len();
-                    let is_chosen = selected_pid == Some(provider.id())
-                        && selected_model.as_deref() == Some(model_name.as_str());
-                    let mut item =
-                        PickerItem::new(format!("ai.provider.pick.{pick_idx}"), model_name.clone())
-                            .tooltip(format!("{model_name} · {source}"))
-                            .chosen(is_chosen);
-                    if multiple {
-                        item = item.detail(source.clone());
-                    } else {
-                        item = item.search_alias(provider.name().to_owned());
-                    }
-                    if m_idx == 0 && self.ai_providers.default_provider_id() == Some(provider.id())
-                    {
-                        item = item.badge(strings.model_default_badge, Tone::Neutral);
-                    }
-                    items.push(item);
-                    targets.push((provider.id(), model_name));
-                }
-            }
+                        for provider in self.ai_providers.providers() {
+                            let all_models = provider.all_models();
+                            let source = self.ai_provider_label(provider);
+
+                            for (m_idx, model_name) in all_models.into_iter().enumerate() {
+                                let pick_idx = targets.len();
+                                let is_chosen = selected_pid == Some(provider.id())
+                                    && selected_model.as_deref() == Some(model_name.as_str());
+                                let mut item = PickerItem::new(
+                                    format!("ai.provider.pick.{pick_idx}"),
+                                    model_name.clone(),
+                                )
+                                .tooltip(format!("{model_name} · {source}"))
+                                .chosen(is_chosen);
+                                if multiple {
+                                    item = item.detail(source.clone());
+                                } else {
+                                    item = item.search_alias(provider.name().to_owned());
+                                }
+                                if m_idx == 0
+                                    && self.ai_providers.default_provider_id()
+                                        == Some(provider.id())
+                                {
+                                    item = item.badge(strings.model_default_badge, Tone::Neutral);
+                                }
+                                items.push(item);
+                                targets.push((provider.id(), model_name));
+                            }
+                        }
+
+                        ModelCatalog {
+                            items: Rc::new(items),
+                            targets: Rc::new(targets),
+                        }
+                    });
+                    (catalog.items.clone(), catalog.targets.clone())
+                })
+                .unwrap_or_default();
             bar = bar.child(
                 div()
                     .flex_shrink()
@@ -8683,7 +8710,7 @@ impl ShelluneView {
             .ai_providers
             .providers()
             .iter()
-            .map(|provider| provider.all_models().len())
+            .map(|provider| provider.models().len() + 1)
             .sum();
         if !self.picker_is_open(PickerKind::AiProvider) {
             self.toggle_picker(PickerKind::AiProvider, count, window, cx);
@@ -9463,7 +9490,7 @@ impl ShelluneView {
                         .ai_providers
                         .providers()
                         .iter()
-                        .map(|provider| provider.all_models().len())
+                        .map(|provider| provider.models().len() + 1)
                         .sum();
                     if count > 0 {
                         this.toggle_picker(PickerKind::AiProvider, count, window, cx);
@@ -10642,7 +10669,9 @@ impl ShelluneView {
         match intent {
             AiProviderLeaveIntent::Cancel => {
                 self.close_ai_provider_editor(cx);
-                if let Some(window) = window {
+                if self.chat_models.is_some() {
+                    self.return_from_chat_models(cx);
+                } else if let Some(window) = window {
                     self.focus_settings_control("settings.ai.add", window, cx);
                 }
             }
@@ -10739,6 +10768,96 @@ impl ShelluneView {
         };
         self.close_ai_provider_editor(cx);
         self.perform_ai_provider_leave_intent(intent, Some(window), cx);
+    }
+
+    /// Keep the chat, unsent attachments and per-thread selection mounted
+    /// while the same provider form used by Settings edits the configuration.
+    pub(super) fn open_chat_models(
+        &mut self,
+        add: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_picker(window, cx);
+        self.chat_models = Some(gpui::ScrollHandle::new());
+        if add || self.ai_providers.providers().is_empty() {
+            self.open_new_ai_provider(cx);
+        } else if self.ai_providers.providers().len() == 1 {
+            self.open_edit_ai_provider(self.ai_providers.providers()[0].id(), cx);
+        } else {
+            window.focus(&self.root_focus);
+        }
+        cx.notify();
+    }
+
+    fn return_from_chat_models(&mut self, cx: &mut Context<Self>) {
+        if self.chat_models.take().is_some() {
+            self.return_to_models = true;
+            self.ai_panel.manage_providers = false;
+            self.ai_provider_delete = None;
+            self.ai_inline_focus_pending = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn restore_model_selector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(area) = self.ai_panel.prompt.as_ref() {
+            window.focus(area.read(cx).focus_handle());
+            if !self.ai_providers.providers().is_empty() {
+                self.ai_open_model_picker(window, cx);
+            }
+        }
+    }
+
+    pub(super) fn leave_chat_models(&mut self, cx: &mut Context<Self>) {
+        if self.request_ai_provider_editor_leave(AiProviderLeaveIntent::Cancel, cx) {
+            self.close_ai_provider_editor(cx);
+            self.return_from_chat_models(cx);
+        }
+    }
+
+    pub(super) fn chat_models_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let scroll = self.chat_models.as_ref()?;
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
+        let title = match (zh, self.ai_provider_editor.as_ref().map(|e| e.id.is_some())) {
+            (true, Some(false)) => "添加供应商",
+            (true, Some(true)) => "编辑供应商与模型",
+            (true, None) => "供应商与模型",
+            (false, Some(false)) => "Add provider",
+            (false, Some(true)) => "Edit provider and models",
+            (false, None) => "Providers and models",
+        };
+        let (header, subtitle) = self.modal_header(
+            Some(Icon::Sparkle),
+            title.to_owned(),
+            None,
+            "ai.models.close",
+            cx,
+            Self::leave_chat_models,
+        );
+        let body = self
+            .settings_ai_providers_page(cx)
+            .flex_none()
+            .into_any_element();
+        Some(self.modal_with(
+            window,
+            "ai.models",
+            AI_PROVIDER_DIALOG_WIDTH,
+            components::ModalContent {
+                header,
+                subtitle,
+                body,
+                footer: None,
+            },
+            components::ModalBehaviour {
+                scroll: Some(scroll.clone()),
+                ..Default::default()
+            },
+        ))
     }
 
     /// Navigates directly to Settings -> Workspace -> AI Providers.
@@ -11352,6 +11471,7 @@ impl ShelluneView {
             return;
         }
         if let Some(editor) = self.ai_provider_editor.as_mut() {
+            editor.accept_model_input(cx);
             editor.name_problem = None;
             editor.base_url_problem = None;
             editor.model_problem = None;
@@ -11540,6 +11660,7 @@ impl ShelluneView {
                         && editor.id == form.editing
                 }) {
                     self.close_ai_provider_editor(cx);
+                    self.return_from_chat_models(cx);
                 }
                 self.toast(
                     Tone::Positive,
@@ -11653,8 +11774,10 @@ impl ShelluneView {
                     }
                 })),
             );
-        let manage = self.ai_panel.manage_providers;
-        if !self.ai_providers.providers().is_empty() || !self.ai_history.is_empty() {
+        let manage = self.ai_panel.manage_providers && self.chat_models.is_none();
+        if self.chat_models.is_none()
+            && (!self.ai_providers.providers().is_empty() || !self.ai_history.is_empty())
+        {
             let zh = self.workspace.locale() == copy::Locale::Chinese;
             let label = match (zh, manage) {
                 (true, false) => "管理…",
@@ -11728,7 +11851,9 @@ impl ShelluneView {
                     ),
             );
         }
-        providers_section = providers_section.child(actions);
+        if self.ai_provider_editor.is_none() {
+            providers_section = providers_section.child(actions);
+        }
 
         if let Some(problem) = self.ai_providers.read_problem() {
             providers_section = providers_section.child(
@@ -11762,7 +11887,7 @@ impl ShelluneView {
 
         // Provider editor form when open.
         if let Some(editor) = self.ai_provider_editor.as_ref() {
-            providers_section = providers_section.child(self.render_ai_provider_editor(editor, cx));
+            return card.child(providers_section.child(self.render_ai_provider_editor(editor, cx)));
         }
 
         // Configured providers list (flat hairline-divided rows; zero nested card borders).
@@ -11893,11 +12018,6 @@ impl ShelluneView {
                                                 self.ai_provider_label(provider),
                                             )),
                                     )
-                                    .child(components::settings_pill_badge(
-                                        protocol_label,
-                                        Tone::Neutral,
-                                        metrics,
-                                    ))
                                     .when(is_default, |r| {
                                         r.child(components::settings_pill_badge(
                                             strings.default_badge,
@@ -11905,19 +12025,6 @@ impl ShelluneView {
                                             metrics,
                                         ))
                                     })
-                                    .child(components::settings_pill_badge(
-                                        if provider.has_api_key() {
-                                            strings.key_stored_badge
-                                        } else {
-                                            strings.key_none_badge
-                                        },
-                                        if provider.has_api_key() {
-                                            Tone::Info
-                                        } else {
-                                            Tone::Neutral
-                                        },
-                                        metrics,
-                                    ))
                                     .when(provider.uses_insecure_remote_http(), |r| {
                                         r.child(components::settings_pill_badge(
                                             strings.insecure_http_badge,
@@ -11937,9 +12044,23 @@ impl ShelluneView {
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(SharedString::from(format!(
-                                "{} · {}",
+                                "{} {} · {} · {} · {}",
+                                provider.models().len()
+                                    + usize::from(
+                                        !provider.models().iter().any(|id| id == provider.model())
+                                    ),
+                                if self.workspace.locale() == copy::Locale::Chinese {
+                                    "个模型"
+                                } else {
+                                    "models"
+                                },
                                 provider.model(),
-                                provider.base_url()
+                                protocol_label,
+                                if provider.has_api_key() {
+                                    strings.key_stored_badge
+                                } else {
+                                    strings.key_none_badge
+                                }
                             ))),
                     );
                 list = list.child(row);
@@ -13276,167 +13397,169 @@ impl ShelluneView {
                 )
             });
 
-        let fetched_models_block: Option<Div> = match editor.models_state.as_ref() {
-            Some(AiModelsFetchState::Loaded { models }) if !models.is_empty() => {
-                let dropdown_open = editor.model_dropdown_open;
-                let filter_text = editor.model_filter.read(cx).text().trim().to_owned();
-                let filtered = filter_model_candidates(models, &filter_text);
-                let shown_count = filtered.len();
-                let total_count = models.len();
-                let summary_label = copy::fill(
-                    strings.models_dropdown_title,
-                    &[
-                        ("shown", &shown_count.to_string()),
-                        ("total", &total_count.to_string()),
-                    ],
-                );
-                let current_default = editor.model.read(cx).text().trim().to_owned();
-                let hover_bg = theme::swatch(palette::SURFACE_HOVER);
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
+        let current_default = editor.model.read(cx).text().trim().to_owned();
+        let mut selected: std::collections::HashSet<_> = editor.models.iter().cloned().collect();
+        if !current_default.is_empty() {
+            selected.insert(current_default.clone());
+        }
+        let mut models = match &editor.models_state {
+            Some(AiModelsFetchState::Loaded { models }) => models.clone(),
+            _ => Vec::new(),
+        };
+        if !editor.models.is_empty() || !editor.original.models.is_empty() || !models.is_empty() {
+            let mut seen: std::collections::HashSet<_> = models.iter().cloned().collect();
+            models.extend(
+                editor
+                    .models
+                    .iter()
+                    .chain(&editor.original.models)
+                    .chain([&current_default])
+                    .filter(|m| !m.is_empty() && seen.insert((*m).clone()))
+                    .cloned(),
+            );
+        }
+        let model_catalog = (!models.is_empty()).then(|| {
+            let dropdown_open = editor.model_dropdown_open;
+            let filter_text = editor.model_filter.read(cx).text().trim().to_owned();
+            let filtered: Vec<String> = filter_model_candidates(&models, &filter_text)
+                .into_iter()
+                .cloned()
+                .collect();
+            let shown_count = filtered.len();
+            let total_count = models.len();
+            let summary_label = copy::fill(
+                strings.models_dropdown_title,
+                &[
+                    ("shown", &shown_count.to_string()),
+                    ("total", &total_count.to_string()),
+                ],
+            );
+            let summary_label = if zh {
+                format!("{summary_label} · 已选 {}", selected.len())
+            } else {
+                format!("{summary_label} · {} selected", selected.len())
+            };
+            let hover_bg = theme::swatch(palette::SURFACE_HOVER);
 
-                let toggle_header = div()
-                    .id("settings.ai.models.toggle")
-                    .debug_selector(|| "settings.ai.models.toggle".to_owned())
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        if let Some(editor) = this.ai_provider_editor.as_mut() {
-                            editor.model_dropdown_open = !editor.model_dropdown_open;
-                        }
-                        cx.notify();
-                    }))
-                    .child(icons::icon(
-                        if dropdown_open {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        metrics.icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    ))
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(summary_label)),
-                    );
-
-                let rows = dropdown_open.then(|| {
-                    let mut list = div()
-                        .id("settings.ai.models.scroll")
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .max_h(metrics.scale(AI_MODEL_DROPDOWN_MAX_HEIGHT))
-                        .overflow_y_scroll()
-                        .gap(px(components::HAIRLINE_WIDTH));
-
-                    if filtered.is_empty() {
-                        list = list.child(
-                            div()
-                                .p(metrics.scale(spacing::TIGHT))
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(SharedString::from(copy::fill(
-                                    strings.models_dropdown_empty_match,
-                                    &[("query", filter_text.as_str())],
-                                ))),
-                        );
+            let toggle_header = div()
+                .id("settings.ai.models.toggle")
+                .debug_selector(|| "settings.ai.models.toggle".to_owned())
+                .flex()
+                .items_center()
+                .gap(metrics.scale(spacing::HALF))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    if let Some(editor) = this.ai_provider_editor.as_mut() {
+                        editor.model_dropdown_open = !editor.model_dropdown_open;
+                    }
+                    cx.notify();
+                }))
+                .child(icons::icon(
+                    if dropdown_open {
+                        Icon::ChevronDown
                     } else {
-                        for (midx, model_id) in filtered.into_iter().enumerate() {
-                            let is_default = current_default == *model_id;
-                            let in_list = is_default || editor.models.iter().any(|m| m == model_id);
-                            let chosen_default = model_id.clone();
-                            let chosen_toggle = model_id.clone();
-                            list = list.child(
+                        Icon::ChevronRight
+                    },
+                    metrics.icon_size(),
+                    theme::swatch(palette::TEXT_MUTED),
+                ))
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(SharedString::from(summary_label)),
+                );
+
+            let rows = dropdown_open.then(|| {
+                if filtered.is_empty() {
+                    return div().text_size(metrics.caption_size()).child(copy::fill(
+                        strings.models_dropdown_empty_match,
+                        &[("query", filter_text.as_str())],
+                    ));
+                }
+                let weak = cx.entity().downgrade();
+                let filtered = Rc::new(filtered);
+                let all = filtered.clone();
+                let all_selected = all.iter().all(|model| selected.contains(model));
+                let row_height = metrics.scale(AI_MODEL_ROW_HEIGHT);
+                let list = gpui::uniform_list(
+                    "settings.ai.models.scroll",
+                    shown_count,
+                    move |range, _, _| {
+                        range
+                            .map(|midx| {
+                                let model = &filtered[midx];
+                                let is_default = current_default == *model;
+                                let checked = selected.contains(model);
+                                let chosen = model.clone();
+                                let toggle = model.clone();
+                                let weak_toggle = weak.clone();
+                                let weak_primary = weak.clone();
                                 div()
                                     .id(("settings.ai.model.pick", midx))
                                     .debug_selector(move || {
                                         format!("settings.ai.model.pick.{midx}")
                                     })
                                     .flex()
+                                    .h(row_height)
                                     .items_center()
-                                    .justify_between()
                                     .gap(metrics.scale(spacing::TIGHT))
                                     .px(metrics.scale(spacing::TIGHT))
-                                    .py(metrics.scale(spacing::HALF))
                                     .rounded(px(radius::SMALL))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        if let Some(editor) = this.ai_provider_editor.as_mut() {
-                                            let field = editor.model.clone();
-                                            field.update(cx, |f, cx| {
-                                                f.set_text(&chosen_default, cx);
-                                            });
-                                            editor.models.retain(|m| m != &chosen_default);
-                                        }
-                                        cx.notify();
-                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak_primary.update(cx, |this, cx| {
+                                            if this.ai_provider_form_save_pending() {
+                                                return;
+                                            }
+                                            if let Some(ed) = this.ai_provider_editor.as_mut() {
+                                                let previous =
+                                                    ed.model.read(cx).text().trim().to_owned();
+                                                ed.model
+                                                    .update(cx, |f, cx| f.set_text(&chosen, cx));
+                                                ed.models.retain(|m| m != &chosen);
+                                                ed.add_models([previous], cx);
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
                                     .child(
                                         div()
-                                            .flex()
+                                            .id(("settings.ai.model.toggle", midx))
+                                            .debug_selector(move || {
+                                                format!("settings.ai.model.toggle.{midx}")
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = weak_toggle.update(cx, |this, cx| {
+                                                    if is_default
+                                                        || this.ai_provider_form_save_pending()
+                                                    {
+                                                        return;
+                                                    }
+                                                    if let Some(ed) =
+                                                        this.ai_provider_editor.as_mut()
+                                                    {
+                                                        if checked {
+                                                            ed.models.retain(|m| m != &toggle)
+                                                        } else {
+                                                            ed.add_models([toggle.clone()], cx)
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .child(components::checkbox_box(checked, metrics)),
+                                    )
+                                    .child(
+                                        div()
                                             .flex_1()
                                             .min_w_0()
-                                            .items_center()
-                                            .gap(metrics.scale(spacing::HALF))
-                                            .child(
-                                                div()
-                                                    .id(("settings.ai.model.toggle", midx))
-                                                    .on_click(cx.listener(
-                                                        move |this, _ev, _w, cx| {
-                                                            cx.stop_propagation();
-                                                            if let Some(editor) =
-                                                                this.ai_provider_editor.as_mut()
-                                                            {
-                                                                let primary = editor
-                                                                    .model
-                                                                    .read(cx)
-                                                                    .text()
-                                                                    .trim()
-                                                                    .to_owned();
-                                                                if chosen_toggle == primary {
-                                                                    editor.models.retain(|m| {
-                                                                        m != &chosen_toggle
-                                                                    });
-                                                                    cx.notify();
-                                                                    return;
-                                                                }
-                                                                if let Some(pos) =
-                                                                    editor.models.iter().position(
-                                                                        |m| m == &chosen_toggle,
-                                                                    )
-                                                                {
-                                                                    editor.models.remove(pos);
-                                                                } else {
-                                                                    editor.models.push(
-                                                                        chosen_toggle.clone(),
-                                                                    );
-                                                                }
-                                                            }
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(components::checkbox_box(
-                                                        in_list, metrics,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_family(
-                                                        crate::app::terminal::monospace_family(),
-                                                    )
-                                                    .text_size(metrics.caption_size())
-                                                    .text_color(theme::swatch(
-                                                        palette::TEXT_PRIMARY,
-                                                    ))
-                                                    .child(SharedString::from(model_id.clone())),
-                                            ),
+                                            .truncate()
+                                            .text_size(metrics.caption_size())
+                                            .child(model.clone()),
                                     )
                                     .when(is_default, |r| {
                                         r.child(components::chip(
@@ -13444,48 +13567,101 @@ impl ShelluneView {
                                             Tone::Positive,
                                             metrics,
                                         ))
+                                    })
+                            })
+                            .collect()
+                    },
+                )
+                .w_full()
+                .h((row_height * shown_count as f32)
+                    .min(metrics.scale(AI_MODEL_DROPDOWN_MAX_HEIGHT)));
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(if zh {
+                                        "勾选启用，点名称设为默认"
+                                    } else {
+                                        "Check to enable · Click name for default"
                                     }),
-                            );
-                        }
-                    }
-                    list
-                });
+                            )
+                            .child(
+                                components::compact_button(
+                                    match (zh, all_selected) {
+                                        (true, false) => "选中全部结果",
+                                        (false, false) => "Select results",
+                                        (true, true) => "取消勾选（保留默认）",
+                                        (false, true) => "Clear except default",
+                                    },
+                                    Variant::Ghost,
+                                    metrics,
+                                )
+                                .id("settings.ai.models.all")
+                                .debug_selector(|| "settings.ai.models.all".into())
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if !this.ai_provider_form_save_pending()
+                                            && let Some(ed) = this.ai_provider_editor.as_mut()
+                                        {
+                                            if all_selected {
+                                                let matches: std::collections::HashSet<_> =
+                                                    all.iter().collect();
+                                                ed.models.retain(|m| !matches.contains(m));
+                                            } else {
+                                                ed.add_models(all.iter().cloned(), cx);
+                                            }
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(list)
+            });
 
-                Some(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HALF))
+                .p(metrics.scale(spacing::SNUG))
+                .rounded(px(radius::MEDIUM))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .bg(theme::swatch(palette::CARD))
+                .debug_selector(|| "settings.ai.models.list".to_owned())
+                .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::HALF))
-                        .p(metrics.scale(spacing::SNUG))
-                        .rounded(px(radius::MEDIUM))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .bg(theme::swatch(palette::CARD))
-                        .debug_selector(|| "settings.ai.models.list".to_owned())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(metrics.scale(spacing::TIGHT))
-                                .child(toggle_header)
-                                .when(dropdown_open, |row| {
-                                    row.child(
-                                        div()
-                                            .w(metrics.scale(AI_OPTION_FIELD_WIDTH))
-                                            .debug_selector(|| {
-                                                "settings.ai.models.filter".to_owned()
-                                            })
-                                            .child(editor.model_filter.clone()),
-                                    )
-                                }),
-                        )
-                        .children(rows),
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(toggle_header)
+                        .when(dropdown_open, |row| {
+                            row.child(
+                                div()
+                                    .w(metrics.scale(AI_OPTION_FIELD_WIDTH))
+                                    .debug_selector(|| "settings.ai.models.filter".to_owned())
+                                    .child(editor.model_filter.clone()),
+                            )
+                        }),
                 )
-            }
-            Some(AiModelsFetchState::Loaded { .. }) => Some(
+                .children(rows)
+        });
+        let fetch_status = match &editor.models_state {
+            Some(AiModelsFetchState::Loaded { models }) if models.is_empty() => Some(
                 div()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -13526,7 +13702,7 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::HALF))
             .debug_selector(|| "settings.ai.editor.models".to_owned());
-        if !editor.models.is_empty() {
+        if !editor.models.is_empty() && editor.models.len() <= 4 && !editor.model_dropdown_open {
             let mut chips = div()
                 .flex()
                 .flex_wrap()
@@ -13582,6 +13758,7 @@ impl ShelluneView {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .debug_selector(|| "settings.ai.editor.extra_input".into())
                             .child(editor.custom_model_input.clone()),
                     )
                     .child(
@@ -13595,12 +13772,7 @@ impl ShelluneView {
                         .debug_selector(|| "settings.ai.editor.add_model".to_owned())
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             if let Some(ed) = this.ai_provider_editor.as_mut() {
-                                let raw = ed.custom_model_input.read(cx).text().trim().to_owned();
-                                if !raw.is_empty() && !ed.models.iter().any(|m| m == &raw) {
-                                    ed.models.push(raw);
-                                }
-                                let f = ed.custom_model_input.clone();
-                                f.update(cx, |field, cx| field.set_text("", cx));
+                                ed.accept_model_input(cx);
                             }
                             cx.notify();
                         })),
@@ -13671,7 +13843,11 @@ impl ShelluneView {
             editor.action_focus[1].clone(),
             editor.action_focus[2].clone(),
         ];
-        let scroll = self.settings_scroll.clone();
+        let scroll = self
+            .chat_models
+            .as_ref()
+            .unwrap_or(&self.settings_scroll)
+            .clone();
         // Measure the rendered rows, including wrapped labels. Only keyboard
         // navigation should move the viewport; manual scrolling stays free.
         let rows: [Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 5] =
@@ -13682,7 +13858,11 @@ impl ShelluneView {
             let row = measure[index].clone();
             let focus = field_order[index].clone();
             let reveal = self.ai_provider_reveal_field.clone();
-            let scroll = self.settings_scroll.clone();
+            let scroll = self
+                .chat_models
+                .as_ref()
+                .unwrap_or(&self.settings_scroll)
+                .clone();
             components::field_row(label, metrics)
                 .debug_selector(move || format!("settings.ai.editor.row.{index}"))
                 .on_children_prepainted(move |bounds, window, _| {
@@ -13732,7 +13912,9 @@ impl ShelluneView {
                 }
             }))
             .debug_selector(|| "settings.ai.editor".to_owned())
-            .child(components::field_row(strings.field_preset, metrics).child(preset_row))
+            .when(editor.id.is_none() || expanded, |form| {
+                form.child(components::field_row(strings.field_preset, metrics).child(preset_row))
+            })
             .child(field(strings.field_name, 0).child(name_control))
             .children(ai_inline_problem(
                 "settings.ai.editor.name.problem",
@@ -13754,12 +13936,17 @@ impl ShelluneView {
                 metrics,
             ))
             .child(field(strings.field_model, 2).child(model_row))
-            .children(fetched_models_block)
+            .children(fetch_status)
+            .children(model_catalog)
             .children(ai_inline_problem(
                 "settings.ai.editor.model.problem",
                 editor.model_problem.as_deref(),
                 metrics,
             ))
+            .child(
+                components::field_row(strings.field_models_extra, metrics)
+                    .child(extra_models_section),
+            )
             .child(field(strings.field_api_key, 3).child(api_key_control));
 
         form = form
@@ -13802,10 +13989,6 @@ impl ShelluneView {
         );
         if expanded {
             form = form
-                .child(
-                    components::field_row(strings.field_models_extra, metrics)
-                        .child(extra_models_section),
-                )
                 .child(
                     components::field_row(strings.field_max_output, metrics)
                         .child(editor.max_output_limit.clone()),
@@ -13893,7 +14076,11 @@ impl ShelluneView {
 
         if self.ai_provider_leave.is_some() {
             let reveal = self.ai_leave_reveal.clone();
-            let scroll = self.settings_scroll.clone();
+            let scroll = self
+                .chat_models
+                .as_ref()
+                .unwrap_or(&self.settings_scroll)
+                .clone();
             form = form.child(
                 components::banner(Tone::Warning, metrics)
                     .on_children_prepainted(move |bounds, window, _| {
@@ -14134,6 +14321,7 @@ impl ShelluneView {
                                         cx,
                                     ) {
                                         this.close_ai_provider_editor(cx);
+                                        this.return_from_chat_models(cx);
                                     }
                                 }))
                             }),

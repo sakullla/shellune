@@ -498,6 +498,7 @@ pub(crate) enum SecurityPending {
     AiSecrets,
     /// Start the confirmed batch run whose hosts remember their passwords (R2).
     Batch,
+    BatchQuick(Box<shellune_core::BatchTask>),
     /// Remove one or more trusted server identities after verification (R3).
     DeleteTrustEntries(Vec<(String, u16, String)>),
 }
@@ -514,6 +515,7 @@ impl PartialEq for SecurityPending {
             | (Self::HostSecrets, Self::HostSecrets)
             | (Self::AiSecrets, Self::AiSecrets)
             | (Self::Batch, Self::Batch) => true,
+            (Self::BatchQuick(a), Self::BatchQuick(b)) => a == b,
             (Self::Reveal(a), Self::Reveal(b)) | (Self::Copy(a), Self::Copy(b)) => a == b,
             (
                 Self::ResumeChain {
@@ -7561,6 +7563,7 @@ impl ShelluneView {
                     | SecurityPending::HostSecrets
                     | SecurityPending::AiSecrets
                     | SecurityPending::Batch
+                    | SecurityPending::BatchQuick(_)
                     | SecurityPending::BackupSecretsExport
             );
             if needs_vault_content
@@ -7700,6 +7703,7 @@ impl ShelluneView {
                 SecurityPending::AiSecrets => {
                     self.ai_secrets_flush(cx);
                 }
+                SecurityPending::BatchQuick(task) => self.start_batch(Some(*task), cx),
                 SecurityPending::Batch => {
                     self.confirm_batch(cx);
                 }

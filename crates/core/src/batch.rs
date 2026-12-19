@@ -856,7 +856,7 @@ impl BatchTask {
             check_command(index + 1, step.command())?;
             if step
                 .operation()
-                .is_some_and(|kind| kind.command() != step.command())
+                .is_some_and(|kind| !kind.matches_command(step.command()))
             {
                 return Err(BatchProblem::InvalidMaintenance);
             }

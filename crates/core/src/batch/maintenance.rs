@@ -40,6 +40,13 @@ impl MaintenanceStep {
         }
     }
 
+    // Previously saved previews are validated against their exact original command.
+    pub(super) fn matches_command(self, command: &str) -> bool {
+        const LEGACY_PREVIEW: &str = r#"if command -v apt-get >/dev/null; then apt-get -s --with-new-pkgs upgrade; elif command -v dnf >/dev/null; then dnf check-update || test "$?" = 100; else exit 1; fi"#;
+        self.command() == command
+            || (self == Self::Preview && command == format!("sh -c '{LEGACY_PREVIEW}'"))
+    }
+
     /// The exact remote command. No password is read from stdin or saved in the task.
     #[must_use]
     pub fn command(self) -> String {
@@ -48,7 +55,28 @@ impl MaintenanceStep {
                 r#"test -r /etc/os-release && test -r /proc/sys/kernel/random/boot_id || exit 1; cat /etc/os-release; uname -r; df -h /; command -v apt-get || command -v dnf"#
             }
             Self::Preview => {
-                r#"if command -v apt-get >/dev/null; then apt-get -s --with-new-pkgs upgrade; elif command -v dnf >/dev/null; then dnf check-update || test "$?" = 100; else exit 1; fi"#
+                // Keep the machine-readable summary last, even for a long package list.
+                r#"export LC_ALL=C
+reboot=unknown
+if command -v apt-get >/dev/null; then
+    out=$(apt-get -s --with-new-pkgs upgrade) || { echo "$out"; exit 1; }
+    count=$(printf "%s\n" "$out" | grep -c "^Inst ")
+    reboot=no
+elif command -v dnf >/dev/null; then
+    out=$(dnf -q check-update)
+    status=$?
+    case "$status" in
+        0) count=0 ;;
+        100) count=$(printf "%s\n" "$out" | grep -Ec "^[^[:space:]]+\\.[[:alnum:]_]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+")
+             test "$count" -gt 0 || count=unknown ;;
+        *) echo "$out"; exit "$status" ;;
+    esac
+else
+    echo "APT/DNF unavailable" >&2
+    exit 1
+fi
+test ! -e /run/reboot-required || reboot=yes
+printf "%s\nSHELLUNE_UPDATES %s %s\n" "$out" "$count" "$reboot""#
             }
             Self::Upgrade => {
                 r#"if command -v apt-get >/dev/null; then apt-get -o APT::Update::Error-Mode=any update && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y --no-remove --with-new-pkgs -o Dpkg::Options::=--force-confold upgrade; elif command -v dnf >/dev/null; then dnf -y upgrade --refresh; else exit 1; fi"#

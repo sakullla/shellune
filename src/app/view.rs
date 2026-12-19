@@ -1254,7 +1254,9 @@ pub struct ShelluneView {
     ai_history: AiHistoryLibrary,
     /// UI state for the Built-in AI Assistant panel.
     ai_panel: AiPanelState,
-    /// Active AI provider editor form in Settings.
+    /// The provider editor can also open over the current conversation.
+    chat_models: Option<gpui::ScrollHandle>,
+    return_to_models: bool,
     ai_provider_editor: Option<AiProviderEditor>,
     /// The one navigation intent waiting for an unsaved-provider decision.
     ai_provider_leave: Option<ai::AiProviderLeaveIntent>,
@@ -4193,6 +4195,8 @@ impl ShelluneView {
             ai_providers: AiProviderLibrary::load(ai_provider_store),
             ai_history: AiHistoryLibrary::load(ai_history_store),
             ai_panel: AiPanelState::new(),
+            chat_models: None,
+            return_to_models: false,
             ai_provider_editor: None,
             ai_provider_leave: None,
             ai_provider_last_focus: None,
@@ -20712,6 +20716,7 @@ impl ShelluneView {
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
             || self.log_browser.is_some()
+            || self.chat_models.is_some()
             || self.tool.is_some()
             || self.notes_panel.template_fill.is_some()
             || self.notes_panel.template_manager.is_some()
@@ -21352,6 +21357,9 @@ impl ShelluneView {
         if self.sync_dialog_open() {
             self.resolve_sync_conflict(shellune_sync::Resolution::Cancel, cx);
             return true;
+        }
+        if self.chat_models.is_some() {
+            return self.ai_settings_handle_escape(window, cx);
         }
         // The fill-in form and the chooser of shortcut commands each close on their own
         // (R2).
@@ -33299,6 +33307,10 @@ impl Render for ShelluneView {
         if self.open_picker.is_some() && self.dialog_over_pickers_open(cx) {
             self.open_picker = None;
         }
+        if self.return_to_models && !self.dialog_over_pickers_open(cx) {
+            self.return_to_models = false;
+            self.restore_model_selector(window, cx);
+        }
         // The open picker says again whether it is on screen in this frame.
         if let Some(picker) = self.open_picker.as_ref() {
             picker.begin_frame();
@@ -34201,6 +34213,7 @@ impl Render for ShelluneView {
         push_layer(self.host_delete_overlay(window, cx));
         push_layer(self.host_batch_delete_overlay(window, cx));
         push_layer(self.telnet_confirm_overlay(window, cx));
+        push_layer(self.chat_models_overlay(window, cx));
         push_layer(self.backup_overlay(window, cx));
         push_layer(self.security_overlay(window, cx));
         push_layer(self.sync_overlay(window, cx));

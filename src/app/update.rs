@@ -391,28 +391,21 @@ pub fn progress_fraction(downloaded: u64, total: Option<u64>) -> Option<f32> {
         .map(|total| (downloaded.min(total) as f32 / total as f32).clamp(0.0, 1.0))
 }
 
-/// The release notes as a few lines: long notes are cut where a line ends, so the card
-/// stays a card. The release page has the rest.
+/// Preserve indentation, hard breaks and fenced blocks. Bound the amount
+/// of remote text parsed even though the document scrolls separately.
 #[must_use]
 pub fn notes_excerpt(notes: &str) -> String {
-    const MOST_CHARS: usize = 600;
-    const MOST_LINES: usize = 12;
-    let notes = notes.trim();
-    let mut out = String::new();
-    for (index, line) in notes.lines().enumerate() {
-        if index >= MOST_LINES || out.chars().count() + line.chars().count() > MOST_CHARS {
-            if out.is_empty() {
-                out = line.chars().take(MOST_CHARS).collect();
-            }
-            out.push_str("\n…");
-            return out;
-        }
-        if index > 0 {
-            out.push('\n');
-        }
-        out.push_str(line.trim_end());
+    const LIMIT: usize = 32_768;
+    let notes = notes.trim_matches(['\r', '\n']);
+    if let Some((end, _)) = notes.char_indices().nth(LIMIT) {
+        let part = &notes[..end];
+        format!(
+            "{}\n…",
+            part.rsplit_once('\n').map_or(part, |(lines, _)| lines)
+        )
+    } else {
+        notes.to_owned()
     }
-    out
 }
 
 #[cfg(test)]
@@ -505,12 +498,12 @@ mod tests {
     }
 
     #[test]
-    fn long_notes_are_cut_at_a_line() {
-        let notes: String = (0..40).map(|line| format!("- change {line}\n")).collect();
-        let excerpt = notes_excerpt(&notes);
+    fn release_notes_keep_markdown_and_bound_oversized_documents() {
+        let notes = "# Changes\n\n- **item**  \n  more\n\n".repeat(40);
+        assert_eq!(notes_excerpt(&notes), notes.trim_end());
+        let excerpt = notes_excerpt(&"大".repeat(40_000));
         assert!(excerpt.ends_with('…'));
-        assert!(excerpt.lines().count() <= 13);
-        assert_eq!(notes_excerpt("  one\ntwo  "), "one\ntwo");
+        assert!(excerpt.chars().count() <= 32_770);
     }
 
     #[test]

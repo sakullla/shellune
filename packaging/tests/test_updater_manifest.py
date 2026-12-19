@@ -88,6 +88,16 @@ class ManifestTest(unittest.TestCase):
             self.assertIn(text, stderr)
         return stderr
 
+    def test_release_notes_preserve_markdown_indentation_and_hard_breaks(self):
+        notes = os.path.join(self.dist, "notes.md")
+        markdown = "    shellune --version\n\n**Changes**  \nDetails"
+        with open(notes, "w", encoding="utf-8") as handle:
+            handle.write(markdown + "\n")
+        code, output, stderr = self.run_script("--notes-file", notes)
+        self.assertEqual(code, 0, stderr)
+        with open(output, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["notes"], markdown)
+
     def test_writes_every_platform_with_its_url_and_signature(self):
         notes = os.path.join(self.dist, "notes.md")
         with open(notes, "w", encoding="utf-8") as handle:

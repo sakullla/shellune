@@ -10011,7 +10011,7 @@ ai_strings! {
     /// Add custom model button
     add_model_btn: "+ Add model", "+ 添加模型";
     /// Custom model input placeholder
-    add_model_placeholder: "Custom model ID", "自定义模型 ID";
+    add_model_placeholder: "Model IDs, separated by commas", "输入模型 ID，多个用逗号分隔";
     /// Set model as provider default
     set_as_default_model: "Set default", "设为默认";
     /// Model dropdown filter placeholder

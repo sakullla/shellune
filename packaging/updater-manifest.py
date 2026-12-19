@@ -177,7 +177,8 @@ def main(argv=None):
             if not os.path.isfile(notes_file):
                 raise ManifestError(f"{notes_file} is missing")
             with open(notes_file, encoding="utf-8") as handle:
-                notes = handle.read().strip() or None
+                text = handle.read().strip("\r\n")
+                notes = text if text.strip() else None
         manifest = build_manifest(
             version, args.dist, notes, args.pub_date or now_rfc3339(), args.base_url
         )

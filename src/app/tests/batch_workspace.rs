@@ -119,6 +119,7 @@ async fn batch_maintenance_templates_preserve_custom_steps_and_require_review(
     let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(734.)));
     preview_batch(cx, &view, 2);
     write_commands(cx, &["uptime"]);
+    click(cx, "batch.templates.toggle");
     click(cx, "batch.template.check");
     click(cx, "batch.template.update");
     click(cx, "batch.reboot.auto");
@@ -153,6 +154,7 @@ async fn batch_maintenance_keeps_review_reachable_on_small_windows(cx: &mut Test
     seed(&dir.store(), batch_hosts());
     let (view, cx) = hosts_view_at(cx, dir.store(), size(px(720.), px(480.)));
     preview_batch(cx, &view, 2);
+    click(cx, "batch.templates.toggle");
     click(cx, "batch.template.update");
     click(cx, "batch.reboot.always");
     click(cx, "batch.preview.confirm");
@@ -177,6 +179,7 @@ async fn batch_reboot_waits_for_explicit_changed_key_review(cx: &mut TestAppCont
     seed(&dir.store(), batch_hosts());
     let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(734.)));
     preview_batch(cx, &view, 1);
+    click(cx, "batch.templates.toggle");
     click(cx, "batch.template.reboot");
     let script = HostScript {
         changed_key: true,
@@ -207,4 +210,99 @@ async fn batch_reboot_waits_for_explicit_changed_key_review(cx: &mut TestAppCont
         .unwrap()
         .state()
         == shellune_core::RunState::Completed));
+}
+
+#[gpui::test]
+async fn update_results_select_only_successful_hosts_and_keep_draft(cx: &mut TestAppContext) {
+    use crate::app::view::batch::fixture::{HostScript, Plan, StepScript};
+    use shellune_core::MaintenanceStep as Op;
+    let dir = TempDir::new("batch-update-summary");
+    seed(&dir.store(), batch_hosts());
+    let (view, cx) = hosts_view_at(cx, dir.store(), size(px(1120.), px(734.)));
+    preview_batch(cx, &view, 3);
+    write_commands(cx, &["uptime"]);
+    assert!(cx.debug_bounds("batch.check").is_some());
+    assert!(cx.debug_bounds("batch.template.update").is_none());
+    let script = |result| HostScript {
+        changed_key: false,
+        steps: vec![StepScript::ok("Linux\n"), result],
+    };
+    let plan = Plan::new()
+        .host(
+            "build-01",
+            script(StepScript::ok("SHELLUNE_UPDATES 17 yes\n")),
+        )
+        .host(
+            "api-02",
+            script(StepScript::ok("SHELLUNE_UPDATES 0 unknown\n")),
+        )
+        .host(
+            "edge-03",
+            script(StepScript::failing(1, "metadata unavailable\n")),
+        );
+    cx.update(|_, app| view.update(app, |v, cx| v.capture_batch_check(plan, cx)));
+    assert!(settle_batch(cx, &view, |v| v
+        .batch_panel()
+        .run()
+        .unwrap()
+        .is_finished()));
+    redraw(cx);
+    let idx = cx.update(|_, app| {
+        let page = view.read(app).batch_panel().run().unwrap();
+        assert!(page.is_update_check());
+        assert_eq!(page.failed_hosts(), 1);
+        let hosts = page.run().hosts();
+        let index = hosts
+            .iter()
+            .position(|h| h.target().label() == "build-01")
+            .unwrap();
+        let summary = page
+            .update_summary(hosts[index].target().host_id())
+            .unwrap();
+        assert_eq!(summary.count, 17);
+        assert_eq!(summary.reboot, Some(true));
+        index
+    });
+    for i in 0..3 {
+        let selector = [
+            "batch.upgrade.select.0",
+            "batch.upgrade.select.1",
+            "batch.upgrade.select.2",
+        ][i];
+        assert_eq!(cx.debug_bounds(selector).is_some(), i == idx);
+        if i == idx {
+            click(cx, selector)
+        }
+    }
+    click(cx, "batch.upgrade.review");
+    cx.update(|_, app| {
+        let batch = view.read(app).batch_panel();
+        let task = batch.review.as_ref().unwrap();
+        assert_eq!(task.targets().len(), 1);
+        assert_eq!(task.targets()[0].label(), "build-01");
+        assert_eq!(
+            task.steps()
+                .iter()
+                .filter_map(shellune_core::BatchStep::operation)
+                .collect::<Vec<_>>(),
+            [Op::Inspect, Op::Upgrade, Op::Verify]
+        );
+        assert!(batch.run().unwrap().is_finished());
+    });
+    click(cx, "batch.review.back");
+    click(cx, "batch.run.retry");
+    cx.update(|_, app| {
+        let task = view.read(app).batch_panel().review.as_ref().unwrap();
+        assert_eq!(task.targets().len(), 1);
+        assert_eq!(task.targets()[0].label(), "edge-03");
+    });
+    click(cx, "batch.review.back");
+    click(cx, "batch.run.close.action");
+
+    cx.update(|_, app| {
+        assert_eq!(
+            view.read(app).batch_panel().candidate(app).unwrap().steps()[0].command(),
+            "uptime"
+        )
+    });
 }

@@ -251,13 +251,16 @@ impl ShelluneView {
     /// The runner resolves credentials and addresses from the current book.
     /// Never let a saved task show one endpoint and dial another.
     fn unavailable_target(&self) -> Option<String> {
+        self.unavailable_in(self.batch.targets())
+    }
+    fn unavailable_in(&self, targets: &[BatchTarget]) -> Option<String> {
         let saved: std::collections::HashMap<_, _> = self
             .book
             .hosts()
             .iter()
             .map(|host| (host.id(), host))
             .collect();
-        self.batch.targets().iter().find_map(|target| {
+        targets.iter().find_map(|target| {
             let reason = match saved.get(&target.host_id()) {
                 Some(host)
                     if host.address() != target.address()
@@ -284,6 +287,12 @@ impl ShelluneView {
     /// interactive connection does. Nothing here dials: the runner does, one host at a
     /// time, and only after this returns.
     pub(super) fn confirm_batch(&mut self, cx: &mut Context<Self>) {
+        if self.batch.view().is_active_run() {
+            if let Some(task) = self.batch.review.clone() {
+                self.start_batch(Some(task), cx)
+            }
+            return;
+        }
         if self.batch.maintenance() {
             match self.batch.candidate(cx) {
                 Ok(task) if self.batch.review.as_ref() == Some(&task) => {}
@@ -301,7 +310,33 @@ impl ShelluneView {
                 }
             }
         }
-        if let Some(problem) = self.unavailable_target() {
+        self.start_batch(None, cx);
+    }
+
+    fn check_batch_updates(&mut self, cx: &mut Context<Self>) {
+        match self.batch.check_task(cx) {
+            Ok(mut task) => {
+                task.set_name(Some(
+                    self.batch_label("Check updates", "检查更新").to_owned(),
+                ));
+                self.start_batch(Some(task), cx);
+            }
+            Err(e) => {
+                self.batch.set_problem(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn start_batch(
+        &mut self,
+        quick: Option<shellune_core::BatchTask>,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = quick
+            .as_ref()
+            .map_or_else(|| self.batch.targets(), shellune_core::BatchTask::targets);
+        if let Some(problem) = self.unavailable_in(targets) {
             self.batch.review = None;
             self.batch.set_problem(problem);
             cx.notify();
@@ -310,7 +345,7 @@ impl ShelluneView {
         // A target or jump that remembers its password reads it from the
         // vault: a vault that is locked or still opening is waited for (and
         // unlocked) first, once for the whole run (R2).
-        let remembers = self.batch.targets().iter().any(|target| {
+        let remembers = targets.iter().any(|target| {
             std::iter::once(target.host_id())
                 .chain(target.jumps().iter().copied())
                 .any(|id| {
@@ -324,7 +359,16 @@ impl ShelluneView {
                     })
                 })
         });
-        if remembers && self.security_wait_for_vault(super::security::SecurityPending::Batch, cx) {
+        if remembers
+            && self.security_wait_for_vault(
+                quick
+                    .as_ref()
+                    .map_or(super::security::SecurityPending::Batch, |task| {
+                        super::security::SecurityPending::BatchQuick(Box::new(task.clone()))
+                    }),
+                cx,
+            )
+        {
             cx.notify();
             return;
         }
@@ -343,7 +387,11 @@ impl ShelluneView {
             std::sync::Arc::new(shellune_ssh::batch::SshTransports::new(
                 std::sync::Arc::new(routes),
             ));
-        if self.batch.confirm(cx, factory).is_err() {
+        let result = match quick {
+            Some(task) => self.batch.start_task(task, factory, false),
+            None => self.batch.confirm(cx, factory),
+        };
+        if result.is_err() {
             self.batch.review = None;
             cx.notify();
             return;
@@ -361,6 +409,24 @@ impl ShelluneView {
         let Some(run) = self.batch.run().map(|page| page.run().clone()) else {
             return;
         };
+        // Review a maintenance retry without replacing an unrelated command draft.
+        if self.batch.has_command_draft(cx)
+            && run
+                .task()
+                .steps()
+                .iter()
+                .all(|step| step.operation().is_some())
+        {
+            match shellune_core::BatchTask::retry_after(&run) {
+                Ok(task) => {
+                    self.batch.review = Some(task);
+                    self.batch.show_builtin_commands = false;
+                }
+                Err(problem) => self.batch.set_problem(problem.to_string()),
+            }
+            cx.notify();
+            return;
+        }
         match self.batch.open_retry(cx, &run) {
             Ok(()) => self.reset_target_browser(cx),
             Err(problem) => self.batch.set_problem(problem.to_string()),
@@ -536,6 +602,13 @@ impl ShelluneView {
         if self.batch.is_watching() && self.batch.view() == BatchCenterView::ActiveRun {
             return;
         }
+        if self.batch.view() == BatchCenterView::ActiveRun
+            && self.batch.has_command_draft(cx)
+            && self.batch.show_editor()
+        {
+            cx.notify();
+            return;
+        }
         if self.batch.close() || self.batch.hide() {
             self.restore_focus_pending = true;
         }
@@ -659,7 +732,9 @@ impl ShelluneView {
     ) -> bool {
         use crate::app::batch::BatchCenterView;
         match self.batch.view() {
-            BatchCenterView::Editor if self.batch.review.is_some() => false,
+            BatchCenterView::Editor | BatchCenterView::ActiveRun if self.batch.review.is_some() => {
+                false
+            }
             BatchCenterView::Editor => self.target_key(event, window, cx),
             BatchCenterView::Library => {
                 let query = self.batch_library_search.read(cx).text().to_owned();
@@ -2561,6 +2636,9 @@ impl ShelluneView {
     // -----------------------------------------------------------------------
 
     fn batch_run_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        if let Some(task) = &self.batch.review {
+            return self.review_maintenance(task, window, cx);
+        }
         let ux = copy::ux();
         let metrics = self.metrics();
         let Some(page) = self.batch.run() else {
@@ -2597,6 +2675,9 @@ impl ShelluneView {
                     .child(SharedString::from(problem.to_owned())),
             );
         }
+        if let Some(problem) = self.batch.problem() {
+            body = body.child(components::banner(Tone::Danger, metrics).child(problem.to_owned()));
+        }
         let reviewing_key = page
             .selected()
             .and_then(|id| page.question(id))
@@ -2629,7 +2710,14 @@ impl ShelluneView {
         let footer = components::modal_footer_noted(
             div()
                 .debug_selector(|| "batch.run.note".to_owned())
-                .child(ux.batch_no_rollback),
+                .child(if page.is_update_check() {
+                    self.batch_label(
+                        "APT uses the local index · Select hosts to review upgrades",
+                        "APT 使用本地索引 · 勾选主机后核对升级",
+                    )
+                } else {
+                    ux.batch_no_rollback
+                }),
             self.batch_run_controls(page, cx),
             metrics,
         );
@@ -2783,6 +2871,33 @@ impl ShelluneView {
             .flex_wrap()
             .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "batch.run.controls".to_owned());
+        if finished && page.is_update_check() {
+            let count = page.upgrade_selection.len();
+            let label = format!(
+                "{} ({count})",
+                self.batch_label("Review upgrades", "升级已选")
+            );
+            controls = controls.child(
+                components::button_with_state(
+                    label,
+                    Variant::Primary,
+                    if count == 0 {
+                        ControlState::Disabled
+                    } else {
+                        ControlState::Resting
+                    },
+                    metrics,
+                )
+                .id("batch.upgrade.review")
+                .debug_selector(|| "batch.upgrade.review".into())
+                .when(count > 0, |b| {
+                    b.on_click(cx.listener(|this, _, _, cx| {
+                        this.batch.review_upgrade();
+                        cx.notify();
+                    }))
+                }),
+            );
+        }
         if !finished {
             let cancelling = page.state() == RunState::Cancelling;
             if page.state() == RunState::Paused {
@@ -2870,12 +2985,24 @@ impl ShelluneView {
         );
         if finished {
             controls = controls.child(
-                components::compact_button(ux.batch_close, Variant::Primary, metrics)
-                    .id("batch.run.close.action")
-                    .debug_selector(|| "batch.run.close.action".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.close_batch(cx);
-                    })),
+                components::compact_button(
+                    if self.batch.has_command_draft(cx) {
+                        self.batch_label("Back to draft", "返回草稿")
+                    } else {
+                        ux.batch_close
+                    },
+                    if page.is_update_check() {
+                        Variant::Secondary
+                    } else {
+                        Variant::Primary
+                    },
+                    metrics,
+                )
+                .id("batch.run.close.action")
+                .debug_selector(|| "batch.run.close.action".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.dismiss_batch(cx);
+                })),
             );
         } else {
             // Leaving is not stopping: the runner keeps its page and the top bar
@@ -3077,6 +3204,48 @@ impl ShelluneView {
                             .or_else(|| question.as_ref().map(|q| q.text(ux)))
                             .or_else(|| active.map(|step| shell.step_label(step)))
                     };
+                    let summary = page.update_summary(id);
+                    let can_upgrade = page.is_finished() && summary.is_some_and(|s| s.count > 0);
+                    let reason = if page.is_update_check() && host.state() == HostState::Succeeded {
+                        Some(match summary {
+                            Some(s) => {
+                                let reboot = match s.reboot {
+                                    Some(true) => shell.batch_label("Reboot required", "需要重启"),
+                                    Some(false) => {
+                                        shell.batch_label("No reboot requested", "未请求重启")
+                                    }
+                                    None => shell.batch_label("Reboot unknown", "重启状态未知"),
+                                };
+                                format!(
+                                    "{} {} · {reboot}",
+                                    s.count,
+                                    shell.batch_label("updates", "个可更新")
+                                )
+                            }
+                            None => shell
+                                .batch_label("Count unknown · see output", "数量未知 · 查看输出")
+                                .to_owned(),
+                        })
+                    } else if page.is_update_check() && host.state() == HostState::Failed {
+                        page.output(id)
+                            .and_then(|o| {
+                                o.lines()
+                                    .iter()
+                                    .rev()
+                                    .find(|l| l.is_error() && !l.text.trim().is_empty())
+                            })
+                            .map(|l| l.text.clone())
+                            .or(reason)
+                    } else if !page.is_update_check() && reason.is_none() {
+                        page.output(id)
+                            .and_then(|o| {
+                                o.lines().iter().rev().find(|l| !l.text.trim().is_empty())
+                            })
+                            .map(|l| l.text.clone())
+                    } else {
+                        reason
+                    };
+                    let weak_toggle = weak.clone();
                     let weak_select = weak.clone();
                     let mut top_row = div()
                         .flex()
@@ -3084,6 +3253,24 @@ impl ShelluneView {
                         .gap(metrics.scale(spacing::TIGHT))
                         .w_full()
                         .min_w_0()
+                        .when(can_upgrade, |row| {
+                            row.child(
+                                div()
+                                    .id(("batch.upgrade.select", index))
+                                    .debug_selector(move || format!("batch.upgrade.select.{index}"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = weak_toggle.update(cx, |this, cx| {
+                                            this.batch.toggle_upgrade(id);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(components::checkbox_box(
+                                        page.upgrade_selection.contains(&id),
+                                        metrics,
+                                    )),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -3191,6 +3378,7 @@ impl ShelluneView {
                     if let Some(reason) = reason {
                         row = row.child(
                             div()
+                                .debug_selector(move || format!("batch.run.summary.{index}"))
                                 .flex_none()
                                 .w_full()
                                 .truncate()
@@ -3433,6 +3621,13 @@ impl ShelluneView {
                     );
                 }
                 for line in log.lines() {
+                    // The check result already appears on the host row.
+                    if page.is_update_check()
+                        && !line.is_error()
+                        && line.text.starts_with("SHELLUNE_UPDATES ")
+                    {
+                        continue;
+                    }
                     let text = if line.text.is_empty() {
                         " ".to_owned()
                     } else {
@@ -3974,6 +4169,18 @@ impl ShelluneView {
         let _ = self.batch.confirm(cx, shared);
         self.batch_polling = false;
         (factory, gate)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_batch_check(&mut self, plan: fixture::Plan, cx: &mut Context<Self>) {
+        let factory = std::sync::Arc::new(fixture::Factory::new(
+            std::sync::Arc::new(plan),
+            &fixture::Gate::new(),
+        ));
+        let task = self.batch.check_task(cx).unwrap();
+        self.batch.start_task(task, factory, false).unwrap();
+        self.batch_polling = false;
+        cx.notify();
     }
 
     /// Types one command per step into the preview, adding the steps a person would add.

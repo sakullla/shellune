@@ -689,6 +689,7 @@ impl ShelluneView {
 
     /// The release's version, date and notes, grouped inside a calm inset surface.
     fn update_release_block(&self, release: &Release) -> Div {
+        const RELEASE_NOTES_MAX_HEIGHT: f32 = 280.0;
         let strings = self.update_strings();
         let metrics = self.metrics();
         let mut head = div()
@@ -731,8 +732,7 @@ impl ShelluneView {
         let notes = release
             .notes
             .as_deref()
-            .map(str::trim)
-            .filter(|notes| !notes.is_empty());
+            .filter(|notes| !notes.trim().is_empty());
         let notes_block = div()
             .flex()
             .flex_col()
@@ -750,18 +750,29 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(strings.notes_label),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
+            .child(match notes {
+                Some(notes) => {
+                    use crate::app::markdown::{
+                        MarkdownOptions, parse_markdown_cached, render_markdown,
+                    };
+                    let blocks = parse_markdown_cached(&notes_excerpt(notes));
+                    let options = MarkdownOptions::new("settings.update", self.workspace.locale());
+                    div()
+                        .id("settings.update.document")
+                        .w_full()
+                        .min_w_0()
+                        .max_h(metrics.scale(RELEASE_NOTES_MAX_HEIGHT))
+                        .overflow_y_scroll()
+                        .debug_selector(|| "settings.update.document".to_owned())
+                        .child(render_markdown(&blocks, &options, metrics))
+                        .into_any_element()
+                }
+                None => div()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(SharedString::from(match notes {
-                        Some(notes) => notes_excerpt(notes),
-                        None => strings.no_notes.to_owned(),
-                    })),
-            );
+                    .child(strings.no_notes)
+                    .into_any_element(),
+            });
         div()
             .flex()
             .flex_col()

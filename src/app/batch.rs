@@ -567,6 +567,7 @@ pub struct BatchRunPage {
     confirmed: ConfirmedBatch,
     runner: Option<Box<BatchRunner>>,
     outputs: BTreeMap<HostId, HostOutput>,
+    pub(crate) upgrade_selection: HashSet<HostId>,
     times: BTreeMap<(HostId, u32), StepTime>,
     questions: BTreeMap<HostId, BatchQuestion>,
     selected: Option<HostId>,
@@ -574,7 +575,52 @@ pub struct BatchRunPage {
     finished: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateSummary {
+    pub count: u32,
+    pub reboot: Option<bool>,
+}
+
+impl HostOutput {
+    pub(crate) fn update_summary(&self) -> Option<UpdateSummary> {
+        let last = self
+            .lines
+            .iter()
+            .rev()
+            .find(|line| !line.is_error() && !line.text.trim().is_empty())?;
+        let mut parts = last.text.split_whitespace();
+        if parts.next()? != "SHELLUNE_UPDATES" {
+            return None;
+        }
+        let count = parts.next()?.parse().ok()?;
+        let reboot = match parts.next()? {
+            "yes" => Some(true),
+            "no" => Some(false),
+            "unknown" => None,
+            _ => return None,
+        };
+        parts
+            .next()
+            .is_none()
+            .then_some(UpdateSummary { count, reboot })
+    }
+}
+
 impl BatchRunPage {
+    pub(crate) fn is_update_check(&self) -> bool {
+        let steps = self.run.task().steps();
+        steps.len() == 2
+            && steps[0].operation() == Some(MaintenanceStep::Inspect)
+            && steps[1].operation() == Some(MaintenanceStep::Preview)
+    }
+
+    pub(crate) fn update_summary(&self, id: HostId) -> Option<UpdateSummary> {
+        if !self.is_update_check() || self.run.host(id)?.state() != HostState::Succeeded {
+            return None;
+        }
+        self.output(id)?.update_summary()
+    }
+
     /// A page for a run that has just been started.
     pub fn new(confirmed: ConfirmedBatch, run: BatchRun, runner: BatchRunner) -> Self {
         let selected = confirmed.task().targets().first().map(BatchTarget::host_id);
@@ -583,6 +629,7 @@ impl BatchRunPage {
             confirmed,
             runner: Some(Box::new(runner)),
             outputs: BTreeMap::new(),
+            upgrade_selection: HashSet::new(),
             times: BTreeMap::new(),
             questions: BTreeMap::new(),
             selected,
@@ -898,6 +945,7 @@ pub struct BatchCenter {
     operations: std::collections::HashMap<gpui::EntityId, MaintenanceStep>,
     pub(crate) review: Option<BatchTask>,
     pub(crate) show_builtin_commands: bool,
+    pub(crate) templates_open: bool,
     /// The concurrency field, present while the editor is open.
     concurrency: Option<Entity<TextField>>,
     /// The name field, present while the editor is open.
@@ -962,6 +1010,7 @@ impl BatchCenter {
             operations: Default::default(),
             review: None,
             show_builtin_commands: false,
+            templates_open: false,
             concurrency: None,
             name: None,
             on_failure: FailurePolicy::default(),
@@ -1109,6 +1158,7 @@ impl BatchCenter {
         // and keeps its page.
         self.view = BatchCenterView::Editor;
         self.store = store;
+        self.templates_open = false;
         self.steps.clear();
         self.operations.clear();
         self.review = None;
@@ -1574,6 +1624,67 @@ impl BatchCenter {
         self.is_watching().then_some(ConfirmRefusal::RunInProgress)
     }
 
+    pub(crate) fn has_command_draft(&self, cx: &App) -> bool {
+        self.steps
+            .iter()
+            .any(|field| !field.read(cx).text().trim().is_empty())
+            || self
+                .name
+                .as_ref()
+                .is_some_and(|field| !field.read(cx).text().trim().is_empty())
+    }
+
+    pub(crate) fn check_task(&self, cx: &App) -> Result<BatchTask, BatchProblem> {
+        let steps =
+            [MaintenanceStep::Inspect, MaintenanceStep::Preview].map(BatchStep::maintenance);
+        BatchTask::new(
+            steps.into(),
+            self.targets.clone(),
+            self.concurrency_value(cx)?,
+        )
+    }
+
+    pub(crate) fn toggle_upgrade(&mut self, id: HostId) {
+        if let Some(page) = self.active.as_mut()
+            && page.is_finished()
+            && page.update_summary(id).is_some_and(|s| s.count > 0)
+            && !page.upgrade_selection.insert(id)
+        {
+            page.upgrade_selection.remove(&id);
+        }
+    }
+
+    pub(crate) fn review_upgrade(&mut self) {
+        let Some(page) = self.active.as_ref().filter(|p| p.is_finished()) else {
+            return;
+        };
+        let targets = page
+            .run
+            .task()
+            .targets()
+            .iter()
+            .filter(|t| {
+                page.upgrade_selection.contains(&t.host_id())
+                    && page
+                        .update_summary(t.host_id())
+                        .is_some_and(|s| s.count > 0)
+            })
+            .cloned()
+            .map(|target| target.with_start_step(0))
+            .collect();
+        let steps = [
+            MaintenanceStep::Inspect,
+            MaintenanceStep::Upgrade,
+            MaintenanceStep::Verify,
+        ]
+        .map(BatchStep::maintenance);
+        if let Ok(mut task) = BatchTask::new(steps.into(), targets, 1) {
+            task.set_failure_policy(FailurePolicy::StopAfterFailure);
+            self.show_builtin_commands = false;
+            self.review = Some(task);
+        }
+    }
+
     /// Confirms the task and starts the run.
     ///
     /// This is the only place in the task centre that can create a session, and it can
@@ -1606,6 +1717,19 @@ impl BatchCenter {
                 return Err(ConfirmRefusal::Definition(problem));
             }
         };
+        self.start_task(task, factory, true)
+    }
+
+    pub(crate) fn start_task(
+        &mut self,
+        task: BatchTask,
+        factory: Arc<dyn TransportFactory>,
+        from_editor: bool,
+    ) -> Result<(), ConfirmRefusal> {
+        if let Some(refusal) = self.second_run_refusal() {
+            self.problem = Some(refusal.to_string());
+            return Err(refusal);
+        }
         let confirmed = match task.confirm(remote::now_unix()) {
             Ok(confirmed) => confirmed,
             Err(problem) => {
@@ -1613,7 +1737,9 @@ impl BatchCenter {
                 return Err(ConfirmRefusal::Definition(problem));
             }
         };
-        self.save_task(&confirmed);
+        if from_editor {
+            self.save_task(&confirmed);
+        }
         let run = BatchRun::planned(&confirmed, BatchRunId::new(), remote::now_unix());
         let runner = BatchRunner::start(
             confirmed.clone(),
@@ -1623,11 +1749,13 @@ impl BatchCenter {
         self.problem = None;
         self.view = BatchCenterView::ActiveRun;
         self.run_host_filter = None;
-        self.steps.clear();
-        self.operations.clear();
         self.review = None;
-        self.concurrency = None;
-        self.name = None;
+        if from_editor {
+            self.steps.clear();
+            self.operations.clear();
+            self.concurrency = None;
+            self.name = None;
+        }
         self.active = Some(BatchRunPage::new(confirmed, run, runner));
         Ok(())
     }
@@ -2841,6 +2969,31 @@ mod tests {
             ConnectionDefaults::default(),
         )
         .expect("a valid target")
+    }
+
+    #[test]
+    fn only_a_complete_update_summary_at_the_end_of_stdout_is_actionable() {
+        let mut log = HostOutput::default();
+        log.push(OutputStream::Stdout, "SHELLUNE_UPDATES 4");
+        assert_eq!(log.update_summary(), None);
+        log.push(OutputStream::Stdout, "2 unknown\n");
+        log.push(OutputStream::Stderr, "SHELLUNE_UPDATES 30 yes\n");
+        assert_eq!(
+            log.update_summary(),
+            Some(UpdateSummary {
+                count: 42,
+                reboot: None
+            })
+        );
+        for line in [
+            "SHELLUNE_UPDATES unknown unknown",
+            "SHELLUNE_UPDATES 2 maybe",
+            "SHELLUNE_UPDATES 1 yes extra",
+            "unrelated output",
+        ] {
+            log.push(OutputStream::Stdout, &format!("{line}\n"));
+            assert_eq!(log.update_summary(), None);
+        }
     }
 
     #[test]

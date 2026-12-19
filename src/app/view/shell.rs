@@ -4526,6 +4526,8 @@ pub(crate) struct OpenPicker {
     /// The row Enter takes, as an index into the narrowed list.
     highlight: usize,
     scroll: gpui::ScrollHandle,
+    models_scroll: gpui::UniformListScrollHandle,
+    pub(super) model_catalog: std::cell::OnceCell<super::ai::ModelCatalog>,
     /// Holds the keyboard when there is no search field.
     focus: gpui::FocusHandle,
     /// What had the keyboard before the picker opened, which gets it back.
@@ -4601,6 +4603,9 @@ impl ShelluneView {
                 picker.phrase = text;
                 picker.highlight = 0;
                 picker.scroll.scroll_to_item(0);
+                picker
+                    .models_scroll
+                    .scroll_to_item(0, gpui::ScrollStrategy::Top);
             }
             cx.notify();
         })
@@ -4617,6 +4622,8 @@ impl ShelluneView {
             phrase: String::new(),
             highlight: 0,
             scroll: gpui::ScrollHandle::new(),
+            models_scroll: Default::default(),
+            model_catalog: Default::default(),
             focus,
             return_focus,
             drawn: Rc::new(std::cell::Cell::new(true)),
@@ -4687,18 +4694,30 @@ impl ShelluneView {
             "down" => {
                 if let Some(next) = picker_step_highlight(items, &visible, picker.highlight, true) {
                     picker.highlight = next;
-                    picker
-                        .scroll
-                        .scroll_to_item(picker_child_index(items, &visible, next));
+                    if picker.kind == PickerKind::AiProvider {
+                        picker
+                            .models_scroll
+                            .scroll_to_item(next, gpui::ScrollStrategy::Center);
+                    } else {
+                        picker
+                            .scroll
+                            .scroll_to_item(picker_child_index(items, &visible, next));
+                    }
                 }
             }
             "up" => {
                 if let Some(next) = picker_step_highlight(items, &visible, picker.highlight, false)
                 {
                     picker.highlight = next;
-                    picker
-                        .scroll
-                        .scroll_to_item(picker_child_index(items, &visible, next));
+                    if picker.kind == PickerKind::AiProvider {
+                        picker
+                            .models_scroll
+                            .scroll_to_item(next, gpui::ScrollStrategy::Center);
+                    } else {
+                        picker
+                            .scroll
+                            .scroll_to_item(picker_child_index(items, &visible, next));
+                    }
                 }
             }
             "enter" => {
@@ -4756,12 +4775,13 @@ impl ShelluneView {
         enabled: bool,
         shape: components::TriggerShape,
         tooltip: Option<SharedString>,
-        items: Vec<PickerItem>,
+        items: impl Into<Rc<Vec<PickerItem>>>,
         on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
         let open = self.picker_is_open(kind);
+        let items = items.into();
         let count = items.len();
         let shape = components::TriggerShape {
             parts: Some(selector),
@@ -4793,7 +4813,7 @@ impl ShelluneView {
     pub(crate) fn picker_popover(
         &self,
         kind: PickerKind,
-        items: Vec<PickerItem>,
+        items: impl Into<Rc<Vec<PickerItem>>>,
         on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -4805,7 +4825,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = copy::shared_for(self.workspace.locale());
         let on_pick: PickHandler = Rc::new(on_pick);
-        let items = Rc::new(items);
+        let items = items.into();
         let searchable = items.len() >= PICKER_SEARCH_FROM || kind.always_searchable();
         let query = picker.query.read(cx).text().to_owned();
         let visible = picker_matches(&items, &query);
@@ -4834,115 +4854,139 @@ impl ShelluneView {
             )
             .overflow_y_scroll()
             .track_scroll(&picker.scroll);
-        let mut last_group: Option<&SharedString> = None;
-        for (row, &index) in visible.iter().enumerate() {
-            let item = &items[index];
-            if item.group.as_ref() != last_group {
-                if let Some(group) = item.group.as_ref() {
-                    let group_label = group.clone();
-                    list = list.child(
-                        div()
-                            .debug_selector(move || format!("picker.group.{row}"))
-                            .flex_none()
-                            .px(metrics.scale(spacing::TIGHT))
-                            .pt(metrics.scale(if row == 0 {
-                                spacing::HALF
-                            } else {
-                                spacing::TIGHT
-                            }))
-                            .pb(metrics.scale(spacing::HALF))
-                            .when(row > 0, |header| {
-                                header
-                                    .mt(metrics.scale(spacing::HALF))
-                                    .border_t_1()
-                                    .border_color(theme::swatch(palette::BORDER))
-                            })
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(group_label),
-                    );
-                }
-                last_group = item.group.as_ref();
-            }
-            let selected = marked == Some(row);
-            let enabled = item.enabled;
-            let hover = theme::swatch(palette::SURFACE_HOVER);
-            let ink = theme::swatch(if enabled {
-                palette::TEXT_PRIMARY
-            } else {
-                palette::TEXT_MUTED
-            });
-            let selector = item.selector.clone();
-            let mut entry = div()
-                .id(item.selector.clone())
-                .debug_selector(move || selector.to_string())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .h(row_height)
-                .px(metrics.scale(spacing::TIGHT))
-                .rounded(px(radius::SMALL))
-                .text_size(metrics.label_size())
-                .text_color(ink)
-                .when(selected && enabled, |entry| {
-                    entry.bg(theme::swatch(palette::SURFACE_SELECTED))
-                })
-                .when(enabled && !selected, |entry| {
-                    entry.hover(move |style| style.bg(hover))
-                })
-                .when_some(item.tooltip.clone(), |entry, tip| {
-                    entry.tooltip(components::tooltip(tip))
-                })
-                .children(
-                    item.icon
-                        .map(|icon| icons::icon(icon, metrics.small_icon_size(), ink)),
-                )
-                .child(
-                    div()
-                        .flex_shrink()
-                        .min_w_0()
-                        .truncate()
-                        .child(item.label.clone()),
-                )
-                .children(item.detail.clone().map(|detail| {
-                    let selector = item.selector.clone();
-                    div()
-                        .debug_selector(move || format!("{selector}.detail"))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(detail)
-                }))
-                .when(item.detail.is_none(), |entry| entry.child(div().flex_1()))
-                .children(
-                    item.badge
-                        .clone()
-                        .map(|(label, tone)| components::chip(label, tone, metrics).flex_none()),
-                )
-                .when(item.chosen, |entry| {
-                    entry.child(icons::icon(
-                        Icon::Check,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::ACCENT),
-                    ))
+        let weak = cx.entity().downgrade();
+        let draw_entry = {
+            let items = items.clone();
+            let on_pick = on_pick.clone();
+            move |row: usize, index: usize| {
+                let item = &items[index];
+                let selected = marked == Some(row);
+                let enabled = item.enabled;
+                let hover = theme::swatch(palette::SURFACE_HOVER);
+                let ink = theme::swatch(if enabled {
+                    palette::TEXT_PRIMARY
+                } else {
+                    palette::TEXT_MUTED
                 });
-            if enabled {
-                let items = items.clone();
-                let on_pick = on_pick.clone();
-                entry = entry.cursor_pointer().on_click(cx.listener(
-                    move |this, _event, window, cx| {
+                let selector = item.selector.clone();
+                let mut entry =
+                    div()
+                        .id(item.selector.clone())
+                        .debug_selector(move || selector.to_string())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .h(row_height)
+                        .px(metrics.scale(spacing::TIGHT))
+                        .rounded(px(radius::SMALL))
+                        .text_size(metrics.label_size())
+                        .text_color(ink)
+                        .when(selected && enabled, |entry| {
+                            entry.bg(theme::swatch(palette::SURFACE_SELECTED))
+                        })
+                        .when(enabled && !selected, |entry| {
+                            entry.hover(move |style| style.bg(hover))
+                        })
+                        .when_some(item.tooltip.clone(), |entry, tip| {
+                            entry.tooltip(components::tooltip(tip))
+                        })
+                        .children(
+                            item.icon
+                                .map(|icon| icons::icon(icon, metrics.small_icon_size(), ink)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink()
+                                .min_w_0()
+                                .truncate()
+                                .child(item.label.clone()),
+                        )
+                        .children(item.detail.clone().map(|detail| {
+                            let selector = item.selector.clone();
+                            div()
+                                .debug_selector(move || format!("{selector}.detail"))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(detail)
+                        }))
+                        .when(item.detail.is_none(), |entry| entry.child(div().flex_1()))
+                        .children(item.badge.clone().map(|(label, tone)| {
+                            components::chip(label, tone, metrics).flex_none()
+                        }))
+                        .when(item.chosen, |entry| {
+                            entry.child(icons::icon(
+                                Icon::Check,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::ACCENT),
+                            ))
+                        });
+                if enabled {
+                    let items = items.clone();
+                    let on_pick = on_pick.clone();
+                    let weak = weak.clone();
+                    entry = entry.cursor_pointer().on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        this.take_pick(&items, index, &on_pick, window, cx);
-                    },
-                ));
+                        let _ = weak.update(cx, |this, cx| {
+                            this.take_pick(&items, index, &on_pick, window, cx)
+                        });
+                    });
+                }
+                entry
             }
-            list = list.child(entry);
-        }
-        let none = visible.is_empty().then(|| {
+        };
+        let empty = visible.is_empty();
+        let list = if is_model && !empty {
+            let count = visible.len();
+            gpui::uniform_list("picker.options", count, move |range, _, _| {
+                range.map(|row| draw_entry(row, visible[row])).collect()
+            })
+            .track_scroll(picker.models_scroll.clone())
+            .debug_selector(|| "picker.options".to_owned())
+            .w_full()
+            .h((row_height * (count as f32).min(PICKER_ROWS))
+                .min((self.viewport_height - row_height * 5.).max(row_height)))
+            .into_any_element()
+        } else {
+            let mut last_group: Option<&SharedString> = None;
+            for (row, &index) in visible.iter().enumerate() {
+                let item = &items[index];
+                if item.group.as_ref() != last_group {
+                    if let Some(group) = item.group.as_ref() {
+                        let group_label = group.clone();
+                        list = list.child(
+                            div()
+                                .debug_selector(move || format!("picker.group.{row}"))
+                                .flex_none()
+                                .px(metrics.scale(spacing::TIGHT))
+                                .pt(metrics.scale(if row == 0 {
+                                    spacing::HALF
+                                } else {
+                                    spacing::TIGHT
+                                }))
+                                .pb(metrics.scale(spacing::HALF))
+                                .when(row > 0, |header| {
+                                    header
+                                        .mt(metrics.scale(spacing::HALF))
+                                        .border_t_1()
+                                        .border_color(theme::swatch(palette::BORDER))
+                                })
+                                .text_size(metrics.caption_size())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(group_label),
+                        );
+                    }
+                    last_group = item.group.as_ref();
+                }
+                list = list.child(draw_entry(row, index));
+            }
+            list.into_any_element()
+        };
+        let none = empty.then(|| {
             div()
                 .debug_selector(|| "picker.none".to_owned())
                 .px(metrics.scale(spacing::TIGHT))
@@ -4980,6 +5024,22 @@ impl ShelluneView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .child(if zh { "切换模型" } else { "Switch model" })
+                        .child(div().flex_1())
+                        .child(
+                            components::compact_button(
+                                if zh { "+ 供应商" } else { "+ Provider" },
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id("ai.model.add")
+                            .debug_selector(|| "ai.model.add".into())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_chat_models(true, window, cx);
+                                },
+                            )),
+                        )
                         .child(
                             components::compact_button(
                                 if zh { "管理模型" } else { "Manage models" },
@@ -4991,8 +5051,7 @@ impl ShelluneView {
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.close_picker(window, cx);
-                                    this.open_ai_provider_settings(cx);
+                                    this.open_chat_models(false, window, cx);
                                 },
                             )),
                         ),
@@ -5009,7 +5068,7 @@ impl ShelluneView {
                 )
             })
             .children(none)
-            .when(!visible.is_empty(), |card| card.child(list))
+            .when(!empty, |card| card.child(list))
             .when(searchable, |card| {
                 card.child(
                     div()

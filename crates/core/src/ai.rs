@@ -27,7 +27,7 @@ pub const MAX_AI_BASE_URL_CHARS: usize = 512;
 pub const MAX_AI_MODEL_CHARS: usize = 128;
 
 /// Maximum number of selectable models configured on one provider.
-pub const MAX_AI_MODELS_PER_PROVIDER: usize = 128;
+pub const MAX_AI_MODELS_PER_PROVIDER: usize = 10_000;
 
 /// Minimum allowed sampling temperature for a provider.
 pub const MIN_AI_TEMPERATURE: f32 = 0.0;
@@ -656,14 +656,18 @@ impl AiProviderConfig {
     /// followed by any distinct additional entries from [`Self::models`].
     #[must_use]
     pub fn all_models(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(1 + self.models.len());
-        out.push(self.model.clone());
-        for candidate in &self.models {
-            if !out.iter().any(|existing| existing == candidate) {
-                out.push(candidate.clone());
-            }
-        }
-        out
+        let mut seen = HashSet::with_capacity(self.models.len() + 1);
+        std::iter::once(&self.model)
+            .chain(&self.models)
+            .filter(|m| seen.insert(m.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a conversation can still use its saved choice.
+    #[must_use]
+    pub fn has_model(&self, model: &str) -> bool {
+        self.model == model || self.models.iter().any(|id| id == model)
     }
 
     /// Optional sampling temperature (`0.0..=2.0`).

@@ -41,16 +41,56 @@ impl ShelluneView {
         let operations = (0..self.batch.steps().len())
             .filter_map(|i| self.batch.operation(i))
             .collect::<Vec<_>>();
-        {
-            let mut templates = div()
+        let count = self.batch.targets().len();
+        let enabled = count > 0 && !self.batch.is_watching();
+        let open = self.batch.templates_open || !operations.is_empty();
+        let toggle = if open {
+            self.batch_label("Hide templates", "收起模板")
+        } else {
+            self.batch_label("Linux templates", "Linux 模板")
+        };
+        group = group.child(
+            div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(metrics.scale(spacing::TIGHT))
-                .child(components::section_label(
-                    self.batch_label("Linux templates", "Linux 模板"),
-                    metrics,
-                ));
+                .child(
+                    components::button_with_state(
+                        format!(
+                            "{} ({count})",
+                            self.batch_label("Check updates", "检查更新")
+                        ),
+                        Variant::Secondary,
+                        if enabled {
+                            ControlState::Resting
+                        } else {
+                            ControlState::Disabled
+                        },
+                        metrics,
+                    )
+                    .id("batch.check")
+                    .debug_selector(|| "batch.check".into())
+                    .when(enabled, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| this.check_batch_updates(cx)))
+                    }),
+                )
+                .when(operations.is_empty(), |row| {
+                    row.child(
+                        components::compact_button(toggle, Variant::Ghost, metrics)
+                            .id("batch.templates.toggle")
+                            .debug_selector(|| "batch.templates.toggle".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.batch.templates_open = !this.batch.templates_open;
+                                cx.notify();
+                            })),
+                    )
+                }),
+        );
+        if !open {
+            return group;
+        }
+        {
             let active = if operations.contains(&Op::Upgrade) {
                 "batch.template.update"
             } else if operations.contains(&Op::Preview) {
@@ -64,7 +104,7 @@ impl ShelluneView {
             for (id, label, steps) in [
                 (
                     "batch.template.check",
-                    self.batch_label("Check updates", "检查更新"),
+                    self.batch_label("Add preview steps", "添加预览步骤"),
                     &[Op::Inspect, Op::Preview][..],
                 ),
                 (
@@ -90,8 +130,7 @@ impl ShelluneView {
                         })),
                 );
             }
-            templates = templates.child(choices);
-            group = group.child(templates);
+            group = group.child(choices);
             if operations.is_empty() {
                 return group;
             }
@@ -432,7 +471,11 @@ impl ShelluneView {
         let footer = components::modal_footer(metrics)
             .child(
                 components::button(
-                    self.batch_label("Back to editor", "返回编辑"),
+                    if self.batch.view().is_active_run() {
+                        self.batch_label("Back to results", "返回结果")
+                    } else {
+                        self.batch_label("Back to editor", "返回编辑")
+                    },
                     Variant::Secondary,
                     metrics,
                 )
