@@ -896,6 +896,24 @@ impl FileBrowser {
         self.changing
     }
 
+    /// Discards the visible contents and any pending operation, retaining the
+    /// channel's sequence so a late reply cannot populate a reopened panel.
+    pub fn clear_view(&mut self) {
+        self.path = None;
+        self.state = BrowseState::Loading;
+        self.outstanding = None;
+        self.outcome = None;
+        self.changing = false;
+    }
+
+    /// Shares this channel's request numbers with a background reader. The
+    /// caller handles this response independently of the visible directory.
+    pub fn background_list(&mut self, path: String) -> BrowseRequest {
+        let request = self.next_request;
+        self.next_request += 1;
+        BrowseRequest::List { request, path }
+    }
+
     /// Asks for the directory the login starts in.
     pub fn begin_home(&mut self) -> BrowseRequest {
         let request = self.begin();

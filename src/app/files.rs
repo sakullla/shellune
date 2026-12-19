@@ -17,6 +17,8 @@
 //! A change is answered by a report, then the same source is listed again. The report
 //! says what happened; only the next listing says what the directory holds now.
 
+pub(crate) mod search;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -227,11 +229,14 @@ impl FileSort {
 pub(crate) struct SessionFiles {
     remote: Box<dyn BrowseChannel>,
     local: Box<dyn BrowseChannel>,
-    /// None until the user opens the file view for this session.
-    remote_browser: Option<FileBrowser>,
-    local_browser: Option<FileBrowser>,
-    host: String,
-    target: String,
+    // Keep the request sequence for the lifetime of the channel, including
+    // across panel closes. The browsers themselves drop their listings on close.
+    open: bool,
+    remote_browser: FileBrowser,
+    local_browser: FileBrowser,
+    search: Option<search::FileSearch>,
+    reveal: Option<search::Reveal>,
+    local_last_good: Option<String>,
     /// Which source a narrow window shows. A wide window shows both.
     shown: FileSource,
     local_selected: Option<String>,
@@ -291,7 +296,7 @@ impl SessionFiles {
     /// Whether this session's remote file browser is currently open.
     #[must_use]
     pub(crate) fn is_open(&self) -> bool {
-        self.remote_browser.is_some()
+        self.open
     }
 }
 
@@ -346,10 +351,12 @@ impl FileViews {
             SessionFiles {
                 remote: channel,
                 local: Box::new(LocalFs::new()),
-                remote_browser: None,
-                local_browser: None,
-                host: host.into(),
-                target: target.into(),
+                open: false,
+                remote_browser: FileBrowser::new(session, host, target),
+                local_browser: FileBrowser::new(session, machine_name(), "local"),
+                search: None,
+                reveal: None,
+                local_last_good: None,
                 shown: FileSource::Remote,
                 local_selected: None,
                 remote_selected: None,
@@ -437,17 +444,13 @@ impl FileViews {
     /// Whether the file view of a session is open.
     #[must_use]
     pub fn is_open(&self, session: SessionId) -> bool {
-        self.sessions
-            .get(&session)
-            .is_some_and(|files| files.remote_browser.is_some())
+        self.sessions.get(&session).is_some_and(|files| files.open)
     }
 
     /// Whether any file view is open, which is when polling is worth its timer.
     #[must_use]
     pub fn any_open(&self) -> bool {
-        self.sessions
-            .values()
-            .any(|files| files.remote_browser.is_some())
+        self.sessions.values().any(|files| files.open)
     }
 
     /// The remote view of one session, when it is open.
@@ -460,10 +463,10 @@ impl FileViews {
     #[must_use]
     pub fn browser_in(&self, session: SessionId, source: FileSource) -> Option<&FileBrowser> {
         let files = self.sessions.get(&session)?;
-        match source {
-            FileSource::Local => files.local_browser.as_ref(),
-            FileSource::Remote => files.remote_browser.as_ref(),
-        }
+        files.open.then_some(match source {
+            FileSource::Local => &files.local_browser,
+            FileSource::Remote => &files.remote_browser,
+        })
     }
 
     /// What the last remote change really did, when one was attempted.
@@ -482,7 +485,7 @@ impl FileViews {
     #[must_use]
     pub fn shown(&self, session: SessionId) -> Option<FileSource> {
         let files = self.sessions.get(&session)?;
-        files.remote_browser.is_some().then_some(files.shown)
+        files.open.then_some(files.shown)
     }
 
     /// Shows one source in a narrow window, without changing the other source's path.
@@ -490,7 +493,7 @@ impl FileViews {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
-        if files.remote_browser.is_none() {
+        if !files.open {
             return false;
         }
         files.shown = source;
@@ -525,7 +528,7 @@ impl FileViews {
     #[must_use]
     pub fn sort_of(&self, session: SessionId, source: FileSource) -> Option<FileSort> {
         let files = self.sessions.get(&session)?;
-        files.remote_browser.as_ref()?;
+        files.open.then_some(())?;
         Some(match source {
             FileSource::Local => files.local_sort,
             FileSource::Remote => files.remote_sort,
@@ -539,7 +542,7 @@ impl FileViews {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
-        if files.remote_browser.is_none() {
+        if !files.open {
             return false;
         }
         let slot = match source {
@@ -558,7 +561,7 @@ impl FileViews {
     #[must_use]
     pub fn filter_of(&self, session: SessionId, source: FileSource) -> Option<&str> {
         let files = self.sessions.get(&session)?;
-        files.remote_browser.as_ref()?;
+        files.open.then_some(())?;
         Some(match source {
             FileSource::Local => &files.local_filter,
             FileSource::Remote => &files.remote_filter,
@@ -579,7 +582,7 @@ impl FileViews {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
-        if files.remote_browser.is_none() {
+        if !files.open {
             return false;
         }
         let text = text.into();
@@ -862,39 +865,31 @@ impl FileViews {
 
     /// Opens both sources of a session.
     ///
-    /// The remote side asks the connection that is already authenticated for its
-    /// login directory. The local side asks this computer. Neither request invents
-    /// a listing, and opening does not ask for credentials again.
+    /// Re-read each last confirmed directory. Following a shell takes precedence
+    /// over a remembered location. No cached listing can authorize an action.
     pub fn open(&mut self, session: SessionId) -> bool {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
-        if files.remote_browser.is_none() {
-            let mut remote = FileBrowser::new(session, files.host.clone(), files.target.clone());
-            // A shell that already said where it is is the directory the user is
-            // working in, so the first listing is that one instead of the login
-            // directory (R15). A shell that said nothing keeps the login directory,
-            // which is what the server itself reports.
-            let reported = files.reported.clone().filter(|_| files.follow);
-            let request = match &reported {
-                Some(path) => {
-                    // The note says what the pending listing is: until the server
-                    // answers, the column is following that reported directory, and
-                    // saying "no directory reported yet" would contradict the request
-                    // that was just sent (R15).
-                    files.follow_target = Some(path.clone());
-                    files.note = FollowNote::Following { path: path.clone() };
-                    remote.begin_list(path.clone())
-                }
-                None => remote.begin_home(),
+        if !files.open {
+            files.open = true;
+            files.deferred_follow = false;
+            let remote = &mut files.remote_browser;
+            let request = if let Some(path) = files.reported.clone().filter(|_| files.follow) {
+                files.follow_target = Some(path.clone());
+                files.note = FollowNote::Following { path: path.clone() };
+                remote.begin_list(path)
+            } else if let Some(path) = &files.last_good {
+                remote.begin_list(path)
+            } else {
+                remote.begin_home()
             };
-            files.remote_browser = Some(remote);
             let _ = deliver(files, FileSource::Remote, request);
-            let mut local = FileBrowser::new(session, machine_name(), "local");
-            let request = local.begin_home();
-            files.local_browser = Some(local);
+            let request = match &files.local_last_good {
+                Some(path) => files.local_browser.begin_list(path),
+                None => files.local_browser.begin_home(),
+            };
             let _ = deliver(files, FileSource::Local, request);
-            files.shown = FileSource::Remote;
         }
         self.is_open(session)
     }
@@ -902,8 +897,12 @@ impl FileViews {
     /// Closes both sources, keeping the connection for a later open.
     pub fn close(&mut self, session: SessionId) {
         if let Some(files) = self.sessions.get_mut(&session) {
-            files.remote_browser = None;
-            files.local_browser = None;
+            files.open = false;
+            files.remote_browser.clear_view();
+            files.local_browser.clear_view();
+            files.follow_target = None;
+            files.search = None;
+            files.reveal = None;
             files.local_selected = None;
             files.remote_selected = None;
             // The entries the marks and the queue name are gone with the listing: a
@@ -956,6 +955,13 @@ impl FileViews {
         self.ask_in(session, source, |browser| Some(browser.refresh()))
     }
 
+    /// A missing root has no parent to go up to. Ask the channel for its own
+    /// home directory, without guessing a local or remote login path.
+    pub(crate) fn home_in(&mut self, session: SessionId, source: FileSource) {
+        self.stop_following(session, source);
+        self.ask_in(session, source, |browser| Some(browser.begin_home()));
+    }
+
     /// Whether the remote column of this session follows its own shell (R15).
     #[must_use]
     pub fn follows(&self, session: SessionId) -> bool {
@@ -970,7 +976,7 @@ impl FileViews {
         let files = self.sessions.get(&session)?;
         // A session with no view has nothing to say about following: no switch is
         // drawn for it.
-        files.remote_browser.as_ref()?;
+        files.open.then_some(())?;
         Some(files.note.clone())
     }
 
@@ -1029,7 +1035,7 @@ impl FileViews {
             // every prompt: the note stays until the shell moves somewhere else.
             return false;
         }
-        if files.remote_browser.is_none() {
+        if !files.open {
             // Nothing is open, so there is no listing to move; the report is kept for
             // the open that follows.
             files.note = FollowNote::Following {
@@ -1063,7 +1069,7 @@ impl FileViews {
         if !files.deferred_follow {
             return false;
         }
-        if files.remote_browser.is_none() || !files.follow {
+        if !files.open || !files.follow {
             files.deferred_follow = false;
             return false;
         }
@@ -1233,14 +1239,7 @@ impl FileViews {
             return Err(NameProblem::Separator);
         }
         let directory = {
-            let Some(files) = self.sessions.get(&session) else {
-                return Err(NameProblem::NoDirectory);
-            };
-            let browser = match source {
-                FileSource::Local => files.local_browser.as_ref(),
-                FileSource::Remote => files.remote_browser.as_ref(),
-            };
-            let Some(browser) = browser else {
+            let Some(browser) = self.browser_in(session, source) else {
                 return Err(NameProblem::NoDirectory);
             };
             let Some(dir) = browser.current_directory() else {
@@ -1377,6 +1376,9 @@ impl FileViews {
             if advance_deletions(files, FileSource::Local) {
                 changed = true;
             }
+            if files.advance_search() {
+                changed = true;
+            }
             if settle_follow(files) {
                 changed = true;
             }
@@ -1489,10 +1491,10 @@ fn advance_deletions(files: &mut SessionFiles, source: FileSource) -> bool {
 
 /// The browser of one source.
 fn side_mut(files: &mut SessionFiles, source: FileSource) -> Option<&mut FileBrowser> {
-    match source {
-        FileSource::Local => files.local_browser.as_mut(),
-        FileSource::Remote => files.remote_browser.as_mut(),
-    }
+    files.open.then_some(match source {
+        FileSource::Local => &mut files.local_browser,
+        FileSource::Remote => &mut files.remote_browser,
+    })
 }
 
 /// Applies one source's answers and, after a change, asks that source to list again.
@@ -1503,6 +1505,11 @@ fn pump_side(files: &mut SessionFiles, source: FileSource) -> bool {
     };
     let mut changed = false;
     for response in responses {
+        if source == FileSource::Remote && files.search_response(&response) {
+            changed = true;
+            continue;
+        }
+        let number = response.request();
         let is_change = response.outcome().is_some();
         let applied = side_mut(files, source).is_some_and(|browser| browser.apply(response));
         if !applied {
@@ -1511,15 +1518,23 @@ fn pump_side(files: &mut SessionFiles, source: FileSource) -> bool {
         changed = true;
         forget_missing_selection(files, source);
         forget_missing_marks(files, source);
-        if source == FileSource::Remote {
-            // The last directory the server itself confirmed, which is where a
-            // reported path that cannot be read returns to (R15).
-            if let Some(path) = side_mut(files, source)
-                .and_then(|browser| browser.current_directory())
-                .map(str::to_owned)
-            {
-                files.last_good = Some(path);
+        // Only a successful navigation changes the owner of a filter. A
+        // failed follow followed by recovery of the old path keeps its filter.
+        if let Some(path) = side_mut(files, source)
+            .and_then(|browser| browser.current_directory())
+            .map(str::to_owned)
+        {
+            let (last, filter) = match source {
+                FileSource::Remote => (&mut files.last_good, &mut files.remote_filter),
+                FileSource::Local => (&mut files.local_last_good, &mut files.local_filter),
+            };
+            if last.as_ref().is_some_and(|old| old != &path) {
+                filter.clear();
             }
+            *last = Some(path);
+        }
+        if source == FileSource::Remote {
+            files.resolve_reveal(number);
         }
         if is_change {
             let Some(browser) = side_mut(files, source) else {
@@ -1542,10 +1557,7 @@ fn forget_missing_marks(files: &mut SessionFiles, source: FileSource) {
             FileSource::Local => files.local_marked.clone(),
             FileSource::Remote => files.remote_marked.clone(),
         };
-        let browser = match source {
-            FileSource::Local => files.local_browser.as_ref(),
-            FileSource::Remote => files.remote_browser.as_ref(),
-        };
+        let browser = side_mut(files, source);
         match browser {
             Some(browser) => marks
                 .into_iter()
@@ -1609,9 +1621,10 @@ fn deliver(files: &mut SessionFiles, source: FileSource, request: BrowseRequest)
 /// A view that is already showing that directory is left alone, so a prompt that
 /// reports the same directory does not replace the listing on screen.
 fn follow_to(files: &mut SessionFiles, path: &str) -> bool {
-    let Some(browser) = files.remote_browser.as_mut() else {
+    if !files.open {
         return false;
-    };
+    }
+    let browser = &mut files.remote_browser;
     if browser.path() == Some(path) && !browser.is_waiting() && !browser.is_changing() {
         files.follow_target = None;
         files.note = FollowNote::Following {
@@ -1639,7 +1652,7 @@ fn settle_follow(files: &mut SessionFiles) -> bool {
     let Some(target) = files.follow_target.clone() else {
         return false;
     };
-    let Some(browser) = files.remote_browser.as_ref() else {
+    let Some(browser) = files.open.then_some(&files.remote_browser) else {
         files.follow_target = None;
         return false;
     };
@@ -1668,7 +1681,7 @@ fn settle_follow(files: &mut SessionFiles) -> bool {
                 // failure card stays with its own Refresh.
                 return true;
             };
-            let Some(browser) = files.remote_browser.as_mut() else {
+            let Some(browser) = side_mut(files, FileSource::Remote) else {
                 return true;
             };
             let request = browser.begin_list(good);

@@ -68277,6 +68277,7 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
 mod ai_linkage_ux;
 mod ai_ux;
 mod batch_workspace;
+mod file_search;
 mod foundation_ux;
 mod inline_ai_ux;
 mod markdown_ux;

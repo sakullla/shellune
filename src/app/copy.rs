@@ -10348,6 +10348,7 @@ pub fn session_logs_for(locale: Locale) -> &'static SessionLogStrings {
 }
 
 pub mod ai_ux;
+pub mod file_search;
 // The redesign's tables (UI/UX redesign): the shared primitives' wording, and one table
 // per surface task so the tasks never edit each other's wording. A table no surface
 // reads yet keeps an allowance until its task adopts it.

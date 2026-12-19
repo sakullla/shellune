@@ -108,6 +108,7 @@ pub(crate) mod batch;
 pub(crate) mod broadcast;
 mod data_guard;
 mod desktop;
+mod file_search;
 mod files_menu;
 mod forwarding;
 pub(crate) mod home;
@@ -323,6 +324,7 @@ struct LiveSessionBox {
     files: Option<crate::app::files::SessionFiles>,
     pending_file_ops: Vec<(FileSource, shellune_ssh::FileOpResponse)>,
     files_filter_fields: Vec<(FileSource, Entity<TextField>)>,
+    files_search_input: Option<Entity<TextField>>,
     transfers: Option<crate::app::transfers::DetachedSessionTransfers>,
     forward_carrier_link: Option<shellune_ssh::ForwardLink>,
     forward_carrier_attempt: Option<ForwardCarrier>,
@@ -1415,6 +1417,8 @@ pub struct ShelluneView {
     /// It is a field of its own rather than one shared between sessions: a filter typed
     /// into one session's column must not hide rows of another session's column.
     files_filter_fields: std::collections::HashMap<(SessionId, FileSource), Entity<TextField>>,
+    /// A draft search is independent of the filter on the visible directory.
+    files_search_inputs: std::collections::HashMap<SessionId, Entity<TextField>>,
     /// Whether the file view has the whole area to itself (R14).
     ///
     /// A wide window shows the terminal and the files side by side; this is the switch
@@ -1434,6 +1438,7 @@ pub struct ShelluneView {
     files_remote_scroll: gpui::ScrollHandle,
     files_local_list_scroll: UniformListScrollHandle,
     files_remote_list_scroll: UniformListScrollHandle,
+    files_search_scroll: UniformListScrollHandle,
     /// Focus of the file view's keyboard stops (R4), in the order [`files_stops`] gives.
     ///
     /// Each one is a real control the pointer can also press; the handles make them
@@ -4261,6 +4266,7 @@ impl ShelluneView {
             files_field: None,
             files_remote_field: None,
             files_filter_fields: std::collections::HashMap::new(),
+            files_search_inputs: std::collections::HashMap::new(),
             files_focused: false,
             files_local_focus: cx.focus_handle(),
             files_remote_focus: cx.focus_handle(),
@@ -4268,6 +4274,7 @@ impl ShelluneView {
             files_remote_scroll: gpui::ScrollHandle::new(),
             files_local_list_scroll: UniformListScrollHandle::new(),
             files_remote_list_scroll: UniformListScrollHandle::new(),
+            files_search_scroll: UniformListScrollHandle::new(),
             files_toolbar_upload_focus: cx.focus_handle(),
             files_toolbar_download_focus: cx.focus_handle(),
             files_card_upload_focus: cx.focus_handle(),
@@ -9122,6 +9129,18 @@ impl ShelluneView {
         if why == ResourceEnd::ConnectionLost {
             self.transfers
                 .session_lost(id, shellune_core::TransferFailure::ConnectionLost);
+            if self
+                .files
+                .search(id)
+                .is_some_and(|search| search.phase == crate::app::files::search::Phase::Running)
+            {
+                let words = copy::file_search::for_locale(self.workspace.locale());
+                let host = self
+                    .files
+                    .browser(id)
+                    .map(|browser| browser.host().to_owned());
+                self.toast(Tone::Warning, words.disconnected, host, cx);
+            }
         }
         self.end_files(id);
         if self
@@ -9335,6 +9354,8 @@ impl ShelluneView {
         if !self.files.is_open(id) {
             self.toggle_files(id, cx);
         }
+        self.leave_file_search(id, cx);
+        self.files.show(id, FileSource::Remote);
         // The keyboard lands in the server column: that is where a typed remote path is
         // read, and where this session's transfers are listed.
         let handle = self.files_remote_focus.clone();
@@ -10221,6 +10242,7 @@ impl ShelluneView {
                 files,
                 pending_file_ops,
                 files_filter_fields,
+                files_search_input: self.files_search_inputs.remove(&id),
                 transfers,
                 forward_carrier_link,
                 forward_carrier_attempt,
@@ -10308,6 +10330,9 @@ impl ShelluneView {
             }
             for (source, field) in item.files_filter_fields {
                 self.files_filter_fields.insert((id, source), field);
+            }
+            if let Some(field) = item.files_search_input {
+                self.files_search_inputs.insert(id, field);
             }
             if let Some(transfers) = item.transfers {
                 self.transfers.insert_session(id, transfers);
@@ -20765,6 +20790,7 @@ impl ShelluneView {
             || self
                 .files_filter_fields
                 .values()
+                .chain(self.files_search_inputs.values())
                 .any(|field| field.read(cx).focus_handle() == handle)
             || self
                 .files_field
@@ -21576,6 +21602,17 @@ impl ShelluneView {
         // A focused non-empty filter inside the file view clears its own phrase first
         // before Escape closes the whole file view.
         if let Some(id) = self.active.filter(|id| self.files.is_open(*id)) {
+            if self.files.search(id).is_some()
+                && self
+                    .files_keyboard_stop(window, cx)
+                    .is_some_and(|(source, stop)| {
+                        source == FileSource::Remote
+                            && matches!(stop, FilesStop::Body | FilesStop::Filter)
+                    })
+            {
+                self.leave_file_search(id, cx);
+                return true;
+            }
             if self.files_transfer_focus.is_focused(window)
                 && self.close_transfer_detail(Some(id), window, cx)
             {
@@ -24505,6 +24542,7 @@ impl ShelluneView {
         if !self.files.is_open(id) {
             self.toggle_files(id, cx);
         }
+        self.leave_file_search(id, cx);
         self.files.show(id, FileSource::Remote);
         self.files.list_at(id, FileSource::Remote, &directory);
         self.files.select(id, FileSource::Remote, name);
@@ -24515,8 +24553,8 @@ impl ShelluneView {
 
     /// Opens or closes the file view of one session (R9).
     ///
-    /// Opening asks the connection for the login directory and nothing else, so the
-    /// path on screen is only ever one the server resolved.
+    /// Reopens from the last successful directory or the current shell report,
+    /// asking the connection for a fresh listing either way.
     fn toggle_files(&mut self, id: SessionId, cx: &mut Context<Self>) {
         if self.files.is_open(id) {
             self.close_files_question(id);
@@ -24525,12 +24563,10 @@ impl ShelluneView {
             self.files_on_close();
         } else if self.files.open(id) {
             self.ensure_files_filters(id, cx);
-            // The keyboard lands on the server's column, which is the side a file view is
-            // opened for: the rows and the batch keys are reachable without a pointer
-            // from the first frame (R4, R14). A pending SFTP dial can finish
-            // behind a different tab, which should keep the keyboard.
+            // A reopened single-column view may be showing the local side.
+            // Never focus a hidden column or steal focus from another tab.
             if self.active == Some(id) {
-                self.files_panel_focus_pending = Some(FileSource::Remote);
+                self.files_panel_focus_pending = self.files.shown(id);
             }
             self.watch_files(cx);
         }
@@ -24690,6 +24726,7 @@ impl ShelluneView {
 
     /// Drops the filter fields of one session.
     fn forget_files_filters(&mut self, id: SessionId) {
+        self.files_search_inputs.remove(&id);
         self.files_filter_fields
             .retain(|(session, _), _| *session != id);
     }
@@ -26200,6 +26237,7 @@ impl ShelluneView {
         let listed = self.files.pump() || caught_up;
         let ops_handled = self.process_file_op_responses(cx);
         if listed {
+            self.sync_file_listings(cx);
             self.announce_file_changes(&outcomes_before, cx);
         }
         let listed = listed || ops_handled;
@@ -26464,12 +26502,20 @@ impl ShelluneView {
     ) -> bool {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        // Tab is the only shifted key a column takes, because one step back is Shift+Tab.
-        // Every other combination with Ctrl, Alt or the platform key stays with the
-        // window's own actions and with the program.
+        // Handle file-specific shortcuts only inside the focused column.
         if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
             let delta = if modifiers.shift { -1 } else { 1 };
             self.files_step_stop(id, delta, window, cx);
+            return true;
+        }
+        if key == "f"
+            && (modifiers.control || modifiers.platform)
+            && !modifiers.alt
+            && modifiers.shift
+            && source == FileSource::Remote
+            && self.files_filter_shown(id, source)
+        {
+            self.prepare_file_search(id, window, cx);
             return true;
         }
         if key == "f"
@@ -26723,6 +26769,14 @@ impl ShelluneView {
                 continue;
             }
             stops.push((source, FilesStop::Body));
+            if source == FileSource::Remote
+                && let Some(search) = self.files.search(id)
+            {
+                if search.phase == crate::app::files::search::Phase::Confirm {
+                    stops.push((source, FilesStop::Filter));
+                }
+                continue;
+            }
             // The filter sits directly under the path, so it comes before the toolbar's
             // actions in reading order (R14). It is only a stop while a listing is on
             // screen, because that is the only state in which the field is drawn: a
@@ -26817,11 +26871,12 @@ impl ShelluneView {
             FilesStop::QuestionCancel => self.files_question_cancel_focus.clone(),
             FilesStop::Filter => {
                 let id = self.active?;
-                self.files_filter_fields
-                    .get(&(id, source))?
-                    .read(cx)
-                    .focus_handle()
-                    .clone()
+                let field = if source == FileSource::Remote && self.files.search(id).is_some() {
+                    self.files_search_inputs.get(&id)?
+                } else {
+                    self.files_filter_fields.get(&(id, source))?
+                };
+                field.read(cx).focus_handle().clone()
             }
             FilesStop::Follow => self.files_follow_focus.clone(),
             FilesStop::Transfers => self.files_transfer_focus.clone(),
@@ -27300,6 +27355,15 @@ impl ShelluneView {
         let refresh_id = files_element_id(source, "failure.refresh");
         let up_id = files_element_id(source, "failure.up");
         let reconnect_id = files_element_id(source, "failure.reconnect");
+        let at_root = self
+            .files
+            .browser_in(id, source)
+            .and_then(|browser| browser.path())
+            .is_some_and(|path| match source {
+                FileSource::Local => crate::app::files::local_protocol_to_os(path)
+                    .is_some_and(|os_path| os_path.parent().is_none()),
+                FileSource::Remote => path == "/",
+            });
         let mut actions = div()
             .flex()
             .items_center()
@@ -27312,13 +27376,28 @@ impl ShelluneView {
                 cx,
                 move |view, cx| view.files_refresh(id, source, cx),
             ))
-            .child(self.text_button(
-                up_id,
-                strings.files_up,
-                Variant::Ghost,
-                cx,
-                move |view, cx| view.files_up(id, source, cx),
-            ));
+            .child(if at_root {
+                self.text_button(
+                    files_element_id(source, "failure.home"),
+                    copy::file_search::for_locale(self.workspace.locale()).home,
+                    Variant::Ghost,
+                    cx,
+                    move |view, cx| {
+                        view.close_files_question_for(id, source);
+                        view.files.select(id, source, None);
+                        view.files.home_in(id, source);
+                        cx.notify();
+                    },
+                )
+            } else {
+                self.text_button(
+                    up_id,
+                    strings.files_up,
+                    Variant::Ghost,
+                    cx,
+                    move |view, cx| view.files_up(id, source, cx),
+                )
+            });
         let session_can_restart = failure.is_connection_lost()
             && source == FileSource::Remote
             && self.workspace.session(id).is_some_and(may_reconnect);
@@ -27509,6 +27588,11 @@ impl ShelluneView {
         let Some(browser) = self.files.browser_in(id, source) else {
             return div().id(files_element_id(source, "panel"));
         };
+        if source == FileSource::Remote
+            && let Some(search) = self.files.search(id)
+        {
+            return self.remote_search_panel(id, search, cx);
+        }
         let host = browser.host().to_owned();
         let target = browser.target().to_owned();
         let path = browser.path().map(str::to_owned);
@@ -29712,14 +29796,20 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(move || format!("{prefix}.filter"));
+            .gap(metrics.scale(spacing::HAIRLINE));
         if let Some(field) = self
             .files_filter_fields
             .get(&(id, source))
             .filter(|_| self.files_filter_shown(id, source))
         {
-            row = row.child(div().flex().flex_1().min_w_0().child(field.clone()));
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(move || format!("{prefix}.filter"))
+                    .child(field.clone()),
+            );
         }
         if let Some((shown, total)) = self.files.counts(id, source) {
             // "24 of 24" says a filter is narrowing nothing; until a filter or hidden
@@ -29740,6 +29830,19 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .debug_selector(move || format!("{prefix}.filter.count"))
                     .child(SharedString::from(count)),
+            );
+        }
+        // Search is opt-in. Typing in the filter continues to cost no round trip.
+        if source == FileSource::Remote {
+            let words = copy::file_search::for_locale(self.workspace.locale());
+            row = row.child(
+                components::icon_only_button(Icon::Search, metrics)
+                    .id("files.search")
+                    .debug_selector(|| "files.search".to_owned())
+                    .tooltip(components::tooltip(words.title))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.prepare_file_search(id, window, cx)
+                    })),
             );
         }
         // Every row the filter lets through, in one press: a batch of a whole folder
