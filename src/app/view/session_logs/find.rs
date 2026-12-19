@@ -99,15 +99,21 @@ fn search_stream(
         if let Some(hit) = &mut result {
             let missing = (hit.highlight.end + CONTEXT).saturating_sub(hit.text.len());
             hit.text
-                .push_str(&added[..added.floor_char_boundary(missing)]);
+                .push_str(&added[..added.ceil_char_boundary(missing)]);
         }
         text.push_str(&added);
         while let Some(delta) = text[start..].find(needle) {
             let at = start + delta;
             start = at + needle.len();
             if total == index {
-                let left = text.ceil_char_boundary(at.saturating_sub(CONTEXT));
-                let right = text.floor_char_boundary(start + CONTEXT);
+                // Keep the match on the first line, including on a small screen.
+                let prefix = text.ceil_char_boundary(at.saturating_sub(48));
+                let left = text[prefix..at]
+                    .rfind(['\n', '\t', '\u{2028}', '\u{2029}'])
+                    .map_or(prefix, |sep| text.ceil_char_boundary(prefix + sep + 1));
+                // Round up so that only a real end of input can leave room for
+                // another chunk. Rounding down could splice in unrelated text.
+                let right = text.ceil_char_boundary(start + CONTEXT);
                 result = Some(Hit {
                     index,
                     total: 0,
@@ -126,6 +132,9 @@ fn search_stream(
     }
     if let Some(hit) = &mut result {
         hit.total = total;
+        if let Some(end) = hit.text[hit.highlight.end..].find(['\n', '\u{2028}', '\u{2029}']) {
+            hit.text.truncate(hit.highlight.end + end);
+        }
     }
     Ok(result)
 }
@@ -156,6 +165,22 @@ mod tests {
             assert!(!hit.text.contains('z'));
             assert_eq!(hit.page, 4);
         }
+    }
+
+    #[test]
+    fn context_remains_contiguous_at_a_multibyte_cutoff() {
+        let text = format!("ERR{}中{}Z", "x".repeat(239), "y".repeat(3851));
+        let hit = search_stream(
+            &mut text.as_bytes(),
+            text.len() as u64,
+            "ERR",
+            0,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.text, format!("ERR{}中", "x".repeat(239)));
+        assert!(text.starts_with(&hit.text));
     }
 
     #[test]

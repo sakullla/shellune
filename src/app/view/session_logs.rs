@@ -461,6 +461,12 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn log_highlight_starts_at_top_for_test(&self, expected: &str) -> bool {
+        matches!(self.log_browser.as_ref().and_then(|b|b.find.as_ref()).and_then(|f|f.result.as_ref()),
+            Some(Ok(Some(hit))) if hit.highlight.start == 0 && &hit.text[hit.highlight.clone()] == expected)
+    }
+
+    #[cfg(test)]
     pub(crate) fn log_match_for_test(&self) -> Option<(usize, usize, u64)> {
         let find = self.log_browser.as_ref()?.find.as_ref()?;
         let hit = find.result.as_ref()?.as_ref().ok()?.as_ref()?;
@@ -1036,6 +1042,10 @@ impl ShelluneView {
                     .child(
                         div()
                             .w_full()
+                            .flex()
+                            .items_center()
+                            .flex_none()
+                            .h(metrics.control_height())
                             .debug_selector(|| "logs.find_field".into())
                             .child(browser.search.clone()),
                     );
@@ -1080,8 +1090,9 @@ impl ShelluneView {
                 if let Some(Ok(Some(hit))) = &find.result {
                     let mut row = div()
                         .flex()
+                        .flex_none()
+                        .h(metrics.compact_control_height())
                         .items_center()
-                        .flex_wrap()
                         .gap(metrics.scale(spacing::HALF))
                         .child(caption().mr_auto().child(format!(
                             "{} / {} · #{}",

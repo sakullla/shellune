@@ -585,8 +585,8 @@ async fn log_search_navigates_decoded_matches_and_preserves_the_list(cx: &mut Te
             &path,
             format!(
                 "{}中文报错\x1b]0;中文报错\x07{}中文报错",
-                "a".repeat(4095),
-                "b".repeat(4096)
+                "a\n".repeat(2047) + "\n",
+                "b\n".repeat(2048)
             ),
         )
         .unwrap();
@@ -633,7 +633,20 @@ async fn log_search_navigates_decoded_matches_and_preserves_the_list(cx: &mut Te
         type_into(cx, "logs.find_field", "中文报错");
         let selected =
             |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).log_match_for_test());
+        let assert_visible_hit = |cx: &mut VisualTestContext| {
+            let rect = bounds_of(cx, "logs.hit");
+            let body = bounds_of(cx, "logs.browser.body");
+            assert!(
+                rect.top() >= body.top() && rect.top() + px(32.) <= body.bottom(),
+                "{rect:?} in {body:?}"
+            );
+            assert!(cx.update(|_, app| {
+                view.read(app)
+                    .log_highlight_starts_at_top_for_test("中文报错")
+            }));
+        };
         assert_eq!(selected(cx), Some((0, 2, 2)));
+        assert_visible_hit(cx);
         assert_fits_inside(
             bounds_of(cx, "logs.browser"),
             narrow_window(),
@@ -650,6 +663,7 @@ async fn log_search_navigates_decoded_matches_and_preserves_the_list(cx: &mut Te
         }
         press_key(cx, "enter");
         assert_eq!(selected(cx), Some((1, 2, 3)));
+        assert_visible_hit(cx);
         click(cx, "logs.prev_hit");
         assert_eq!(selected(cx), Some((0, 2, 2)));
         std::fs::rename(&path, path.with_extension("moved")).unwrap();
