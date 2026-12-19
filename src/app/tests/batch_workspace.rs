@@ -506,6 +506,41 @@ async fn batch_template_palette_checks_for_changed_entries_and_never_runs(cx: &m
 }
 
 #[gpui::test]
+async fn batch_palette_reopens_the_selected_builtin_after_refresh(cx: &mut TestAppContext) {
+    let dir = TempDir::new("batch-template-palette-builtin");
+    let mut workspace = Workspace::new();
+    workspace.set_locale(Locale::Chinese);
+    let store = dir.store();
+    let (view, cx) =
+        cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
+    cx.simulate_resize(design_window());
+    cx.update(|window, app| view.update(app, |v, cx| v.toggle_palette(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_input("内置模板");
+    press_key(cx, "down");
+    let selected = cx.update(|_, app| view.read(app).palette_selected_title().unwrap());
+    assert!(selected.ends_with("系统更新"));
+    press_key(cx, "enter");
+    press_key(cx, "escape");
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert!(v.palette_open());
+        assert_eq!(v.palette_selected_title().unwrap(), selected);
+    });
+    press_key(cx, "enter");
+    click(cx, "batch.templates.apply");
+    cx.update(|_, app| {
+        let panel = view.read(app).batch_panel();
+        assert_eq!(
+            panel.operation(1),
+            Some(shellune_core::MaintenanceStep::Upgrade)
+        );
+        assert_eq!(panel.target_count(), 0);
+        assert!(!panel.has_active_run());
+    });
+}
+
+#[gpui::test]
 async fn batch_palette_preview_returns_to_filtered_results_then_the_draft(cx: &mut TestAppContext) {
     use shellune_storage::batch_templates::Library;
     let dir = TempDir::new("batch-template-palette-draft");

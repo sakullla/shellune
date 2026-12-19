@@ -231,6 +231,13 @@ pub fn frecency_key(command: Command) -> Option<String> {
     })
 }
 
+/// Preset keys survive catalogue refreshes and cannot shadow a stored UUID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchTemplateKey {
+    BuiltIn(&'static str),
+    Personal(shellune_core::batch_templates::TemplateId),
+}
+
 /// What choosing an entry does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -299,7 +306,7 @@ pub enum Command {
     /// Opens the batch tasks centre.
     OpenBatchTasks,
     /// Opens a preview of the template snapshot taken when the palette opened.
-    PreviewBatchTemplate(shellune_core::batch_templates::TemplateId),
+    PreviewBatchTemplate(BatchTemplateKey),
     /// Closes the session on screen.
     CloseTab(SessionId),
     /// Starts the ended session of the pane on screen again, in its own tab (R8).

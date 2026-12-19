@@ -287,12 +287,16 @@ impl ShelluneView {
     }
 
     pub(in crate::app::view) fn batch_template_entries(&self) -> Vec<menu::Entry> {
+        let presets = self.maintenance_presets();
         self.batch
             .palette_templates
             .iter()
             .enumerate()
             .map(|(i, entry)| menu::Entry {
-                command: menu::Command::PreviewBatchTemplate(entry.id),
+                command: menu::Command::PreviewBatchTemplate(match presets.get(i) {
+                    Some(&(key, ..)) => menu::BatchTemplateKey::BuiltIn(key),
+                    None => menu::BatchTemplateKey::Personal(entry.id),
+                }),
                 group: menu::Group::Actions,
                 title: format!(
                     "{} · {}",
@@ -314,7 +318,7 @@ impl ShelluneView {
 
     pub(in crate::app::view) fn preview_palette_template(
         &mut self,
-        id: TemplateId,
+        key: menu::BatchTemplateKey,
         search: PaletteReturn,
         window: &Window,
         cx: &mut Context<Self>,
@@ -325,7 +329,20 @@ impl ShelluneView {
         {
             return;
         }
-        let Some(index) = self.batch.palette_templates.iter().position(|e| e.id == id) else {
+        let index = match key {
+            menu::BatchTemplateKey::BuiltIn(key) => self
+                .maintenance_presets()
+                .iter()
+                .position(|preset| preset.0 == key),
+            menu::BatchTemplateKey::Personal(id) => self
+                .batch
+                .palette_templates
+                .iter()
+                .enumerate()
+                .skip(BUILTIN_COUNT)
+                .find_map(|(i, entry)| (entry.id == id).then_some(i)),
+        };
+        let Some(index) = index else {
             return;
         };
         let opened_batch = !self.batch.view().is_open();
