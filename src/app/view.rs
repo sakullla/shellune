@@ -33593,9 +33593,13 @@ impl Render for ShelluneView {
             }
             if self.paste_watch.is_none() {
                 let view = cx.entity().downgrade();
-                // Everything typed while the dialog is up belongs to the dialog: bound
-                // shortcuts included, so no action runs behind an unanswered paste.
+                // Interceptors are app-wide. Only the dialog's own window can
+                // answer it, including when a different window receives Enter.
+                let own = window.window_handle().window_id();
                 let watch = cx.intercept_keystrokes(move |event, window, app| {
+                    if window.window_handle().window_id() != own {
+                        return;
+                    }
                     let keystroke = event.keystroke.clone();
                     let answered = view
                         .update(app, |view, cx| {

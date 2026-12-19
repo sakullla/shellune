@@ -1045,3 +1045,31 @@ fn block_draft_bracketed_insert_stays_with_its_origin_in_a_broadcast(cx: &mut Te
         assert_eq!(&typed(cx, p), old);
     }
 }
+
+#[gpui::test]
+fn block_draft_does_not_intercept_another_windows_keys(cx: &mut TestAppContext) {
+    let (source, pane, initial) = {
+        let (view, cx) = remote_view(cx);
+        let id = live_remote(cx, &view);
+        let pane = open_block_editor(&view, id, cx);
+        let initial = sent_bytes(&pane, cx);
+        (view, pane, initial)
+    };
+    let (other, cx) = remote_view(cx);
+    let id = live_remote(cx, &other);
+    focus_broadcast_pane(cx, &other, id);
+    let target = cx.update(|_, app| other.read(app).pane_for_test(id).unwrap().clone());
+    let before = sent_bytes(&target, cx);
+    cx.simulate_keystrokes("x enter escape");
+    cx.run_until_parked();
+    assert_eq!(sent_bytes(&pane, cx), initial);
+    assert_eq!(
+        cx.update(|_, app| source.read(app).block_draft_for_test(app))
+            .as_deref(),
+        Some("ls previous")
+    );
+    assert_eq!(
+        sent_bytes(&target, cx),
+        [before.as_slice(), b"x\r\x1b"].concat()
+    );
+}
