@@ -3232,47 +3232,45 @@ impl ConnectionRecord {
 
     /// A copy with a fresh identifier, no saved credential and no history (R9).
     ///
-    /// The copy is a new record: the recency log is keyed by identifier, so the
-    /// original's history does not follow it, and no credential reference is
-    /// carried because the copy has an identifier the store has never seen.
-    /// An SSH copy also drops any jump that named the copy itself, so a duplicate
-    /// can never be built as a cycle. Everything else is kept, including a desktop
-    /// connection's clipboard choice and mapped folder: the copy is made on this
-    /// machine, where that folder means the same thing.
+    /// A fresh identifier separates history and system-store secrets. Explicit
+    /// references to keys and vault credentials must also be removed, since a
+    /// user can change the destination before saving the copy.
     #[must_use]
     pub fn duplicated(&self) -> Self {
-        match self {
+        let id = HostId::new();
+        let mut copy = self.clone().reidentified(id);
+        let (proxy, script) = match &mut copy {
             Self::Ssh(host) => {
-                let mut copy = host.clone();
-                copy.id = HostId::new();
-                copy.remember_secret = false;
-                let id = copy.id;
-                copy.jumps.retain(|jump| *jump != id);
-                Self::Ssh(copy)
+                host.remember_secret = false;
+                host.credential_id = None;
+                host.managed_key_id = None;
+                host.identity_file = None;
+                host.jumps.retain(|jump| *jump != id);
+                (host.proxy.as_mut(), Some(&mut host.login_script))
             }
             Self::Rdp(config) => {
-                let mut copy = config.clone();
-                copy.id = HostId::new();
-                copy.remember_secret = false;
-                Self::Rdp(copy)
+                config.remember_secret = false;
+                config.credential_id = None;
+                (config.proxy.as_mut(), None)
             }
             Self::Vnc(config) => {
-                let mut copy = config.clone();
-                copy.id = HostId::new();
-                copy.remember_secret = false;
-                Self::Vnc(copy)
+                config.remember_secret = false;
+                config.credential_id = None;
+                (config.proxy.as_mut(), None)
             }
-            Self::Serial(config) => {
-                let mut copy = config.clone();
-                copy.id = HostId::new();
-                Self::Serial(copy)
-            }
-            Self::Telnet(config) => {
-                let mut copy = config.clone();
-                copy.id = HostId::new();
-                Self::Telnet(copy)
-            }
+            Self::Serial(config) => (None, Some(&mut config.login_script)),
+            Self::Telnet(config) => (config.proxy.as_mut(), Some(&mut config.login_script)),
+        };
+        if let Some(proxy) = proxy {
+            proxy.set_credential_id(None);
         }
+        // Skipping a secret step could send later answers at the wrong prompt.
+        if let Some(script) = script
+            && script.iter().any(|step| step.send().is_secret())
+        {
+            script.clear();
+        }
+        copy
     }
 
     /// The same connection under another identifier.
@@ -5200,6 +5198,61 @@ mod v2_record_tests {
             10,
         )
         .expect("step")
+    }
+
+    #[test]
+    fn a_copy_drops_sign_in_and_proxy_credentials_and_secret_dependent_scripts() {
+        let sign_in = CredentialId::new();
+        let proxy_secret = CredentialId::new();
+        let public_step =
+            LoginStep::new("Login:", SendText::Text { text: "ops".into() }, 10).unwrap();
+        let mut ssh = HostConfig::new("web", "web.example", 22, "ops").unwrap();
+        ssh.set_auth(Some(AuthMethodKind::ManagedKey));
+        ssh.set_managed_key_id(Some(KeyId::new()));
+        ssh.set_identity_file(Some("/keys/ops"));
+        ssh.set_proxy(Some(proxy(Some(proxy_secret)))).unwrap();
+        ssh.set_login_script(vec![public_step.clone(), secret_step(sign_in)])
+            .unwrap();
+        let mut rdp = RdpConfig::new("office", "office.example", Some("ops")).unwrap();
+        rdp.set_credential_id(Some(sign_in));
+        rdp.set_proxy(Some(proxy(Some(proxy_secret))));
+        let mut vnc = VncConfig::new("wall", "wall.example").unwrap();
+        vnc.set_credential_id(Some(sign_in));
+        vnc.set_proxy(Some(proxy(Some(proxy_secret))));
+        let mut serial = SerialConfig::new("console", "COM3").unwrap();
+        serial.set_login_script(vec![secret_step(sign_in)]).unwrap();
+        let mut telnet = TelnetConfig::new("switch", "switch.example").unwrap();
+        telnet.set_proxy(Some(proxy(Some(proxy_secret))));
+        telnet.set_login_script(vec![secret_step(sign_in)]).unwrap();
+
+        for original in [
+            ConnectionRecord::Ssh(ssh),
+            ConnectionRecord::Rdp(rdp),
+            ConnectionRecord::Vnc(vnc),
+            ConnectionRecord::Serial(serial),
+            ConnectionRecord::Telnet(telnet.clone()),
+        ] {
+            let copy = original.duplicated();
+            assert_ne!(copy.id(), original.id());
+            assert_eq!(copy.target(), original.target());
+            assert!(!original.vault_credentials().is_empty());
+            assert!(copy.vault_credentials().is_empty(), "{:?}", copy.protocol());
+            assert!(copy.login_script().is_empty());
+            let mut route = original.proxy().cloned();
+            if let Some(proxy) = &mut route {
+                proxy.set_credential_id(None);
+            }
+            assert_eq!(copy.proxy(), route.as_ref());
+            if let Some(host) = copy.as_ssh() {
+                assert_eq!(host.managed_key_id(), None);
+                assert_eq!(host.identity_file(), None);
+            }
+        }
+        telnet.set_login_script(vec![public_step.clone()]).unwrap();
+        assert_eq!(
+            ConnectionRecord::Telnet(telnet).duplicated().login_script(),
+            [public_step]
+        );
     }
 
     #[test]

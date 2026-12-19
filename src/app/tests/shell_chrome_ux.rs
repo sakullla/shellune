@@ -521,6 +521,60 @@ async fn host_card_shortcuts_follow_hover_and_the_keyboard_without_starting_a_se
 }
 
 #[gpui::test]
+async fn host_card_shortcuts_copy_without_credentials_or_history(cx: &mut TestAppContext) {
+    use shellune_core::{
+        AuthMethodKind, CredentialId, LoginStep, ProxyConfig, ProxyKind, SendText,
+    };
+
+    let dir = TempDir::new("host-card-copy");
+    let mut original = stored_host("edge", "192.0.2.1", 22, "ops", None);
+    original.set_auth(Some(AuthMethodKind::Password));
+    original.set_remember_secret(true);
+    original.set_credential_id(Some(CredentialId::new()));
+    let proxy = ProxyConfig::new(ProxyKind::HttpConnect, "proxy.example", 3128)
+        .unwrap()
+        .with_sign_in("ops", Some(CredentialId::new()))
+        .unwrap();
+    original.set_proxy(Some(proxy)).unwrap();
+    let secret = SendText::VaultSecret {
+        credential_id: CredentialId::new(),
+    };
+    original
+        .set_login_script(vec![LoginStep::new("Password:", secret, 10).unwrap()])
+        .unwrap();
+    let mut book = seed(&dir.store(), vec![original.clone()]);
+    book.record_connection(original.id(), 1_700_000_000)
+        .unwrap();
+    dir.store().save(&book).unwrap();
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    hover(cx, "hosts.row.0");
+    click(cx, "hosts.duplicate.0");
+    cx.update(|_, app| {
+        let draft = view.read(app).hosts_state().draft().unwrap();
+        assert_eq!(draft.editing(), None);
+        assert!(!draft.has_saved_secret());
+        assert_eq!(draft.credential_id(), None);
+        assert_eq!(draft.proxy().credential_id(), None);
+        assert!(draft.login_script().is_empty());
+    });
+    click(cx, "hosts.save");
+    let saved = dir.store().load().unwrap();
+    assert_eq!(saved.hosts().len(), 2);
+    assert_eq!(saved.host(original.id()), Some(&original));
+    assert_eq!(saved.recents(), book.recents());
+    let copy = saved
+        .hosts()
+        .iter()
+        .find(|host| host.id() != original.id())
+        .unwrap();
+    assert_eq!(copy.address(), original.address());
+    assert!(!copy.remembers_secret());
+    assert!(copy.vault_credentials().is_empty());
+    assert!(copy.proxy().is_some());
+    assert!(saved.recent_of(copy.id()).is_none());
+}
+
+#[gpui::test]
 async fn host_card_shortcuts_collapse_into_more_on_tight_cards(cx: &mut TestAppContext) {
     let (view, cx) = chrome_window(cx, narrow_window(), Locale::Chinese, Zoom::Comfortable);
     // Even a single column can fall below its usual minimum with the
