@@ -2,7 +2,7 @@
 use super::*;
 use crate::app::files::{FileViews, search::Phase};
 use shellune_core::{
-    BrowseFailure, BrowseRequest,
+    BrowseFailure, BrowseRequest, BrowseResponse, DirEntry,
     FileKind::{Directory, File, Symlink},
 };
 
@@ -31,6 +31,26 @@ fn requested(channel: &FileAnswers, path: &str) -> u64 {
         }
         other => panic!("expected list of {path}, got {other:?}"),
     }
+}
+
+fn reply_entries(channel: &FileAnswers, path: &str, entries: Vec<DirEntry>) {
+    let request = requested(channel, path);
+    channel
+        .0
+        .lock()
+        .unwrap()
+        .answers
+        .push(BrowseResponse::Listed {
+            request,
+            path: path.to_owned(),
+            entries,
+        });
+}
+
+fn log_entry(name: &str, size: u64, modified: u64) -> DirEntry {
+    DirEntry::new(name, File, Some(size))
+        .unwrap()
+        .with_modified(Some(modified))
 }
 
 #[test]
@@ -228,6 +248,70 @@ fn search_distinguishes_duplicate_names_partial_results_links_and_missing_hits()
         [(id, "/home/directory/API.txt".into(), false)]
     );
     assert_eq!(files.selected(id, FileSource::Remote), None);
+}
+
+#[test]
+fn reveal_checks_size_and_modification_time_independently() {
+    for (size, modified, expected) in [(512, 20, false), (1024, 21, false), (1024, 20, true)] {
+        let (mut files, id, remote, _) = open_session();
+        assert!(files.prepare_search(id));
+        assert!(files.start_search(id, "api"));
+        reply_entries(&remote, "/home", vec![log_entry("api.log", 1024, 20)]);
+        files.pump();
+        assert!(files.locate_hit(id, 0));
+        reply_entries(&remote, "/home", vec![log_entry("api.log", size, modified)]);
+        files.pump();
+        assert_eq!(
+            files.selected(id, FileSource::Remote),
+            expected.then_some("api.log")
+        );
+        assert_eq!(
+            files.take_reveals(),
+            [(id, "/home/api.log".into(), expected)]
+        );
+    }
+}
+
+#[gpui::test]
+async fn a_rotated_log_warns_without_selecting_its_replacement(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let answers = open_files(cx, &view, id);
+    click(cx, "files.search");
+    type_into(cx, "files.search.input", "api.log");
+    click(cx, "files.search.start");
+    answers.reply(
+        requested(&answers, "/home/deploy"),
+        "/home/deploy",
+        &[("logs", Directory)],
+    );
+    pump_files(cx, &view);
+    let logs = "/home/deploy/logs";
+    reply_entries(&answers, logs, vec![log_entry("api.log", 1024, 20)]);
+    pump_files(cx, &view);
+    click(cx, "files.search.hit.0");
+    reply_entries(
+        &answers,
+        logs,
+        vec![
+            log_entry("api.log.1", 1024, 20),
+            log_entry("api.log", 12, 21),
+        ],
+    );
+    pump_files(cx, &view);
+    assert_eq!(remote_path(cx, &view, id).as_deref(), Some(logs));
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .files_selected_for_test(id, FileSource::Remote)),
+        None
+    );
+    let warning = crate::app::copy::file_search::for_locale(crate::app::copy::Locale::English).gone;
+    assert_eq!(
+        toasts_titled(&view, cx, warning),
+        [Some(format!("{logs}/api.log"))]
+    );
+    assert!(answers.op_requests().is_empty());
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! channel. It borrows request numbers, never the visible browser's cursor.
 
 use super::{FileSource, FileViews, SessionFiles};
-use shellune_core::{BrowseFailure, BrowseResponse, FileKind, SessionId, join_path};
+use shellune_core::{BrowseFailure, BrowseResponse, DirEntry, SessionId, join_path};
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -18,7 +18,7 @@ pub(crate) enum Phase {
 #[derive(Debug, Clone)]
 pub(crate) struct Hit {
     pub relative: String,
-    kind: FileKind,
+    entry: DirEntry,
 }
 
 pub(crate) struct FileSearch {
@@ -37,8 +37,7 @@ pub(crate) struct FileSearch {
 pub(super) struct Reveal {
     request: u64,
     directory: String,
-    name: String,
-    kind: FileKind,
+    entry: DirEntry,
     answered: bool,
 }
 
@@ -87,7 +86,7 @@ impl FileSearch {
                             full_path[self.root.trim_end_matches('/').len() + 1..].to_owned();
                         self.matches.push(Hit {
                             relative,
-                            kind: entry.kind(),
+                            entry: entry.clone(),
                         });
                     }
                     // A huge tree must not exhaust the UI process. Keep all
@@ -151,16 +150,20 @@ impl SessionFiles {
         }
         reveal.answered = true;
         let browser = &self.remote_browser;
+        let name = reveal.entry.name();
+        // A rotated log can have a replacement with exactly the same name and
+        // kind. Compare all attributes reported by SFTP, including size and
+        // modification time, without opening the file or following links.
         if browser.current_directory() == Some(reveal.directory.as_str())
-            && browser
-                .entry(&reveal.name)
-                .is_some_and(|item| item.kind() == reveal.kind)
+            && browser.entry(name) == Some(&reveal.entry)
         {
             self.remote_filter.clear();
-            if reveal.name.starts_with('.') {
+            if name.starts_with('.') {
                 self.remote_show_hidden = true;
             }
-            self.remote_selected = Some(reveal.name.clone());
+            self.remote_selected = Some(name.to_owned());
+        } else {
+            self.remote_selected = None;
         }
     }
 }
@@ -239,16 +242,15 @@ impl FileViews {
         let Some(hit) = search.matches.get(index) else {
             return false;
         };
-        let (directory, name) = match hit.relative.rsplit_once('/') {
-            Some((parent, name)) => (join_path(&search.root, parent), name),
-            None => (search.root.clone(), hit.relative.as_str()),
+        let directory = match hit.relative.rsplit_once('/') {
+            Some((parent, _)) => join_path(&search.root, parent),
+            None => search.root.clone(),
         };
         let request = files.remote_browser.begin_list(&directory);
         files.reveal = Some(Reveal {
             request: request.request(),
             directory,
-            name: name.to_owned(),
-            kind: hit.kind,
+            entry: hit.entry.clone(),
             answered: false,
         });
         files.remote_selected = None;
@@ -271,8 +273,9 @@ impl FileViews {
                     return None;
                 }
                 let reveal = files.reveal.take()?;
-                let present = files.remote_selected.as_ref() == Some(&reveal.name);
-                Some((id, join_path(&reveal.directory, &reveal.name), present))
+                let name = reveal.entry.name();
+                let present = files.remote_selected.as_deref() == Some(name);
+                Some((id, join_path(&reveal.directory, name), present))
             })
             .collect()
     }

@@ -18,7 +18,7 @@ locale_table! {
         limited: "Search limit reached. Narrow the search.", "查找已达上限，请缩小范围。";
         skipped: "Unread folders: {count}", "未能读取 {count} 个目录";
         locate: "Show in folder", "在所在目录中显示";
-        gone: "This result has moved or changed", "查找结果已移动或发生变化";
+        gone: "This result moved or changed. Nothing was selected.", "查找结果已移动或发生变化，未选中任何项。";
     }
 }
 
