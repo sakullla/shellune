@@ -29130,12 +29130,14 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
         cx.debug_bounds("session.more.reconnect").is_none(),
         "reconnect is not offered for a live session"
     );
+    click(cx, "session.more.tools");
     for entry in ["session.more.split_right", "session.more.split_down"] {
         assert!(
             cx.debug_bounds(entry).is_some(),
-            "{entry} lives in session.more instead of cluttering the bottom bar"
+            "{entry} lives under Tools"
         );
     }
+    press_key(cx, "escape");
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
@@ -29192,6 +29194,7 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
         assert_fits_inside(bounds_of(cx, entry), viewport, entry);
     }
     let leaves = cx.update(|_window, app| view.read(app).leaf_ids_for_test().len());
+    click(cx, "session.more.tools");
     click(cx, "session.more.split_down");
     assert!(
         !cx.update(|_window, app| view.read(app).session_more_open()),
@@ -62063,7 +62066,7 @@ async fn parameterised_command_multiline_confirm_and_batch_step_handoff(cx: &mut
 }
 
 #[gpui::test]
-async fn the_bar_button_opens_a_searchable_chooser_for_its_terminal(cx: &mut TestAppContext) {
+async fn the_tools_submenu_opens_a_searchable_chooser_for_its_terminal(cx: &mut TestAppContext) {
     let dir = TempDir::new("snippet-picker");
     seed(
         &dir.store(),
@@ -62081,10 +62084,12 @@ async fn the_bar_button_opens_a_searchable_chooser_for_its_terminal(cx: &mut Tes
 
     assert!(cx.debug_bounds("session.snippets").is_none());
     click(cx, "session.more");
+    assert!(cx.debug_bounds("session.more.bar_snippets").is_none());
+    click(cx, "session.more.tools");
     click(cx, "session.more.bar_snippets");
     assert!(
         cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()),
-        "the bar's button opens the chooser"
+        "the Tools submenu opens the chooser"
     );
     assert!(cx.debug_bounds("snippet.picker").is_some());
     // One search box: the frame and the magnifier are `components::search_field`'s,
@@ -62134,6 +62139,7 @@ async fn the_bar_button_opens_a_searchable_chooser_for_its_terminal(cx: &mut Tes
     // Escape closes it and sends nothing.
     let before = snippet_sent(cx, &view, session);
     click(cx, "session.more");
+    click(cx, "session.more.tools");
     click(cx, "session.more.bar_snippets");
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -65970,11 +65976,11 @@ fn r9_multi_host_split_launcher_live_tab_merge_detach_and_cancel_disarm(cx: &mut
         "cancelling launcher with Escape must disarm pending split"
     );
 
-    // 2. session.more 'Split and connect ▸ On the right…' opens launcher pre-armed and
+    // 2. session.more 'Tools ▸ Connect in split right' opens launcher pre-armed and
     //    Escape disarms.
     click(cx, "session.more");
     redraw(cx);
-    click(cx, "session.more.split_with");
+    click(cx, "session.more.tools");
     assert!(cx.debug_bounds("session.more.split_right_with").is_some());
     assert!(cx.debug_bounds("session.more.split_down_with").is_some());
     assert!(

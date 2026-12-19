@@ -706,13 +706,11 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
                 "session.more.duplicate",
                 "session.more.rename",
                 "session.more.accents",
+                "session.more.close_others",
+                "session.more.close_right",
             ][..],
         ),
         ("session.more.tools", &["session.more.forwards"][..]),
-        (
-            "session.more.close_more",
-            &["session.more.close_others", "session.more.close_right"][..],
-        ),
     ] {
         click(ssh_cx, submenu);
         for selector in selectors {

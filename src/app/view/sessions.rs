@@ -431,11 +431,8 @@ impl ShelluneView {
     /// The rows of the head's "more" menu for session `id`, in the order they are
     /// drawn and walked (ADR-6).
     ///
-    /// What a narrow bar had no room for comes first, then the split row and its
-    /// "Split and connect" submenu, the terminal's copy, command blocks and font row,
-    /// the Tab and Tools submenus, and last Close and its "Close more" submenu. The
-    /// grid size is stated in the font size's tooltip. Every command that was on the
-    /// flat menu is here, at most one submenu away.
+    /// Keep overflow actions reachable, then group session commands by purpose.
+    /// Only the active pane supplies display controls. Close always stays last.
     fn session_more_rows(&self, id: SessionId, cx: &gpui::App) -> Vec<MoreRow> {
         let Some(session) = self.workspace.session(id) else {
             return Vec::new();
@@ -455,24 +452,19 @@ impl ShelluneView {
                 rows.push(MoreRow::Action(MoreAction::FilesMode));
             }
         }
-        let has_terminal = self.pane_for(id).is_some() || self.desktop_for(id).is_some();
-        if self.pane_for(id).is_some() {
-            rows.push(MoreRow::Action(MoreAction::Bar(BarControl::Snippets)));
-        }
-        if has_terminal && self.workspace.layout().active_pane().is_some() {
-            rows.push(MoreRow::Action(MoreAction::SplitRight));
-            rows.push(MoreRow::Action(MoreAction::SplitDown));
-            rows.push(MoreRow::Submenu(MoreSubmenu::SplitWith));
-        }
         if !rows.is_empty() {
             rows.push(MoreRow::Divider);
         }
-        // The terminal's own tools - copy, the presentation and the font row - are
-        // here rather than on the bar (ADR-7). Only the pane that carries this bar
-        // offers them.
+        rows.push(MoreRow::Submenu(MoreSubmenu::Tools));
+        if self.workspace.tab_of_session(id).is_some() {
+            rows.push(MoreRow::Submenu(MoreSubmenu::Tab));
+        } else if !closed {
+            rows.push(MoreRow::Action(MoreAction::Duplicate));
+        }
         if self.bar_session() == Some(id)
             && let Some(pane) = self.pane_for(id)
         {
+            rows.push(MoreRow::Divider);
             let enabled = pane.read(cx).tool_rows_enabled();
             for (index, enabled) in enabled.into_iter().enumerate() {
                 if index == TOOL_DIVIDER_ROW {
@@ -480,26 +472,10 @@ impl ShelluneView {
                 }
                 rows.push(MoreRow::Tool(index, enabled));
             }
-            rows.push(MoreRow::Divider);
         }
-        if self.workspace.tab_of_session(id).is_some() {
-            rows.push(MoreRow::Submenu(MoreSubmenu::Tab));
-        } else if !closed {
-            rows.push(MoreRow::Action(MoreAction::Duplicate));
-        }
-        rows.push(MoreRow::Submenu(MoreSubmenu::Tools));
-        rows.push(MoreRow::Divider);
         if !closed {
+            rows.push(MoreRow::Divider);
             rows.push(MoreRow::Action(MoreAction::Close));
-        }
-        if !self
-            .session_more_submenu_items(id, MoreSubmenu::CloseMore)
-            .is_empty()
-        {
-            rows.push(MoreRow::Submenu(MoreSubmenu::CloseMore));
-        }
-        while matches!(rows.last(), Some(MoreRow::Divider)) {
-            rows.pop();
         }
         rows
     }
@@ -512,7 +488,6 @@ impl ShelluneView {
         let closed = matches!(session.state(), SessionState::Closed);
         let tab = self.workspace.tab_of_session(id);
         match submenu {
-            MoreSubmenu::SplitWith => vec![MoreAction::SplitRightWith, MoreAction::SplitDownWith],
             MoreSubmenu::Tab => {
                 let mut items = Vec::new();
                 if !closed {
@@ -535,24 +510,6 @@ impl ShelluneView {
                 if let Some(pane) = detach {
                     items.push(MoreAction::Detach(pane));
                 }
-                items
-            }
-            MoreSubmenu::Tools => {
-                let mut items = Vec::new();
-                if let SessionKind::Remote { host } = session.kind()
-                    && self.book.host(*host).is_some()
-                {
-                    items.push(MoreAction::Forwards(*host));
-                }
-                items.extend([
-                    MoreAction::GlobalForwards,
-                    MoreAction::Transfers,
-                    MoreAction::Snippets,
-                    MoreAction::Batch,
-                ]);
-                items
-            }
-            MoreSubmenu::CloseMore => {
                 let tab_count = self.workspace.layout().tabs().len();
                 let tab_index = tab.and_then(|tab_id| {
                     self.workspace
@@ -561,13 +518,38 @@ impl ShelluneView {
                         .iter()
                         .position(|candidate| candidate.id() == tab_id)
                 });
-                let mut items = Vec::new();
                 if tab_count > 1 {
                     items.push(MoreAction::CloseOthers);
                 }
                 if tab_index.is_some_and(|index| index + 1 < tab_count) {
                     items.push(MoreAction::CloseRight);
                 }
+                items
+            }
+            MoreSubmenu::Tools => {
+                let mut items = Vec::new();
+                let terminal = self.pane_for(id).is_some();
+                if terminal {
+                    items.push(MoreAction::InsertSnippet);
+                }
+                items.extend([MoreAction::Snippets, MoreAction::Batch]);
+                if (terminal || self.desktop_for(id).is_some())
+                    && self.workspace.layout().active_pane().is_some()
+                {
+                    items.extend([
+                        MoreAction::SplitRight,
+                        MoreAction::SplitDown,
+                        MoreAction::SplitRightWith,
+                        MoreAction::SplitDownWith,
+                    ]);
+                }
+                items.push(MoreAction::Transfers);
+                if let SessionKind::Remote { host } = session.kind()
+                    && self.book.host(*host).is_some()
+                {
+                    items.push(MoreAction::Forwards(*host));
+                }
+                items.push(MoreAction::GlobalForwards);
                 items
             }
         }
@@ -580,7 +562,7 @@ impl ShelluneView {
         action: MoreAction,
     ) -> (&'static str, &'static str, Icon) {
         let strings = self.strings();
-        let ux = crate::app::copy::ux();
+        let ux = crate::app::copy::ux_for(self.workspace.locale());
         let redesign = menus_redesign_ux_for(self.workspace.locale());
         match action {
             MoreAction::Bar(control) => self.session_more_bar_visual(id, control),
@@ -600,12 +582,12 @@ impl ShelluneView {
                 Icon::SplitDown,
             ),
             MoreAction::SplitRightWith => (
-                redesign.split_with_right,
+                ux.host_connect_split_right,
                 "session.more.split_right_with",
                 Icon::SplitRight,
             ),
             MoreAction::SplitDownWith => (
-                redesign.split_with_down,
+                ux.host_connect_split_down,
                 "session.more.split_down_with",
                 Icon::SplitDown,
             ),
@@ -633,17 +615,18 @@ impl ShelluneView {
                 "session.more.transfers",
                 Icon::Transfer,
             ),
-            MoreAction::Snippets => (
-                ux.terminal_snippets_menu,
-                "session.more.snippets",
+            MoreAction::InsertSnippet => (
+                redesign.insert_snippet,
+                "session.more.bar_snippets",
                 Icon::Play,
             ),
-            MoreAction::Batch => (ux.hosts_batch_open, "session.more.batch", Icon::Layers),
-            MoreAction::Close => (
-                strings.session_menu_close,
-                "session.more.close",
-                Icon::Close,
+            MoreAction::Snippets => (
+                redesign.manage_snippets,
+                "session.more.snippets",
+                Icon::TabList,
             ),
+            MoreAction::Batch => (ux.hosts_batch_open, "session.more.batch", Icon::Layers),
+            MoreAction::Close => (strings.session_close, "session.more.close", Icon::Close),
             MoreAction::CloseOthers => (
                 strings.tab_menu_close_others,
                 "session.more.close_others",
@@ -664,18 +647,8 @@ impl ShelluneView {
     ) -> (&'static str, &'static str, Icon) {
         let redesign = menus_redesign_ux_for(self.workspace.locale());
         match submenu {
-            MoreSubmenu::SplitWith => (
-                redesign.split_with_submenu,
-                "session.more.split_with",
-                Icon::Plug,
-            ),
-            MoreSubmenu::Tab => (redesign.tab_submenu, "session.more.tab", Icon::Pencil),
-            MoreSubmenu::Tools => (redesign.tools_submenu, "session.more.tools", Icon::Layers),
-            MoreSubmenu::CloseMore => (
-                redesign.close_more_submenu,
-                "session.more.close_more",
-                Icon::Close,
-            ),
+            MoreSubmenu::Tab => (redesign.tab_submenu, "session.more.tab", Icon::TabList),
+            MoreSubmenu::Tools => (redesign.tools_submenu, "session.more.tools", Icon::Settings),
         }
     }
 
@@ -701,7 +674,6 @@ impl ShelluneView {
                         self.reclaim_focus(window, cx);
                     }
                 }
-                BarControl::Snippets => self.open_snippet_picker_for(id, cx),
                 BarControl::Sidebar => self.toggle_session_sidebar(cx),
             },
             MoreAction::FilesMode => self.files_toggle_focus(cx),
@@ -725,6 +697,7 @@ impl ShelluneView {
             }
             MoreAction::GlobalForwards => self.open_global_forwards(window, cx),
             MoreAction::Transfers => self.open_tool(super::shell::Tool::Transfers, cx),
+            MoreAction::InsertSnippet => self.open_snippet_picker_for(id, cx),
             MoreAction::Snippets => self.open_snippets(false, cx),
             MoreAction::Batch => self.open_batch_tool(cx),
             MoreAction::Close => self.request_close_session(id, cx),
@@ -901,100 +874,11 @@ impl ShelluneView {
         let cursor = self
             .session_more_cursor
             .filter(|_| !self.session_more_submenu.keyboard_inside());
-        let hover = theme::swatch(palette::SURFACE_HOVER);
-        let marked = theme::swatch_over(palette::SURFACE_SELECTED, palette::RAISED);
-        let fg = theme::swatch(palette::TEXT_PRIMARY);
-
         let mut menu = menu_card("session.more.menu", metrics);
         let mut tools_drawn = false;
         for (index, row) in rows.iter().copied().enumerate() {
             match row {
                 MoreRow::Divider => menu = menu.child(menu_divider(metrics)),
-                MoreRow::Action(MoreAction::SplitDown) => {}
-                MoreRow::Action(MoreAction::SplitRight) => {
-                    // One compact row of two halves: split right, split down.
-                    let down = index + 1;
-                    let split_button = |selector: &'static str,
-                                        icon_kind: Icon,
-                                        label: &'static str,
-                                        selected: bool| {
-                        div()
-                            .id(selector)
-                            .debug_selector(move || selector.to_owned())
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .justify_center()
-                            .gap(metrics.scale(spacing::HALF))
-                            .h(metrics.compact_control_height())
-                            .px(metrics.scale(spacing::TIGHT))
-                            .rounded(px(theme::radius::SMALL))
-                            .text_size(metrics.label_size())
-                            .text_color(fg)
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .when(selected, |button| button.bg(marked))
-                            .when(!selected, |button| {
-                                button.hover(move |style| style.bg(hover))
-                            })
-                            .child(crate::app::icons::icon(
-                                icon_kind,
-                                metrics.small_icon_size(),
-                                fg,
-                            ))
-                            .child(label)
-                    };
-                    let (right_label, right_selector, right_icon) =
-                        self.session_more_visual(id, MoreAction::SplitRight);
-                    let (down_label, down_selector, down_icon) =
-                        self.session_more_visual(id, MoreAction::SplitDown);
-                    menu = menu.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(metrics.scale(spacing::HALF))
-                            .child(
-                                split_button(
-                                    right_selector,
-                                    right_icon,
-                                    right_label,
-                                    cursor == Some(index),
-                                )
-                                .on_hover(self.session_more_hover(index, false, cx))
-                                .on_click(cx.listener(
-                                    move |this, _event, window, cx| {
-                                        this.run_session_more(
-                                            id,
-                                            MoreAction::SplitRight,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .child(
-                                split_button(
-                                    down_selector,
-                                    down_icon,
-                                    down_label,
-                                    cursor == Some(down),
-                                )
-                                .on_hover(self.session_more_hover(down, false, cx))
-                                .on_click(cx.listener(
-                                    move |this, _event, window, cx| {
-                                        this.run_session_more(
-                                            id,
-                                            MoreAction::SplitDown,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            ),
-                    );
-                }
                 MoreRow::Tool(..) => {
                     if tools_drawn {
                         continue;
@@ -1139,10 +1023,8 @@ impl ShelluneView {
     ) -> gpui::AnyElement {
         let metrics = self.metrics();
         let card: &'static str = match submenu {
-            MoreSubmenu::SplitWith => "session.more.split_with.menu",
             MoreSubmenu::Tab => "session.more.tab.menu",
             MoreSubmenu::Tools => "session.more.tools.menu",
-            MoreSubmenu::CloseMore => "session.more.close_more.menu",
         };
         let mut panel = components::submenu_card(card, metrics)
             .id(card)
@@ -1152,11 +1034,16 @@ impl ShelluneView {
                     cx.notify();
                 }
             }));
-        for (row, action) in self
-            .session_more_submenu_items(id, submenu)
-            .into_iter()
-            .enumerate()
-        {
+        let items = self.session_more_submenu_items(id, submenu);
+        for (row, &action) in items.iter().enumerate() {
+            // Dividers are visual only, so clicks and keyboard navigation share
+            // the same action indices irrespective of session capabilities.
+            if matches!(
+                action,
+                MoreAction::SplitRight | MoreAction::Transfers | MoreAction::CloseOthers
+            ) {
+                panel = panel.child(menu_divider(metrics));
+            }
             let (label, selector, icon) = self.session_more_visual(id, action);
             panel = panel.child(
                 components::menu_entry_selected(
@@ -1231,11 +1118,6 @@ impl ShelluneView {
                 Icon::Terminal,
             ),
             BarControl::Files => (strings.files_open, "session.more.files", Icon::Folder),
-            BarControl::Snippets => (
-                crate::app::copy::snippet_vars_for(self.workspace.locale()).picker_title,
-                "session.more.bar_snippets",
-                Icon::Play,
-            ),
             BarControl::Sidebar => {
                 let (label, icon) = self.session_sidebar_label();
                 (label, "session.more.sidebar", icon)
@@ -1243,8 +1125,7 @@ impl ShelluneView {
         }
     }
 
-    /// How many lines the open "more" menu's top level draws - the split row and the
-    /// font row each one, the hairlines none - for a test.
+    /// Count visible lines, including the three font controls as one row.
     #[cfg(test)]
     pub fn session_more_row_count_for_test(&self, cx: &gpui::App) -> Option<usize> {
         let (id, _) = self.session_more?;
@@ -1252,7 +1133,7 @@ impl ShelluneView {
         let lines = rows
             .iter()
             .filter(|row| match row {
-                MoreRow::Divider | MoreRow::Action(MoreAction::SplitDown) => false,
+                MoreRow::Divider | MoreRow::Tool(0, false) => false,
                 // The three font rows are one line.
                 MoreRow::Tool(index, _) => *index <= 3,
                 MoreRow::Action(_) | MoreRow::Submenu(_) => true,
@@ -1261,16 +1142,13 @@ impl ShelluneView {
         Some(lines)
     }
 
-    /// The row index of a submenu of the open "more" menu - "split_with", "tab",
-    /// "tools" or "close_more" - for a test.
+    /// The row index of a submenu in the open session menu.
     #[cfg(test)]
     pub fn session_more_row_of_for_test(&self, cx: &gpui::App, name: &str) -> Option<usize> {
         let (id, _) = self.session_more?;
         let wanted = match name {
-            "split_with" => MoreSubmenu::SplitWith,
             "tab" => MoreSubmenu::Tab,
             "tools" => MoreSubmenu::Tools,
-            "close_more" => MoreSubmenu::CloseMore,
             _ => return None,
         };
         self.session_more_rows(id, cx)
@@ -1337,14 +1215,10 @@ impl MoreRow {
 /// The submenus of the head's "more" menu (ADR-6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MoreSubmenu {
-    /// Split and connect something else there.
-    SplitWith,
     /// The tab's own commands.
     Tab,
     /// The window's tools.
     Tools,
-    /// Closing the other tabs.
-    CloseMore,
 }
 
 /// A command of the head's "more" menu or one of its submenus (ADR-6).
@@ -1362,6 +1236,7 @@ enum MoreAction {
     Forwards(HostId),
     GlobalForwards,
     Transfers,
+    InsertSnippet,
     Snippets,
     Batch,
     Close,

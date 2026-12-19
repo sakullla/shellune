@@ -327,7 +327,6 @@ async fn the_session_menu_is_drawn_over_the_toasts(cx: &mut TestAppContext) {
         "session.more.tab",
         "session.more.tools",
         "session.more.close",
-        "session.more.close_more",
     ];
     assert!(
         rows.iter().any(|row| cx
@@ -346,7 +345,6 @@ async fn the_session_menu_is_drawn_over_the_toasts(cx: &mut TestAppContext) {
         let wanted = match row {
             "session.more.tab" => "tab",
             "session.more.tools" => "tools",
-            "session.more.close_more" => "close_more",
             _ => continue,
         };
         click(cx, row);

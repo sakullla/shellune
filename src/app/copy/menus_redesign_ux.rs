@@ -7,18 +7,14 @@ locale_table! {
     MenusRedesignUxStrings, ENGLISH_MENUS_REDESIGN_UX, CHINESE_MENUS_REDESIGN_UX {
         /// The submenu that holds a menu's less frequent commands.
         more_submenu: "More", "更多";
-        /// The submenu of the session menu that splits and connects something else there.
-        split_with_submenu: "Split and connect", "拆分并连接";
-        /// Its entry that opens the launcher for a split on the right.
-        split_with_right: "On the right…", "右侧…";
-        /// Its entry that opens the launcher for a split below.
-        split_with_down: "Below…", "下方…";
+        /// Choose a saved command for the current terminal.
+        insert_snippet: "Insert command…", "插入快捷命令";
+        /// Open the library to create or edit a saved command.
+        manage_snippets: "Manage commands…", "管理快捷命令";
         /// The submenu of the session menu with the tab's own commands.
         tab_submenu: "Tab", "标签";
         /// The submenu of the session menu with the window's tools.
         tools_submenu: "Tools", "工具";
-        /// The submenu of the session menu that closes other tabs.
-        close_more_submenu: "Close more", "关闭更多";
         /// The label of the font-size row of the session menu.
         font_row: "Font size", "字号";
         /// Tooltip of the font-size value: what a press does and the terminal size.

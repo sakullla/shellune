@@ -12130,27 +12130,31 @@ impl TerminalPane {
             )
         };
         let mut entries: Vec<gpui::AnyElement> = Vec::new();
-        let copy = hint(
-            components::menu_entry_selected(
-                strings.terminal_copy,
-                "terminal.more.copy",
-                Some(Icon::Copy),
-                can_copy,
-                false,
-                selected(0),
-                metrics,
-            ),
-            self.shortcuts.copy.clone().unwrap_or_default(),
-        );
-        let close = closer.clone();
-        entries.push(if can_copy {
-            copy.on_click(cx.listener(move |this, _event, window, cx| {
-                this.run_tool_from(ToolCommand::Copy, &close, window, cx);
-            }))
-            .into_any_element()
-        } else {
-            copy.into_any_element()
-        });
+        // The session menu only offers Copy with a selection. Keep the pane's
+        // standalone menu stable, including its disabled copy row.
+        if own || can_copy {
+            let copy = hint(
+                components::menu_entry_selected(
+                    strings.terminal_copy,
+                    "terminal.more.copy",
+                    Some(Icon::Copy),
+                    can_copy,
+                    false,
+                    selected(0),
+                    metrics,
+                ),
+                self.shortcuts.copy.clone().unwrap_or_default(),
+            );
+            let close = closer.clone();
+            entries.push(if can_copy {
+                copy.on_click(cx.listener(move |this, _event, window, cx| {
+                    this.run_tool_from(ToolCommand::Copy, &close, window, cx);
+                }))
+                .into_any_element()
+            } else {
+                copy.into_any_element()
+            });
+        }
         let close = closer.clone();
         entries.push(
             hint(
@@ -12174,7 +12178,9 @@ impl TerminalPane {
             }))
             .into_any_element(),
         );
-        entries.push(components::menu_divider(metrics).into_any_element());
+        if own {
+            entries.push(components::menu_divider(metrics).into_any_element());
+        }
 
         // The font row: its name, then [A- | 14px | A+]. The size in the middle resets
         // it, and its tooltip states what the reset goes back to and the grid size.

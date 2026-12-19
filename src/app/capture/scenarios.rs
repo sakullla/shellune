@@ -6404,9 +6404,8 @@ pub const SCENARIOS: &[Scenario] = &[
         category: Category::Overlay,
         fixture: "the local terminal fed with the transcript fixture, with its head's more \
                   menu opened by the build at a fixed point",
-        evidence: "shows the layered top level: the split row, copy, command blocks, the font \
-                   size row and the Tab, Tools and Close-more submenu rows; no submenu is \
-                   open and nothing in the menu was run",
+        evidence: "shows Tools and Tab above the command block switch, the font size \
+                   controls and Close session. No submenu is open",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_session_more,

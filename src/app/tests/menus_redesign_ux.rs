@@ -115,10 +115,7 @@ fn a_disconnect_reason_is_said_in_a_few_words() {
     );
 }
 
-/// The head's "more" menu holds a dozen rows at most and fits 720x480; its Tab, Tools
-/// and Close more submenus open on the pointer, after the hover delay or at once on a
-/// press, beside the menu, and every command the flat menu had is two presses away
-/// (ADR-6).
+/// Session actions fit in two levels, including at the largest text size.
 #[gpui::test]
 async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
     cx: &mut TestAppContext,
@@ -127,6 +124,7 @@ async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
     let first = live_remote(cx, &view);
     let _second = live_remote_second(cx, &view, first);
     show_remote_terminal(cx, &view, first);
+    largest_text_size(&view, cx);
     cx.simulate_resize(narrow_window());
     cx.run_until_parked();
 
@@ -137,24 +135,38 @@ async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
     let rows = cx
         .update(|_window, app| view.read(app).session_more_row_count_for_test(app))
         .expect("the menu is open");
-    assert!(rows <= 12, "the menu's top level is {rows} rows");
+    assert_eq!(rows, 5);
     // Nothing in it scrolls: the menu is whole at 720x480.
     let close = bounds_of(cx, "session.more.close");
     assert!(
         close.bottom() <= menu.bottom() + px(0.5),
         "{close:?} {menu:?}"
     );
-    for top in [
+    for nested in [
+        "session.more.bar_snippets",
+        "session.more.snippets",
         "session.more.split_right",
         "session.more.split_down",
         "session.more.split_with",
+        "session.more.split_right_with",
+        "session.more.split_down_with",
+        "session.more.close_more",
+        "session.more.close_others",
+        "session.more.close_right",
         "terminal.more.copy",
+        "terminal.menu.log_start",
+    ] {
+        assert!(
+            cx.debug_bounds(nested).is_none(),
+            "{nested} is off the top level"
+        );
+    }
+    for top in [
         "terminal.more.mode",
         "terminal.more.font",
         "session.more.tab",
         "session.more.tools",
         "session.more.close",
-        "session.more.close_more",
     ] {
         assert_inside_box(bounds_of(cx, top), menu, top);
     }
@@ -178,6 +190,11 @@ async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
     );
     assert_fits_inside(sub, viewport, "session.more.tools.menu");
     for item in [
+        "session.more.bar_snippets",
+        "session.more.split_right",
+        "session.more.split_down",
+        "session.more.split_right_with",
+        "session.more.split_down_with",
         "session.more.forwards",
         "session.more.global_forwards",
         "session.more.transfers",
@@ -193,6 +210,8 @@ async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
         "session.more.duplicate",
         "session.more.rename",
         "session.more.accents",
+        "session.more.close_others",
+        "session.more.close_right",
     ] {
         assert_inside_box(
             bounds_of(cx, item),
@@ -200,21 +219,6 @@ async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
             item,
         );
     }
-    click(cx, "session.more.close_more");
-    for item in ["session.more.close_others", "session.more.close_right"] {
-        assert!(cx.debug_bounds(item).is_some(), "{item} is in Close more");
-    }
-    click(cx, "session.more.split_with");
-    for item in [
-        "session.more.split_right_with",
-        "session.more.split_down_with",
-    ] {
-        assert!(
-            cx.debug_bounds(item).is_some(),
-            "{item} is in Split and connect"
-        );
-    }
-
     // A command in a submenu runs and closes the menus.
     click(cx, "session.more.tools");
     click(cx, "session.more.transfers");
@@ -254,11 +258,12 @@ async fn the_session_menu_and_its_submenus_answer_the_keyboard(cx: &mut TestAppC
     );
     press_key(cx, "right");
     assert_eq!(more_keys(&view, cx), (Some(tools), true));
-    press_key(cx, "down");
     assert!(
-        cx.debug_bounds("session.more.global_forwards.selected")
+        cx.debug_bounds("session.more.bar_snippets.selected")
             .is_some()
     );
+    press_key(cx, "down");
+    assert!(cx.debug_bounds("session.more.snippets.selected").is_some());
     press_key(cx, "left");
     assert_eq!(
         more_keys(&view, cx),
@@ -278,9 +283,15 @@ async fn the_session_menu_and_its_submenus_answer_the_keyboard(cx: &mut TestAppC
         (Some(tools), true),
         "Enter opens it too"
     );
-    // Tools: forwards, all forwards, transfers.
-    press_key(cx, "down");
-    press_key(cx, "down");
+    // The last group contains transfers and the two forwarding commands.
+    press_key(cx, "end");
+    assert!(
+        cx.debug_bounds("session.more.global_forwards.selected")
+            .is_some()
+    );
+    press_key(cx, "up");
+    press_key(cx, "up");
+    assert!(cx.debug_bounds("session.more.transfers.selected").is_some());
     press_key(cx, "enter");
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
     assert_eq!(
@@ -450,7 +461,7 @@ async fn the_launcher_opens_rows_in_splits_from_their_icons_keys_and_modifiers(
     // Opened for a split from the session's menu, the launcher says so in a chip;
     // clearing it opens a new tab instead.
     click(cx, "session.more");
-    click(cx, "session.more.split_with");
+    click(cx, "session.more.tools");
     click(cx, "session.more.split_right_with");
     redraw(cx);
     let chip = bounds_of(cx, "launcher.target.chip");

@@ -739,7 +739,8 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
         );
     }
 
-    // The tools are in the session's menu, and they work from there.
+    // With a selection, the session menu includes Copy alongside display controls.
+    cx.update(|_, app| pane.update(app, |pane, cx| pane.select_for_test((0, 0), (0, 2), cx)));
     click(cx, "session.more");
     for entry in TOOL_ENTRIES {
         assert!(

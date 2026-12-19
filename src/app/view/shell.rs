@@ -104,8 +104,6 @@ pub enum BarControl {
     Close,
     /// The terminal/files switch.
     Files,
-    /// Open the searchable chooser of shortcut commands for the terminal (R2).
-    Snippets,
     /// The shared AI and notes panel.
     Sidebar,
 }
@@ -1188,7 +1186,6 @@ impl ShelluneView {
                 BarControl::SaveHost => "session.save_host",
                 BarControl::Close => "session.close",
                 BarControl::Files => "session.files",
-                BarControl::Snippets => "session.snippets",
                 BarControl::Sidebar => "session.sidebar",
             })
             .collect()
