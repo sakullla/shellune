@@ -31,16 +31,3 @@ pub fn redesign_ux_for(locale: Locale) -> &'static RedesignUxStrings {
         Locale::Chinese => &CHINESE_REDESIGN_UX,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_shared_primitive_tables_are_complete_and_translated() {
-        super::super::assert_table_complete(
-            &redesign_ux_for(Locale::English).all(),
-            &redesign_ux_for(Locale::Chinese).all(),
-        );
-    }
-}

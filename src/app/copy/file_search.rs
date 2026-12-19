@@ -28,12 +28,3 @@ pub fn for_locale(locale: Locale) -> &'static SearchStrings {
         Locale::Chinese => &CHINESE,
     }
 }
-
-#[cfg(test)]
-#[test]
-fn search_actions_and_outcomes_are_localized() {
-    for (english, chinese) in ENGLISH.all().iter().zip(CHINESE.all()) {
-        assert!(!english.is_empty() && !chinese.is_empty());
-        assert_ne!(*english, chinese);
-    }
-}

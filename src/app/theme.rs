@@ -2360,18 +2360,12 @@ mod guard {
     }
 
     #[test]
-    fn views_name_tokens_instead_of_colour_literals() {
-        let (_, _, stray) = survey();
+    fn views_use_theme_tokens_for_colours_and_lengths() {
+        let (scale, px, stray) = survey();
         assert!(
             stray.is_empty(),
             "colour literals outside the theme: {stray:#?}"
         );
-    }
-
-    #[test]
-    fn bare_lengths_only_ever_go_down() {
-        let (scale, px, _) = survey();
-        eprintln!("bare lengths: {scale} scale(<number>), {px} px(<number other than 0>)");
         assert!(
             scale <= SCALE_BASELINE,
             "{scale} bare scale(<number>) calls, above the baseline of {SCALE_BASELINE}: \
@@ -2561,7 +2555,31 @@ mod tests {
 
     #[test]
     fn the_light_palette_is_its_own_table_not_a_copy_of_the_dark_one() {
-        for (name, token) in LAYERS.into_iter().chain(VEILS) {
+        for (name, token) in LAYERS
+            .into_iter()
+            .chain(VEILS)
+            .chain([
+                ("border", palette::BORDER),
+                ("border strong", palette::BORDER_STRONG),
+                ("text primary", palette::TEXT_PRIMARY),
+                ("text secondary", palette::TEXT_SECONDARY),
+                ("text muted", palette::TEXT_MUTED),
+                ("accent", palette::ACCENT),
+                ("accent hover", palette::ACCENT_HOVER),
+                ("on accent", palette::ON_ACCENT),
+                ("accent tint", palette::ACCENT_TINT),
+                ("accent on tint", palette::ACCENT_ON_TINT),
+                ("positive tint", palette::POSITIVE_TINT),
+                ("warning tint", palette::WARNING_TINT),
+                ("danger tint", palette::DANGER_TINT),
+                ("positive", palette::POSITIVE),
+                ("warning", palette::WARNING),
+                ("danger", palette::DANGER),
+                ("planned", palette::PLANNED),
+            ])
+            .chain(palette::HOST_INKS.map(|token| ("host ink", token)))
+            .chain(palette::TAB_ACCENTS.map(|token| ("tab accent", token)))
+        {
             assert_ne!(
                 token.dark(),
                 token.light(),
@@ -3158,16 +3176,6 @@ mod tests {
     }
 
     #[test]
-    fn the_light_terminal_keeps_the_accent_cursor() {
-        let cursor = light_terminal_color(rgb_u32(shellune_terminal::palette::CURSOR));
-        let [_, r, g, b] = cursor.to_be_bytes();
-        assert!(
-            g > r && b > r,
-            "the light cursor {cursor:06x} is not the accent"
-        );
-    }
-
-    #[test]
     fn the_light_terminal_maps_every_slot_with_readable_contrast() {
         let dark_bg = rgb_u32(shellune_terminal::palette::BACKGROUND);
         let dark_fg = rgb_u32(shellune_terminal::palette::FOREGROUND);
@@ -3180,6 +3188,11 @@ mod tests {
         let light_bg = light_terminal_color(dark_bg);
         let light_fg = light_terminal_color(dark_fg);
         let light_cursor = light_terminal_color(dark_cursor);
+        let [_, r, g, b] = light_cursor.to_be_bytes();
+        assert!(
+            g > r && b > r,
+            "light cursor {light_cursor:06x} lost its accent"
+        );
         assert!(
             contrast::ratio(light_fg, light_bg) >= BODY,
             "light terminal foreground is {:.2}:1 on background",
@@ -3194,6 +3207,12 @@ mod tests {
             |slot: usize| light_terminal_color(rgb_u32(shellune_terminal::palette::ANSI[slot]));
         // The colours programs write text in: APCA Lc 60, the floor for content text.
         for slot in (1..=6).chain(9..=14) {
+            if slot <= 6 {
+                assert!(
+                    contrast::ratio(ansi(slot), light_bg) >= BODY,
+                    "light ANSI[{slot}] contrast"
+                );
+            }
             let lc = apca(ansi(slot), light_bg);
             assert!(
                 lc >= 60.0,

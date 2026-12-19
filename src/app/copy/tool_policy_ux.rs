@@ -115,16 +115,3 @@ pub fn tool_policy_for(locale: Locale) -> &'static ToolPolicyStrings {
         Locale::Chinese => &CHINESE_TOOL_POLICY,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_tool_policy_tables_are_complete_and_translated() {
-        super::super::assert_table_complete(
-            &tool_policy_for(Locale::English).all(),
-            &tool_policy_for(Locale::Chinese).all(),
-        );
-    }
-}

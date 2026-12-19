@@ -518,6 +518,9 @@ async fn host_card_shortcuts_are_always_available_without_starting_a_session(
         assert_eq!(view.hosts_cursor(), Some(ids[1].1));
         assert!(view.open_tabs().is_empty());
     });
+    for tool in ["hosts.edit.1", "hosts.duplicate.1", "hosts.delete.1"] {
+        assert!(cx.debug_bounds(tool).is_some(), "{tool} on keyboard focus");
+    }
     click(cx, "hosts.edit.0");
     assert_eq!(
         cx.update(|_, app| view.read(app).hosts_state().draft().unwrap().editing()),
@@ -601,19 +604,6 @@ async fn host_card_shortcuts_stay_visible_on_tight_cards(cx: &mut TestAppContext
     );
     click(cx, "hosts.more.0");
     assert!(cx.debug_bounds("host.menu.edit").is_some());
-}
-
-#[gpui::test]
-async fn host_card_shortcuts_appear_on_keyboard_focus_without_hover(cx: &mut TestAppContext) {
-    let (_view, cx) = chrome_window(cx, design_window(), Locale::English, Zoom::Regular);
-    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
-    hover(cx, "hosts.search");
-    click(cx, "hosts.search");
-    assert!(cx.debug_bounds("hosts.edit.0").is_some());
-    press_key(cx, "down");
-    for tool in ["hosts.edit.0", "hosts.duplicate.0", "hosts.delete.0"] {
-        assert!(cx.debug_bounds(tool).is_some(), "{tool} on keyboard focus");
-    }
 }
 
 #[gpui::test]

@@ -28,16 +28,3 @@ pub fn terminal_pane_ux_for(locale: Locale) -> &'static TerminalPaneUxStrings {
         Locale::Chinese => &CHINESE_TERMINAL_PANE_UX,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_terminal_pane_tables_are_complete_and_translated() {
-        super::super::assert_table_complete(
-            &terminal_pane_ux_for(Locale::English).all(),
-            &terminal_pane_ux_for(Locale::Chinese).all(),
-        );
-    }
-}

@@ -3984,7 +3984,10 @@ mod tests {
         let said = saved_reason_text(&damaged, zh);
         assert!(said.starts_with(zh.error_remote_document), "{said}");
 
-        let credentials = format!("{CREDENTIALS_PREFIX}the store is locked");
+        let error = shellune_storage::MemorySecrets::unavailable()
+            .load_app(shellune_storage::AppSecret::WebDavPassword)
+            .unwrap_err();
+        let credentials = SyncError::Credentials(error).to_string();
         assert!(saved_reason_text(&credentials, zh).starts_with(zh.error_credentials));
 
         let unknown = saved_reason_text("something new went wrong", zh);
@@ -4005,16 +4008,6 @@ mod tests {
         assert!(
             text.contains('4') && text.contains('5') && !text.contains("cloud holds"),
             "{text}"
-        );
-    }
-
-    #[test]
-    fn the_credentials_sentence_matches_the_engine() {
-        // The one sentence spelled out here must stay the engine's own wording.
-        let source = include_str!("../../../crates/sync/src/engine.rs");
-        assert!(
-            source.contains(&format!("#[error(\"{CREDENTIALS_PREFIX}{{0}}\")]")),
-            "SyncError::Credentials still reads \"{CREDENTIALS_PREFIX}{{0}}\""
         );
     }
 }

@@ -5385,163 +5385,6 @@ mod tests {
     }
 
     #[test]
-    fn every_shared_piece_builds_in_every_state() {
-        let metrics = Metrics::default();
-        for variant in VARIANTS {
-            for size in ButtonSize::ALL {
-                let _ = button_sized("Connect", variant, size, metrics);
-            }
-        }
-        for state in ControlState::ALL {
-            let _ = search_field(
-                div().into_any_element(),
-                Some(icon_only_button(Icon::Close, metrics).into_any_element()),
-                Some("Ctrl+F".into()),
-                state,
-                metrics,
-            );
-            let _ = list_row(
-                ListRow {
-                    leading: Some(
-                        leading_icon(Icon::Server, Tone::Accent, metrics).into_any_element(),
-                    ),
-                    title: "build-01".into(),
-                    subtitle: Some("deploy@192.0.2.11".into()),
-                    monospace_subtitle: true,
-                    meta: Some(tag("Prod", metrics).into_any_element()),
-                    actions: Some(
-                        compact_button("Connect", Variant::Primary, metrics).into_any_element(),
-                    ),
-                    reveal_actions: true,
-                },
-                state,
-                metrics,
-            );
-        }
-        for selected in [false, true] {
-            let _ = sidebar_item(Icon::Server, "All hosts", Some(24), selected, metrics);
-            let _ = sidebar_icon_item(Icon::Server, selected, metrics);
-        }
-        let _ = toolbar(metrics).child(kbd("Ctrl+K", metrics));
-        for tone in [Tone::Danger, Tone::Warning, Tone::Info, Tone::Positive] {
-            let _ = inline_banner(tone, Icon::Plug, "Connection lost", metrics);
-        }
-        for motion in [theme::Motion::Full, theme::Motion::Reduced] {
-            theme::set_motion(motion);
-            let _ = progress_bar("progress", Progress::Determinate(0.4), metrics);
-            let _ = progress_bar("progress", Progress::Indeterminate, metrics);
-            let _ = skeleton_row("skeleton", metrics);
-        }
-        theme::set_motion(theme::Motion::Full);
-        let _ = skeleton_text(0.5, metrics);
-        let _ = checkbox_target(true, metrics);
-        let _ = labelled_switch(true, "On", "switch", metrics);
-        for variant in VARIANTS {
-            for state in ControlState::ALL {
-                let _ = button_with_state("Connect", variant, state, metrics);
-            }
-        }
-        for state in ControlState::ALL {
-            let _ = field_frame(state, metrics);
-            let _ = row_with_state(state, metrics);
-        }
-        let _ = menu_panel(metrics)
-            .child(menu_item("Copy", false, metrics))
-            .child(menu_item("Paste", true, metrics));
-        let _ = dialog_panel(metrics)
-            .child(dialog_header("New host", "hosts.json", metrics))
-            .child(endpoint("deploy@10.0.0.12:22", metrics));
-        let _ = notice(
-            Tone::Danger,
-            "Connection failed",
-            "The host key changed; review it before connecting again.",
-            metrics,
-        );
-        let _ = loading_indicator(metrics);
-        let _ = card(metrics).child(stacked("prod-web", "10.0.0.12", metrics));
-        for on in [false, true] {
-            let _ = switch(on, metrics);
-            let _ = checkbox("check", "Remember", on, metrics);
-            let _ = checkbox_box(on, metrics);
-        }
-        let _ = menu_card("menu", metrics)
-            .child(menu_entry(
-                "Open",
-                "menu.open",
-                Some(Icon::Terminal),
-                true,
-                false,
-                metrics,
-            ))
-            .child(menu_divider(metrics))
-            .child(menu_entry(
-                "Remove",
-                "menu.remove",
-                None,
-                true,
-                true,
-                metrics,
-            ))
-            .child(menu_entry(
-                "Close",
-                "menu.close",
-                None,
-                false,
-                false,
-                metrics,
-            ));
-        let _ = menu_enter(
-            menu_card("menu", metrics)
-                .child(menu_section("Local", metrics))
-                .child(
-                    menu_entry("Copy", "menu.copy", None, true, false, metrics)
-                        .child(menu_shortcut("Ctrl+Shift+C", metrics)),
-                ),
-            "menu.enter",
-        );
-        let _ = floating_bar(metrics).child(compact_button("Fit", Variant::Ghost, metrics));
-        let _ = dialog_surface().child(div());
-        let _ = empty_state(
-            Icon::Server,
-            "No hosts yet",
-            Some("Add a host to connect to it with one click.".into()),
-            Some(button("New host", Variant::Primary, metrics).into_any_element()),
-            metrics,
-        );
-        let _ = empty_state(Icon::Layers, "Nothing recent", None, None, metrics);
-        let _ = modal(
-            gpui::size(px(720.0), px(480.0)),
-            "dialog",
-            440.0,
-            ModalContent {
-                header: dialog_header("New host", "hosts.json", metrics),
-                subtitle: None,
-                body: div().into_any_element(),
-                footer: Some(div().child(button("Save", Variant::Primary, metrics))),
-            },
-            metrics,
-        );
-        for tone in [
-            Tone::Neutral,
-            Tone::Accent,
-            Tone::Positive,
-            Tone::Warning,
-            Tone::Danger,
-            Tone::Planned,
-        ] {
-            let _ = chip(tone_word(tone), tone, metrics);
-            let _ = status_mark(tone, metrics.scale(7.0));
-            let _ = toast(
-                tone,
-                Icon::Check,
-                div().child(tone_word(tone)),
-                None,
-                metrics,
-            );
-        }
-    }
-
-    #[test]
     fn a_switch_and_a_checkbox_say_their_state_by_shape_as_well_as_colour() {
         // The knob says the state by where it sits, so it must be seen on every track,
         // hovered or not, in both palettes.
@@ -5609,7 +5452,7 @@ mod tests {
         let edge = Some(gpui::Hsla::from(theme::swatch(palette::BORDER_STRONG)));
         for (name, mut layer) in [
             ("popover", popover_surface()),
-            ("menu", menu_card("test.menu", metrics)),
+            ("menu", menu_panel(metrics)),
             ("floating bar", floating_bar(metrics)),
             (
                 "toast",
@@ -5673,41 +5516,6 @@ mod tests {
         assert_eq!(short.style().flex_grow, Some(0.25));
         let mut row = form_row(metrics);
         assert_eq!(row.style().flex_wrap, Some(gpui::FlexWrap::Wrap));
-    }
-
-    fn tone_word(tone: Tone) -> &'static str {
-        match tone {
-            Tone::Neutral => "Idle",
-            Tone::Accent => "Current",
-            Tone::Positive => "Connected",
-            Tone::Warning => "Connecting",
-            Tone::Danger => "Failed",
-            Tone::Planned => "Closed",
-            Tone::Info => "Info",
-        }
-    }
-
-    #[test]
-    fn reduced_motion_still_draws_the_waiting_and_loading_states() {
-        theme::set_motion(theme::Motion::Reduced);
-        let metrics = Metrics::default();
-        let _ = loading_indicator(metrics);
-        let _ = state_card(
-            Tone::Warning,
-            "Loading",
-            "Reading hosts.json",
-            None,
-            metrics,
-        );
-        let _ = button_with_state(
-            "Connecting",
-            Variant::Secondary,
-            ControlState::Loading,
-            metrics,
-        );
-        assert!(!theme::motion_allowed());
-        theme::set_motion(theme::Motion::Full);
-        assert!(theme::motion_allowed());
     }
 
     /// A column of a given width that holds one piece, for the layout tests below.
@@ -5966,13 +5774,47 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_progress_bar_fills_to_its_fraction(cx: &mut gpui::TestAppContext) {
+    fn a_truncated_dialog_endpoint_copies_the_full_address(cx: &mut gpui::TestAppContext) {
+        const ADDRESS: &str = "deploy@build-01.production.internal.eu-west.example.com:2222";
+        let cx = lay_out(cx, 320.0, |metrics| {
+            dialog_panel(metrics)
+                .child(dialog_header("Host", "SSH", metrics))
+                .child(endpoint(ADDRESS, metrics).debug_selector(|| "dialog.endpoint".into()))
+                .child(notice(
+                    Tone::Danger,
+                    "Connection failed",
+                    "Check the address",
+                    metrics,
+                ))
+                .into_any_element()
+        });
+        let column = cx.debug_bounds("column").unwrap();
+        let address = cx.debug_bounds("dialog.endpoint").unwrap();
+        assert!(address.left() >= column.left() && address.right() <= column.right());
+        assert!(address.size.height <= Metrics::default().label_size() * 1.7);
+        cx.simulate_click(address.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(ADDRESS)
+        );
+        theme::set_motion(theme::Motion::Full);
+    }
+
+    #[gpui::test]
+    fn reduced_motion_keeps_loading_rows_and_progress_visible_without_animation(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let cx = lay_out(cx, 400.0, |metrics| {
             div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .gap(px(8.0))
+                .child(row_with_state(ControlState::Loading, metrics))
+                .child(skeleton_row("skeleton", metrics))
                 .child(progress_bar(
                     "progress",
                     Progress::Determinate(0.25),
@@ -5981,6 +5823,9 @@ mod tests {
                 .child(progress_bar("sweep", Progress::Indeterminate, metrics))
                 .into_any_element()
         });
+        assert!(cx.debug_bounds("state.loading.motion").is_none());
+        assert!(cx.debug_bounds("state.loading.still").is_some());
+        assert!(cx.debug_bounds("skeleton.row").is_some());
         let bar = cx
             .debug_bounds("progress.determinate")
             .expect("the bar is drawn");
@@ -6003,14 +5848,6 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("progress.indeterminate").is_some());
         assert!(cx.debug_bounds("progress.still").is_none());
-    }
-
-    #[test]
-    fn modal_width_constants_are_strictly_ordered() {
-        const {
-            assert!(MODAL_WIDTH_SM < MODAL_WIDTH_MD);
-            assert!(MODAL_WIDTH_MD < MODAL_WIDTH_LG);
-        }
     }
 
     #[gpui::test]

@@ -70,16 +70,3 @@ pub fn menus_redesign_ux_for(locale: Locale) -> &'static MenusRedesignUxStrings 
         Locale::Chinese => &CHINESE_MENUS_REDESIGN_UX,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_tables_are_complete_and_translated() {
-        super::super::assert_table_complete(
-            &menus_redesign_ux_for(Locale::English).all(),
-            &menus_redesign_ux_for(Locale::Chinese).all(),
-        );
-    }
-}

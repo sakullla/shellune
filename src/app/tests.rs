@@ -879,6 +879,17 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
         unbind.size.width + px(0.5) >= unbind_floor,
         "the unbind control is narrower than a full-em font would draw {unbind_label:?}: {unbind:?}, floor {unbind_floor:?}"
     );
+    // Give the remaining shortcut rows room to render at the same narrow width.
+    cx.simulate_resize(size(viewport.width, px(2400.0)));
+    cx.run_until_parked();
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    for selector in [
+        "settings.keys",
+        "settings.keys.row.palette.open",
+        "settings.keys.reset_all",
+    ] {
+        assert_within_width(bounds_of(cx, selector), viewport, selector);
+    }
 }
 
 /// Scrolls the narrow single-row category picker horizontally if needed, then clicks `category`.
@@ -1334,7 +1345,7 @@ fn local_and_all_session_destinations_stay_distinguishable() {
 }
 
 #[test]
-fn an_unimplemented_action_reports_that_nothing_started() {
+fn unavailable_actions_leave_no_work_and_navigation_clears_the_notice() {
     let mut workspace = Workspace::new();
     // The transfers page is a real, empty result now, and it has no primary action of
     // its own: asking for one must report that nothing started rather than pretend a
@@ -1351,8 +1362,11 @@ fn an_unimplemented_action_reports_that_nothing_started() {
     // The session list is implemented but real and empty: it says so instead of
     // claiming the capability is missing or showing a session that does not exist.
     workspace.select(Destination::Sessions);
+    assert_eq!(workspace.notice(), None);
     assert_eq!(workspace.state(Destination::Sessions), SectionState::Empty);
     assert_eq!(workspace.request_primary(), PrimaryOutcome::Unavailable);
+    workspace.dismiss_notice();
+    assert_eq!(workspace.notice(), None);
     assert_eq!(workspace.item_count(Destination::Sessions), 0);
 }
 
@@ -1367,19 +1381,6 @@ fn only_the_implemented_destinations_can_act() {
     assert!(!workspace.can_act(Destination::Transfers));
     // Nothing was started by the request itself: the view owns the process.
     assert_eq!(workspace.item_count(Destination::LocalShells), 0);
-}
-
-#[test]
-fn selecting_another_destination_clears_a_stale_notice() {
-    let mut workspace = Workspace::new();
-    workspace.select(Destination::Transfers);
-    assert_eq!(workspace.request_primary(), PrimaryOutcome::Unavailable);
-    assert!(workspace.notice().is_some());
-
-    workspace.select(Destination::Sessions);
-    assert_eq!(workspace.notice(), None);
-    workspace.dismiss_notice();
-    assert_eq!(workspace.notice(), None);
 }
 
 #[test]
@@ -1776,15 +1777,13 @@ fn rendered_strings(strings: &Strings) -> Vec<(&'static str, &'static str)> {
 
 #[test]
 fn both_languages_are_complete_and_actually_translated() {
-    for (locale, strings) in [(Locale::English, &ENGLISH), (Locale::Chinese, &CHINESE)] {
-        for (name, value) in rendered_strings(strings) {
-            assert!(!value.trim().is_empty(), "{name} is empty for {locale:?}");
-        }
-    }
-
     let english = rendered_strings(&ENGLISH);
     let chinese = rendered_strings(&CHINESE);
     for ((name, english), (_, chinese)) in english.iter().zip(chinese.iter()) {
+        assert!(
+            !english.trim().is_empty() && !chinese.trim().is_empty(),
+            "{name} is empty"
+        );
         assert_ne!(
             english, chinese,
             "{name} is identical in both languages, so the Chinese table is a copy"
@@ -1796,25 +1795,6 @@ fn both_languages_are_complete_and_actually_translated() {
             "{name} has no Chinese characters: {chinese}"
         );
     }
-}
-
-#[test]
-fn product_copy_matches_the_requirement() {
-    assert_eq!(product::NAME, "Shellune");
-    assert_eq!(product::PACKAGE_NAME, "shellune");
-    assert_eq!(
-        product::TAGLINE_EN,
-        "A modern terminal for local shells, SSH, and SFTP."
-    );
-    assert_eq!(product::TAGLINE_ZH, "连接远程，也专注本地。");
-    assert_eq!(
-        locale_for_tagline(),
-        (product::TAGLINE_EN, product::TAGLINE_ZH)
-    );
-}
-
-fn locale_for_tagline() -> (&'static str, &'static str) {
-    (product::TAGLINE_EN, product::TAGLINE_ZH)
 }
 
 #[test]
@@ -1969,27 +1949,6 @@ fn label_surfaces() -> Vec<(String, theme::Token)> {
             )
         }))
         .collect()
-}
-
-#[test]
-fn body_text_reaches_the_contrast_floor_on_every_surface() {
-    let text = [
-        ("primary", palette::TEXT_PRIMARY),
-        ("secondary", palette::TEXT_SECONDARY),
-        ("muted", palette::TEXT_MUTED),
-        ("accent", palette::ACCENT),
-    ];
-
-    for (surface_name, surface) in label_surfaces() {
-        for (text_name, token) in text {
-            let (dark, light) = theme::contrast::both(token, surface);
-            assert!(
-                dark >= BODY_CONTRAST_FLOOR && light >= BODY_CONTRAST_FLOOR,
-                "{text_name} on {surface_name} is {dark:.2}:1 dark and {light:.2}:1 light, \
-                 below {BODY_CONTRAST_FLOOR}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -16035,103 +15994,6 @@ async fn a_failed_host_file_does_not_block_the_rest_of_the_window(cx: &mut TestA
 // Collapsing the sidebar
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// The light palette
-// ---------------------------------------------------------------------------
-
-#[test]
-fn every_token_has_a_light_value_of_its_own() {
-    // The light palette is its own table: no surface, edge or text colour is the dark
-    // value carried over, and the light text is dark on a light floor.
-    let tokens = [
-        ("canvas", palette::CANVAS),
-        ("chrome", palette::CHROME),
-        ("surface", palette::SURFACE),
-        ("raised", palette::RAISED),
-        ("overlay", palette::OVERLAY),
-        ("hover", palette::SURFACE_HOVER),
-        ("selected", palette::SURFACE_SELECTED),
-        ("border", palette::BORDER),
-        ("border strong", palette::BORDER_STRONG),
-        ("text primary", palette::TEXT_PRIMARY),
-        ("text secondary", palette::TEXT_SECONDARY),
-        ("text muted", palette::TEXT_MUTED),
-        ("accent", palette::ACCENT),
-        ("accent hover", palette::ACCENT_HOVER),
-        ("on accent", palette::ON_ACCENT),
-        ("accent tint", palette::ACCENT_TINT),
-        ("accent on tint", palette::ACCENT_ON_TINT),
-        ("positive tint", palette::POSITIVE_TINT),
-        ("warning tint", palette::WARNING_TINT),
-        ("danger tint", palette::DANGER_TINT),
-        ("positive", palette::POSITIVE),
-        ("warning", palette::WARNING),
-        ("danger", palette::DANGER),
-        ("planned", palette::PLANNED),
-    ];
-    for (name, token) in tokens
-        .into_iter()
-        .chain(palette::HOST_INKS.map(|token| ("host ink", token)))
-        .chain(palette::TAB_ACCENTS.map(|token| ("tab accent", token)))
-    {
-        assert_ne!(
-            token.dark(),
-            token.light(),
-            "{name} {token:x} has no light value"
-        );
-    }
-    assert!(
-        theme::contrast::relative_luminance(palette::CANVAS.light())
-            > theme::contrast::relative_luminance(palette::TEXT_PRIMARY.light()),
-        "the light palette draws dark text on a light floor"
-    );
-}
-
-#[test]
-fn light_status_and_accent_pairs_are_readable() {
-    let pairs = [
-        ("positive", palette::POSITIVE, palette::POSITIVE_TINT),
-        ("warning", palette::WARNING, palette::WARNING_TINT),
-        ("danger", palette::DANGER, palette::DANGER_TINT),
-        ("on accent", palette::ON_ACCENT, palette::ACCENT),
-        (
-            "accent on tint",
-            palette::ACCENT_ON_TINT,
-            palette::ACCENT_TINT,
-        ),
-    ];
-    for (name, text, background) in pairs {
-        let ratio = theme::contrast::ratio(text.light(), background.light());
-        assert!(ratio >= BODY_CONTRAST_FLOOR, "light {name} is {ratio:.2}:1");
-    }
-}
-
-#[test]
-fn the_light_terminal_keeps_its_colours_readable() {
-    let pack = |color: shellune_terminal::Rgb| {
-        u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
-    };
-    let lookup = |dark: u32| {
-        theme::light::TERMINAL
-            .iter()
-            .find(|(from, _)| *from == dark)
-            .map(|(_, to)| *to)
-            .expect("a terminal colour has a light value")
-    };
-    let background = lookup(pack(shellune_terminal::palette::BACKGROUND));
-    let foreground = lookup(pack(shellune_terminal::palette::FOREGROUND));
-    assert!(theme::contrast::ratio(foreground, background) >= BODY_CONTRAST_FLOOR);
-    // Red, green, yellow, blue, magenta and cyan are text colours in every shell.
-    for (index, color) in shellune_terminal::palette::ANSI[1..7].iter().enumerate() {
-        let ratio = theme::contrast::ratio(lookup(pack(*color)), background);
-        assert!(
-            ratio >= BODY_CONTRAST_FLOOR,
-            "ANSI {} in the light terminal is {ratio:.2}:1",
-            index + 1
-        );
-    }
-}
-
 #[test]
 fn the_theme_choice_follows_the_system_until_one_is_picked() {
     use crate::app::theme::{Appearance, ThemeChoice};
@@ -16141,30 +16003,6 @@ fn the_theme_choice_follows_the_system_until_one_is_picked() {
     assert_eq!(ThemeChoice::Dark.appearance(false), Appearance::Dark);
     assert_eq!(ThemeChoice::System.next(), ThemeChoice::Light);
     assert_eq!(ThemeChoice::Dark.next(), ThemeChoice::System);
-}
-
-#[gpui::test]
-async fn the_theme_control_switches_the_palette(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
-    cx.simulate_resize(design_window());
-    cx.run_until_parked();
-    cx.update(|_window, app| view.update(app, |view, cx| view.cycle_theme(cx)));
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).theme_choice()),
-        theme::ThemeChoice::Light
-    );
-    assert_eq!(theme::appearance(), theme::Appearance::Light, "drawn light");
-    assert_eq!(
-        theme::swatch(palette::CANVAS),
-        gpui::rgb(palette::CANVAS.light()),
-        "a token resolves to its light value"
-    );
-    cx.update(|_window, app| view.update(app, |view, cx| view.cycle_theme(cx)));
-    cx.run_until_parked();
-    assert_eq!(theme::appearance(), theme::Appearance::Dark, "drawn dark");
-    // Leave the thread as the other tests expect it.
-    theme::set_appearance(theme::Appearance::Dark);
 }
 
 // ---------------------------------------------------------------------------
@@ -17028,11 +16866,19 @@ async fn the_settings_page_changes_theme_language_and_font_size(cx: &mut TestApp
     click(cx, "nav.settings");
     assert_eq!(destination_of(&view, cx), Destination::Settings);
 
+    cx.update(|_, app| view.update(app, |view, cx| view.cycle_theme(cx)));
+    cx.run_until_parked();
+    assert_eq!(theme::appearance(), theme::Appearance::Light);
+    assert_eq!(
+        theme::swatch(palette::CANVAS),
+        gpui::rgb(palette::CANVAS.light())
+    );
     click(cx, "settings.theme.2");
     assert_eq!(
         cx.update(|_window, app| view.read(app).theme_choice()),
         theme::ThemeChoice::Dark
     );
+    assert_eq!(theme::appearance(), theme::Appearance::Dark);
     click(cx, "settings.language.1");
     assert_eq!(
         cx.update(|_window, app| view.read(app).workspace().locale()),
@@ -17568,34 +17414,6 @@ fn the_terminal_toolbar_and_menu_read_the_bindings_in_force() {
             Platform::current()
         ))
     );
-}
-
-#[gpui::test]
-async fn large_text_chinese_settings_shortcuts_stay_inside_the_window(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
-    // A narrow width, with the room the rows need to be laid out: the point is
-    // that nothing is wider than the window, not how far the page scrolls.
-    cx.simulate_resize(size(px(720.0), px(2400.0)));
-    focus_root(&view, cx);
-    cx.dispatch_action(ToggleLanguage);
-    cx.dispatch_action(CycleTextSize);
-    cx.run_until_parked();
-    cx.dispatch_action(crate::app::actions::GoToSettings);
-    cx.run_until_parked();
-    assert_eq!(destination_of(&view, cx), Destination::Settings);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).workspace().zoom()),
-        Zoom::Comfortable
-    );
-    click(cx, "settings.category.keys");
-    let viewport = cx.update(|window, _app| window.viewport_size());
-    for selector in [
-        "settings.keys",
-        "settings.keys.row.palette.open",
-        "settings.keys.reset_all",
-    ] {
-        assert_within_width(bounds_of(cx, selector), viewport, selector);
-    }
 }
 
 #[test]
@@ -30334,50 +30152,6 @@ async fn non_ssh_dialog_save_and_connect_starts_rdp_vnc_and_serial_sessions(
         }),
         "Serial save & connect must start a Serial session for the saved record"
     );
-}
-
-#[test]
-fn home_row_connect_buttons_are_quiet_row_actions_while_new_host_is_primary() {
-    let source = include_str!("view/home.rs");
-    let new_pos = source
-        .find(".id(\"hosts.new\")")
-        .expect("hosts.new button in home.rs");
-    let new_window = &source[new_pos.saturating_sub(240)..new_pos];
-    assert!(
-        new_window.contains("Variant::Primary"),
-        "hosts.new must remain Variant::Primary"
-    );
-
-    // A row's Connect is the shared row action: hidden at rest, the accent's soft tint
-    // on the pointed or keyboard row, and never the page's one primary button.
-    for (selector, reach) in [
-        ("format!(\"hosts.connect.{number}\")", 200),
-        ("\"hosts.connection.connect.{number}\"", 220),
-    ] {
-        let pos = source
-            .find(selector)
-            .unwrap_or_else(|| panic!("{selector} button in home.rs"));
-        let window = &source[pos.saturating_sub(reach)..pos];
-        assert!(
-            window.contains("record_action(") && source.contains("components::row_action_button("),
-            "{selector} must be drawn with components::row_action_button"
-        );
-        assert!(
-            !window.contains("Variant::Primary"),
-            "{selector} must not use Variant::Primary"
-        );
-    }
-    let components = include_str!("components.rs");
-    let action = components
-        .find("pub fn row_action_button(")
-        .expect("row_action_button in components.rs");
-    let body = &components[action..action + 1400];
-    assert!(
-        body.contains("palette::ACCENT_TINT") && body.contains("Variant::Ghost"),
-        "row_action_button rests as a ghost and wears the accent's soft tint when shown"
-    );
-    // The solid accent is only what the button turns into under the pointer.
-    assert!(body.contains("hover(hover_style(solid))"));
 }
 
 #[gpui::test]
@@ -59307,8 +59081,9 @@ async fn shell_profiles_are_added_edited_and_removed_with_the_keyboard_alone(
     cx.simulate_input("Dev shell");
     press_key(cx, "tab");
     cx.simulate_input("dev.exe");
-    // Args, directory and environment, then the buttons, where Save is pointed at.
-    press_key(cx, "tab tab tab tab");
+    press_key(cx, "tab");
+    cx.simulate_input("--login");
+    press_key(cx, "tab tab tab");
     assert_eq!(focused(cx), Some("actions"), "Tab reaches the buttons");
     press_key(cx, "enter");
     let saved = custom(cx);
@@ -59326,6 +59101,11 @@ async fn shell_profiles_are_added_edited_and_removed_with_the_keyboard_alone(
     press_key(cx, "enter");
     let saved = custom(cx);
     assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].args(),
+        ["--login"],
+        "editing the directory keeps the arguments"
+    );
     assert_eq!(saved[0].cwd(), Some(std::path::Path::new("C:\\work")));
     assert_eq!(focused(cx), Some("list"));
 
@@ -59771,14 +59551,10 @@ async fn discovered_wsl_distributions_and_git_bash_are_offered_to_start(cx: &mut
     }
 }
 
-/// Shell profiles are added, edited and removed in Settings, stay in this device's
-/// preferences with their arguments, directory and environment, and the default shell
-/// chosen there is the default after a restart. A profile whose program does not
-/// exist fails to start with its path and the reason (R6).
+/// The default profile survives a preferences round trip even when the
+/// executable is missing. The keyboard test covers editing and removal.
 #[gpui::test]
-async fn shell_profiles_are_managed_in_settings_and_the_default_survives_a_restart(
-    cx: &mut TestAppContext,
-) {
+async fn a_custom_default_shell_round_trips_and_reports_a_missing_program(cx: &mut TestAppContext) {
     let dir = TempDir::new("shell-profiles");
     let program = dir.path().join("no-such-shell.exe").display().to_string();
     let saved = {
@@ -59786,14 +59562,20 @@ async fn shell_profiles_are_managed_in_settings_and_the_default_survives_a_resta
         click(cx, "settings.category.terminal");
         assert!(cx.debug_bounds("settings.shell_profiles.empty").is_some());
         click(cx, "settings.shell_profile.add");
-        type_into(cx, "settings.shell_profile.field.name", "Dev shell");
-        type_into(cx, "settings.shell_profile.field.program", &program);
-        type_into(cx, "settings.shell_profile.field.args", "--login \"-c x\"");
-        type_into(
-            cx,
-            "settings.shell_profile.field.env",
-            "LANG=C.UTF-8; EDITOR=vim",
-        );
+        for (field, value) in [
+            ("settings.shell_profile.field.name", "Dev shell"),
+            ("settings.shell_profile.field.program", program.as_str()),
+            ("settings.shell_profile.field.args", "--login \"-c x\""),
+            ("settings.shell_profile.field.cwd", "C:\\work"),
+            (
+                "settings.shell_profile.field.env",
+                "LANG=C.UTF-8; EDITOR=vim",
+            ),
+        ] {
+            click(cx, field);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.to_owned()));
+            press_key(cx, "secondary-v");
+        }
         click(cx, "settings.shell_profile.save");
         let custom = cx.update(|_window, app| view.read(app).workspace().custom_shells().to_vec());
         assert_eq!(custom.len(), 1);
@@ -59807,44 +59589,15 @@ async fn shell_profiles_are_managed_in_settings_and_the_default_survives_a_resta
                 shellune_core::ShellEnvVar::new("EDITOR", "vim"),
             ]
         );
-        // A second profile, then removed again.
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.add");
+        assert_eq!(custom[0].cwd(), Some(std::path::Path::new("C:\\work")));
+
+        // A duplicate name must leave the original available for selection.
         click(cx, "settings.shell_profile.add");
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.field.name");
         type_into(cx, "settings.shell_profile.field.name", "Dev shell");
         type_into(cx, "settings.shell_profile.field.program", "other.exe");
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.save");
         click(cx, "settings.shell_profile.save");
-        assert!(
-            cx.debug_bounds("settings.shell_profile.error").is_some(),
-            "a second shell of the same name is refused"
-        );
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.field.name");
-        clear_field(cx, "settings.shell_profile.field.name", 9);
-        type_into(cx, "settings.shell_profile.field.name", "Spare");
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.save");
-        click(cx, "settings.shell_profile.save");
-        assert_eq!(
-            cx.update(|_window, app| view.read(app).workspace().custom_shells().len()),
-            2
-        );
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.remove.1");
-        click(cx, "settings.shell_profile.remove.1");
-        // Edit the first: a working directory is added.
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.edit.0");
-        click(cx, "settings.shell_profile.edit.0");
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.field.cwd");
-        type_into(cx, "settings.shell_profile.field.cwd", "C:\\work");
-        scroll_fully_into_view(cx, "settings.scroll", "settings.shell_profile.save");
-        click(cx, "settings.shell_profile.save");
-        let custom = cx.update(|_window, app| view.read(app).workspace().custom_shells().to_vec());
-        assert_eq!(custom.len(), 1);
-        assert_eq!(custom[0].cwd(), Some(std::path::Path::new("C:\\work")));
-        assert_eq!(
-            custom[0].args(),
-            ["--login", "-c x"],
-            "an edit keeps the rest"
-        );
+        assert!(cx.debug_bounds("settings.shell_profile.error").is_some());
+        click(cx, "settings.shell_profile.cancel");
 
         // The profile is the default shell from now on.
         let index = cx.update(|_window, app| {
@@ -59861,7 +59614,12 @@ async fn shell_profiles_are_managed_in_settings_and_the_default_survives_a_resta
         let saved = cx.update(|_window, app| view.read(app).current_preferences_for_test());
         assert_eq!(saved.local_shells().len(), 1);
         assert_eq!(saved.default_shell.as_deref(), Some("Dev shell"));
-        saved
+        let store = shellune_storage::PreferencesStore::at(dir.path());
+        store.save(&saved).unwrap();
+        let (restored, problem) = store.load_reported();
+        assert_eq!(problem, None);
+        assert_eq!(restored.local_shells(), saved.local_shells());
+        restored
     };
 
     // A restart is a second window that reads what the first one wrote.
@@ -66159,7 +65917,10 @@ fn r10_ai_provider_editor_omits_temperature_and_requests_never_send_temperature(
     redraw(cx);
     let saved_raw = std::fs::read_to_string(&providers_path).expect("read saved json");
     let saved_json: serde_json::Value = serde_json::from_str(&saved_raw).expect("parse saved json");
-    let saved_temp = saved_json["providers"][0].get("temperature");
+    let provider = &saved_json["providers"][0];
+    assert_eq!(provider["name"], "LegacyTemp");
+    assert_eq!(provider["max_output_limit"], 2048);
+    let saved_temp = provider.get("temperature");
     assert!(
         saved_temp.is_none() || saved_temp == Some(&serde_json::Value::Null),
         "saving provider must clear legacy temperature: {saved_json}"

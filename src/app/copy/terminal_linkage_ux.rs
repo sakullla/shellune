@@ -162,16 +162,3 @@ pub fn terminal_linkage_for(locale: Locale) -> &'static TerminalLinkageStrings {
         Locale::Chinese => &CHINESE_TERMINAL_LINKAGE,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_terminal_linkage_tables_are_complete_and_translated() {
-        super::super::assert_table_complete(
-            &terminal_linkage_for(Locale::English).all(),
-            &terminal_linkage_for(Locale::Chinese).all(),
-        );
-    }
-}

@@ -173,14 +173,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_ai_chat_tables_are_complete_and_translated() {
-        super::super::assert_table_complete(
-            &ai_ux_for(Locale::English).all(),
-            &ai_ux_for(Locale::Chinese).all(),
-        );
-    }
-
-    #[test]
     fn a_full_date_and_time_is_written_in_the_zone_it_is_read_in() {
         // 2023-11-14 22:13:20 UTC.
         let moment = 1_700_000_000;

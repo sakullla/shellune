@@ -1995,27 +1995,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_provider_json_with_temperature_deserializes_cleanly() {
-        let json = r#"{
-            "id": "00000000-0000-0000-0000-000000000001",
-            "name": "Legacy OpenAI",
-            "protocol": "openai_compatible",
-            "base_url": "https://api.openai.com/v1",
-            "model": "gpt-4.1-mini",
-            "models": [],
-            "temperature": 0.7,
-            "max_output_limit": 4096,
-            "reasoning_effort": null,
-            "allow_insecure_http": false,
-            "has_api_key": false
-        }"#;
-        let config: AiProviderConfig =
-            serde_json::from_str(json).expect("legacy provider json with temperature loads");
-        assert_eq!(config.name(), "Legacy OpenAI");
-        assert_eq!(config.max_output_limit(), Some(4096));
-    }
-
-    #[test]
     fn read_only_vs_write_and_high_risk_tui_gate_invariants() {
         assert!(ai_tool_is_read_only("read_terminal_output"));
         assert!(ai_tool_is_read_only("sftp_read_file"));
@@ -2123,19 +2102,10 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_drawer_defaults_closed_independent_of_wide_sidebar() {
-        let state = AiPanelState::default();
-        assert!(state.sidebar_open, "wide sidebar defaults open");
-        assert!(
-            !state.sidebar_drawer_open,
-            "narrow overlay drawer defaults closed"
-        );
-    }
-
-    #[test]
     fn surface_mode_suppresses_duplicate_thread_controls_when_fullscreen_sidebar_visible() {
+        let initial = AiPanelState::default();
         let wide_open = AiSurfaceMode::Fullscreen {
-            sidebar_visible: true,
+            sidebar_visible: initial.sidebar_open,
             narrow: false,
         };
         assert!(wide_open.fills_height());
@@ -2153,7 +2123,7 @@ mod tests {
         assert!(wide_collapsed.shows_inline_thread_switcher());
 
         let narrow = AiSurfaceMode::Fullscreen {
-            sidebar_visible: false,
+            sidebar_visible: initial.sidebar_drawer_open,
             narrow: true,
         };
         assert!(narrow.is_fullscreen());

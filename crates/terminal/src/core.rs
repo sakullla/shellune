@@ -4867,12 +4867,19 @@ mod tests {
     }
 
     #[test]
-    fn the_last_directory_of_a_chunk_is_the_one_the_shell_is_in() {
+    fn the_last_osc_7_directory_updates_both_the_effect_and_the_terminal() {
         let mut terminal = core();
-        let effects = terminal
-            .feed(b"\x1b]7;file://host/home/dev\x07\x1b]7;file://host/home/dev/project\x1b\\");
-        assert_eq!(effects.directory.as_deref(), Some("/home/dev/project"));
-        assert_eq!(terminal.directory(), Some("/home/dev/project"));
+        for (reports, path) in [
+            (
+                &b"\x1b]7;file://host/home/dev\x07\x1b]7;file://host/home/dev/project\x1b\\"[..],
+                "/home/dev/project",
+            ),
+            (b"\x1b]7;file:///C:/Users/demo\x07", "C:/Users/demo"),
+        ] {
+            let effects = terminal.feed(reports);
+            assert_eq!(effects.directory.as_deref(), Some(path));
+            assert_eq!(terminal.directory(), Some(path));
+        }
     }
 
     #[test]
@@ -8992,34 +8999,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_osc_7_drive_path_reaches_terminal_core() {
-        let mut terminal = core();
-        let effects = terminal.feed(b"\x1b]7;file:///C:/Users/demo\x07");
-        assert_eq!(effects.directory.as_deref(), Some("C:/Users/demo"));
-        assert_eq!(terminal.directory(), Some("C:/Users/demo"));
-    }
-
-    #[test]
     fn tail_text_empty_buffer_returns_zero_lines_and_not_truncated() {
         let mut terminal = TerminalCore::new(80, 24, 100);
-        assert_eq!(
-            terminal.tail_text(200, 32_768),
-            BoundedTerminalText {
-                text: String::new(),
-                lines_returned: 0,
-                total_lines: 0,
-                truncated: false,
-            }
-        );
-        assert_eq!(
-            terminal.tail_text(0, 0),
-            BoundedTerminalText {
-                text: String::new(),
-                lines_returned: 0,
-                total_lines: 0,
-                truncated: false,
-            }
-        );
+        for (lines, bytes) in [(200, 32_768), (0, 0)] {
+            assert_eq!(
+                terminal.tail_text(lines, bytes),
+                BoundedTerminalText::default()
+            );
+        }
 
         // Styled spaces without visible characters remain empty.
         terminal.feed(b"\x1b[44m     \x1b[0m");

@@ -2104,15 +2104,21 @@ mod tests {
     }
 
     #[test]
-    fn an_osc_7_report_is_a_directory_and_never_grid_text() {
-        let segments = events(&directory("/var/log"));
-        assert_eq!(
-            segments,
-            vec![Segment::Directory(WorkingDirectory {
-                authority: "host".to_owned(),
-                path: "/var/log".to_owned(),
-            })]
-        );
+    fn osc_7_yields_only_a_directory_with_one_round_of_decoding() {
+        for (encoded, path) in [
+            ("/var/log", "/var/log"),
+            ("/home/dev/%E6%96%87%E6%A1%A3%20dir", "/home/dev/文档 dir"),
+            ("/home/%2520", "/home/%20"),
+        ] {
+            assert_eq!(
+                events(&directory(encoded)),
+                vec![Segment::Directory(WorkingDirectory {
+                    authority: "host".into(),
+                    path: path.into(),
+                })],
+                "{encoded}"
+            );
+        }
     }
 
     #[test]
@@ -2131,18 +2137,6 @@ mod tests {
                 Segment::Bytes(b"tail".to_vec()),
             ],
             "a BEL and an ST terminator are the same report"
-        );
-    }
-
-    #[test]
-    fn a_percent_encoded_directory_is_decoded_once() {
-        let segments = events(&directory("/home/dev/%E6%96%87%E6%A1%A3%20dir"));
-        assert_eq!(
-            segments,
-            vec![Segment::Directory(WorkingDirectory {
-                authority: "host".to_owned(),
-                path: "/home/dev/文档 dir".to_owned(),
-            })]
         );
     }
 
@@ -2225,33 +2219,6 @@ mod tests {
     }
 
     #[test]
-    fn osc_0_and_osc_52_still_reach_the_grid() {
-        let bytes = b"\x1b]0;a title\x07\x1b]52;c;Zm9v\x07text";
-        assert_eq!(
-            events(bytes),
-            vec![Segment::Bytes(bytes.to_vec())],
-            "the two OSC sequences the grid already handled are untouched"
-        );
-    }
-
-    #[test]
-    fn plain_text_and_other_osc_sequences_pass_through() {
-        let segments = events(b"hello \x1b]0;title\x07\x1b[31m");
-        assert_eq!(segments.len(), 1);
-        match &segments[0] {
-            Segment::Bytes(bytes) => assert_eq!(bytes, b"hello \x1b]0;title\x07\x1b[31m"),
-            Segment::Event(_) => panic!("a title OSC is not a command marker"),
-            Segment::Directory(_) => panic!("a title OSC is not a working directory"),
-            Segment::Notice(_) => panic!("a title OSC is not a notification"),
-            Segment::Sixel { .. }
-            | Segment::SixelDropped
-            | Segment::Kitty(_)
-            | Segment::KittyDropped { .. } => panic!("a title OSC is not an image"),
-            Segment::CellSizeQuery => panic!("a title OSC is not a size query"),
-        }
-    }
-
-    #[test]
     fn a_kitty_command_is_taken_out_whole_even_when_cut_between_reads() {
         let mut splitter = IntegrationSplitter::new();
         let stream = b"before\x1b_Ga=T,i=1;AAAA\x1b\\after";
@@ -2273,9 +2240,14 @@ mod tests {
     }
 
     #[test]
-    fn other_apc_strings_and_csi_sequences_are_left_to_the_grid() {
+    fn unhandled_osc_apc_csi_and_device_controls_reach_the_grid_unchanged() {
         for bytes in [
-            &b"\x1b_other apc\x1b\\"[..],
+            &b"\x1b]0;a title\x07\x1b]52;c;Zm9v\x07text"[..],
+            b"hello \x1b]0;title\x07\x1b[31m",
+            b"\x1bP$q q\x1b\\",
+            b"\x1bP+q544e\x1b\\",
+            b"\x1bP1;2|x\x1b\\",
+            b"\x1b_other apc\x1b\\",
             b"\x1b[1;31mred\x1b[0m",
             b"\x1b[161t",
         ] {
@@ -2647,18 +2619,6 @@ mod tests {
             splitter.sixel.is_none(),
             "nothing is held after the terminator"
         );
-    }
-
-    #[test]
-    fn other_device_control_strings_pass_through_unchanged() {
-        for bytes in [
-            &b"\x1bP$q q\x1b\\"[..],
-            b"\x1bP+q544e\x1b\\",
-            b"\x1bP1;2|x\x1b\\",
-        ] {
-            let segments = events(bytes);
-            assert_eq!(plain(&segments), bytes, "{bytes:?}");
-        }
     }
 
     #[test]

@@ -10334,12 +10334,6 @@ locale_table! {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn session_logs_are_localized() {
-    assert_table_complete(&ENGLISH_LOGS.all(), &CHINESE_LOGS.all());
-}
-
 pub fn session_logs_for(locale: Locale) -> &'static SessionLogStrings {
     match locale {
         Locale::English => &ENGLISH_LOGS,
@@ -10363,17 +10357,6 @@ pub mod tabs_panes_ux;
 pub mod terminal_linkage_ux;
 pub mod terminal_pane_ux;
 pub mod tool_policy_ux;
-
-/// Checks a [`locale_table`] the way the other tables are checked: both columns hold
-/// the same number of strings, none is blank and each is translated.
-#[cfg(test)]
-fn assert_table_complete(english: &[&str], chinese: &[&str]) {
-    assert_eq!(english.len(), chinese.len());
-    for (en, zh) in english.iter().zip(chinese.iter()) {
-        assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-        assert_ne!(en, zh, "{en} is not translated");
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Local MCP Server & Window Approval Banner (R1, R7, R8, R10, R11)
@@ -11312,15 +11295,80 @@ fn adjust_english_plural(mut text: String, singular: bool) -> String {
 mod ux_tests {
     use super::*;
 
-    #[test]
-    fn both_ux_tables_are_complete_and_translated() {
-        let english = ENGLISH_UX.all();
-        let chinese = CHINESE_UX.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
+    // Discover slots instead of keeping a second list of placeholder names per table.
+    fn placeholders(text: &str) -> std::collections::BTreeSet<&str> {
+        text.split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once('}').map(|(name, _)| name))
+            .filter(|name| {
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            .collect()
+    }
+
+    fn check_translations(table: &str, english: Vec<&str>, chinese: Vec<&str>) {
+        assert_eq!(english.len(), chinese.len(), "{table}");
+        for (i, (en, zh)) in english.into_iter().zip(chinese).enumerate() {
+            assert!(
+                !en.trim().is_empty() && !zh.trim().is_empty(),
+                "{table} row {i}: {en:?} / {zh:?}"
+            );
+            assert_ne!(en, zh, "untranslated {table} row {i}: {en}");
+            assert_eq!(placeholders(en), placeholders(zh), "{table}: {en} / {zh}");
         }
+    }
+
+    macro_rules! check_tables {
+        ($($lookup:path),+ $(,)?) => {
+            $(check_translations(stringify!($lookup),$lookup(Locale::English).all(), $lookup(Locale::Chinese).all());)+
+        };
+    }
+
+    #[test]
+    fn app_translations_have_matching_placeholders() {
+        check_tables!(
+            ux_for,
+            backup_for,
+            sync_for,
+            proxy_for,
+            telnet_for,
+            import_for,
+            automation_for,
+            inband_for,
+            broadcast_for,
+            snippet_vars_for,
+            guard_for,
+            security_for,
+            startup_for,
+            update_for,
+            notes_for,
+            ai_for,
+            mcp_for,
+            shared_for,
+            session_logs_for,
+        );
+        for zh in shared_for(Locale::Chinese).all() {
+            assert!(
+                zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "{zh} has no Chinese characters"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_translations_have_matching_placeholders() {
+        check_tables!(
+            ai_ux::ai_ux_for,
+            chrome_redesign_ux::chrome_redesign_ux_for,
+            file_search::for_locale,
+            mcp_redesign_ux::mcp_redesign_ux_for,
+            menus_redesign_ux::menus_redesign_ux_for,
+            redesign_ux::redesign_ux_for,
+            tabs_panes_ux::tabs_panes_ux_for,
+            terminal_linkage_ux::terminal_linkage_for,
+            terminal_pane_ux::terminal_pane_ux_for,
+            tool_policy_ux::tool_policy_for,
+        );
     }
 
     #[test]
@@ -11349,140 +11397,6 @@ mod ux_tests {
             relative_time(now - 800 * 86_400, now, Locale::English),
             "2 y ago"
         );
-    }
-
-    #[test]
-    fn both_backup_tables_are_complete_and_translated() {
-        let english = ENGLISH_BACKUP.all();
-        let chinese = CHINESE_BACKUP.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            // A placeholder in one language is filled in the other as well.
-            for name in ["{path}", "{count}", "{platform}", "{version}", "{date}"] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_sync_tables_are_complete_and_translated() {
-        let english = ENGLISH_SYNC.all();
-        let chinese = CHINESE_SYNC.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in [
-                "{path}",
-                "{count}",
-                "{platform}",
-                "{version}",
-                "{date}",
-                "{reason}",
-            ] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_proxy_tables_are_complete_and_translated() {
-        let english = ENGLISH_PROXY.all();
-        let chinese = CHINESE_PROXY.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            assert_eq!(
-                en.contains("{reason}"),
-                zh.contains("{reason}"),
-                "{en} / {zh}"
-            );
-        }
-    }
-
-    #[test]
-    fn both_telnet_tables_are_complete_and_translated() {
-        let english = ENGLISH_TELNET.all();
-        let chinese = CHINESE_TELNET.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in ["{name}", "{reason}", "{target}", "{program}", "{line}"] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_import_tables_are_complete_and_translated() {
-        let english = ENGLISH_IMPORT.all();
-        let chinese = CHINESE_IMPORT.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for slot in [
-                "{client}",
-                "{columns}",
-                "{chosen}",
-                "{duplicates}",
-                "{blocked}",
-                "{name}",
-                "{row}",
-                "{path}",
-                "{tags}",
-                "{count}",
-                "{reason}",
-                "{list}",
-            ] {
-                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_automation_tables_are_complete_and_translated() {
-        let english = ENGLISH_AUTOMATION.all();
-        let chinese = CHINESE_AUTOMATION.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for slot in [
-                "{step}",
-                "{total}",
-                "{expect}",
-                "{reason}",
-                "{secs}",
-                "{send}",
-                "{text}",
-                "{name}",
-                "{count}",
-                "{session}",
-                "{max}",
-                "{id}",
-            ] {
-                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_inband_tables_are_complete_and_translated() {
-        let english = ENGLISH_INBAND.all();
-        let chinese = CHINESE_INBAND.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for slot in ["{protocol}", "{dir}", "{count}", "{reason}"] {
-                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
-            }
-        }
     }
 
     #[test]
@@ -11524,76 +11438,7 @@ mod ux_tests {
     }
 
     #[test]
-    fn both_broadcast_tables_are_complete_and_translated() {
-        let english = ENGLISH_BROADCAST.all();
-        let chinese = CHINESE_BROADCAST.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for slot in ["{count}", "{live}", "{position}"] {
-                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_snippet_variable_tables_are_complete_and_translated() {
-        let english = ENGLISH_SNIPPET_VARS.all();
-        let chinese = CHINESE_SNIPPET_VARS.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for slot in [
-                "{count}",
-                "{name}",
-                "{names}",
-                "{line}",
-                "{column}",
-                "{reason}",
-                "{value}",
-                "{run_key}",
-            ] {
-                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_guard_tables_are_complete_and_translated() {
-        let english = ENGLISH_GUARD.all();
-        let chinese = CHINESE_GUARD.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in ["{list}", "{name}", "{reason}"] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_newer_format_sentences_name_the_same_places_in_both_languages() {
-        for (en, zh) in [
-            (
-                ENGLISH_SYNC.newer_format_detail,
-                CHINESE_SYNC.newer_format_detail,
-            ),
-            (
-                ENGLISH_BACKUP.error_newer_dataset,
-                CHINESE_BACKUP.error_newer_dataset,
-            ),
-            (
-                ENGLISH_BACKUP.error_local_newer,
-                CHINESE_BACKUP.error_local_newer,
-            ),
-        ] {
-            for name in ["{dataset}", "{found}", "{supported}", "{place}"] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
+    fn backup_and_sync_dataset_names_follow_the_locale() {
         assert_eq!(ENGLISH_BACKUP.locale(), Locale::English);
         assert_eq!(CHINESE_BACKUP.locale(), Locale::Chinese);
         assert_eq!(dataset_name("snippets", Locale::Chinese), "常用命令");
@@ -11606,127 +11451,6 @@ mod ux_tests {
             dataset_list(&["hosts", "groups"], Locale::English),
             "hosts, groups"
         );
-    }
-
-    #[test]
-    fn both_security_tables_are_complete_and_translated() {
-        let english = ENGLISH_SECURITY.all();
-        let chinese = CHINESE_SECURITY.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in [
-                "{name}", "{count}", "{path}", "{host}", "{bits}", "{date}", "{names}",
-            ] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_startup_tables_are_complete_and_translated() {
-        let english = ENGLISH_STARTUP.all();
-        let chinese = CHINESE_STARTUP.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in ["{file}", "{found}", "{supported}", "{summary}", "{detail}"] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_update_tables_are_complete_and_translated() {
-        let english = ENGLISH_UPDATE.all();
-        let chinese = CHINESE_UPDATE.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in [
-                "{version}",
-                "{date}",
-                "{platform}",
-                "{count}",
-                "{reason}",
-                "{status}",
-                "{percent}",
-                "{done}",
-                "{total}",
-                "{expected}",
-                "{signed}",
-            ] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_notes_tables_are_complete_and_translated() {
-        let english = ENGLISH_NOTES.all();
-        let chinese = CHINESE_NOTES.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in [
-                "{title}", "{name}", "{path}", "{max}", "{reason}", "{tag}", "{count}", "{var}",
-                "{file}",
-            ] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_ai_tables_are_complete_and_translated() {
-        let english = ENGLISH_AI.all();
-        let chinese = CHINESE_AI.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in [
-                "{host}", "{max}", "{reason}", "{code}", "{count}", "{chars}", "{lines}", "{ms}",
-            ] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_mcp_tables_are_complete_and_translated() {
-        let english = ENGLISH_MCP.all();
-        let chinese = CHINESE_MCP.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            for name in ["{port}", "{reason}", "{current}", "{total}", "{seconds}"] {
-                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn both_shared_tables_are_complete_and_translated() {
-        let english = ENGLISH_SHARED.all();
-        let chinese = CHINESE_SHARED.all();
-        assert_eq!(english.len(), chinese.len());
-        for (en, zh) in english.iter().zip(chinese.iter()) {
-            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
-            assert_ne!(en, zh, "{en} is not translated");
-            assert!(
-                zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-                "{en} -> {zh} has no Chinese characters"
-            );
-            for slot in ["{url}", "{count}", "{title}"] {
-                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
-            }
-        }
     }
 
     #[test]

@@ -20,16 +20,3 @@ pub fn chrome_redesign_ux_for(locale: Locale) -> &'static ChromeRedesignUxString
         Locale::Chinese => &CHINESE_CHROME_REDESIGN_UX,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_tables_are_complete_and_translated() {
-        super::super::assert_table_complete(
-            &chrome_redesign_ux_for(Locale::English).all(),
-            &chrome_redesign_ux_for(Locale::Chinese).all(),
-        );
-    }
-}

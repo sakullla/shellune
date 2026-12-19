@@ -431,16 +431,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokens_expand_and_a_doubled_percent_stays_literal() {
-        let command =
-            expand_proxy_command("ssh -W %h:%p -l %r %%h %n", "web.example", 2222, "deploy");
-        assert_eq!(command, "ssh -W web.example:2222 -l deploy %h web.example");
-    }
-
-    #[test]
-    fn an_unknown_token_is_kept_so_the_command_is_not_rewritten() {
-        let command = expand_proxy_command("nc %h %p %z", "10.0.0.7", 22, "root");
-        assert_eq!(command, "nc 10.0.0.7 22 %z");
+    fn proxy_commands_expand_only_recognized_unescaped_tokens() {
+        for (template, expected) in [
+            (
+                "ssh -W %h:%p -l %r %%h %n",
+                "ssh -W web.example:2222 -l deploy %h web.example",
+            ),
+            ("nc %h %p %z", "nc web.example 2222 %z"),
+            ("sleep 30", "sleep 30"),
+        ] {
+            assert_eq!(
+                expand_proxy_command(template, "web.example", 2222, "deploy"),
+                expected,
+                "{template}"
+            );
+        }
     }
 
     #[test]
@@ -459,13 +464,5 @@ mod tests {
             command_argv("nc %h %p | tee out").is_none(),
             "a pipe must stay with the shell"
         );
-    }
-
-    #[test]
-    fn expanding_a_command_does_not_require_a_process() {
-        // The assertion is the function's type: it returns a String and has no
-        // await. A regression that spawned here would not compile against this.
-        let command = expand_proxy_command("sleep 30", "localhost", 22, "root");
-        assert_eq!(command, "sleep 30");
     }
 }
