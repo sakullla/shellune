@@ -171,8 +171,24 @@ impl FileColumnWidths {
         let _ = std::fs::create_dir_all(data_root);
         let path = data_root.join(COLUMNS_FILE_NAME);
         let tmp = data_root.join(format!("{COLUMNS_FILE_NAME}.tmp"));
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            #[cfg(not(unix))]
+            {
+                let backup = data_root.join(format!("{COLUMNS_FILE_NAME}.bak"));
+                let had_existing = path.exists();
+                if (!had_existing || std::fs::rename(&path, &backup).is_ok())
+                    && std::fs::rename(&tmp, &path).is_ok()
+                {
+                    if had_existing {
+                        let _ = std::fs::remove_file(&backup);
+                    }
+                    return;
+                }
+                if had_existing && !path.exists() {
+                    let _ = std::fs::rename(&backup, &path);
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

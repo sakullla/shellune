@@ -19603,8 +19603,23 @@ async fn a_queued_transfer_says_it_is_queued_and_only_a_known_total_draws_a_bar(
         "a queued task has no share to draw"
     );
 
-    // The worker starts and reports both halves of the fraction.
+    // A running task whose total size is unknown reports bytes only and draws no bar.
     transfers.push(shellune_core::TransferEvent::started(first));
+    transfers.push(shellune_core::TransferEvent::progress(first, 500, None));
+    pump_files(cx, &view);
+    let unknown_detail = cx
+        .update(|_window, app| view.read(app).transfer_detail_for_test(first))
+        .expect("the task is listed");
+    assert!(
+        unknown_detail.contains("500 B") && !unknown_detail.contains('%'),
+        "an unknown total is bytes, not a share: {unknown_detail}"
+    );
+    assert!(
+        cx.debug_bounds("transfers.progress.0").is_none(),
+        "a running task without a known total must not draw a progress bar"
+    );
+
+    // Once the worker reports both halves of the fraction, the determinate bar appears.
     transfers.push(shellune_core::TransferEvent::progress(
         first,
         1024,
@@ -19652,6 +19667,9 @@ async fn a_queued_transfer_says_it_is_queued_and_only_a_known_total_draws_a_bar(
         cx.debug_bounds("transfers.progress.1").is_some(),
         "first task (with known total) shifted to index 1 and still draws its bar"
     );
+    // Note: GPUI's `Frame::clear` retains historical `debug_bounds` keys once painted on an
+    // earlier frame, so index 0's negative UI bounds check was already asserted above while
+    // `first` had `total: None`; verify `second` also has no total in the model.
     assert!(
         cx.update(|_w, app| {
             view.read(app)

@@ -42,6 +42,11 @@ locale_table! {
         toast_stopped_clean: "Stopped watching and cleaned up temp file", "已停止监听并清理临时文件";
         toast_stopped_dirty: "Stopped watching; local unsynced copy preserved", "已停止监听，未同步的本地临时副本已保留";
         toast_edit_failed: "External edit failed", "外部编辑失败";
+        toast_edit_disconnected: "Session disconnected — external edits preserved locally until reconnect", "会话已断开，外部编辑的本地改动已保留；重连后请核对并手动回传";
+        toast_edit_saved_offline: "Saved locally while disconnected; review and upload after reconnect", "断线期间的本地保存已保留，重连后请核对并手动回传";
+        toast_edit_reconnected_confirm: "Reconnected with offline local edits — open Files to review and upload", "会话已重连且存在断线期间的本地修改，请打开文件面板核对后手动回传";
+        toast_opening_external: "Downloading file to open externally…", "正在下载文件以使用外部程序打开…";
+        toast_opened_external_readonly: "Opened externally (read-only temp copy)", "已使用外部程序打开（只读临时副本）";
 
         // Multi-format read-only preview (R4)
         preview_title: "Preview: {path}", "只读预览：{path}";

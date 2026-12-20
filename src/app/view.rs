@@ -283,6 +283,17 @@ enum ResourceEnd {
     /// The session is starting another process. Its record, tab and place stay.
     Restarted,
 }
+
+/// How [`ShelluneView::end_files`] handles active SFTP external edits and transfers (R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilesEndMode {
+    /// Connection lost while the pane remains open for in-place reconnect.
+    ConnectionLost,
+    /// Session is restarting/reconnecting under the same `SessionId` (old pane is dropped).
+    Restarting,
+    /// Session is permanently closed; clean external-edit temp files must be deleted.
+    Closed,
+}
 /// What one group change wrote, once the service accepted it.
 ///
 /// A creation touches only the tree, and every other change rewrites the hosts as well;
@@ -343,6 +354,7 @@ struct LiveSessionBox {
     active_remote_edits: Vec<RemoteEditSession>,
     pending_remote_edits: Vec<(u64, PendingRemoteEdit)>,
     pending_remote_uploads: Vec<(u64, String)>,
+    readonly_external_temp_files: Vec<std::path::PathBuf>,
     reconnect_screen: Option<(Entity<TerminalPane>, SessionFailure)>,
     was_desktop_fullscreen: bool,
     /// The whole shell entry a local session was started with (R6).
@@ -501,6 +513,9 @@ enum PendingRemoteEditKind {
     },
     ExternalInitial,
     ExternalReload {
+        remote_path: String,
+    },
+    ExternalOpenReadOnly {
         remote_path: String,
     },
 }
@@ -1619,6 +1634,8 @@ pub struct ShelluneView {
     active_remote_edits: Vec<RemoteEditSession>,
     /// Pending SFTP temp-file upload-back keys `(session, request_id)` mapped to `remote_path` (R5, R9).
     pending_remote_uploads: HashMap<(SessionId, u64), String>,
+    /// Read-only external-open temp files owned by a session, cleaned up when the session closes (R4).
+    readonly_external_temp_files: HashMap<SessionId, Vec<std::path::PathBuf>>,
     /// Whether the 500 ms local external-edit watcher timer loop is currently active (R3).
     external_edit_watching: bool,
     /// Monotonic generation counter for SFTP read-only previews so stale reads/decodes are discarded (R4).
@@ -4429,6 +4446,7 @@ impl ShelluneView {
             pending_remote_edits: HashMap::new(),
             active_remote_edits: Vec::new(),
             pending_remote_uploads: HashMap::new(),
+            readonly_external_temp_files: HashMap::new(),
             external_edit_watching: false,
             preview_generation_counter: 0,
             transfer_scroll_tracker: TransferScrollTracker::default(),
@@ -9111,6 +9129,15 @@ impl ShelluneView {
     /// Only that session is touched: every other terminal keeps its process and its
     /// screen, which is what makes closing one tab safe while the rest run.
     fn drop_pane(&mut self, id: SessionId, cx: &mut Context<Self>) -> bool {
+        self.drop_pane_with(id, FilesEndMode::Closed, cx)
+    }
+
+    fn drop_pane_with(
+        &mut self,
+        id: SessionId,
+        files_end: FilesEndMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(index) = self.panes.iter().position(|open| open.tag.session == id) else {
             return false;
         };
@@ -9141,7 +9168,7 @@ impl ShelluneView {
         self.raise_close_notice(closed, cx);
         // The connection of this session ends with its terminal, so its file view goes
         // with it instead of keeping a path and a listing that nothing backs any more.
-        self.end_files(id, cx);
+        self.end_files(id, files_end, cx);
         // Its notification history goes too; a new session starts with its own (R2).
         self.workspace.forget_notifications(id);
         if self.active == Some(id) {
@@ -9353,7 +9380,14 @@ impl ShelluneView {
                 self.toast(Tone::Warning, words.disconnected, host, cx);
             }
         }
-        self.end_files(id, cx);
+        let files_end = match why {
+            ResourceEnd::ConnectionLost if self.pane_for(id).is_some() => {
+                FilesEndMode::ConnectionLost
+            }
+            ResourceEnd::Restarted => FilesEndMode::Restarting,
+            ResourceEnd::Closed | ResourceEnd::ConnectionLost => FilesEndMode::Closed,
+        };
+        self.end_files(id, files_end, cx);
         if self
             .transfer_problem
             .as_ref()
@@ -9694,6 +9728,29 @@ impl ShelluneView {
             // starts, and it is a path the user can see and correct before confirming.
             (None, _) => "~".to_owned(),
         };
+        self.open_download_dialog(id, remote, folder, cx);
+    }
+
+    /// Opens the download dialog pre-filled with an explicit full remote path (R4).
+    ///
+    /// Used by the preview bar and fallback card so downloading a previewed file never
+    /// depends on the remote browser still pointing at its original directory.
+    fn files_ask_download_remote_path(
+        &mut self,
+        id: SessionId,
+        remote: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_download_dialog(id, remote, None, cx);
+    }
+
+    fn open_download_dialog(
+        &mut self,
+        id: SessionId,
+        remote: String,
+        folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let protocol = self.session_protocol(id);
         let placeholder = self.strings().transfers_download_placeholder;
         let suggested = folder.unwrap_or_else(default_download_directory);
@@ -10500,6 +10557,10 @@ impl ShelluneView {
                     pending_remote_uploads.push((key.1, remote_path));
                 }
             }
+            let readonly_external_temp_files = self
+                .readonly_external_temp_files
+                .remove(&id)
+                .unwrap_or_default();
             let reconnect_screen = self.reconnect_screens.remove(&id);
             sessions.push(LiveSessionBox {
                 session,
@@ -10522,6 +10583,7 @@ impl ShelluneView {
                 active_remote_edits,
                 pending_remote_edits,
                 pending_remote_uploads,
+                readonly_external_temp_files,
                 reconnect_screen,
                 was_desktop_fullscreen,
                 local_shell,
@@ -10646,7 +10708,14 @@ impl ShelluneView {
             if let Some(closed) = item.banner_closed {
                 self.banner_closed.insert(id, closed);
             }
+            let has_adopted_external = item
+                .active_remote_edits
+                .iter()
+                .any(|edit| edit.mode == RemoteEditMode::External);
             self.active_remote_edits.extend(item.active_remote_edits);
+            if has_adopted_external {
+                self.watch_external_edits(cx);
+            }
             if !item.pending_remote_edits.is_empty() || !item.pending_remote_uploads.is_empty() {
                 needs_files_poll = true;
             }
@@ -10655,6 +10724,12 @@ impl ShelluneView {
             }
             for (req, remote_path) in item.pending_remote_uploads {
                 self.pending_remote_uploads.insert((id, req), remote_path);
+            }
+            if !item.readonly_external_temp_files.is_empty() {
+                self.readonly_external_temp_files
+                    .entry(id)
+                    .or_default()
+                    .extend(item.readonly_external_temp_files);
             }
             if let Some(screen) = item.reconnect_screen {
                 self.reconnect_screens.insert(id, screen);
@@ -10969,7 +11044,7 @@ impl ShelluneView {
         session: SessionId,
         cx: &mut Context<Self>,
     ) {
-        self.end_files(session, cx);
+        self.end_files(session, FilesEndMode::ConnectionLost, cx);
         cx.notify();
     }
 
@@ -11034,8 +11109,32 @@ impl ShelluneView {
         path: &str,
         cx: &mut Context<Self>,
     ) {
+        if source == FileSource::Remote {
+            self.cancel_pending_previews_for_session(session, cx);
+        }
         self.files.list_at(session, source, path);
         cx.notify();
+    }
+
+    /// Navigates the remote/local file view to `path` via `files_go`, for GPUI tests (R4).
+    #[cfg(test)]
+    pub(crate) fn files_go_for_test(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_go(session, source, path, cx);
+    }
+
+    /// Current active download dialog's pre-filled remote path, for GPUI tests (R4).
+    #[cfg(test)]
+    pub(crate) fn files_download_dialog_remote_for_test(&self) -> Option<String> {
+        match self.files_dialog.as_ref() {
+            Some(FilesDialog::Download { remote, .. }) => Some(remote.clone()),
+            _ => None,
+        }
     }
 
     /// Enqueues an extended file op response directly into `FileViews::pending_ops` before
@@ -11754,7 +11853,7 @@ impl ShelluneView {
                 // coming back, until the new terminal takes its place (ADR-6).
                 self.keep_reconnect_screen(id);
                 self.end_session_resources(id, ResourceEnd::Restarted, cx);
-                self.drop_pane(id, cx);
+                self.drop_pane_with(id, FilesEndMode::Restarting, cx);
                 self.reconnect = Some(id);
                 self.form_session = Some(id);
                 self.chain = Some(ChainDraft::prepare(self.book.hosts(), &host));
@@ -25097,6 +25196,7 @@ impl ShelluneView {
         }
         self.leave_file_search(id, cx);
         self.files.show(id, FileSource::Remote);
+        self.cancel_pending_previews_for_session(id, cx);
         self.files.list_at(id, FileSource::Remote, &directory);
         self.files.select(id, FileSource::Remote, name);
         self.files_panel_focus_pending = Some(FileSource::Remote);
@@ -25443,7 +25543,9 @@ impl ShelluneView {
         self.close_files_question_for(id, source);
         self.files.select(id, source, None);
         if source == FileSource::Remote {
-            self.files.up(id);
+            if self.files.up(id) {
+                self.cancel_pending_previews_for_session(id, cx);
+            }
         } else {
             self.files.up_in(id, source);
         }
@@ -25469,7 +25571,9 @@ impl ShelluneView {
         self.close_files_question_for(id, source);
         self.files.select(id, source, Some(name.to_owned()));
         if source == FileSource::Remote {
-            self.files.enter(id, name);
+            if self.files.enter(id, name) {
+                self.cancel_pending_previews_for_session(id, cx);
+            }
         } else {
             self.files.enter_in(id, source, name);
         }
@@ -25478,6 +25582,9 @@ impl ShelluneView {
 
     fn files_go(&mut self, id: SessionId, source: FileSource, path: &str, cx: &mut Context<Self>) {
         self.close_files_question_for(id, source);
+        if source == FileSource::Remote {
+            self.cancel_pending_previews_for_session(id, cx);
+        }
         self.files.list_at(id, source, path);
         cx.notify();
     }
@@ -25489,6 +25596,7 @@ impl ShelluneView {
     /// take the terminal's directory back with one click.
     fn files_set_follow(&mut self, id: SessionId, on: bool, cx: &mut Context<Self>) {
         if self.files.set_follow(id, on) {
+            self.cancel_pending_previews_for_session(id, cx);
             self.watch_files(cx);
         }
         cx.notify();
@@ -25508,6 +25616,7 @@ impl ShelluneView {
         }
         let active = self.active == Some(id);
         if self.files.note_terminal_directory(id, &path, active) {
+            self.cancel_pending_previews_for_session(id, cx);
             // The listing was asked for, so its answer has to be collected.
             self.watch_files(cx);
         }
@@ -25544,7 +25653,7 @@ impl ShelluneView {
     /// and its entries that nothing backs would keep showing files the user cannot
     /// reach, and a question about one of them would outlive the server it was about.
     /// The poll loop sees at its next tick that no view is left open and stops.
-    fn end_files(&mut self, id: SessionId, cx: &mut Context<Self>) {
+    fn end_files(&mut self, id: SessionId, mode: FilesEndMode, cx: &mut Context<Self>) {
         self.close_files_question(id);
         self.forget_files_filters(id);
         self.files_on_close();
@@ -25556,23 +25665,26 @@ impl ShelluneView {
             self.file_bookmarks = None;
             self.restore_focus_pending = true;
         }
-        let stays_open_for_reconnect = self.pane_for(id).is_some();
         self.cancel_pending_previews_for_session(id, cx);
         self.files.detach(id);
-        if stays_open_for_reconnect {
-            self.mark_remote_edits_pending_reconnect(id, cx);
-        } else {
-            self.cleanup_remote_edits_for_session(id, cx);
-        }
-        // A transfer of this session has nowhere left to go: its connection is the one
-        // that just ended, so its tasks are cancelled while the tasks of every other
-        // session keep their state (R10). A terminal that stays open (a lost or
-        // disconnected line it can reconnect in place) keeps its in-band channel: that
-        // belongs to the pane and is attached only when the pane is mounted (R8).
-        if stays_open_for_reconnect {
-            self.transfers.detach_connection(id);
-        } else {
-            self.transfers.detach(id);
+        match mode {
+            FilesEndMode::ConnectionLost => {
+                self.mark_remote_edits_pending_reconnect(id, cx);
+                // A terminal that stays open (a lost or disconnected line it can reconnect
+                // in place) keeps its in-band channel: that belongs to the pane and is
+                // attached only when the pane is mounted (R8).
+                self.transfers.detach_connection(id);
+            }
+            FilesEndMode::Restarting => {
+                // Keep active external edits pending reconnect so an in-place SSH reconnect
+                // under the same SessionId transitions them to post-reconnect confirmation.
+                self.mark_remote_edits_pending_reconnect(id, cx);
+                self.transfers.detach(id);
+            }
+            FilesEndMode::Closed => {
+                self.cleanup_remote_edits_for_session(id, cx);
+                self.transfers.detach(id);
+            }
         }
         self.sync_transfer_section();
     }
@@ -25880,6 +25992,12 @@ impl ShelluneView {
         }
     }
 
+    fn is_readonly_external_temp_file(&self, session: SessionId, path: &std::path::Path) -> bool {
+        self.readonly_external_temp_files
+            .get(&session)
+            .is_some_and(|paths| paths.iter().any(|p| p == path))
+    }
+
     /// Cancels any in-flight preview download/decode for `session` and drops any preview image texture (R4).
     fn cancel_pending_previews_for_session(&mut self, session: SessionId, cx: &mut Context<Self>) {
         let cancel_keys: Vec<(SessionId, u64)> = self
@@ -25896,11 +26014,20 @@ impl ShelluneView {
             }
             self.files.cancel_remote_op(sid, req_id);
         }
+        let readonly_paths: Vec<std::path::PathBuf> = self
+            .readonly_external_temp_files
+            .get(&session)
+            .cloned()
+            .unwrap_or_default();
         let mut kept = Vec::with_capacity(self.active_remote_edits.len());
         for mut edit in self.active_remote_edits.drain(..) {
             if edit.session == session && edit.mode == RemoteEditMode::Preview {
                 Self::release_preview_body(edit.preview_body.take(), cx);
-                let _ = std::fs::remove_file(&edit.local_temp_path);
+                if !edit.local_temp_path.as_os_str().is_empty()
+                    && !readonly_paths.iter().any(|p| p == &edit.local_temp_path)
+                {
+                    let _ = std::fs::remove_file(&edit.local_temp_path);
+                }
             } else {
                 kept.push(edit);
             }
@@ -26081,6 +26208,133 @@ impl ShelluneView {
         self.start_remote_external_edit(id, name, cx);
     }
 
+    /// Unified handler for "Open Externally" from both the preview header and fallback card (R4).
+    ///
+    /// - Eligible downloaded text previews (within `REMOTE_EDIT_MAX_BYTES`) promote cleanly into
+    ///   auto-upload external-edit watching.
+    /// - Already-downloaded binary, image, or corrupt-image previews open their local temp copy
+    ///   directly with the system app (read-only) without hitting the 2 MiB edit cap.
+    /// - Oversized, failed, or not-yet-downloaded previews stream directly to a controlled temp
+    ///   file (`max_bytes: None`) and open with the system app once downloaded.
+    fn files_open_preview_externally(
+        &mut self,
+        id: SessionId,
+        remote_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        let existing = self
+            .active_remote_edits
+            .iter()
+            .find(|e| e.session == id && e.remote_path == remote_path)
+            .map(|e| {
+                let has_local =
+                    !e.local_temp_path.as_os_str().is_empty() && e.local_temp_path.exists();
+                let is_fallback = matches!(e.preview_body, Some(PreviewBody::Fallback { .. }));
+                let promotable_to_watch = has_local
+                    && !is_fallback
+                    && e.preview_format != files::preview::PreviewFormat::Image
+                    && e.meta.size <= REMOTE_EDIT_MAX_BYTES;
+                (e.local_temp_path.clone(), has_local, promotable_to_watch)
+            });
+
+        match existing {
+            Some((temp_path, true, true)) => {
+                let sha = files::external_edit::sha256_file(&temp_path).unwrap_or([0; 32]);
+                let stamp = files::external_edit::FileStamp::from_path(&temp_path);
+                if let Some(item) = self
+                    .active_remote_edits
+                    .iter_mut()
+                    .find(|e| e.session == id && e.remote_path == remote_path)
+                {
+                    let old_body = item.preview_body.take();
+                    Self::release_preview_body(old_body, cx);
+                    item.mode = RemoteEditMode::External;
+                    item.baseline_sha256 = sha;
+                    item.local_sha256 = sha;
+                    item.last_observed_stamp = stamp;
+                    item.dirty = false;
+                    item.sync_mode = files::external_edit::ExternalEditSyncMode::Auto;
+                }
+                #[cfg(not(test))]
+                cx.open_with_system(&temp_path);
+                self.watch_external_edits(cx);
+                cx.notify();
+            }
+            Some((temp_path, true, false)) => {
+                if !self.is_readonly_external_temp_file(id, &temp_path) {
+                    self.readonly_external_temp_files
+                        .entry(id)
+                        .or_default()
+                        .push(temp_path.clone());
+                }
+                #[cfg(not(test))]
+                cx.open_with_system(&temp_path);
+                self.toast(
+                    Tone::Positive,
+                    sftp_ux.toast_opened_external_readonly,
+                    Some(remote_path.to_owned()),
+                    cx,
+                );
+                cx.notify();
+            }
+            _ => {
+                self.start_remote_external_open_readonly(id, remote_path, cx);
+            }
+        }
+    }
+
+    /// Streams a remote file of arbitrary size to a controlled temp copy and opens it with the
+    /// OS default application (read-only; cleaned up when the session closes) (R4).
+    fn start_remote_external_open_readonly(
+        &mut self,
+        id: SessionId,
+        remote_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let already_pending = self.pending_remote_edits.values().any(|pending| {
+            pending.session == id
+                && matches!(
+                    &pending.kind,
+                    PendingRemoteEditKind::ExternalOpenReadOnly { remote_path: rp }
+                        if rp == remote_path
+                )
+        });
+        if already_pending {
+            return;
+        }
+        let leaf = remote_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("file");
+        let local_temp_path = Self::remote_edit_temp_path(leaf);
+        if let Some(req_id) =
+            self.files
+                .download_to_temp(id, remote_path.to_owned(), local_temp_path.clone(), None)
+        {
+            self.pending_remote_edits.insert(
+                (id, req_id),
+                PendingRemoteEdit {
+                    session: id,
+                    local_temp_path,
+                    kind: PendingRemoteEditKind::ExternalOpenReadOnly {
+                        remote_path: remote_path.to_owned(),
+                    },
+                },
+            );
+            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+            self.toast(
+                Tone::Neutral,
+                sftp_ux.toast_opening_external,
+                Some(remote_path.to_owned()),
+                cx,
+            );
+            self.watch_files(cx);
+            cx.notify();
+        }
+    }
+
     /// Starts the 500 ms local file watcher loop while any external-edit session is active (R3).
     fn watch_external_edits(&mut self, cx: &mut Context<Self>) {
         if self.external_edit_watching {
@@ -26115,6 +26369,7 @@ impl ShelluneView {
     fn poll_external_edits(&mut self, cx: &mut Context<Self>) -> bool {
         let mut any_external = false;
         let mut auto_uploads: Vec<(SessionId, String, [u8; 32])> = Vec::new();
+        let mut offline_saved: Vec<String> = Vec::new();
         let mut changed = false;
 
         for edit in &mut self.active_remote_edits {
@@ -26145,8 +26400,9 @@ impl ShelluneView {
                     edit.dirty = true;
                     edit.unchanged_save_skipped = false;
                     changed = true;
-                    if !edit.pending_reconnect
-                        && !edit.reconnected_needs_confirm
+                    if edit.pending_reconnect {
+                        offline_saved.push(edit.remote_path.clone());
+                    } else if !edit.reconnected_needs_confirm
                         && edit.conflict.is_none()
                         && edit.sync_mode == files::external_edit::ExternalEditSyncMode::Auto
                         && self.files.can_browse(edit.session)
@@ -26154,6 +26410,18 @@ impl ShelluneView {
                         auto_uploads.push((edit.session, edit.remote_path.clone(), sha256));
                     }
                 }
+            }
+        }
+
+        if !offline_saved.is_empty() {
+            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+            for path in offline_saved {
+                self.toast(
+                    Tone::Warning,
+                    sftp_ux.toast_edit_saved_offline,
+                    Some(path),
+                    cx,
+                );
             }
         }
 
@@ -26306,10 +26574,34 @@ impl ShelluneView {
         }
     }
 
+    /// Returns whether an external-edit session currently has unsynced local content or an
+    /// unresolved sync condition that requires preserving its local temp file (R3).
+    ///
+    /// Determined from actual content/sync state (including a live SHA-256 check when the temp
+    /// file exists on disk) rather than `pending_reconnect` alone, so a clean edit whose session
+    /// disconnects and closes never leaks its temp file.
+    fn remote_edit_has_unsynced_changes(edit: &RemoteEditSession) -> bool {
+        if edit.mode != RemoteEditMode::External {
+            return false;
+        }
+        if edit.dirty
+            || edit.conflict.is_some()
+            || edit.last_error.is_some()
+            || edit.reconnected_needs_confirm
+        {
+            return true;
+        }
+        if !edit.local_temp_path.as_os_str().is_empty() && edit.local_temp_path.exists() {
+            return files::external_edit::sha256_file(&edit.local_temp_path)
+                .map_or(true, |sha| sha != edit.baseline_sha256);
+        }
+        false
+    }
+
     /// Dismisses a remote preview or stops watching an external edit (R3, R4).
     ///
     /// Clean temp files are removed immediately; external edits with unsynced local changes,
-    /// conflicts, errors, or pending reconnect keep their local temp file intact.
+    /// conflicts, errors, or pending post-reconnect confirmation keep their local temp file intact.
     fn files_discard_remote_edit(
         &mut self,
         session: SessionId,
@@ -26330,15 +26622,13 @@ impl ShelluneView {
                     self.files.cancel_remote_op(session, req);
                 }
                 Self::release_preview_body(removed.preview_body.take(), cx);
-                if !removed.local_temp_path.as_os_str().is_empty() {
+                if !removed.local_temp_path.as_os_str().is_empty()
+                    && !self.is_readonly_external_temp_file(session, &removed.local_temp_path)
+                {
                     let _ = std::fs::remove_file(&removed.local_temp_path);
                 }
             } else {
-                let has_unsynced = removed.dirty
-                    || removed.last_error.is_some()
-                    || removed.conflict.is_some()
-                    || removed.pending_reconnect
-                    || removed.reconnected_needs_confirm;
+                let has_unsynced = Self::remote_edit_has_unsynced_changes(&removed);
                 if has_unsynced {
                     self.toast(
                         Tone::Warning,
@@ -26347,7 +26637,9 @@ impl ShelluneView {
                         cx,
                     );
                 } else {
-                    let _ = std::fs::remove_file(&removed.local_temp_path);
+                    if !removed.local_temp_path.as_os_str().is_empty() {
+                        let _ = std::fs::remove_file(&removed.local_temp_path);
+                    }
                     self.toast(
                         Tone::Neutral,
                         sftp_ux.toast_stopped_clean,
@@ -26367,21 +26659,33 @@ impl ShelluneView {
             .retain(|(sid, _), pending| *sid != session && pending.session != session);
         self.pending_remote_uploads
             .retain(|(sid, _), _| *sid != session);
+        let readonly_paths: Vec<std::path::PathBuf> = self
+            .readonly_external_temp_files
+            .get(&session)
+            .cloned()
+            .unwrap_or_default();
         let mut retained = Vec::with_capacity(self.active_remote_edits.len());
         let mut has_external = false;
+        let mut newly_pending_paths = Vec::new();
         for mut edit in self.active_remote_edits.drain(..) {
             if edit.session == session {
                 if edit.mode == RemoteEditMode::Preview {
                     Self::release_preview_body(edit.preview_body.take(), cx);
-                    if !edit.local_temp_path.as_os_str().is_empty() {
+                    if !edit.local_temp_path.as_os_str().is_empty()
+                        && !readonly_paths.iter().any(|p| p == &edit.local_temp_path)
+                    {
                         let _ = std::fs::remove_file(&edit.local_temp_path);
                     }
                 } else {
+                    let was_pending = edit.pending_reconnect;
                     edit.uploading = false;
                     edit.uploading_sha256 = None;
                     edit.reloading = false;
                     edit.pending_reconnect = true;
                     edit.reconnected_needs_confirm = false;
+                    if !was_pending {
+                        newly_pending_paths.push(edit.remote_path.clone());
+                    }
                     has_external = true;
                     retained.push(edit);
                 }
@@ -26390,6 +26694,24 @@ impl ShelluneView {
             }
         }
         self.active_remote_edits = retained;
+        if !newly_pending_paths.is_empty() {
+            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+            let detail = if newly_pending_paths.len() == 1 {
+                newly_pending_paths.remove(0)
+            } else {
+                format!(
+                    "{} (+{})",
+                    newly_pending_paths[0],
+                    newly_pending_paths.len() - 1
+                )
+            };
+            self.toast(
+                Tone::Warning,
+                sftp_ux.toast_edit_disconnected,
+                Some(detail),
+                cx,
+            );
+        }
         if has_external {
             self.watch_external_edits(cx);
         }
@@ -26399,6 +26721,7 @@ impl ShelluneView {
     /// user confirmation before uploading if any local edits occurred while offline (R3).
     fn on_session_reconnected_remote_edits(&mut self, session: SessionId, cx: &mut Context<Self>) {
         let mut has_external = false;
+        let mut needs_confirm_paths = Vec::new();
         for edit in &mut self.active_remote_edits {
             if edit.session == session && edit.mode == RemoteEditMode::External {
                 has_external = true;
@@ -26414,9 +26737,28 @@ impl ShelluneView {
                     }
                     if edit.dirty || edit.local_sha256 != edit.baseline_sha256 {
                         edit.reconnected_needs_confirm = true;
+                        needs_confirm_paths.push(edit.remote_path.clone());
                     }
                 }
             }
+        }
+        if !needs_confirm_paths.is_empty() {
+            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+            let detail = if needs_confirm_paths.len() == 1 {
+                needs_confirm_paths.remove(0)
+            } else {
+                format!(
+                    "{} (+{})",
+                    needs_confirm_paths[0],
+                    needs_confirm_paths.len() - 1
+                )
+            };
+            self.toast(
+                Tone::Warning,
+                sftp_ux.toast_edit_reconnected_confirm,
+                Some(detail),
+                cx,
+            );
         }
         if has_external {
             self.watch_external_edits(cx);
@@ -26431,16 +26773,16 @@ impl ShelluneView {
             .retain(|(sid, _), pending| *sid != session && pending.session != session);
         self.pending_remote_uploads
             .retain(|(sid, _), _| *sid != session);
+        if let Some(paths) = self.readonly_external_temp_files.remove(&session) {
+            for path in paths {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
         let mut retained = Vec::new();
         for mut edit in self.active_remote_edits.drain(..) {
             if edit.session == session {
                 Self::release_preview_body(edit.preview_body.take(), cx);
-                let clean = edit.mode == RemoteEditMode::Preview
-                    || (!edit.dirty
-                        && edit.last_error.is_none()
-                        && edit.conflict.is_none()
-                        && !edit.pending_reconnect
-                        && !edit.reconnected_needs_confirm);
+                let clean = !Self::remote_edit_has_unsynced_changes(&edit);
                 if clean && !edit.local_temp_path.as_os_str().is_empty() {
                     let _ = std::fs::remove_file(&edit.local_temp_path);
                 }
@@ -26484,11 +26826,6 @@ impl ShelluneView {
         let sftp_ux = copy::sftp_ux::sftp_ux_for(locale);
         let remote_path = edit.remote_path.clone();
         let temp_path = edit.local_temp_path.clone();
-        let file_leaf = remote_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&remote_path)
-            .to_owned();
 
         let is_warning = edit.conflict.is_some()
             || edit.last_error.is_some()
@@ -26655,18 +26992,16 @@ impl ShelluneView {
                     );
                 }
             }
-            let dl_leaf = file_leaf.clone();
+            let rp_dl = remote_path.clone();
             header = header.child(
                 components::compact_button(sftp_ux.preview_download, Variant::Secondary, metrics)
                     .id("files.preview.download")
                     .debug_selector(|| "files.preview.download".to_owned())
                     .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_ask_download(id, Some(&dl_leaf), cx);
+                        view.files_ask_download_remote_path(id, rp_dl.clone(), cx);
                     })),
             );
             let rp_ext = remote_path.clone();
-            let tp_ext = temp_path.clone();
-            let ext_leaf = file_leaf.clone();
             header = header.child(
                 components::compact_button(
                     sftp_ux.preview_open_external,
@@ -26676,30 +27011,7 @@ impl ShelluneView {
                 .id("files.edit.switch_external")
                 .debug_selector(|| "files.edit.switch_external".to_owned())
                 .on_click(cx.listener(move |view, _event, _window, cx| {
-                    if !tp_ext.as_os_str().is_empty() && tp_ext.exists() {
-                        let sha = files::external_edit::sha256_file(&tp_ext).unwrap_or([0; 32]);
-                        let stamp = files::external_edit::FileStamp::from_path(&tp_ext);
-                        if let Some(item) = view
-                            .active_remote_edits
-                            .iter_mut()
-                            .find(|e| e.session == id && e.remote_path == rp_ext)
-                        {
-                            let old_body = item.preview_body.take();
-                            Self::release_preview_body(old_body, cx);
-                            item.mode = RemoteEditMode::External;
-                            item.baseline_sha256 = sha;
-                            item.local_sha256 = sha;
-                            item.last_observed_stamp = stamp;
-                            item.dirty = false;
-                            item.sync_mode = files::external_edit::ExternalEditSyncMode::Auto;
-                        }
-                        #[cfg(not(test))]
-                        cx.open_with_system(&tp_ext);
-                        view.watch_external_edits(cx);
-                        cx.notify();
-                    } else {
-                        view.files_open_remote_external_edit(id, &ext_leaf, cx);
-                    }
+                    view.files_open_preview_externally(id, &rp_ext, cx);
                 })),
             );
             let rp_close = remote_path.clone();
@@ -26964,7 +27276,7 @@ impl ShelluneView {
                 );
             }
         } else if let Some(body) = &edit.preview_body {
-            bar = bar.child(self.render_preview_body(id, &file_leaf, body, cx));
+            bar = bar.child(self.render_preview_body(id, &remote_path, body, cx));
         }
         Some(bar)
     }
@@ -26973,7 +27285,7 @@ impl ShelluneView {
     fn render_preview_body(
         &self,
         id: SessionId,
-        file_leaf: &str,
+        remote_path: &str,
         body: &PreviewBody,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -27202,8 +27514,8 @@ impl ShelluneView {
                         &[("reason", detail.as_deref().unwrap_or("read error"))],
                     ),
                 };
-                let dl_leaf = file_leaf.to_owned();
-                let ext_leaf = file_leaf.to_owned();
+                let rp_dl = remote_path.to_owned();
+                let rp_ext = remote_path.to_owned();
                 frame
                     .flex()
                     .flex_col()
@@ -27231,7 +27543,7 @@ impl ShelluneView {
                                 .debug_selector(|| "files.preview.fallback.download".to_owned())
                                 .on_click(cx.listener(
                                     move |view, _event, _window, cx| {
-                                        view.files_ask_download(id, Some(&dl_leaf), cx);
+                                        view.files_ask_download_remote_path(id, rp_dl.clone(), cx);
                                     },
                                 )),
                             )
@@ -27247,7 +27559,7 @@ impl ShelluneView {
                                 })
                                 .on_click(cx.listener(
                                     move |view, _event, _window, cx| {
-                                        view.files_open_remote_external_edit(id, &ext_leaf, cx);
+                                        view.files_open_preview_externally(id, &rp_ext, cx);
                                     },
                                 )),
                             ),
@@ -27291,9 +27603,6 @@ impl ShelluneView {
                         let _ = std::fs::remove_file(&local_temp_path);
                         continue;
                     };
-                    let raw = std::fs::read(&local_temp_path).unwrap_or_default();
-                    let sha256 = files::external_edit::sha256_bytes(&raw);
-                    let stamp = files::external_edit::FileStamp::from_path(&local_temp_path);
                     match pending.kind {
                         PendingRemoteEditKind::Preview { format, generation } => {
                             let still_current = self.active_remote_edits.iter().any(|e| {
@@ -27305,6 +27614,7 @@ impl ShelluneView {
                                 let _ = std::fs::remove_file(&local_temp_path);
                                 continue;
                             }
+                            let raw = std::fs::read(&local_temp_path).unwrap_or_default();
                             if format == files::preview::PreviewFormat::Image {
                                 if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
                                     e.session == session && e.preview_generation == generation
@@ -27397,6 +27707,10 @@ impl ShelluneView {
                             }
                         }
                         PendingRemoteEditKind::ExternalInitial => {
+                            let raw = std::fs::read(&local_temp_path).unwrap_or_default();
+                            let sha256 = files::external_edit::sha256_bytes(&raw);
+                            let stamp =
+                                files::external_edit::FileStamp::from_path(&local_temp_path);
                             let binary_warning = raw.iter().take(8192).any(|&b| b == 0);
                             if !binary_warning {
                                 #[cfg(not(test))]
@@ -27444,6 +27758,10 @@ impl ShelluneView {
                         PendingRemoteEditKind::ExternalReload {
                             remote_path: target,
                         } => {
+                            let sha256 = files::external_edit::sha256_file(&local_temp_path)
+                                .unwrap_or([0; 32]);
+                            let stamp =
+                                files::external_edit::FileStamp::from_path(&local_temp_path);
                             if let Some(edit) = self
                                 .active_remote_edits
                                 .iter_mut()
@@ -27463,6 +27781,33 @@ impl ShelluneView {
                             self.toast(
                                 Tone::Positive,
                                 sftp_ux.toast_reloaded_remote,
+                                Some(remote_path),
+                                cx,
+                            );
+                        }
+                        PendingRemoteEditKind::ExternalOpenReadOnly {
+                            remote_path: target,
+                        } => {
+                            if !self.is_readonly_external_temp_file(session, &local_temp_path) {
+                                self.readonly_external_temp_files
+                                    .entry(session)
+                                    .or_default()
+                                    .push(local_temp_path.clone());
+                            }
+                            if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                                e.session == session
+                                    && e.mode == RemoteEditMode::Preview
+                                    && e.remote_path == target
+                                    && e.local_temp_path.as_os_str().is_empty()
+                            }) {
+                                edit.local_temp_path = local_temp_path.clone();
+                                edit.meta = meta;
+                            }
+                            #[cfg(not(test))]
+                            cx.open_with_system(&local_temp_path);
+                            self.toast(
+                                Tone::Positive,
+                                sftp_ux.toast_opened_external_readonly,
                                 Some(remote_path),
                                 cx,
                             );
@@ -27555,7 +27900,8 @@ impl ShelluneView {
                                     edit.last_error = Some(failure_text);
                                 }
                             }
-                            PendingRemoteEditKind::ExternalInitial => {
+                            PendingRemoteEditKind::ExternalInitial
+                            | PendingRemoteEditKind::ExternalOpenReadOnly { .. } => {
                                 let _ = std::fs::remove_file(&pending.local_temp_path);
                                 self.toast(
                                     Tone::Danger,
@@ -28096,6 +28442,9 @@ impl ShelluneView {
         // A directory report that arrived while this session was in the background is
         // followed now that it is the one on screen (R15).
         let caught_up = self.files.catch_up_follow(self.active);
+        if caught_up && let Some(active) = self.active {
+            self.cancel_pending_previews_for_session(active, cx);
+        }
         let listed = self.files.pump_preserving(|id, source| {
             self.files_menu
                 .as_ref()
@@ -28105,6 +28454,22 @@ impl ShelluneView {
                     .as_ref()
                     .is_some_and(|dialog| dialog.session() == id && dialog.source() == source)
         }) || caught_up;
+        if listed {
+            let failed_sessions: Vec<SessionId> = sessions
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.files
+                        .browser_in(*id, FileSource::Remote)
+                        .is_some_and(|browser| {
+                            matches!(browser.state(), shellune_core::BrowseState::Failed(_))
+                        })
+                })
+                .collect();
+            for id in failed_sessions {
+                self.cancel_pending_previews_for_session(id, cx);
+            }
+        }
         let ops_handled = self.process_file_op_responses(cx);
         if listed {
             self.sync_file_listings(cx);
@@ -29270,6 +29635,9 @@ impl ShelluneView {
                     move |view, cx| {
                         view.close_files_question_for(id, source);
                         view.files.select(id, source, None);
+                        if source == FileSource::Remote {
+                            view.cancel_pending_previews_for_session(id, cx);
+                        }
                         view.files.home_in(id, source);
                         cx.notify();
                     },
@@ -31618,8 +31986,11 @@ impl ShelluneView {
     fn files_list_header(&self, id: SessionId, source: FileSource, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let perms_w = self.files_column_widths.permissions;
+        let modified_w = self.files_column_widths.modified;
+        let size_w = self.files_column_widths.size;
         // The header stands where the rows do: the same inset (the rows' unlit edge
-        // and padding), so a key's words are above the column they sort.
+        // and padding) and the exact same column widths and gaps, with column resize
+        // handles positioned out-of-flow on the left edge of each resizable column (R4).
         div()
             .flex()
             .flex_none()
@@ -31635,40 +32006,65 @@ impl ShelluneView {
             .child(div().flex_none().w(metrics.hit_target()))
             .child(self.files_sort_cell(id, source, SortKey::Name, cx))
             .when(self.files_permissions_shown(source), |header| {
-                header
-                    .child(self.files_col_resize_handle(
-                        source,
-                        files::columns::ResizableFileColumn::Permissions,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(metrics.scale(perms_w))
-                            .truncate()
-                            .debug_selector(|| "files.header.permissions".to_owned())
-                            .child(SharedString::from(self.strings().files_permissions)),
-                    )
+                header.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .w(metrics.scale(perms_w))
+                        .h_full()
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .debug_selector(|| "files.header.permissions".to_owned())
+                                .child(SharedString::from(self.strings().files_permissions)),
+                        )
+                        .child(self.files_col_resize_handle(
+                            source,
+                            files::columns::ResizableFileColumn::Permissions,
+                            cx,
+                        )),
+                )
             })
             .when(self.files_modified_shown(), |header| {
-                header
+                header.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .w(metrics.scale(modified_w))
+                        .h_full()
+                        .child(self.files_sort_cell(id, source, SortKey::Modified, cx))
+                        .child(self.files_col_resize_handle(
+                            source,
+                            files::columns::ResizableFileColumn::Modified,
+                            cx,
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w(metrics.scale(size_w))
+                    .h_full()
+                    .child(self.files_sort_cell(id, source, SortKey::Size, cx))
                     .child(self.files_col_resize_handle(
                         source,
-                        files::columns::ResizableFileColumn::Modified,
+                        files::columns::ResizableFileColumn::Size,
                         cx,
-                    ))
-                    .child(self.files_sort_cell(id, source, SortKey::Modified, cx))
-            })
-            .child(self.files_col_resize_handle(
-                source,
-                files::columns::ResizableFileColumn::Size,
-                cx,
-            ))
-            .child(self.files_sort_cell(id, source, SortKey::Size, cx))
+                    )),
+            )
             .child(div().flex_none().w(files_actions_width(metrics, source)))
     }
 
-    /// Draggable column-width resize handle rendered before a fixed-width file list column (R4).
+    /// Draggable column-width resize handle positioned out-of-flow on the left edge of a
+    /// fixed-width file list column header so header and row cells remain pixel-aligned (R4).
     fn files_col_resize_handle(
         &self,
         source: FileSource,
@@ -31693,12 +32089,14 @@ impl ShelluneView {
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
+            .absolute()
+            .left(px(-3.0))
+            .top_0()
+            .bottom_0()
             .flex()
-            .flex_none()
             .items_center()
             .justify_center()
             .w(px(6.0))
-            .h_full()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .tooltip(components::tooltip(sftp_ux.col_resize_tip))
             .on_mouse_down(
@@ -31841,15 +32239,8 @@ impl ShelluneView {
             .when(key == SortKey::Name, |cell| cell.flex_1().min_w_0())
             // Numbers line up on their last digit, so the size and its header are
             // right-aligned; the time reads from the left like a word.
-            .when(key == SortKey::Size, |cell| {
-                cell.flex_none()
-                    .w(metrics.scale(self.files_column_widths.size))
-                    .justify_end()
-            })
-            .when(key == SortKey::Modified, |cell| {
-                cell.flex_none()
-                    .w(metrics.scale(self.files_column_widths.modified))
-            })
+            .when(key == SortKey::Size, |cell| cell.w_full().justify_end())
+            .when(key == SortKey::Modified, |cell| cell.w_full())
             .hover(move |style| style.bg(hover))
             .tooltip(components::tooltip(SharedString::from(tip)))
             .on_click(cx.listener(move |view, _event, _window, cx| {

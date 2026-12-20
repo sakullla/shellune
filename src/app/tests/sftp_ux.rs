@@ -312,6 +312,7 @@ async fn r3_external_edit_disconnect_preserves_edits_and_reconnect_requires_conf
     pump_files(vcx, &view);
 
     // Disconnect while terminal pane stays open for reconnect.
+    let sftp_ux = crate::app::copy::sftp_ux::sftp_ux_for(Locale::English);
     vcx.update(|_window, app| {
         view.update(app, |v, cx| v.simulate_files_disconnect_for_test(id, cx));
     });
@@ -323,8 +324,15 @@ async fn r3_external_edit_disconnect_preserves_edits_and_reconnect_requires_conf
         })
         .expect("external edit survives disconnect");
     assert!(flags.1, "marked pending_reconnect on disconnect");
+    let toasts = vcx.update(|_w, app| view.read(app).toast_entries());
+    assert!(
+        toasts
+            .iter()
+            .any(|(tone, title)| *tone == Tone::Warning && title == sftp_ux.toast_edit_disconnected),
+        "disconnecting with an active external edit must emit a warning toast: {toasts:?}"
+    );
 
-    // Edit local file while disconnected -> preserved, no upload attempted.
+    // Edit local file while disconnected -> preserved, no upload attempted, warning toast emitted.
     atomic_replace(&temp_path, b"echo v2 offline\n");
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
@@ -343,8 +351,15 @@ async fn r3_external_edit_disconnect_preserves_edits_and_reconnect_requires_conf
         })
         .expect("still tracked");
     assert!(flags.0 && flags.1, "dirty + pending_reconnect");
+    let toasts = vcx.update(|_w, app| view.read(app).toast_entries());
+    assert!(
+        toasts.iter().any(|(tone, title)| {
+            *tone == Tone::Warning && title == sftp_ux.toast_edit_saved_offline
+        }),
+        "saving locally while disconnected must emit a warning toast: {toasts:?}"
+    );
 
-    // Reconnect with a fresh SFTP channel -> MUST NOT silently upload!
+    // Reconnect with a fresh SFTP channel -> MUST NOT silently upload, and MUST warn user!
     let reconnected_remote = FileAnswers::accepting();
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
@@ -372,6 +387,13 @@ async fn r3_external_edit_disconnect_preserves_edits_and_reconnect_requires_conf
     assert!(
         !flags.1 && flags.2,
         "pending_reconnect cleared and reconnected_needs_confirm set"
+    );
+    let toasts = vcx.update(|_w, app| view.read(app).toast_entries());
+    assert!(
+        toasts.iter().any(|(tone, title)| {
+            *tone == Tone::Warning && title == sftp_ux.toast_edit_reconnected_confirm
+        }),
+        "reconnecting with offline edits must emit a warning toast: {toasts:?}"
     );
 
     // Explicit manual Upload Now after reconnect succeeds.
@@ -888,5 +910,477 @@ async fn r4_transfer_queue_newest_first_scroll_preserve_column_resize_and_drop_f
         f32::from(scroll.offset().y),
         0.0,
         "when already at top, newly prepended transfer stays visible at y = 0.0"
+    );
+}
+
+#[gpui::test]
+async fn r3_close_session_cleans_clean_temp_files_and_preserves_dirty_ones(
+    cx: &mut TestAppContext,
+) {
+    // 1. Live session with one clean synced edit and one dirty (unpolled) edit -> close_session
+    //    MUST delete the clean temp file and preserve the dirty temp file.
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let remote = open_files(vcx, &view, id);
+    set_remote_dir(
+        vcx,
+        &view,
+        id,
+        &remote,
+        "/etc/app",
+        vec![
+            DirEntry::new("clean.conf", FileKind::File, Some(8)).unwrap(),
+            DirEntry::new("dirty.conf", FileKind::File, Some(8)).unwrap(),
+        ],
+    );
+
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.files_open_remote_external_edit(id, "clean.conf", cx);
+            v.files_open_remote_external_edit(id, "dirty.conf", cx);
+        });
+    });
+    vcx.run_until_parked();
+    let ops = remote.op_requests();
+    let (clean_req, clean_tmp) = match &ops[ops.len() - 2] {
+        FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        } => (*request, local_temp_path.clone()),
+        other => panic!("expected clean DownloadToTemp, got {other:?}"),
+    };
+    let (dirty_req, dirty_tmp) = match &ops[ops.len() - 1] {
+        FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        } => (*request, local_temp_path.clone()),
+        other => panic!("expected dirty DownloadToTemp, got {other:?}"),
+    };
+    std::fs::write(&clean_tmp, b"v1=clean").expect("write clean");
+    std::fs::write(&dirty_tmp, b"v1=dirty").expect("write dirty");
+    let meta = RemoteFileMeta {
+        size: 8,
+        modified_unix: Some(1_700_000_000),
+        permissions: Some(0o644),
+    };
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request: clean_req,
+        remote_path: "/etc/app/clean.conf".to_owned(),
+        local_temp_path: clean_tmp.clone(),
+        meta: meta.clone(),
+    });
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request: dirty_req,
+        remote_path: "/etc/app/dirty.conf".to_owned(),
+        local_temp_path: dirty_tmp.clone(),
+        meta: meta.clone(),
+    });
+    pump_files(vcx, &view);
+
+    // Mutate dirty_tmp on disk WITHOUT running poll_external_edits_for_test to verify live SHA check.
+    atomic_replace(&dirty_tmp, b"v2=unsaved_local");
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| v.close_session(id, cx));
+    });
+    vcx.run_until_parked();
+    assert!(
+        !clean_tmp.exists(),
+        "closing a session MUST delete clean external-edit temp files (R3)"
+    );
+    assert!(
+        dirty_tmp.exists(),
+        "closing a session MUST preserve external-edit temp files with unsynced local changes (R3)"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&dirty_tmp).expect("read dirty"),
+        "v2=unsaved_local"
+    );
+    let _ = std::fs::remove_file(&dirty_tmp);
+
+    // 2. Disconnecting with zero local edits and then closing the session MUST still delete
+    //    the clean temp file (pending_reconnect alone must not poison cleanup).
+    let (view2, vcx2) = remote_view(cx);
+    let id2 = live_remote(vcx2, &view2);
+    let remote2 = open_files(vcx2, &view2, id2);
+    set_remote_dir(
+        vcx2,
+        &view2,
+        id2,
+        &remote2,
+        "/etc/app",
+        vec![DirEntry::new("clean_dc.conf", FileKind::File, Some(8)).unwrap()],
+    );
+    vcx2.update(|_w, app| {
+        view2.update(app, |v, cx| {
+            v.files_open_remote_external_edit(id2, "clean_dc.conf", cx);
+        });
+    });
+    vcx2.run_until_parked();
+    let (dc_req, dc_tmp) = match remote2.op_requests().last() {
+        Some(FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected DownloadToTemp, got {other:?}"),
+    };
+    std::fs::write(&dc_tmp, b"v1=clean").expect("write clean_dc");
+    remote2.reply_op(FileOpResponse::DownloadedToTemp {
+        request: dc_req,
+        remote_path: "/etc/app/clean_dc.conf".to_owned(),
+        local_temp_path: dc_tmp.clone(),
+        meta,
+    });
+    pump_files(vcx2, &view2);
+    vcx2.update(|_w, app| {
+        view2.update(app, |v, cx| v.simulate_files_disconnect_for_test(id2, cx));
+    });
+    vcx2.run_until_parked();
+    vcx2.update(|_w, app| {
+        view2.update(app, |v, cx| v.close_session(id2, cx));
+    });
+    vcx2.run_until_parked();
+    assert!(
+        !dc_tmp.exists(),
+        "closing a disconnected session with zero local edits MUST clean up its temp file (R3)"
+    );
+}
+
+#[gpui::test]
+async fn r4_oversized_and_corrupt_preview_open_externally_and_full_path_download(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let remote = open_files(vcx, &view, id);
+    set_remote_dir(
+        vcx,
+        &view,
+        id,
+        &remote,
+        "/srv/docs",
+        vec![
+            DirEntry::new("huge.log", FileKind::File, Some(5 * 1024 * 1024)).unwrap(),
+            DirEntry::new("corrupt_big.png", FileKind::File, Some(4 * 1024 * 1024)).unwrap(),
+        ],
+    );
+
+    // 1. Oversized text file (> 2 MiB) -> fallback offers working "Open Externally" without 2 MiB cap.
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| v.files_open_remote_preview(id, "huge.log", cx));
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("files.preview.fallback").is_some());
+
+    // Clicking Download from fallback pre-fills the exact full remote path.
+    click(vcx, "files.preview.fallback.download");
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).files_download_dialog_remote_for_test()),
+        Some("/srv/docs/huge.log".to_owned())
+    );
+    press_key(vcx, "escape");
+
+    // Clicking Open Externally from fallback streams to temp with max_bytes == None (bypasses 2 MiB cap).
+    let ops_before = remote.op_requests().len();
+    click(vcx, "files.preview.fallback.open_external");
+    assert_eq!(
+        remote.op_requests().len(),
+        ops_before + 1,
+        "oversized Open Externally must start an unbounded temp download instead of failing on 2 MiB cap"
+    );
+    let (ext_req, ext_tmp) = match remote.op_requests().last() {
+        Some(FileOpRequest::DownloadToTemp {
+            request,
+            remote_path,
+            local_temp_path,
+            max_bytes,
+        }) => {
+            assert_eq!(remote_path, "/srv/docs/huge.log");
+            assert_eq!(
+                *max_bytes, None,
+                "read-only external open must not enforce the 2 MiB preview/edit cap"
+            );
+            (*request, local_temp_path.clone())
+        }
+        other => panic!("expected DownloadToTemp, got {other:?}"),
+    };
+    std::fs::write(&ext_tmp, b"large log payload").expect("write huge temp");
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request: ext_req,
+        remote_path: "/srv/docs/huge.log".to_owned(),
+        local_temp_path: ext_tmp.clone(),
+        meta: RemoteFileMeta {
+            size: 5 * 1024 * 1024,
+            modified_unix: None,
+            permissions: None,
+        },
+    });
+    pump_files(vcx, &view);
+    let sftp_ux = crate::app::copy::sftp_ux::sftp_ux_for(Locale::English);
+    let toasts = vcx.update(|_w, app| view.read(app).toast_entries());
+    assert!(
+        toasts.iter().any(|(tone, title)| {
+            *tone == Tone::Positive && title == sftp_ux.toast_opened_external_readonly
+        }),
+        "oversized Open Externally must succeed with read-only external-open toast: {toasts:?}"
+    );
+    assert!(
+        ext_tmp.exists(),
+        "read-only external temp copy remains available while session is open"
+    );
+
+    // 2. Corrupt image between 2 MiB and 10 MiB: both header and fallback Open Externally
+    //    reuse the downloaded temp copy without failing on the 2 MiB cap.
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.files_open_remote_preview(id, "corrupt_big.png", cx)
+        });
+    });
+    vcx.run_until_parked();
+    let (img_req, img_tmp) = match remote.op_requests().last() {
+        Some(FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected DownloadToTemp for corrupt_big.png, got {other:?}"),
+    };
+    std::fs::write(&img_tmp, b"corrupt png payload").expect("write corrupt img");
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request: img_req,
+        remote_path: "/srv/docs/corrupt_big.png".to_owned(),
+        local_temp_path: img_tmp.clone(),
+        meta: RemoteFileMeta {
+            size: 4 * 1024 * 1024,
+            modified_unix: None,
+            permissions: None,
+        },
+    });
+    pump_files(vcx, &view);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("files.preview.fallback").is_some());
+    let ops_before_fallback_ext = remote.op_requests().len();
+    click(vcx, "files.preview.fallback.open_external");
+    assert_eq!(
+        remote.op_requests().len(),
+        ops_before_fallback_ext,
+        "already-downloaded corrupt image opens directly without re-downloading or failing on 2 MiB cap"
+    );
+    let toasts_after = vcx.update(|_w, app| view.read(app).toast_entries());
+    assert!(
+        !toasts_after
+            .iter()
+            .any(|(tone, title)| *tone == Tone::Warning && title.contains("2 MiB")),
+        "fallback Open Externally must not reject corrupt 2-10 MiB images on 2 MiB cap: {toasts_after:?}"
+    );
+
+    // Closing the session cleans up read-only external-open temp files.
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| v.close_session(id, cx));
+    });
+    vcx.run_until_parked();
+    assert!(
+        !ext_tmp.exists() && !img_tmp.exists(),
+        "closing session cleans up read-only external-open temp files"
+    );
+}
+
+#[gpui::test]
+async fn r4_preview_cancels_on_directory_navigation_and_browse_failure(cx: &mut TestAppContext) {
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let remote = open_files(vcx, &view, id);
+    set_remote_dir(
+        vcx,
+        &view,
+        id,
+        &remote,
+        "/srv/docs",
+        vec![
+            DirEntry::new("slow.txt", FileKind::File, Some(64)).unwrap(),
+            DirEntry::new("sub", FileKind::Directory, None).unwrap(),
+        ],
+    );
+
+    // 1. Navigating to another remote directory cancels in-flight preview reads.
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| v.files_open_remote_preview(id, "slow.txt", cx));
+    });
+    vcx.run_until_parked();
+    let (req1, tmp1) = match remote.op_requests().last() {
+        Some(FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected DownloadToTemp, got {other:?}"),
+    };
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.files_go_for_test(id, FileSource::Remote, "/srv/other", cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        remote.cancelled_ops().contains(&req1),
+        "navigating remote directory must cancel in-flight preview download"
+    );
+    std::fs::write(&tmp1, b"late stale text").expect("write stale");
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request: req1,
+        remote_path: "/srv/docs/slow.txt".to_owned(),
+        local_temp_path: tmp1.clone(),
+        meta: RemoteFileMeta {
+            size: 15,
+            modified_unix: None,
+            permissions: None,
+        },
+    });
+    pump_files(vcx, &view);
+    assert!(
+        vcx.update(|_w, app| view
+            .read(app)
+            .active_remote_edit_bar_path_for_test(id)
+            .is_none()),
+        "late preview reply after directory change must be discarded"
+    );
+    assert!(!tmp1.exists());
+
+    // Complete listing of /srv/other, start a preview, then fail the remote directory listing.
+    let list_req = remote.requests().last().expect("list req").request();
+    remote
+        .0
+        .lock()
+        .expect("lock")
+        .answers
+        .push(BrowseResponse::Listed {
+            request: list_req,
+            path: "/srv/other".to_owned(),
+            entries: vec![DirEntry::new("notes.md", FileKind::File, Some(64)).unwrap()],
+        });
+    pump_files(vcx, &view);
+
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| v.files_open_remote_preview(id, "notes.md", cx));
+    });
+    vcx.run_until_parked();
+    let (req2, tmp2) = match remote.op_requests().last() {
+        Some(FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected second DownloadToTemp, got {other:?}"),
+    };
+    // Trigger refresh and reply with BrowseResponse::Failed -> BrowseState::Failed cancels preview.
+    click(vcx, "files.refresh");
+    let fail_list_req = remote.requests().last().expect("refresh req").request();
+    remote
+        .0
+        .lock()
+        .expect("lock")
+        .answers
+        .push(BrowseResponse::Failed {
+            request: fail_list_req,
+            failure: shellune_core::BrowseFailure::NotFound {
+                path: "/srv/other".to_owned(),
+            },
+        });
+    pump_files(vcx, &view);
+    assert!(
+        remote.cancelled_ops().contains(&req2),
+        "remote directory entering BrowseState::Failed must cancel in-flight preview read"
+    );
+    std::fs::write(&tmp2, b"# stale").expect("write stale 2");
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request: req2,
+        remote_path: "/srv/other/notes.md".to_owned(),
+        local_temp_path: tmp2.clone(),
+        meta: RemoteFileMeta {
+            size: 7,
+            modified_unix: None,
+            permissions: None,
+        },
+    });
+    pump_files(vcx, &view);
+    assert!(
+        vcx.update(|_w, app| view
+            .read(app)
+            .active_remote_edit_bar_path_for_test(id)
+            .is_none()),
+        "late preview reply after directory invalidation must be discarded"
+    );
+    assert!(!tmp2.exists());
+}
+
+#[gpui::test]
+async fn r4_column_resize_handles_keep_header_and_row_columns_pixel_aligned(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = remote_view(cx);
+    vcx.simulate_resize(size(px(1280.0), px(720.0)));
+    let id = live_remote(vcx, &view);
+    let remote = open_files(vcx, &view, id);
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.set_files_dock_width_for_test(Some(560.0), cx);
+        });
+    });
+    vcx.run_until_parked();
+    set_remote_dir(
+        vcx,
+        &view,
+        id,
+        &remote,
+        "/srv/aligned",
+        vec![
+            DirEntry::new("readme.txt", FileKind::File, Some(128))
+                .unwrap()
+                .with_permissions(Some(0o644)),
+        ],
+    );
+    let hdr_perms = bounds_of(vcx, "files.header.permissions");
+    let cell_perms = bounds_of(vcx, "files.perms.0");
+    assert!(
+        (f32::from(hdr_perms.origin.x) - f32::from(cell_perms.origin.x)).abs() <= 1.5,
+        "Permissions header must align pixel-for-pixel with row cells: header={:?}, cell={:?}",
+        hdr_perms,
+        cell_perms
+    );
+    assert!(
+        (f32::from(hdr_perms.size.width) - f32::from(cell_perms.size.width)).abs() <= 1.5,
+        "Permissions header width must match row cell width: header={:?}, cell={:?}",
+        hdr_perms,
+        cell_perms
+    );
+
+    // Drag the Permissions resize handle left to widen it, and re-verify alignment.
+    let handle = bounds_of(vcx, "files.col_resize.permissions");
+    let start = handle.center();
+    vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(start.x - px(24.0), start.y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(start.x - px(24.0), start.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let hdr_perms_after = bounds_of(vcx, "files.header.permissions");
+    let cell_perms_after = bounds_of(vcx, "files.perms.0");
+    assert!(
+        f32::from(hdr_perms_after.size.width) > f32::from(hdr_perms.size.width) + 10.0,
+        "dragging permissions handle widens column"
+    );
+    assert!(
+        (f32::from(hdr_perms_after.origin.x) - f32::from(cell_perms_after.origin.x)).abs() <= 1.5,
+        "Permissions header stays pixel-aligned after resize: header={:?}, cell={:?}",
+        hdr_perms_after,
+        cell_perms_after
     );
 }
