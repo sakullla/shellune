@@ -42,7 +42,8 @@ pub use approval::{
     ApprovalContext, ApprovalDecision, ApprovalGate, ApprovalOperation, ApprovalReceiver,
     ApprovalRequest, ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRiskReason, BoxFuture,
     ChannelApprovalGate, EditedApprovalPayload, McpCallerInfo, McpToolPolicy, PendingApproval,
-    approval_channel, assess_approval_risk, assess_approval_risk_with_context,
+    SftpWriteDiff, SftpWritePreview, approval_channel, assess_approval_risk,
+    assess_approval_risk_with_context,
 };
 pub use audit::{
     MAX_AUDIT_CALLER_BYTES, MAX_AUDIT_ERROR_BYTES, MAX_AUDIT_TARGET_BYTES,

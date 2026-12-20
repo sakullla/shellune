@@ -14,11 +14,13 @@ use std::sync::{Arc, RwLock};
 
 use futures_channel::oneshot;
 use serde::{Deserialize, Serialize};
+use shellune_core::diff::{TextDiff, compute_line_diff, looks_binary};
 use shellune_core::tool_policy::ToolPolicy;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::error::ApprovalError;
+use crate::backend::McpSftpReadFileResult;
+use crate::error::{ApprovalError, McpBackendError};
 
 /// Boxed `Send` future alias used across object-safe async traits in this crate.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -543,6 +545,209 @@ pub enum ApprovalDecision {
     },
 }
 
+/// Structured change preview for an `sftp_write_file` approval request (R7).
+///
+/// Explicitly distinguishes line-level modifications, newly created files,
+/// binary or oversized files, and preflight read failures so the approval UI
+/// never fabricates an empty diff when the current remote file cannot be
+/// compared.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum SftpWriteDiff {
+    /// Target remote file exists as UTF-8 text within the comparison byte cap;
+    /// carries the structured line-level [`TextDiff`] against the proposed content.
+    Modified(TextDiff),
+    /// Target remote path does not exist yet; summarizes the new file to be created.
+    NewFile {
+        /// Number of logical lines in the proposed content.
+        lines: usize,
+        /// UTF-8 byte length of the proposed content.
+        bytes: usize,
+    },
+    /// Target remote file is binary (NUL byte or invalid UTF-8) or exceeds the
+    /// comparison byte limit (256 KiB); line-level diff cannot be computed.
+    BinaryOrTooLarge {
+        /// Total remote file size in bytes, when reported by the backend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_bytes: Option<u64>,
+    },
+    /// Preflight read of the current remote file failed (for example permission
+    /// denied, target is a directory, or transient SFTP error).
+    ReadFailed(String),
+}
+
+impl SftpWriteDiff {
+    /// Computes a structured [`Self::Modified`] diff between existing remote
+    /// UTF-8 text and the proposed replacement content.
+    #[must_use]
+    pub fn from_existing(old_content: &str, new_content: &str) -> Self {
+        Self::Modified(compute_line_diff(old_content, new_content))
+    }
+
+    /// Builds a [`Self::NewFile`] summary for a remote path that does not yet exist.
+    #[must_use]
+    pub fn new_file(content: &str) -> Self {
+        let lines = if content.is_empty() {
+            0
+        } else {
+            content.lines().count()
+        };
+        Self::NewFile {
+            lines,
+            bytes: content.len(),
+        }
+    }
+
+    /// Builds a [`Self::BinaryOrTooLarge`] marker when the existing remote file
+    /// is binary or exceeds the preflight diff size limit.
+    #[must_use]
+    pub const fn binary_or_too_large(remote_bytes: Option<u64>) -> Self {
+        Self::BinaryOrTooLarge { remote_bytes }
+    }
+
+    /// Builds a [`Self::ReadFailed`] marker when reading the current remote file
+    /// failed prior to approval.
+    #[must_use]
+    pub fn read_failed(reason: impl Into<String>) -> Self {
+        Self::ReadFailed(reason.into())
+    }
+
+    /// Returns `true` when line-level diff could not be computed for a
+    /// potentially existing remote file (`BinaryOrTooLarge` or `ReadFailed`),
+    /// signaling that overwriting carries unverified overwrite risk.
+    #[must_use]
+    pub const fn is_overwrite_warning(&self) -> bool {
+        matches!(self, Self::BinaryOrTooLarge { .. } | Self::ReadFailed(_))
+    }
+}
+
+/// Preflight change preview and optional original-text baseline attached to an
+/// `sftp_write_file` approval prompt (R7).
+///
+/// Keeping the readable remote baseline alongside [`SftpWriteDiff`] allows
+/// interactive approval cards and banners to recompute line-level diffs live
+/// when the reviewer edits the proposed content in place without extra SFTP
+/// round-trips.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpWritePreview {
+    /// Structured diff summary for the initially proposed content.
+    pub diff: SftpWriteDiff,
+    /// Original remote UTF-8 content when the existing remote file was read
+    /// completely within the comparison byte cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_text: Option<String>,
+}
+
+impl SftpWritePreview {
+    /// Creates a preview for modifying an existing readable UTF-8 remote file.
+    #[must_use]
+    pub fn modified(baseline_text: String, proposed_content: &str) -> Self {
+        let diff = SftpWriteDiff::from_existing(&baseline_text, proposed_content);
+        Self {
+            diff,
+            baseline_text: Some(baseline_text),
+        }
+    }
+
+    /// Creates a preview for writing a new remote file.
+    #[must_use]
+    pub fn new_file(proposed_content: &str) -> Self {
+        Self {
+            diff: SftpWriteDiff::new_file(proposed_content),
+            baseline_text: None,
+        }
+    }
+
+    /// Creates a preview for a binary or oversized existing remote file.
+    #[must_use]
+    pub const fn binary_or_too_large(remote_bytes: Option<u64>) -> Self {
+        Self {
+            diff: SftpWriteDiff::binary_or_too_large(remote_bytes),
+            baseline_text: None,
+        }
+    }
+
+    /// Creates a preview for a failed remote preflight read.
+    #[must_use]
+    pub fn read_failed(reason: impl Into<String>) -> Self {
+        Self {
+            diff: SftpWriteDiff::read_failed(reason),
+            baseline_text: None,
+        }
+    }
+
+    /// Classifies a bounded `sftp_read_file` preflight result into a structured
+    /// [`SftpWritePreview`] without ever fabricating an empty diff on failure,
+    /// binary content, or truncation (R7).
+    #[must_use]
+    pub fn from_read_result(
+        result: Result<McpSftpReadFileResult, McpBackendError>,
+        proposed_content: &str,
+        max_bytes: usize,
+    ) -> Self {
+        match result {
+            Ok(read) => {
+                let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+                if read.truncated
+                    || read.total_bytes > max_bytes_u64
+                    || read.content.len() > max_bytes
+                    || looks_binary(read.content.as_bytes())
+                {
+                    let remote_bytes = if read.total_bytes > 0 {
+                        Some(read.total_bytes)
+                    } else if !read.content.is_empty() {
+                        Some(u64::try_from(read.content.len()).unwrap_or(u64::MAX))
+                    } else {
+                        None
+                    };
+                    Self::binary_or_too_large(remote_bytes)
+                } else {
+                    Self::modified(read.content, proposed_content)
+                }
+            }
+            Err(McpBackendError::BinaryFileRejected { .. }) => Self::binary_or_too_large(None),
+            Err(error) if is_remote_path_not_found(&error) => Self::new_file(proposed_content),
+            Err(error) => Self::read_failed(error.to_string()),
+        }
+    }
+
+    /// Initial structured diff summary computed before approval.
+    #[must_use]
+    pub const fn diff(&self) -> &SftpWriteDiff {
+        &self.diff
+    }
+
+    /// Original remote UTF-8 content when available (`Modified` previews only).
+    #[must_use]
+    pub fn baseline_text(&self) -> Option<&str> {
+        self.baseline_text.as_deref()
+    }
+
+    /// Recomputes [`SftpWriteDiff`] against `edited_content` for live in-place
+    /// editing inside the approval UI.
+    #[must_use]
+    pub fn recompute(&self, edited_content: &str) -> SftpWriteDiff {
+        if let Some(baseline) = self.baseline_text.as_deref() {
+            SftpWriteDiff::from_existing(baseline, edited_content)
+        } else if matches!(self.diff, SftpWriteDiff::NewFile { .. }) {
+            SftpWriteDiff::new_file(edited_content)
+        } else {
+            self.diff.clone()
+        }
+    }
+}
+
+fn is_remote_path_not_found(error: &McpBackendError) -> bool {
+    match error {
+        McpBackendError::InvalidInput { reason } | McpBackendError::Internal { reason } => {
+            let lower = reason.to_ascii_lowercase();
+            (lower.contains("path '") && lower.ends_with("' was not found"))
+                || lower.contains("no such file")
+        }
+        _ => false,
+    }
+}
+
 /// Async boundary used by [`crate::McpServer`] to request interactive user
 /// approval before executing any mutating tool.
 pub trait ApprovalGate: Send + Sync + 'static {
@@ -571,6 +776,18 @@ pub trait ApprovalGate: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
         self.request_approval_with_context(request, context)
     }
+
+    /// Bind a request to the process generation reviewed by the user along with
+    /// optional preflight `sftp_write_file` diff preview metadata (R7).
+    fn request_for_session_with_preview(
+        &self,
+        request: ApprovalRequest,
+        context: ApprovalContext,
+        session_tag: Option<shellune_core::EventTag>,
+        _sftp_write_preview: Option<SftpWritePreview>,
+    ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
+        self.request_for_session(request, context, session_tag)
+    }
 }
 
 /// One live approval prompt waiting for a decision from the Shellune UI.
@@ -583,6 +800,7 @@ pub struct PendingApproval {
     request: ApprovalRequest,
     context: ApprovalContext,
     session_tag: Option<shellune_core::EventTag>,
+    sftp_write_preview: Option<SftpWritePreview>,
     responder: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
@@ -605,6 +823,41 @@ impl PendingApproval {
         self.context
     }
 
+    /// Preflight SFTP write diff preview (and baseline text) attached to an
+    /// `sftp_write_file` approval request, if available (R7).
+    #[must_use]
+    pub const fn sftp_write_preview(&self) -> Option<&SftpWritePreview> {
+        self.sftp_write_preview.as_ref()
+    }
+
+    /// Structured [`SftpWriteDiff`] computed prior to prompting for an
+    /// `sftp_write_file` approval, if available (R7).
+    #[must_use]
+    pub fn sftp_write_diff(&self) -> Option<&SftpWriteDiff> {
+        self.sftp_write_preview.as_ref().map(SftpWritePreview::diff)
+    }
+
+    /// Recomputes the [`SftpWriteDiff`] against live in-place edited content
+    /// for an `sftp_write_file` approval (R7).
+    #[must_use]
+    pub fn sftp_write_diff_for_content(&self, content: &str) -> Option<SftpWriteDiff> {
+        self.sftp_write_preview
+            .as_ref()
+            .map(|preview| preview.recompute(content))
+    }
+
+    /// Recomputes the [`SftpWriteDiff`] for an [`EditedApprovalPayload::SftpWriteFile`]
+    /// edit, returning `None` for non-`SftpWriteFile` edits or approvals without a preview.
+    #[must_use]
+    pub fn sftp_write_diff_with_edit(&self, edit: &EditedApprovalPayload) -> Option<SftpWriteDiff> {
+        match edit {
+            EditedApprovalPayload::SftpWriteFile { content } => {
+                self.sftp_write_diff_for_content(content)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the target terminal pane is currently in alternate-screen TUI mode.
     #[must_use]
     pub const fn is_alternate_screen(&self) -> bool {
@@ -616,6 +869,20 @@ impl PendingApproval {
     #[must_use]
     pub fn assess_risk(&self) -> ApprovalRiskAssessment {
         assess_approval_risk_with_context(&self.request.operation, self.context)
+    }
+
+    /// Applies an [`EditedApprovalPayload`] and re-evaluates deterministic risk
+    /// warnings with the original target-pane [`ApprovalContext`] (R7, R8).
+    ///
+    /// # Errors
+    ///
+    /// Returns an explanation if `edit` does not match this approval's operation.
+    pub fn assess_risk_with_edit(
+        &self,
+        edit: &EditedApprovalPayload,
+    ) -> Result<ApprovalRiskAssessment, String> {
+        let updated = self.request.operation.apply_edit(edit)?;
+        Ok(assess_approval_risk_with_context(&updated, self.context))
     }
 
     /// Unique identifier of this pending approval.
@@ -714,12 +981,23 @@ impl ApprovalGate for ChannelApprovalGate {
         context: ApprovalContext,
         session_tag: Option<shellune_core::EventTag>,
     ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
+        self.request_for_session_with_preview(request, context, session_tag, None)
+    }
+
+    fn request_for_session_with_preview(
+        &self,
+        request: ApprovalRequest,
+        context: ApprovalContext,
+        session_tag: Option<shellune_core::EventTag>,
+        sftp_write_preview: Option<SftpWritePreview>,
+    ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
         let tx = self.tx.clone();
         Box::pin(async move {
             let (responder, rx) = oneshot::channel();
             let pending = PendingApproval {
                 request,
                 session_tag,
+                sftp_write_preview,
                 context,
                 responder: Some(responder),
             };
@@ -2412,4 +2690,285 @@ fn contains_unconditional_sql_delete(stage: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod sftp_write_diff_tests {
+    use super::*;
+    use shellune_core::diff::{DiffLineKind, TextDiffKind};
+
+    fn sample_read(content: &str, total_bytes: u64, truncated: bool) -> McpSftpReadFileResult {
+        McpSftpReadFileResult {
+            session_id: "sess-1".to_owned(),
+            path: "/srv/app/config.toml".to_owned(),
+            bytes_read: content.len(),
+            content: content.to_owned(),
+            total_bytes,
+            truncated,
+            redacted: false,
+        }
+    }
+
+    #[test]
+    fn sftp_write_diff_serde_round_trips_all_variants() {
+        let cases = vec![
+            SftpWriteDiff::from_existing("a=1\nb=2\n", "a=1\nb=3\n"),
+            SftpWriteDiff::new_file("line 1\nline 2\n"),
+            SftpWriteDiff::binary_or_too_large(Some(512 * 1024)),
+            SftpWriteDiff::binary_or_too_large(None),
+            SftpWriteDiff::read_failed("permission denied"),
+        ];
+
+        for diff in cases {
+            let encoded = serde_json::to_string(&diff).expect("serialize SftpWriteDiff");
+            let decoded: SftpWriteDiff =
+                serde_json::from_str(&encoded).expect("deserialize SftpWriteDiff");
+            assert_eq!(decoded, diff);
+        }
+
+        let preview = SftpWritePreview::modified("old\n".to_owned(), "new\n");
+        let encoded = serde_json::to_string(&preview).expect("serialize SftpWritePreview");
+        let decoded: SftpWritePreview =
+            serde_json::from_str(&encoded).expect("deserialize SftpWritePreview");
+        assert_eq!(decoded, preview);
+    }
+
+    #[test]
+    fn from_read_result_classifies_existing_new_binary_oversized_and_failed_reads() {
+        let cap = 256 * 1024;
+
+        // 1. Existing UTF-8 file -> Modified with line hunks and baseline.
+        let modified = SftpWritePreview::from_read_result(
+            Ok(sample_read("port = 80\nhost = 127.0.0.1\n", 26, false)),
+            "port = 443\nhost = 127.0.0.1\n",
+            cap,
+        );
+        assert!(!modified.diff().is_overwrite_warning());
+        assert_eq!(
+            modified.baseline_text(),
+            Some("port = 80\nhost = 127.0.0.1\n")
+        );
+        let SftpWriteDiff::Modified(diff) = modified.diff() else {
+            panic!("expected Modified, got {:?}", modified.diff());
+        };
+        assert_eq!(diff.kind(), TextDiffKind::Modified);
+        assert_eq!(diff.removed, 1);
+        assert_eq!(diff.added, 1);
+        assert!(
+            diff.hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text == "port = 80")
+        );
+        assert!(
+            diff.hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text == "port = 443")
+        );
+
+        // Live edit recomputation against original baseline, including revert to unchanged.
+        let edited = modified.recompute("port = 8080\nhost = 0.0.0.0\n");
+        let SftpWriteDiff::Modified(edited_diff) = edited else {
+            panic!("expected Modified after recompute");
+        };
+        assert_eq!(edited_diff.removed, 2);
+        assert_eq!(edited_diff.added, 2);
+
+        let reverted = modified.recompute("port = 80\nhost = 127.0.0.1\n");
+        let SftpWriteDiff::Modified(reverted_diff) = reverted else {
+            panic!("expected Modified after revert");
+        };
+        assert_eq!(reverted_diff.kind(), TextDiffKind::Unchanged);
+
+        // 2. Existing empty file is Modified (not NewFile).
+        let empty_existing =
+            SftpWritePreview::from_read_result(Ok(sample_read("", 0, false)), "hello\n", cap);
+        assert!(matches!(empty_existing.diff(), SftpWriteDiff::Modified(_)));
+
+        // 3. Truncated or oversized read -> BinaryOrTooLarge with remote_bytes, never empty diff.
+        let truncated = SftpWritePreview::from_read_result(
+            Ok(sample_read("partial...", 300 * 1024, true)),
+            "small",
+            cap,
+        );
+        assert_eq!(
+            truncated.diff(),
+            &SftpWriteDiff::BinaryOrTooLarge {
+                remote_bytes: Some(300 * 1024),
+            }
+        );
+        assert!(truncated.diff().is_overwrite_warning());
+        assert_eq!(truncated.recompute("other"), *truncated.diff());
+
+        // 4. NUL bytes in Ok payload -> BinaryOrTooLarge.
+        let nul_payload = SftpWritePreview::from_read_result(
+            Ok(sample_read("abc\0def", 7, false)),
+            "replacement",
+            cap,
+        );
+        assert_eq!(
+            nul_payload.diff(),
+            &SftpWriteDiff::BinaryOrTooLarge {
+                remote_bytes: Some(7),
+            }
+        );
+
+        // 5. BinaryFileRejected -> BinaryOrTooLarge { remote_bytes: None }.
+        let binary_err = SftpWritePreview::from_read_result(
+            Err(McpBackendError::BinaryFileRejected {
+                path: "/srv/app/blob.bin".to_owned(),
+            }),
+            "text",
+            cap,
+        );
+        assert_eq!(
+            binary_err.diff(),
+            &SftpWriteDiff::BinaryOrTooLarge { remote_bytes: None }
+        );
+        assert!(binary_err.diff().is_overwrite_warning());
+
+        // 6. Missing remote path (both real and mock backend wording) -> NewFile.
+        let new_real = SftpWritePreview::from_read_result(
+            Err(McpBackendError::InvalidInput {
+                reason: "remote or local path '/srv/app/new.conf' was not found".to_owned(),
+            }),
+            "a=1\nb=2\n",
+            cap,
+        );
+        assert_eq!(
+            new_real.diff(),
+            &SftpWriteDiff::NewFile { lines: 2, bytes: 8 }
+        );
+        assert!(!new_real.diff().is_overwrite_warning());
+        assert_eq!(
+            new_real.recompute("only-one"),
+            SftpWriteDiff::NewFile { lines: 1, bytes: 8 }
+        );
+        assert_eq!(
+            new_real.recompute(""),
+            SftpWriteDiff::NewFile { lines: 0, bytes: 0 }
+        );
+
+        let new_mock = SftpWritePreview::from_read_result(
+            Err(McpBackendError::Internal {
+                reason: "remote path '/srv/app/new.conf' was not found".to_owned(),
+            }),
+            "hello",
+            cap,
+        );
+        assert_eq!(
+            new_mock.diff(),
+            &SftpWriteDiff::NewFile { lines: 1, bytes: 5 }
+        );
+
+        // 7. Permission denied / directory / SFTP unavailable -> ReadFailed (never NewFile or empty diff).
+        for error in [
+            McpBackendError::Internal {
+                reason: "permission denied accessing '/etc/shadow'".to_owned(),
+            },
+            McpBackendError::InvalidInput {
+                reason: "'/etc/nginx' is a directory".to_owned(),
+            },
+            McpBackendError::SftpUnavailable {
+                session_id: "sess-1".to_owned(),
+                reason: "channel lost".to_owned(),
+            },
+        ] {
+            let failed = SftpWritePreview::from_read_result(Err(error), "data", cap);
+            assert!(
+                matches!(failed.diff(), SftpWriteDiff::ReadFailed(_)),
+                "expected ReadFailed, got {:?}",
+                failed.diff()
+            );
+            assert!(failed.diff().is_overwrite_warning());
+            assert_eq!(failed.recompute("edited"), *failed.diff());
+        }
+    }
+
+    #[test]
+    fn pending_approval_exposes_sftp_write_preview_and_preserves_risk_on_edit() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (gate, mut rx) = approval_channel();
+            let request = ApprovalRequest {
+                request_id: Uuid::new_v4(),
+                caller: McpCallerInfo {
+                    client_name: "claude-code".to_owned(),
+                    client_version: Some("1.0".to_owned()),
+                    session_id: "mcp-1".to_owned(),
+                },
+                operation: ApprovalOperation::SftpWriteFile {
+                    session_id: "sess-1".to_owned(),
+                    session_label: "prod".to_owned(),
+                    remote_path: "/etc/nginx/nginx.conf".to_owned(),
+                    content: "worker_processes 2;\n".to_owned(),
+                },
+                timeout_secs: 120,
+            };
+            let preview = SftpWritePreview::modified(
+                "worker_processes 1;\n".to_owned(),
+                "worker_processes 2;\n",
+            );
+
+            let wait = tokio::spawn(async move {
+                gate.request_for_session_with_preview(
+                    request,
+                    ApprovalContext::default(),
+                    None,
+                    Some(preview),
+                )
+                .await
+            });
+
+            let pending = rx.recv().await.expect("pending approval");
+            assert!(pending.assess_risk().is_high());
+            assert_eq!(
+                pending.assess_risk().reasons,
+                vec![ApprovalRiskReason::RawDeviceOrEtcWrite]
+            );
+            assert!(matches!(
+                pending.sftp_write_diff(),
+                Some(SftpWriteDiff::Modified(diff)) if diff.added == 1 && diff.removed == 1
+            ));
+
+            let edit = EditedApprovalPayload::SftpWriteFile {
+                content: "worker_processes 4;\nevents {}\n".to_owned(),
+            };
+            let recomputed = pending
+                .sftp_write_diff_with_edit(&edit)
+                .expect("recomputed diff");
+            let SftpWriteDiff::Modified(diff) = recomputed else {
+                panic!("expected Modified diff");
+            };
+            assert_eq!(diff.removed, 1);
+            assert_eq!(diff.added, 2);
+
+            let edited_risk = pending
+                .assess_risk_with_edit(&edit)
+                .expect("risk re-evaluation");
+            assert!(edited_risk.is_high());
+            assert_eq!(
+                edited_risk.reasons,
+                vec![ApprovalRiskReason::RawDeviceOrEtcWrite]
+            );
+
+            assert!(
+                pending
+                    .assess_risk_with_edit(&EditedApprovalPayload::TerminalCommand {
+                        command: "ls".to_owned(),
+                    })
+                    .is_err()
+            );
+
+            assert!(pending.approve_with_edit(edit.clone()));
+            assert_eq!(
+                wait.await.expect("join").expect("decision"),
+                ApprovalDecision::ApprovedWithEdit(edit)
+            );
+        });
+    }
 }

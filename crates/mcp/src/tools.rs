@@ -29,7 +29,8 @@ use uuid::Uuid;
 
 use crate::approval::{
     ApprovalContext, ApprovalDecision, ApprovalGate, ApprovalOperation, ApprovalRequest,
-    EditedApprovalPayload, McpCallerInfo, McpToolPolicy, assess_approval_risk_with_context,
+    EditedApprovalPayload, McpCallerInfo, McpToolPolicy, SftpWriteDiff, SftpWritePreview,
+    assess_approval_risk_with_context,
 };
 use crate::audit::{McpAuditEvent, McpAuditOutcome};
 use crate::backend::{
@@ -2255,14 +2256,52 @@ async fn dispatch_tool_call_inner(
                 content: args.content.clone(),
             };
             let target = Some(operation.target_label());
-            let high_risk =
+            let initial_high_risk =
                 assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
-            let edited = match await_approval(
+            let sftp_write_preview = if matches!(
+                policy.handle.snapshot().decide(
+                    operation.tool_name(),
+                    operation.terminal_input(),
+                    initial_high_risk,
+                ),
+                PolicyDecision::Ask
+            ) {
+                let Some(read_result) = while_request_active(
+                    backend.sftp_read_file(
+                        args.session_id.clone(),
+                        args.path.clone(),
+                        DEFAULT_SFTP_READ_MAX_BYTES,
+                    ),
+                    shutdown_rx,
+                    session_closed_rx,
+                    request_cancelled_rx,
+                    token_epoch_rx,
+                )
+                .await
+                else {
+                    return ToolDispatchResult::approval_err(
+                        &GateError::Approval(ApprovalError::Cancelled),
+                        target,
+                        initial_high_risk,
+                    );
+                };
+                let token = current_active_token(active_token);
+                Some(build_sftp_write_preview(
+                    read_result,
+                    &args.content,
+                    DEFAULT_SFTP_READ_MAX_BYTES,
+                    Some(&token),
+                ))
+            } else {
+                None
+            };
+            let edited = match await_approval_with_preview(
                 policy,
                 caller,
                 operation.clone(),
                 ApprovalContext::default(),
                 preflight.session_tag,
+                sftp_write_preview,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
@@ -2273,20 +2312,24 @@ async fn dispatch_tool_call_inner(
             .await
             {
                 Ok(edit) => edit,
-                Err(error) => return ToolDispatchResult::approval_err(&error, target, high_risk),
+                Err(error) => {
+                    return ToolDispatchResult::approval_err(&error, target, initial_high_risk);
+                }
             };
 
-            let final_content = if let Some(edit) = edited {
+            let (final_content, final_high_risk) = if let Some(edit) = edited {
                 let updated = match operation.apply_edit(&edit) {
                     Ok(op) => op,
                     Err(reason) => {
                         return ToolDispatchResult::backend_err(
                             &McpBackendError::InvalidInput { reason },
                             target,
-                            high_risk,
+                            initial_high_risk,
                         );
                     }
                 };
+                let risk = assess_approval_risk_with_context(&updated, ApprovalContext::default())
+                    .is_high();
                 let ApprovalOperation::SftpWriteFile { content, .. } = updated else {
                     unreachable!("apply_edit preserves SftpWriteFile variant");
                 };
@@ -2298,12 +2341,12 @@ async fn dispatch_tool_call_inner(
                             ),
                         },
                         target,
-                        high_risk,
+                        risk,
                     );
                 }
-                content
+                (content, risk)
             } else {
-                args.content
+                (args.content, initial_high_risk)
             };
 
             match request
@@ -2315,10 +2358,12 @@ async fn dispatch_tool_call_inner(
                 ))
                 .await
             {
-                Ok(result) => {
-                    ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target, high_risk)
-                }
-                Err(error) => ToolDispatchResult::backend_err(&error, target, high_risk),
+                Ok(result) => ToolDispatchResult::approved_ok(
+                    tool_ok_serialize(&result),
+                    target,
+                    final_high_risk,
+                ),
+                Err(error) => ToolDispatchResult::backend_err(&error, target, final_high_risk),
             }
         }
         "sftp_upload_file" => {
@@ -2818,6 +2863,22 @@ async fn while_request_active<T>(
     .await
 }
 
+fn build_sftp_write_preview(
+    read_result: Result<crate::backend::McpSftpReadFileResult, McpBackendError>,
+    proposed_content: &str,
+    max_bytes: usize,
+    active_token: Option<&SecretString>,
+) -> SftpWritePreview {
+    let preview = SftpWritePreview::from_read_result(read_result, proposed_content, max_bytes);
+    match preview.diff {
+        SftpWriteDiff::ReadFailed(reason) => {
+            let scrubbed = redact_sensitive_text_with_secret(&reason, active_token);
+            SftpWritePreview::read_failed(scrubbed.text)
+        }
+        _ => preview,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn await_approval(
     policy: &PolicyCheck<'_>,
@@ -2825,6 +2886,38 @@ async fn await_approval(
     operation: ApprovalOperation,
     context: ApprovalContext,
     session_tag: Option<shellune_core::EventTag>,
+    approval_gate: &dyn ApprovalGate,
+    timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    session_closed_rx: &mut watch::Receiver<bool>,
+    request_cancelled_rx: &mut watch::Receiver<bool>,
+    token_epoch_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<EditedApprovalPayload>, GateError> {
+    await_approval_with_preview(
+        policy,
+        caller,
+        operation,
+        context,
+        session_tag,
+        None,
+        approval_gate,
+        timeout,
+        shutdown_rx,
+        session_closed_rx,
+        request_cancelled_rx,
+        token_epoch_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_approval_with_preview(
+    policy: &PolicyCheck<'_>,
+    caller: McpCallerInfo,
+    operation: ApprovalOperation,
+    context: ApprovalContext,
+    session_tag: Option<shellune_core::EventTag>,
+    sftp_write_preview: Option<SftpWritePreview>,
     approval_gate: &dyn ApprovalGate,
     timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -2860,7 +2953,12 @@ async fn await_approval(
     };
 
     // If both the deadline and the reply are ready, expiration wins.
-    let mut approval = approval_gate.request_for_session(request, context, session_tag);
+    let mut approval = approval_gate.request_for_session_with_preview(
+        request,
+        context,
+        session_tag,
+        sftp_write_preview,
+    );
     let mut deadline = std::pin::pin!(tokio::time::sleep(timeout));
     let decision = while_request_active(
         std::future::poll_fn(|cx| {
@@ -3130,5 +3228,573 @@ mod execution_policy_tests {
             reviewed.begin(),
             Err(McpBackendError::PolicyDenied { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod sftp_write_diff_dispatch_tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use shellune_core::diff::{DiffLineKind, TextDiffKind};
+    use shellune_core::tool_policy::{Grant, ToolPolicy};
+
+    use super::*;
+    use crate::approval::{BoxFuture, approval_channel};
+    use crate::backend::{
+        AppendNoteResult, ExecuteCommandResult, InsertTerminalResult, McpCommandBlocksResponse,
+        McpHostSummary, McpNoteDetail, McpNoteSearchResponse, McpSessionSummary,
+        McpSftpReadFileResult, McpSftpWriteFileResult,
+    };
+    use crate::testing::{MockMcpBackend, MockSession};
+
+    fn live_ssh_session(session_id: &str, sftp_files: HashMap<String, Vec<u8>>) -> MockSession {
+        MockSession {
+            summary: McpSessionSummary {
+                session_id: session_id.to_owned(),
+                pane_id: "pane-1".to_owned(),
+                tab_id: "tab-1".to_owned(),
+                tab_title: "prod-ssh".to_owned(),
+                title: "prod-ssh".to_owned(),
+                protocol: "ssh".to_owned(),
+                host_id: None,
+                host_name: Some("prod-ssh".to_owned()),
+                is_live: true,
+                is_active: true,
+                split_pane_count: 1,
+                supports_terminal_io: true,
+                cwd: Some("/srv/app".to_owned()),
+                is_alternate_screen: false,
+            },
+            scrollback: String::new(),
+            blocks: Vec::new(),
+            inserted_texts: Vec::new(),
+            executed_commands: Vec::new(),
+            sftp_files,
+            wait_completion_reply: None,
+        }
+    }
+
+    fn caller() -> McpCallerInfo {
+        McpCallerInfo {
+            client_name: "claude-code".to_owned(),
+            client_version: Some("1.0.0".to_owned()),
+            session_id: "mcp-sess-1".to_owned(),
+        }
+    }
+
+    async fn call_sftp_write(
+        backend: Arc<dyn McpBackend>,
+        gate: Arc<dyn ApprovalGate>,
+        policy: McpToolPolicy,
+        token: Arc<RwLock<SecretString>>,
+        path: &str,
+        content: &str,
+    ) -> ToolCallOutcome {
+        let (_s_tx, mut shutdown_rx) = watch::channel(false);
+        let (_c_tx, mut closed_rx) = watch::channel(false);
+        let (_x_tx, mut cancelled_rx) = watch::channel(false);
+        let (_t_tx, mut token_rx) = watch::channel(0u64);
+        dispatch_tool_call(
+            "sftp_write_file",
+            json!({
+                "session_id": "sess-ssh-1",
+                "path": path,
+                "content": content,
+            }),
+            caller(),
+            backend.as_ref(),
+            gate.as_ref(),
+            Duration::from_secs(30),
+            &policy,
+            None,
+            token.as_ref(),
+            &mut shutdown_rx,
+            &mut closed_rx,
+            &mut cancelled_rx,
+            &mut token_rx,
+        )
+        .await
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn sftp_write_file_computes_modified_diff_and_recomputes_on_edit() {
+        block_on(async {
+            let backend = Arc::new(MockMcpBackend::new());
+            backend.add_session(live_ssh_session(
+                "sess-ssh-1",
+                HashMap::from([(
+                    "/srv/app/app.conf".to_owned(),
+                    b"workers = 2\nlog_level = info\n".to_vec(),
+                )]),
+            ));
+
+            let (gate, mut rx) = approval_channel();
+            let gate = Arc::new(gate);
+            let policy = McpToolPolicy::default();
+            let token = Arc::new(RwLock::new(SecretString::new("tok-secret-123".to_owned())));
+
+            let backend_run: Arc<dyn McpBackend> = backend.clone();
+            let gate_run: Arc<dyn ApprovalGate> = gate.clone();
+            let task = tokio::spawn(async move {
+                call_sftp_write(
+                    backend_run,
+                    gate_run,
+                    policy,
+                    token,
+                    "/srv/app/app.conf",
+                    "workers = 4\nlog_level = info\n",
+                )
+                .await
+            });
+
+            let pending = rx.recv().await.expect("pending approval");
+            assert!(!pending.assess_risk().is_high());
+            let Some(SftpWriteDiff::Modified(diff)) = pending.sftp_write_diff() else {
+                panic!(
+                    "expected Modified diff, got {:?}",
+                    pending.sftp_write_diff()
+                );
+            };
+            assert_eq!(diff.kind(), TextDiffKind::Modified);
+            assert_eq!(diff.removed, 1);
+            assert_eq!(diff.added, 1);
+            assert!(
+                diff.hunks[0]
+                    .lines
+                    .iter()
+                    .any(|l| l.kind == DiffLineKind::Removed && l.text == "workers = 2")
+            );
+            assert!(
+                diff.hunks[0]
+                    .lines
+                    .iter()
+                    .any(|l| l.kind == DiffLineKind::Added && l.text == "workers = 4")
+            );
+
+            let edit = EditedApprovalPayload::SftpWriteFile {
+                content: "workers = 8\nlog_level = debug\n".to_owned(),
+            };
+            let Some(SftpWriteDiff::Modified(recomputed)) =
+                pending.sftp_write_diff_with_edit(&edit)
+            else {
+                panic!("expected recomputed Modified diff");
+            };
+            assert_eq!(recomputed.removed, 2);
+            assert_eq!(recomputed.added, 2);
+            assert!(pending.approve_with_edit(edit));
+
+            let ToolCallOutcome::Result(res) = task.await.expect("join") else {
+                panic!("expected tool result");
+            };
+            assert_eq!(res["isError"], false);
+            assert_eq!(
+                backend.state().sessions["sess-ssh-1"].sftp_files["/srv/app/app.conf"],
+                b"workers = 8\nlog_level = debug\n"
+            );
+        });
+    }
+
+    #[test]
+    fn sftp_write_file_marks_new_file_and_writes_nothing_when_denied() {
+        block_on(async {
+            let backend = Arc::new(MockMcpBackend::new());
+            backend.add_session(live_ssh_session("sess-ssh-1", HashMap::new()));
+
+            let (gate, mut rx) = approval_channel();
+            let gate = Arc::new(gate);
+            let policy = McpToolPolicy::default();
+            let token = Arc::new(RwLock::new(SecretString::new("tok-secret-123".to_owned())));
+
+            let backend_run: Arc<dyn McpBackend> = backend.clone();
+            let gate_run: Arc<dyn ApprovalGate> = gate.clone();
+            let task = tokio::spawn(async move {
+                call_sftp_write(
+                    backend_run,
+                    gate_run,
+                    policy,
+                    token,
+                    "/srv/app/new.conf",
+                    "line1\nline2\n",
+                )
+                .await
+            });
+
+            let pending = rx.recv().await.expect("pending approval");
+            assert_eq!(
+                pending.sftp_write_diff(),
+                Some(&SftpWriteDiff::NewFile {
+                    lines: 2,
+                    bytes: 12,
+                })
+            );
+            assert!(pending.deny(Some("do not create".to_owned())));
+
+            let ToolCallOutcome::Result(res) = task.await.expect("join") else {
+                panic!("expected tool result");
+            };
+            assert_eq!(res["isError"], true);
+            assert!(
+                !backend.state().sessions["sess-ssh-1"]
+                    .sftp_files
+                    .contains_key("/srv/app/new.conf")
+            );
+        });
+    }
+
+    #[test]
+    fn sftp_write_file_flags_binary_and_oversized_without_forging_empty_diff() {
+        block_on(async {
+            let binary_bytes = vec![0x7f, b'E', b'L', b'F', 0x00, 0xff];
+            let oversized_bytes = vec![b'a'; DEFAULT_SFTP_READ_MAX_BYTES + 128];
+            let backend = Arc::new(MockMcpBackend::new());
+            backend.add_session(live_ssh_session(
+                "sess-ssh-1",
+                HashMap::from([
+                    ("/srv/app/bin.dat".to_owned(), binary_bytes.clone()),
+                    ("/srv/app/huge.log".to_owned(), oversized_bytes.clone()),
+                ]),
+            ));
+
+            let (gate, mut rx) = approval_channel();
+            let gate = Arc::new(gate);
+            let policy = McpToolPolicy::default();
+            let token = Arc::new(RwLock::new(SecretString::new("tok-secret-123".to_owned())));
+
+            // Binary remote file.
+            let task_bin = tokio::spawn({
+                let backend_run: Arc<dyn McpBackend> = backend.clone();
+                let gate_run: Arc<dyn ApprovalGate> = gate.clone();
+                let policy = policy.clone();
+                let token = token.clone();
+                async move {
+                    call_sftp_write(
+                        backend_run,
+                        gate_run,
+                        policy,
+                        token,
+                        "/srv/app/bin.dat",
+                        "plain text",
+                    )
+                    .await
+                }
+            });
+            let pending_bin = rx.recv().await.expect("binary approval");
+            let diff_bin = pending_bin.sftp_write_diff().expect("binary diff");
+            assert_eq!(
+                diff_bin,
+                &SftpWriteDiff::BinaryOrTooLarge { remote_bytes: None }
+            );
+            assert!(diff_bin.is_overwrite_warning());
+            assert!(pending_bin.deny(None));
+            let _ = task_bin.await.expect("join");
+            assert_eq!(
+                backend.state().sessions["sess-ssh-1"].sftp_files["/srv/app/bin.dat"],
+                binary_bytes
+            );
+
+            // Oversized (> 256 KiB) remote file.
+            let task_huge = tokio::spawn({
+                let backend_run: Arc<dyn McpBackend> = backend.clone();
+                let gate_run: Arc<dyn ApprovalGate> = gate.clone();
+                async move {
+                    call_sftp_write(
+                        backend_run,
+                        gate_run,
+                        policy,
+                        token,
+                        "/srv/app/huge.log",
+                        "truncated replacement",
+                    )
+                    .await
+                }
+            });
+            let pending_huge = rx.recv().await.expect("oversized approval");
+            let diff_huge = pending_huge.sftp_write_diff().expect("oversized diff");
+            assert_eq!(
+                diff_huge,
+                &SftpWriteDiff::BinaryOrTooLarge {
+                    remote_bytes: Some((DEFAULT_SFTP_READ_MAX_BYTES + 128) as u64),
+                }
+            );
+            assert!(diff_huge.is_overwrite_warning());
+            assert!(pending_huge.deny(None));
+            let _ = task_huge.await.expect("join");
+            assert_eq!(
+                backend.state().sessions["sess-ssh-1"].sftp_files["/srv/app/huge.log"],
+                oversized_bytes
+            );
+        });
+    }
+
+    #[test]
+    fn sftp_write_file_high_risk_path_still_prompts_with_diff_under_always_grant() {
+        block_on(async {
+            let backend = Arc::new(MockMcpBackend::new());
+            backend.add_session(live_ssh_session(
+                "sess-ssh-1",
+                HashMap::from([(
+                    "/etc/nginx/nginx.conf".to_owned(),
+                    b"worker_processes 1;\n".to_vec(),
+                )]),
+            ));
+
+            let mut raw_policy = ToolPolicy::default();
+            raw_policy.set_grant(Capability::SftpWrite, Grant::Always);
+            let policy = McpToolPolicy::new(raw_policy);
+            let (gate, mut rx) = approval_channel();
+            let gate = Arc::new(gate);
+            let token = Arc::new(RwLock::new(SecretString::new("tok-secret-123".to_owned())));
+
+            let task = tokio::spawn({
+                let backend_run: Arc<dyn McpBackend> = backend.clone();
+                let gate_run: Arc<dyn ApprovalGate> = gate.clone();
+                async move {
+                    call_sftp_write(
+                        backend_run,
+                        gate_run,
+                        policy,
+                        token,
+                        "/etc/nginx/nginx.conf",
+                        "worker_processes auto;\n",
+                    )
+                    .await
+                }
+            });
+
+            let pending = rx.recv().await.expect("high-risk /etc write must prompt");
+            assert!(pending.assess_risk().is_high());
+            assert!(matches!(
+                pending.sftp_write_diff(),
+                Some(SftpWriteDiff::Modified(diff)) if diff.added == 1 && diff.removed == 1
+            ));
+            assert!(pending.deny(Some("review rejected".to_owned())));
+            let _ = task.await.expect("join");
+            assert_eq!(
+                backend.state().sessions["sess-ssh-1"].sftp_files["/etc/nginx/nginx.conf"],
+                b"worker_processes 1;\n"
+            );
+        });
+    }
+
+    struct FailingReadBackend {
+        read_calls: Arc<AtomicUsize>,
+        write_calls: Arc<AtomicUsize>,
+        read_error: McpBackendError,
+    }
+
+    impl McpBackend for FailingReadBackend {
+        fn list_hosts(
+            &self,
+            _query: Option<String>,
+            _group: Option<String>,
+        ) -> BoxFuture<'_, Result<Vec<McpHostSummary>, McpBackendError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_sessions(&self) -> BoxFuture<'_, Result<Vec<McpSessionSummary>, McpBackendError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_terminal_output(
+            &self,
+            session_id: String,
+            _max_lines: usize,
+            _max_bytes: usize,
+        ) -> BoxFuture<'_, Result<shellune_terminal::BoundedTerminalText, McpBackendError>>
+        {
+            Box::pin(async move { Err(McpBackendError::SessionNotFound { session_id }) })
+        }
+
+        fn read_command_blocks(
+            &self,
+            session_id: String,
+            _limit: usize,
+            _max_output_bytes: usize,
+        ) -> BoxFuture<'_, Result<McpCommandBlocksResponse, McpBackendError>> {
+            Box::pin(async move { Err(McpBackendError::SessionNotFound { session_id }) })
+        }
+
+        fn search_notes(
+            &self,
+            _query: SearchNotesQuery,
+        ) -> BoxFuture<'_, Result<McpNoteSearchResponse, McpBackendError>> {
+            Box::pin(async { Err(McpBackendError::NotesDisabled) })
+        }
+
+        fn get_note(
+            &self,
+            _note_id: String,
+        ) -> BoxFuture<'_, Result<McpNoteDetail, McpBackendError>> {
+            Box::pin(async { Err(McpBackendError::NotesDisabled) })
+        }
+
+        fn preflight_terminal_session(
+            &self,
+            session_id: String,
+        ) -> BoxFuture<'_, Result<String, McpBackendError>> {
+            Box::pin(async move { Err(McpBackendError::SessionNotFound { session_id }) })
+        }
+
+        fn preflight_notes_enabled(&self) -> BoxFuture<'_, Result<(), McpBackendError>> {
+            Box::pin(async { Err(McpBackendError::NotesDisabled) })
+        }
+
+        fn preflight_append_note(
+            &self,
+            _note_id: String,
+        ) -> BoxFuture<'_, Result<String, McpBackendError>> {
+            Box::pin(async { Err(McpBackendError::NotesDisabled) })
+        }
+
+        fn insert_terminal_text(
+            &self,
+            session_id: String,
+            _text: String,
+        ) -> BoxFuture<'_, Result<InsertTerminalResult, McpBackendError>> {
+            Box::pin(async move { Err(McpBackendError::SessionNotFound { session_id }) })
+        }
+
+        fn execute_terminal_command(
+            &self,
+            session_id: String,
+            _command: String,
+        ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
+            Box::pin(async move { Err(McpBackendError::SessionNotFound { session_id }) })
+        }
+
+        fn create_note(
+            &self,
+            _input: CreateNoteInput,
+        ) -> BoxFuture<'_, Result<McpNoteDetail, McpBackendError>> {
+            Box::pin(async { Err(McpBackendError::NotesDisabled) })
+        }
+
+        fn append_note(
+            &self,
+            _note_id: String,
+            _addition: String,
+        ) -> BoxFuture<'_, Result<AppendNoteResult, McpBackendError>> {
+            Box::pin(async { Err(McpBackendError::NotesDisabled) })
+        }
+
+        fn preflight_sftp_session(
+            &self,
+            _session_id: String,
+        ) -> BoxFuture<'_, Result<String, McpBackendError>> {
+            Box::pin(async { Ok("prod-ssh".to_owned()) })
+        }
+
+        fn sftp_read_file(
+            &self,
+            _session_id: String,
+            _path: String,
+            max_bytes: usize,
+        ) -> BoxFuture<'_, Result<McpSftpReadFileResult, McpBackendError>> {
+            assert_eq!(max_bytes, DEFAULT_SFTP_READ_MAX_BYTES);
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            let err = self.read_error.clone();
+            Box::pin(async move { Err(err) })
+        }
+
+        fn sftp_write_file(
+            &self,
+            session_id: String,
+            _reviewed: Option<shellune_core::EventTag>,
+            path: String,
+            content: String,
+        ) -> BoxFuture<'_, Result<McpSftpWriteFileResult, McpBackendError>> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(McpSftpWriteFileResult {
+                    session_id,
+                    path,
+                    bytes_written: content.len() as u64,
+                    existed_before: true,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn sftp_write_file_marks_read_failed_with_redaction_and_skips_read_when_policy_denies() {
+        block_on(async {
+            let active_secret = "super-secret-bearer-token-xyz";
+            let read_calls = Arc::new(AtomicUsize::new(0));
+            let write_calls = Arc::new(AtomicUsize::new(0));
+            let backend: Arc<dyn McpBackend> = Arc::new(FailingReadBackend {
+                read_calls: Arc::clone(&read_calls),
+                write_calls: Arc::clone(&write_calls),
+                read_error: McpBackendError::Internal {
+                    reason: format!(
+                        "permission denied accessing '/srv/app/protected' ({active_secret})"
+                    ),
+                },
+            });
+
+            let (gate, mut rx) = approval_channel();
+            let gate: Arc<dyn ApprovalGate> = Arc::new(gate);
+            let token = Arc::new(RwLock::new(SecretString::new(active_secret.to_owned())));
+
+            // 1. Default policy (Ask) -> ReadFailed with active token redacted, no write on deny.
+            let task = tokio::spawn({
+                let backend = Arc::clone(&backend);
+                let gate = Arc::clone(&gate);
+                let token = Arc::clone(&token);
+                async move {
+                    call_sftp_write(
+                        backend,
+                        gate,
+                        McpToolPolicy::default(),
+                        token,
+                        "/srv/app/protected",
+                        "attempt",
+                    )
+                    .await
+                }
+            });
+            let pending = rx.recv().await.expect("read-failed approval");
+            let Some(SftpWriteDiff::ReadFailed(reason)) = pending.sftp_write_diff() else {
+                panic!("expected ReadFailed, got {:?}", pending.sftp_write_diff());
+            };
+            assert!(pending.sftp_write_diff().unwrap().is_overwrite_warning());
+            assert!(reason.contains("permission denied"));
+            assert!(!reason.contains(active_secret));
+            assert!(pending.deny(None));
+            let _ = task.await.expect("join");
+            assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+
+            // 2. Denied by policy -> policy_denied immediately without performing remote read.
+            let mut denied_policy = ToolPolicy::default();
+            denied_policy.set_grant(Capability::SftpWrite, Grant::Never);
+            let outcome = call_sftp_write(
+                backend,
+                gate,
+                McpToolPolicy::new(denied_policy),
+                token,
+                "/srv/app/protected",
+                "attempt",
+            )
+            .await;
+            let ToolCallOutcome::Result(res) = outcome else {
+                panic!("expected structured policy_denied error");
+            };
+            assert_eq!(res["isError"], true);
+            assert_eq!(
+                res["structuredContent"]["error"]["code"],
+                POLICY_DENIED_CODE
+            );
+            assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+        });
     }
 }
