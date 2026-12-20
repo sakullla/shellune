@@ -4943,6 +4943,7 @@ impl ShelluneView {
                     Destination::Hosts
                 };
                 self.workspace.select(fallback);
+                self.stop_inactive_line_senders(cx);
             }
             if self.session_side_panel == Some(SessionSidePanel::Notes) {
                 self.session_side_panel = None;
@@ -4970,6 +4971,7 @@ impl ShelluneView {
                     Destination::Hosts
                 };
                 self.workspace.select(fallback);
+                self.stop_inactive_line_senders(cx);
             }
             if self.session_side_panel == Some(SessionSidePanel::Ai) {
                 self.session_side_panel = None;
@@ -10899,6 +10901,7 @@ impl ShelluneView {
         self.session_terminal = true;
         self.showing_connection_form = false;
         self.active = self.workspace.layout().active_session();
+        self.stop_inactive_line_senders(cx);
         if let Some(active_id) = self.active {
             if let Some(window) = window {
                 self.activate_in(active_id, window, cx);
@@ -18188,6 +18191,7 @@ impl ShelluneView {
                                     .filter(|prev| view.workspace.layout_mut().focus_session(*prev))
                                     .or_else(|| view.workspace.layout().active_session());
                                 view.workspace.select(destination);
+                                view.stop_inactive_line_senders(cx);
                                 view.custom_shell_open = custom;
                                 if custom {
                                     view.field_focus_pending =

@@ -229,6 +229,7 @@ impl ShelluneView {
     /// Points the screen at the pane the layout says is active.
     pub(super) fn sync_layout_focus(&mut self, cx: &mut Context<Self>) {
         self.active = self.workspace.layout().active_session();
+        self.stop_inactive_line_senders(cx);
         if let Some(id) = self.active {
             self.focus_pane(id, cx);
         } else {
@@ -265,6 +266,7 @@ impl ShelluneView {
             self.session_terminal = true;
             self.showing_connection_form = false;
             self.focus_return = None;
+            self.stop_inactive_line_senders(cx);
             self.monitor_on_active_session_changed(cx);
             let handle = self.destination_focus(self.workspace.destination()).clone();
             window.focus(&handle);
@@ -282,6 +284,7 @@ impl ShelluneView {
         if self.workspace.destination() != Destination::LocalShells {
             self.workspace.select(Destination::LocalShells);
         }
+        self.stop_inactive_line_senders(cx);
         self.monitor_on_active_session_changed(cx);
         let handle = self.destination_focus(self.workspace.destination()).clone();
         window.focus(&handle);
@@ -395,6 +398,7 @@ impl ShelluneView {
     ) {
         let _ = self.workspace.layout_mut().focus_session(id);
         self.active = self.workspace.layout().active_session();
+        self.stop_inactive_line_senders(cx);
         let Some(session) = self.workspace.session(id) else {
             return;
         };
@@ -852,6 +856,7 @@ impl ShelluneView {
     fn present_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.workspace.layout().active_session();
         self.active = session;
+        self.stop_inactive_line_senders(cx);
         if self.workspace.layout().has_tabs() {
             self.session_terminal = true;
         }

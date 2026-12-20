@@ -2952,6 +2952,7 @@ impl ShelluneView {
                 return;
             }
             self.workspace.select(Destination::Hosts);
+            self.stop_inactive_line_senders(cx);
         }
         cx.notify();
     }

@@ -1144,6 +1144,223 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
 }
 
 #[gpui::test]
+fn snippet_segmented_send_stops_on_pending_tab_switch_pending_split_and_ai_settings(
+    app_cx: &mut TestAppContext,
+) {
+    use shellune_core::{
+        PaneNode, PaneTarget, PanelConfig, SplitAxis, TerminalMode, WorkspaceSnapshot, WorkspaceTab,
+    };
+    use shellune_storage::WorkspaceStore;
+
+    let dir = TempDir::new("t8-snippet-pending-tab-switch-stop");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("srv-live", "10.0.6.11", 22, "ops", None),
+            stored_host("srv-pending", "10.0.6.12", 22, "ops", None),
+        ],
+    );
+    let pending_host_id = dir.store().load().expect("hosts").hosts()[1].id();
+    let pending_tab = WorkspaceTab::new(
+        "pending-remote",
+        PaneNode::leaf(PaneTarget::remote(pending_host_id), TerminalMode::Classic),
+    )
+    .expect("pending tab");
+    let snapshot =
+        WorkspaceSnapshot::new(vec![pending_tab], PanelConfig::default()).expect("snapshot");
+    WorkspaceStore::at(dir.path())
+        .save(&snapshot)
+        .expect("save workspace");
+
+    let mut sbook = SnippetBook::new();
+    let sid = sbook
+        .create("Three Steps", "echo one\necho two\necho three")
+        .expect("create snippet");
+    sbook
+        .set_send_options(sid, SnippetSendMode::LineByLine, Some(300))
+        .expect("set line-by-line");
+    SnippetStore::at(&dir.path)
+        .save(&sbook)
+        .expect("save snippets");
+
+    let (view, vcx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+
+    // Connect srv-live into tab 1 (tab 0 is the restored pending remote tab).
+    click(vcx, "nav.hosts");
+    click(vcx, "hosts.connect.0");
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![
+                    shellune_ssh::RemoteEvent::Connected,
+                    shellune_ssh::RemoteEvent::Data(b"remote ready\r\n$ ".to_vec()),
+                ],
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.pump_remote_once(cx);
+        });
+    });
+    vcx.run_until_parked();
+    let session_a = vcx
+        .update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .sessions()
+                .items()
+                .iter()
+                .find(|session| {
+                    session.kind().is_remote() && matches!(session.state(), SessionState::Connected)
+                })
+                .map(|session| session.id())
+        })
+        .expect("the remote session is live");
+
+    // Activate session A and open the favorite snippets quick bar.
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.activate_in(session_a, window, cx);
+            view.toggle_snippet_quick_bar_for_test(cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let start_segmented_send = |vcx: &mut VisualTestContext| -> usize {
+        let before = session_sent_bytes(vcx, &view, session_a).len();
+        click(vcx, "terminal.snippet_quick_bar.item.0");
+        vcx.run_until_parked();
+        click(vcx, "terminal.paste.confirm");
+        vcx.run_until_parked();
+        let sent_now =
+            String::from_utf8_lossy(&session_sent_bytes(vcx, &view, session_a)[before..])
+                .into_owned();
+        assert!(sent_now.contains("echo one"), "{sent_now:?}");
+        assert!(!sent_now.contains("echo two"), "{sent_now:?}");
+        let progress = vcx.update(|_w, app| {
+            view.read(app)
+                .pane_for_test(session_a)
+                .unwrap()
+                .read(app)
+                .line_sender_progress()
+        });
+        assert_eq!(progress, Some((1, 3)));
+        before
+    };
+
+    // 1. Switch via `select_tab(0)` to the restored pending tab (`active_session() == None`).
+    let before_pending_tab = start_segmented_send(vcx);
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| view.select_tab(0, window, cx));
+    });
+    vcx.run_until_parked();
+    let (active_after_pending_tab, sender_after_pending_tab) = vcx.update(|_w, app| {
+        let v = view.read(app);
+        (
+            v.workspace().layout().active_session(),
+            v.pane_for_test(session_a)
+                .unwrap()
+                .read(app)
+                .line_sender_progress(),
+        )
+    });
+    assert_eq!(active_after_pending_tab, None);
+    assert_eq!(
+        sender_after_pending_tab, None,
+        "select_tab to a restored pending tab must immediately stop outgoing line_sender"
+    );
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1_000));
+    vcx.run_until_parked();
+    let sent_after_pending_tab =
+        String::from_utf8_lossy(&session_sent_bytes(vcx, &view, session_a)[before_pending_tab..])
+            .into_owned();
+    assert!(
+        !sent_after_pending_tab.contains("echo two")
+            && !sent_after_pending_tab.contains("echo three"),
+        "pending tab switch must not allow remaining lines to run: {sent_after_pending_tab:?}"
+    );
+
+    // 2. Switch directly to Settings via `open_ai_provider_settings`.
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| view.activate_in(session_a, window, cx));
+    });
+    vcx.run_until_parked();
+    let before_ai_settings = start_segmented_send(vcx);
+    vcx.update(|_w, app| {
+        view.update(app, |view, cx| view.open_ai_provider_settings(cx));
+    });
+    vcx.run_until_parked();
+    let sender_after_ai_settings = vcx.update(|_w, app| {
+        view.read(app)
+            .pane_for_test(session_a)
+            .unwrap()
+            .read(app)
+            .line_sender_progress()
+    });
+    assert_eq!(
+        sender_after_ai_settings, None,
+        "open_ai_provider_settings must immediately stop outgoing line_sender"
+    );
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1_000));
+    vcx.run_until_parked();
+    let sent_after_ai_settings =
+        String::from_utf8_lossy(&session_sent_bytes(vcx, &view, session_a)[before_ai_settings..])
+            .into_owned();
+    assert!(
+        !sent_after_ai_settings.contains("echo two")
+            && !sent_after_ai_settings.contains("echo three"),
+        "open_ai_provider_settings must not allow remaining lines to run: {sent_after_ai_settings:?}"
+    );
+
+    // 3. Split the live remote pane into a pending split pane (`split_session_pane` -> `sync_layout_focus` with `active == None`).
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| view.activate_in(session_a, window, cx));
+    });
+    vcx.run_until_parked();
+    let before_split = start_segmented_send(vcx);
+    vcx.update(|_w, app| {
+        let pane = view.read(app).pane_for_test(session_a).unwrap().clone();
+        pane.update(app, |_pane, cx| {
+            cx.emit(crate::app::terminal::PaneRequest::Split(
+                SplitAxis::LeftRight,
+            ));
+        });
+    });
+    vcx.run_until_parked();
+    let (active_after_split, sender_after_split) = vcx.update(|_w, app| {
+        let v = view.read(app);
+        (
+            v.workspace().layout().active_session(),
+            v.pane_for_test(session_a)
+                .unwrap()
+                .read(app)
+                .line_sender_progress(),
+        )
+    });
+    assert_eq!(active_after_split, None);
+    assert_eq!(
+        sender_after_split, None,
+        "splitting into a pending pane must immediately stop outgoing line_sender"
+    );
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1_000));
+    vcx.run_until_parked();
+    let sent_after_split =
+        String::from_utf8_lossy(&session_sent_bytes(vcx, &view, session_a)[before_split..])
+            .into_owned();
+    assert!(
+        !sent_after_split.contains("echo two") && !sent_after_split.contains("echo three"),
+        "splitting into a pending pane must not allow remaining lines to run: {sent_after_split:?}"
+    );
+}
+
+#[gpui::test]
 fn multi_block_drain_records_all_finished_commands_in_chronological_order(cx: &mut TestAppContext) {
     let (pane, vcx) = pane_with("", cx);
     let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));

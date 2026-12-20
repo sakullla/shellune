@@ -504,6 +504,7 @@ impl ShelluneView {
                     Destination::Hosts
                 };
                 self.workspace.select(fallback);
+                self.stop_inactive_line_senders(cx);
             }
             if self.session_side_panel == Some(super::SessionSidePanel::Ai) {
                 self.session_side_panel = None;
@@ -10870,6 +10871,7 @@ impl ShelluneView {
             super::settings::Item::AiProviders,
         );
         self.workspace.select(Destination::Settings);
+        self.stop_inactive_line_senders(cx);
         cx.notify();
     }
 
