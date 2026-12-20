@@ -100,51 +100,17 @@ const TOP_ROW: [&str; 7] = [
     "window.controls",
 ];
 
-/// The bar under the terminal states the terminal's grid size, columns by rows, as an
-/// editor's status line states its cursor; it follows the grid when the window changes
-/// (ADR-6, ADR-9).
+/// The bar under the terminal does not show the terminal's grid size.
 #[gpui::test]
-async fn the_status_bar_states_the_terminal_grid_size(cx: &mut TestAppContext) {
+async fn the_status_bar_omits_the_terminal_grid_size(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
     let id = live_remote(cx, &view);
     show_remote_terminal(cx, &view, id);
     redraw(cx);
-    let pane = cx
-        .update(|_window, app| view.read(app).pane_of(id).cloned())
-        .expect("the terminal");
-    let grid = bounds_of(cx, "session.grid");
-    assert_inside_box(grid, bounds_of(cx, "terminal.bar"), "session.grid");
-    assert_inside_box(grid, bounds_of(cx, "terminal.bar.left"), "session.grid");
-    let label = cx.update(|_window, app| pane.read(app).grid_label());
     assert!(
-        label.contains('\u{00D7}'),
-        "the grid reads columns×rows: {label}"
+        cx.debug_bounds("session.grid").is_none(),
+        "the status bar no longer renders the terminal grid size"
     );
-    assert!(
-        cx.debug_bounds(grid_value(&label)).is_some(),
-        "the bar draws the pane's grid {label}"
-    );
-    assert!(
-        grid.size.height <= bounds_of(cx, "terminal.bar").size.height,
-        "the size is one line: {grid:?}"
-    );
-
-    // A narrower window has fewer columns, and the bar says so.
-    cx.simulate_resize(narrow_window());
-    cx.run_until_parked();
-    redraw(cx);
-    redraw(cx);
-    let narrower = cx.update(|_window, app| pane.read(app).grid_label());
-    assert_ne!(narrower, label, "the grid follows the window");
-    assert!(
-        cx.debug_bounds(grid_value(&narrower)).is_some(),
-        "the bar draws the new grid {narrower}"
-    );
-}
-
-/// The selector of the words of the grid size the bar draws.
-fn grid_value(label: &str) -> &'static str {
-    Box::leak(format!("session.grid.{label}").into_boxed_str())
 }
 
 /// The top row, the activity rail, the hosts page's toolbar and sidebar and the bar
@@ -277,19 +243,19 @@ fn assert_terminal_chrome_fits(
     }
     assert_apart(cx, &bar_parts, &format!("{what}: bar"));
     let left = bounds_of(cx, "terminal.bar.left");
-    let grid = bounds_of(cx, "session.grid");
-    // The size is the last word of the left half: it is whole, and the target gives
-    // way before it.
-    assert_inside_box(grid, left, &format!("{what}: session.grid"));
     assert!(
-        grid.size.height < metrics_row(view, cx) * 2.0,
-        "{what}: the size is one line: {grid:?}"
+        cx.debug_bounds("session.grid").is_none(),
+        "{what}: the status bar omits session.grid"
+    );
+    assert!(
+        left.size.height < metrics_row(view, cx) * 2.0,
+        "{what}: the left side is one line: {left:?}"
     );
     let more = bounds_of(cx, "session.more");
     assert_inside_box(more, bar, &format!("{what}: session.more"));
     assert!(
-        !boxes_overlap(grid, more),
-        "{what}: the size and the menu are apart: {grid:?} {more:?}"
+        !boxes_overlap(left, more),
+        "{what}: the left side and the menu are apart: {left:?} {more:?}"
     );
 }
 
