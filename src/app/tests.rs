@@ -1866,6 +1866,7 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 2
             + 2
             + 9
+            + 1
             + 11
             + 1,
         "three primary pages (Hosts, LocalShells, Settings) and the settings comma, next and previous, zoom, new shell, new window, \
@@ -1875,6 +1876,7 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
          the keyboard's upload \
          and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \
          new note, focus MCP approval, return from MCP approval); \
+         command history search; \
          and the eleven terminal actions (search, copy, paste, jump to bottom, context menu, \
          tools menu, focus blocks, inline command generator, and the font's larger, smaller \
          and reset); \

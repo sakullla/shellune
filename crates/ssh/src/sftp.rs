@@ -222,6 +222,7 @@ impl SftpClient {
     ///
     /// An empty path resolves the server's login directory via SFTP `canonicalize(".")`, and any
     /// non-absolute path is resolved on the server via SFTP `canonicalize(path)` before listing.
+    /// Symlink entries have their targets resolved via SFTP `read_link`.
     ///
     /// # Errors
     ///
@@ -231,6 +232,33 @@ impl SftpClient {
         &self,
         path: &str,
         max_entries: usize,
+    ) -> Result<SftpDirListing, BrowseFailure> {
+        self.list_dir_inner(path, max_entries, true).await
+    }
+
+    /// Lists entries in `path`, deterministically sorted and capped at `max_entries`,
+    /// without issuing any per-entry `read_link` RPCs for symbolic links (R5).
+    ///
+    /// Suitable for latency-sensitive callers such as asynchronous terminal path
+    /// completion where probing symlink targets one by one is explicitly forbidden.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrowseFailure::NotADirectory`] when `path` is a regular file, or another
+    /// [`BrowseFailure`] variant on permission, missing-path, or transport errors.
+    pub async fn list_dir_without_symlinks(
+        &self,
+        path: &str,
+        max_entries: usize,
+    ) -> Result<SftpDirListing, BrowseFailure> {
+        self.list_dir_inner(path, max_entries, false).await
+    }
+
+    async fn list_dir_inner(
+        &self,
+        path: &str,
+        max_entries: usize,
+        resolve_symlinks: bool,
     ) -> Result<SftpDirListing, BrowseFailure> {
         let resolved = if path.trim().is_empty() {
             canonicalize(&self.session, ".").await?
@@ -278,11 +306,13 @@ impl SftpClient {
             .take(max_entries)
             .cloned()
             .collect();
-        for entry in &mut entries {
-            if entry.kind() == FileKind::Symlink {
-                let full = join_path(&normalized_path, entry.name());
-                if let Ok(target) = self.session.read_link(&full).await {
-                    *entry = entry.clone().with_link_target(Some(target));
+        if resolve_symlinks {
+            for entry in &mut entries {
+                if entry.kind() == FileKind::Symlink {
+                    let full = join_path(&normalized_path, entry.name());
+                    if let Ok(target) = self.session.read_link(&full).await {
+                        *entry = entry.clone().with_link_target(Some(target));
+                    }
                 }
             }
         }
@@ -2445,6 +2475,7 @@ mod tests {
         port: u16,
         known: crate::KnownHostKey,
         task: tokio::task::JoinHandle<()>,
+        readlink_packets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     fn start_in_process_sftp_server(
@@ -2470,6 +2501,7 @@ mod tests {
             sftp_bin: Option<&'static str>,
             working_dir: Option<PathBuf>,
             channels: HashMap<ChannelId, UnboundedSender<Vec<u8>>>,
+            readlink_packets: Arc<std::sync::atomic::AtomicUsize>,
         }
 
         impl server::Handler for SftpPeer {
@@ -2517,9 +2549,28 @@ mod tests {
                 let mut stdout = child.stdout.take().expect("sftp stdout");
                 let (in_tx, mut in_rx) = unbounded_channel::<Vec<u8>>();
                 self.channels.insert(channel, in_tx);
+                let readlink_packets = Arc::clone(&self.readlink_packets);
                 let handle = session.handle();
                 tokio::spawn(async move {
+                    const SSH_FXP_READLINK: u8 = 19;
+                    let mut frame_buf: Vec<u8> = Vec::new();
                     while let Some(chunk) = in_rx.recv().await {
+                        frame_buf.extend_from_slice(&chunk);
+                        while frame_buf.len() >= 4 {
+                            let len = u32::from_be_bytes([
+                                frame_buf[0],
+                                frame_buf[1],
+                                frame_buf[2],
+                                frame_buf[3],
+                            ]) as usize;
+                            if frame_buf.len() < 4usize.saturating_add(len) {
+                                break;
+                            }
+                            if len >= 1 && frame_buf[4] == SSH_FXP_READLINK {
+                                readlink_packets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            frame_buf.drain(..4 + len);
+                        }
                         if stdin.write_all(&chunk).await.is_err() {
                             break;
                         }
@@ -2593,10 +2644,13 @@ mod tests {
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .expect("bind sftp test server");
         let port = listener.local_addr().expect("local addr").port();
+        let readlink_packets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_readlink_packets = Arc::clone(&readlink_packets);
         let task = runtime.spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let config = Arc::clone(&config);
                 let working_dir = working_dir.clone();
+                let readlink_packets = Arc::clone(&server_readlink_packets);
                 tokio::spawn(async move {
                     if let Ok(running) = server::run_stream(
                         config,
@@ -2605,6 +2659,7 @@ mod tests {
                             sftp_bin,
                             working_dir,
                             channels: HashMap::new(),
+                            readlink_packets,
                         },
                     )
                     .await
@@ -2614,7 +2669,12 @@ mod tests {
                 });
             }
         });
-        InProcessSftpServer { port, known, task }
+        InProcessSftpServer {
+            port,
+            known,
+            task,
+            readlink_packets,
+        }
     }
 
     #[test]
@@ -3679,6 +3739,145 @@ mod tests {
                 cancelled,
                 Err(BrowseFailure::Refused { ref reason }) if reason.contains("cancelled")
             ));
+
+            client.close().await.expect("close sftp");
+        });
+
+        drop(transport);
+        session.close();
+        server.task.abort();
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sftp_list_dir_without_symlinks_never_probes_readlink() {
+        use crate::{ConnectRequest, PtySize, RemoteEvent, RemoteSession};
+        use shellune_core::AuthMethod;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let Some(sftp_bin) = find_sftp_server_binary() else {
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let work_dir = std::env::temp_dir().join(format!(
+            "shellune-sftp-no-readlink-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let sub_dir = work_dir.join("real-dir");
+        std::fs::create_dir_all(&sub_dir).expect("create sub_dir");
+        std::fs::write(work_dir.join("alpha.txt"), "hello").expect("write alpha");
+        symlink("alpha.txt", work_dir.join("link-file")).expect("symlink file");
+        symlink(&sub_dir, work_dir.join("link-dir")).expect("symlink dir");
+        symlink(
+            "/nonexistent-target-for-test",
+            work_dir.join("link-dangling"),
+        )
+        .expect("dangling symlink");
+
+        let canonical_work = std::fs::canonicalize(&work_dir)
+            .expect("canonical work_dir")
+            .to_string_lossy()
+            .into_owned();
+
+        let server = start_in_process_sftp_server(&runtime, Some(sftp_bin), 89);
+        let mut session = RemoteSession::connect(
+            ConnectRequest::new(
+                "127.0.0.1",
+                server.port,
+                "alice",
+                AuthMethod::password("test"),
+                PtySize::default(),
+                server.known,
+            )
+            .without_shell(),
+        );
+        let transport = session.shared_transport().expect("shared transport");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut connected = false;
+            for event in session.drain() {
+                match event {
+                    RemoteEvent::Connected => connected = true,
+                    RemoteEvent::Failed(err) => panic!("session failed: {err}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for connect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        runtime.block_on(async {
+            let client = transport.open_sftp().await.expect("open sftp");
+
+            // 1. list_dir_without_symlinks must list symlinks without ANY SSH_FXP_READLINK RPC.
+            let shallow = client
+                .list_dir_without_symlinks(&canonical_work, 100)
+                .await
+                .expect("shallow list_dir");
+            assert_eq!(
+                server.readlink_packets.load(Ordering::SeqCst),
+                0,
+                "list_dir_without_symlinks must never send SSH_FXP_READLINK packets"
+            );
+            assert!(!shallow.truncated);
+            assert_eq!(shallow.total_entries, 5);
+            let symlinks: Vec<_> = shallow
+                .entries
+                .iter()
+                .filter(|entry| entry.kind() == FileKind::Symlink)
+                .collect();
+            assert_eq!(symlinks.len(), 3, "all three symlinks must be listed");
+            for link in &symlinks {
+                assert_eq!(
+                    link.link_target(),
+                    None,
+                    "symlink {} must not have been probed via read_link",
+                    link.name()
+                );
+            }
+
+            // 2. Bounded max_entries truncation still works with zero read_link RPCs.
+            let bounded = client
+                .list_dir_without_symlinks(&canonical_work, 2)
+                .await
+                .expect("bounded shallow list_dir");
+            assert_eq!(bounded.entries.len(), 2);
+            assert_eq!(bounded.total_entries, 5);
+            assert!(bounded.truncated);
+            assert_eq!(
+                server.readlink_packets.load(Ordering::SeqCst),
+                0,
+                "bounded list_dir_without_symlinks must still issue zero read_link RPCs"
+            );
+
+            // 3. Contrast: standard list_dir DOES probe symlinks for the file browser.
+            let full = client
+                .list_dir(&canonical_work, 100)
+                .await
+                .expect("full list_dir");
+            assert!(
+                server.readlink_packets.load(Ordering::SeqCst) >= 3,
+                "standard list_dir should resolve symlinks for file browser display"
+            );
+            let link_file = full
+                .entries
+                .iter()
+                .find(|entry| entry.name() == "link-file")
+                .expect("link-file present");
+            assert_eq!(link_file.link_target(), Some("alpha.txt"));
 
             client.close().await.expect("close sftp");
         });

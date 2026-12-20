@@ -2841,6 +2841,8 @@ pub struct TerminalShortcuts {
     pub split_down: Option<String>,
     /// Jump back to the live output, `Ctrl+Shift+End` or `⌘↓` by default.
     pub jump_bottom: Option<String>,
+    /// Open cross-session command history search, `Ctrl+Shift+H` or `⇧⌘H` by default.
+    pub command_history: Option<String>,
     /// The terminal font steps and reset, `Ctrl++`, `Ctrl+-` and `Ctrl+0` by default.
     pub font_increase: Option<String>,
     pub font_decrease: Option<String>,
@@ -2858,6 +2860,7 @@ impl TerminalShortcuts {
             split_right: keymap.label("pane.split-right"),
             split_down: keymap.label("pane.split-down"),
             jump_bottom: keymap.label("terminal.jump_bottom"),
+            command_history: keymap.label("history.open"),
             font_increase: keymap.label("terminal.font_increase"),
             font_decrease: keymap.label("terminal.font_decrease"),
             font_reset: keymap.label("terminal.font_reset"),
@@ -2972,6 +2975,7 @@ pub(crate) fn looks_like_secret_command(command: &str) -> bool {
     const FORBIDDEN_PATTERNS: &[&str] = &[
         "password=",
         "passwd=",
+        "mysql_pwd=",
         "secret=",
         "api_key=",
         "apikey=",
@@ -3065,7 +3069,11 @@ async fn list_remote_sftp_path_entries(
     let fut = async move {
         let result = async {
             let client = transport.open_sftp().await.ok()?;
-            let listing = client.list_dir(&dir, max_scan).await.ok()?;
+            // R5 forbids probing symlink targets one by one during completion.
+            let listing = client
+                .list_dir_without_symlinks(&dir, max_scan)
+                .await
+                .ok()?;
             let entries = listing
                 .entries
                 .into_iter()
@@ -4802,6 +4810,7 @@ impl TerminalPane {
             None => {}
         }
         self.source = None;
+        self.line_sender = None;
         self.stop_polling(cx);
         if self.state.accepts_input() {
             self.state = close_state(&self.origin, &notes);
@@ -4849,6 +4858,7 @@ impl TerminalPane {
         };
         let report = link.close_for(self.locale);
         self.source = None;
+        self.line_sender = None;
         // A reopen can take time. No input may be accepted in the gap.
         if self.state.accepts_input() {
             self.state = PaneState::Exited {
@@ -4877,6 +4887,7 @@ impl TerminalPane {
         if let Some(serial) = self.serial.as_mut() {
             serial.refresh_ports_for(self.locale);
         }
+        self.line_sender = None;
         self.state = PaneState::Exited {
             report: ExitReport::Clean,
         };
@@ -4936,6 +4947,7 @@ impl TerminalPane {
                     serial.refresh_ports_for(self.locale);
                     serial.set_note_with_tone(Some(reason.clone()), Tone::Danger);
                 }
+                self.line_sender = None;
                 self.state = PaneState::Failed(SessionFailure::ConnectionFailed { reason });
             }
         }
@@ -6217,6 +6229,7 @@ impl TerminalPane {
                 // confirming it would send bytes to a process that is gone, so the
                 // question ends with the session that asked it (R7).
                 self.set_pending_paste(None);
+                self.line_sender = None;
                 self.state = PaneState::Exited { report };
                 self.automation_session_ended();
                 self.inband_session_ended(shellune_core::TransferFailure::RemoteAborted, cx);
@@ -6255,6 +6268,7 @@ impl TerminalPane {
     fn end_as_lost(&mut self, failure: SessionFailure, cx: &mut Context<Self>) {
         self.discard_protocol_writes();
         self.set_pending_paste(None);
+        self.line_sender = None;
         self.state = PaneState::Lost(failure);
         self.automation_session_ended();
         self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
@@ -6338,7 +6352,7 @@ impl TerminalPane {
             cx.notify();
         }
         if effects.commands_finished > 0 {
-            self.record_finished_blocks_to_history(cx);
+            self.record_finished_blocks_to_history(effects.commands_finished, cx);
         }
         self.refresh_path_completion(cx);
         if let Some(directory) = effects.directory {
@@ -7147,6 +7161,7 @@ impl TerminalPane {
                     // A write that fails happened on a session that was live: the program ran
                     // and the channel is gone, which is a loss and not a launch failure.
                     let failure = self.origin.lost_failure(error);
+                    self.line_sender = None;
                     self.state = PaneState::Lost(failure);
                     self.discard_protocol_writes();
                     self.automation_session_ended();
@@ -8483,44 +8498,61 @@ impl TerminalPane {
     }
 
     /// Emits `PaneRequest::RecordCommandHistory` for newly completed OSC 133/633
-    /// command blocks, excluding alternate screens, hidden-flag password inputs,
-    /// login scripts, and obvious secret-bearing commands (R5).
-    fn record_finished_blocks_to_history(&mut self, cx: &mut Context<Self>) {
+    /// command blocks in chronological order, excluding alternate screens, hidden-flag
+    /// password inputs, login scripts, and obvious secret-bearing commands (R5).
+    fn record_finished_blocks_to_history(
+        &mut self,
+        commands_finished: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let limit = commands_finished.saturating_add(4).min(64);
         if self.alternate_screen() || self.login_script_running() {
+            // Advance past finished blocks emitted during alternate-screen or login-script
+            // execution so suppressed commands cannot be harvested on a later drain.
+            let (_, blocks) = self.core.recent_command_blocks(limit);
+            if let Some(newest) = blocks
+                .rev()
+                .find(|block| !matches!(block.status, shellune_terminal::BlockStatus::Running))
+                && self
+                    .last_recorded_history_block
+                    .is_none_or(|last| newest.id.get() > last.get())
+            {
+                self.last_recorded_history_block = Some(newest.id);
+            }
             return;
         }
-        let (_, blocks) = self.core.recent_command_blocks(4);
-        let newest_finished = blocks
-            .rev()
-            .find(|block| !matches!(block.status, shellune_terminal::BlockStatus::Running));
-        let Some(block) = newest_finished else {
-            return;
+        let fallback_cwd = self.core.directory().map(str::to_owned);
+        let min_id = self.last_recorded_history_block.map(CommandBlockId::get);
+        let pending: Vec<(CommandBlockId, String, Option<String>, Option<i32>)> = {
+            let (_, blocks) = self.core.recent_command_blocks(limit);
+            blocks
+                .filter(|block| !matches!(block.status, shellune_terminal::BlockStatus::Running))
+                .filter(|block| min_id.is_none_or(|last| block.id.get() > last))
+                .map(|block| {
+                    let exit_code = match block.status {
+                        shellune_terminal::BlockStatus::Exited(code) => Some(code),
+                        _ => None,
+                    };
+                    let cwd = block.cwd.clone().or_else(|| fallback_cwd.clone());
+                    (block.id, block.command.trim().to_owned(), cwd, exit_code)
+                })
+                .collect()
         };
-        if self.last_recorded_history_block == Some(block.id) {
-            return;
+        for (id, cmd, cwd, exit_code) in pending {
+            self.last_recorded_history_block = Some(id);
+            if self.last_reviewed_history_block == Some(id) {
+                continue;
+            }
+            if cmd.is_empty() || looks_like_secret_command(&cmd) {
+                continue;
+            }
+            cx.emit(PaneRequest::RecordCommandHistory {
+                command: cmd,
+                automated: false,
+                cwd,
+                exit_code,
+            });
         }
-        self.last_recorded_history_block = Some(block.id);
-        if self.last_reviewed_history_block == Some(block.id) {
-            return;
-        }
-        let cmd = block.command.trim();
-        if cmd.is_empty() || looks_like_secret_command(cmd) {
-            return;
-        }
-        let exit_code = match block.status {
-            shellune_terminal::BlockStatus::Exited(code) => Some(code),
-            _ => None,
-        };
-        let cwd = block
-            .cwd
-            .clone()
-            .or_else(|| self.core.directory().map(str::to_owned));
-        cx.emit(PaneRequest::RecordCommandHistory {
-            command: cmd.to_owned(),
-            automated: false,
-            cwd,
-            exit_code,
-        });
     }
 
     fn eligible_path_completion_token(&self) -> Option<shellune_terminal::PathCompletionToken> {
@@ -12176,7 +12208,7 @@ impl TerminalPane {
                 crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale)
                     .history_open_menu,
                 Icon::Clock,
-                None,
+                self.shortcuts.command_history.clone(),
                 "terminal.menu.command_history",
             ),
             ContextCommand::CustomHighlights => (
@@ -13448,6 +13480,7 @@ impl TerminalPane {
     /// a terminal that is over still answers.
     #[cfg(test)]
     pub fn end_for_test(&mut self, cx: &mut Context<Self>) {
+        self.line_sender = None;
         self.state = PaneState::Lost(SessionFailure::ConnectionFailed {
             reason: "the connection was lost".to_owned(),
         });

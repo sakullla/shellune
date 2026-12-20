@@ -7607,6 +7607,29 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Stops any active segmented line-by-line snippet sender on terminal panes that
+    /// are no longer the active foreground session (R6).
+    pub(super) fn stop_inactive_line_senders(&self, cx: &mut Context<Self>) {
+        let keep = self
+            .shows_terminal(self.workspace.destination())
+            .then_some(self.active)
+            .flatten();
+        for open in &self.panes {
+            if Some(open.tag.session) == keep {
+                continue;
+            }
+            let Some(pane) = open.content.terminal() else {
+                continue;
+            };
+            if pane.read(cx).line_sender_progress().is_some() {
+                let pane = pane.clone();
+                pane.update(cx, |pane, cx| {
+                    pane.stop_line_sender(cx);
+                });
+            }
+        }
+    }
+
     /// Takes the keyboard to the terminal of one session.
     ///
     /// Focusing through the active window fails when there is none to borrow - a
@@ -7614,6 +7637,7 @@ impl ShelluneView {
     /// window is busy with the event that started it - so the next draw also gives
     /// the terminal the keyboard with its own window.
     fn focus_pane(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.stop_inactive_line_senders(cx);
         // A terminal and a desktop surface both take the keyboard; which one it is
         // only decides whose handle is asked.
         let Some(handle) = self.work_focus_for(id, cx) else {
@@ -8917,6 +8941,7 @@ impl ShelluneView {
             terminal::PaneRequest::OpenSnippets => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 self.open_snippets(false, cx);
                 return;
@@ -8924,6 +8949,7 @@ impl ShelluneView {
             terminal::PaneRequest::SendSelectionToAi(text) => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 self.attach_selection_text_to_ai(text, cx);
                 return;
@@ -8936,6 +8962,7 @@ impl ShelluneView {
             } => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 if self.ai_enabled {
                     self.ai_attach_command_block(
@@ -8959,6 +8986,7 @@ impl ShelluneView {
             } => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 self.ai_inline_command(id, pane.clone(), request, prompt, cancel, cx);
                 return;
@@ -8978,6 +9006,7 @@ impl ShelluneView {
             } => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 self.ai_ask_about_block(
                     shellune_ai::CommandBlockContext {
@@ -8995,6 +9024,7 @@ impl ShelluneView {
             terminal::PaneRequest::SaveSelectionToNote(text) => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 if self.notes_enabled {
                     self.open_note_draft_from_terminal_selection(text, cx);
@@ -9009,6 +9039,7 @@ impl ShelluneView {
             } => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 if self.notes_enabled {
                     self.open_note_draft_from_command_block(command, output, exit_code, cwd, cx);
@@ -9284,6 +9315,7 @@ impl ShelluneView {
                 .get(index)
                 .or_else(|| self.panes.last())
                 .map(|open| open.tag.session);
+            self.stop_inactive_line_senders(cx);
             if let Some(next) = self.active {
                 self.focus_pane(next, cx);
             }
@@ -9315,6 +9347,7 @@ impl ShelluneView {
                 }
                 self.focus_attempt(id, cx);
             }
+            self.stop_inactive_line_senders(cx);
             return;
         }
         if (self.form_session.is_some() && self.form_session != Some(id))
@@ -9328,6 +9361,7 @@ impl ShelluneView {
         self.session_terminal = true;
         self.security_popover_open = false;
         self.security_reset_reveal();
+        self.stop_inactive_line_senders(cx);
         self.cancel_pending_previews_except(Some(id), cx);
         // Hosts and transfers are context panels. Coming back from one of them lands
         // on the workspace, which shows whichever session was selected.
@@ -10697,6 +10731,7 @@ impl ShelluneView {
 
         if !self.workspace.layout().has_tabs() {
             self.active = None;
+            self.stop_inactive_line_senders(cx);
             self.session_terminal = false;
             if self.workspace.destination() == Destination::LocalShells {
                 self.workspace.select(Destination::Hosts);
@@ -11953,6 +11988,7 @@ impl ShelluneView {
                 self.park_focused_form();
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 // The last screen stays under the banner that says the session is
                 // coming back, until the new terminal takes its place (ADR-6).
@@ -11978,6 +12014,7 @@ impl ShelluneView {
                 self.park_focused_form();
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 self.end_session_resources(id, ResourceEnd::Restarted, cx);
                 self.drop_pane(id, cx);
@@ -11999,6 +12036,7 @@ impl ShelluneView {
                 self.park_focused_form();
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 self.end_session_resources(id, ResourceEnd::Restarted, cx);
                 self.drop_pane(id, cx);
@@ -12017,6 +12055,7 @@ impl ShelluneView {
                 self.park_focused_form();
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
                 }
                 self.telnet_attempts
                     .retain(|pending| pending.session() != id);
@@ -12249,6 +12288,7 @@ impl ShelluneView {
             self.drop_ai_pickers();
         }
         self.workspace.select(destination);
+        self.stop_inactive_line_senders(cx);
         self.monitor_sync_polling(true, cx);
         self.workspace.set_context(match destination {
             Destination::Hosts => shellune_core::PanelSection::Hosts,
@@ -12331,6 +12371,7 @@ impl ShelluneView {
             self.keys_capture_cancel(cx);
         }
         self.workspace.select(destination);
+        self.stop_inactive_line_senders(cx);
         self.monitor_sync_polling(true, cx);
         self.workspace
             .set_context(shellune_core::PanelSection::None);
@@ -15188,6 +15229,7 @@ impl ShelluneView {
             self.form_session = Some(id);
         }
         self.active = Some(id);
+        self.stop_inactive_line_senders(cx);
         self.showing_connection_form = true;
         self.session_terminal = true;
         self.security_reset_reveal();
@@ -15466,6 +15508,7 @@ impl ShelluneView {
         }
         self.form_session = Some(new_id);
         self.active = Some(new_id);
+        self.stop_inactive_line_senders(cx);
         self.workspace.layout_mut().focus_session(new_id);
         self.checkpoint_layout();
         self.connect_when_ready(host, cx);
@@ -16129,6 +16172,7 @@ impl ShelluneView {
         self.form_session = Some(id);
         if !background {
             self.active = Some(id);
+            self.stop_inactive_line_senders(cx);
         }
         self.ensure_form_attempt(id, &host);
         if let Some(panel) = self.remote.as_mut() {
@@ -16312,6 +16356,7 @@ impl ShelluneView {
         self.form_session = Some(id);
         if !background {
             self.active = Some(id);
+            self.stop_inactive_line_senders(cx);
         }
         self.attempts.retain(|attempt| attempt.id != id);
         self.attempts.push(Attempt {
@@ -16782,6 +16827,7 @@ impl ShelluneView {
                 self.showing_connection_form = false;
             }
             self.active = Some(id);
+            self.stop_inactive_line_senders(cx);
             self.start_pending_forwards_for(id, pending_rules, cx);
             self.present_forwards(cx);
             return;
@@ -18047,6 +18093,7 @@ impl ShelluneView {
     fn show_terminal_start(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.security_reset_reveal();
         self.active = Some(id);
+        self.stop_inactive_line_senders(cx);
         self.workspace.layout_mut().focus_session(id);
         self.workspace.select(Destination::LocalShells);
         self.session_terminal = true;
@@ -18584,6 +18631,7 @@ impl ShelluneView {
     /// layout rather than from the focused session, so a split tab is cleared as a whole
     /// as soon as it is on screen.
     fn clear_viewed_attention(&mut self, cx: &mut Context<Self>) {
+        self.stop_inactive_line_senders(cx);
         if !self.terminal_on_screen() {
             return;
         }
@@ -36703,6 +36751,15 @@ impl Render for ShelluneView {
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &keymap::OpenCommandHistory, _window, cx| {
+                    if this.command_history_modal.is_some() {
+                        this.close_command_history_modal(cx);
+                    } else {
+                        this.open_command_history_modal(cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
                 if let Some(id) = this.active {
                     this.request_close_session(id, cx);

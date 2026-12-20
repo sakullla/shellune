@@ -761,7 +761,7 @@ impl ShelluneView {
                 group: Group::Actions,
                 title: ops.history_title.to_owned(),
                 detail: ops.history_subtitle.to_owned(),
-                shortcut: None,
+                shortcut: self.keymap.label("history.open"),
                 icon: Icon::Clock,
                 current: self.command_history_modal.is_some(),
             });
@@ -4703,6 +4703,8 @@ impl ShelluneView {
 
     /// Opens the device-local cross-session command history fuzzy search overlay (R5).
     pub(super) fn open_command_history_modal(&mut self, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.tab_list_open = false;
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let search = cx.new(|cx| {
             let mut field = TextField::new(ops.history_search_placeholder, cx);

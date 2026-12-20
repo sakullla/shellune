@@ -884,6 +884,7 @@ impl ShelluneView {
     ) {
         if self.workspace.layout_mut().focus_session(id) {
             self.active = Some(id);
+            self.stop_inactive_line_senders(cx);
         }
         self.open_snippet_picker(cx);
     }

@@ -54,6 +54,7 @@ gpui::actions!(
         OpenTabsOverview,
         FocusTabStrip,
         ToggleBroadcast,
+        OpenCommandHistory,
         HostsPageNew
     ]
 );
@@ -708,6 +709,13 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "Return from MCP approval banner",
         name_zh: "从 MCP 审批横幅反向切回焦点",
         defaults: &[DefaultKey::Literal("shift-f6")],
+    },
+    ActionSpec {
+        id: "history.open",
+        context: Context::Shell,
+        name_en: "Command history search",
+        name_zh: "搜索命令历史",
+        defaults: &[DefaultKey::Modifier("shift-h")],
     },
     ActionSpec {
         id: "terminal.search",
@@ -1526,6 +1534,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "notes.toggle_preview" => KeyBinding::new(keystroke, NotesTogglePreview, context),
         "mcp.approval_focus" => KeyBinding::new(keystroke, McpApprovalFocus, context),
         "mcp.approval_focus_prev" => KeyBinding::new(keystroke, McpApprovalFocusPrev, context),
+        "history.open" => KeyBinding::new(keystroke, OpenCommandHistory, context),
         "terminal.search" => KeyBinding::new(keystroke, TerminalSearch, context),
         "terminal.copy" => KeyBinding::new(keystroke, TerminalCopy, context),
         "terminal.paste" => KeyBinding::new(keystroke, TerminalPaste, context),
@@ -2512,6 +2521,34 @@ mod tests {
             );
             assert!(keymap.keystroke("nav.ai").is_some());
             assert!(keymap.keystroke("nav.notes").is_some());
+        }
+    }
+
+    #[test]
+    fn command_history_shortcut_is_bound_across_platforms_without_conflicts() {
+        let spec = action("history.open").expect("history.open is in the catalogue");
+        assert_eq!(spec.context, Context::Shell);
+        for (platform, expected) in [
+            (Platform::MacOs, "cmd-shift-h"),
+            (Platform::Windows, "ctrl-shift-h"),
+            (Platform::Linux, "ctrl-shift-h"),
+        ] {
+            let mut keymap = Keymap::defaults(platform);
+            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
+            assert_eq!(
+                keymap.keystroke("history.open"),
+                Some(expected),
+                "{platform:?}"
+            );
+            let rebound = if platform == Platform::MacOs {
+                "alt-cmd-shift-h"
+            } else {
+                "ctrl-alt-shift-h"
+            };
+            assert_eq!(keymap.set("history.open", rebound), Ok(()));
+            assert_eq!(keymap.keystroke("history.open"), Some(rebound));
+            keymap.unbind("history.open");
+            assert!(keymap.is_unbound("history.open"));
         }
     }
 }

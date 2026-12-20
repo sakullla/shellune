@@ -527,6 +527,7 @@ fn custom_highlight_rules_reject_bad_regex_broadcast_live_and_round_trip_json(
         vec![stored_host("app-1", "10.0.2.1", 22, "ops", None)],
     );
     let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let _session = live_remote(cx, &view);
 
     cx.update(|_w, app| {
@@ -944,7 +945,271 @@ fn home_quick_connect_previews_valid_ssh_command_and_blocks_injected_string(
 }
 
 // ---------------------------------------------------------------------------
-// 11. R9: Bilingual copy completeness
+// 11. R5 & R6 Rework Regressions: History shortcut, LineSender stop on switch,
+//     and multi-command batch history capture
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn command_history_modal_opens_via_keyboard_shortcut_and_displays_binding_in_palette_and_menu(
+    app_cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t8-history-shortcut");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let host = stored_host("prod-app", "10.0.5.1", 22, "ops", None);
+    let host_id = host.id();
+    seed(&dir.store(), vec![host]);
+
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let _session = live_remote(cx, &view);
+
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.record_command_history_for_test(
+                CommandHistoryEntry::new(
+                    "uptime",
+                    Some(host_id),
+                    Some("prod-app".to_owned()),
+                    CommandHistorySource::Manual,
+                    1_700_000_010,
+                ),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    // TerminalShortcuts carries the active formatted shortcut label for the context menu.
+    let expected_shortcut = crate::app::keymap::Keymap::defaults(Platform::current())
+        .label("history.open")
+        .expect("history.open has a default shortcut");
+    assert_eq!(
+        TerminalShortcuts::of(&crate::app::keymap::Keymap::defaults(Platform::current()))
+            .command_history
+            .as_deref(),
+        Some(expected_shortcut.as_str())
+    );
+
+    // Pressing the platform default keystroke from inside the live terminal opens the modal.
+    assert!(cx.debug_bounds("history.row.0").is_none());
+    #[cfg(target_os = "macos")]
+    cx.simulate_keystrokes("cmd-shift-h");
+    #[cfg(not(target_os = "macos"))]
+    cx.simulate_keystrokes("ctrl-shift-h");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("history.row.0").is_some(),
+        "default command history shortcut must open CommandHistoryModal from a live terminal"
+    );
+
+    // Pressing the shortcut again toggles the modal closed.
+    #[cfg(target_os = "macos")]
+    cx.simulate_keystrokes("cmd-shift-h");
+    #[cfg(not(target_os = "macos"))]
+    cx.simulate_keystrokes("ctrl-shift-h");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("history.row.0").is_none(),
+        "pressing the command history shortcut again must close CommandHistoryModal"
+    );
+}
+
+#[gpui::test]
+async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect(
+    app_cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t8-snippet-switch-stop");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("srv-a", "10.0.6.1", 22, "ops", None)],
+    );
+    let mut sbook = SnippetBook::new();
+    let sid = sbook
+        .create("Three Steps", "echo one\necho two\necho three")
+        .expect("create snippet");
+    sbook
+        .set_send_options(sid, SnippetSendMode::LineByLine, Some(300))
+        .expect("set line-by-line");
+    SnippetStore::at(&dir.path)
+        .save(&sbook)
+        .expect("save snippets");
+
+    let (view, vcx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    let session_a = live_remote(vcx, &view);
+    let session_b = live_remote_second(vcx, &view, session_a);
+
+    // Activate session A and start segmented line-by-line send via quick bar.
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.activate_in(session_a, window, cx);
+            view.toggle_snippet_quick_bar_for_test(cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let before_a = session_sent_bytes(vcx, &view, session_a);
+    click(vcx, "terminal.snippet_quick_bar.item.0");
+    vcx.run_until_parked();
+    click(vcx, "terminal.paste.confirm");
+    vcx.run_until_parked();
+
+    // Line 1 sent immediately; line_sender is active on session A.
+    let sent_a_1 =
+        String::from_utf8_lossy(&session_sent_bytes(vcx, &view, session_a)[before_a.len()..])
+            .into_owned();
+    assert!(sent_a_1.contains("echo one"), "{sent_a_1:?}");
+    assert!(!sent_a_1.contains("echo two"), "{sent_a_1:?}");
+    let active_before_switch = vcx.update(|_w, app| {
+        view.read(app)
+            .pane_for_test(session_a)
+            .unwrap()
+            .read(app)
+            .line_sender_progress()
+    });
+    assert_eq!(active_before_switch, Some((1, 3)));
+
+    // Switch to session B -> session A's line sender MUST stop immediately!
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| view.activate_in(session_b, window, cx));
+    });
+    vcx.run_until_parked();
+
+    let active_after_switch = vcx.update(|_w, app| {
+        view.read(app)
+            .pane_for_test(session_a)
+            .unwrap()
+            .read(app)
+            .line_sender_progress()
+    });
+    assert_eq!(
+        active_after_switch, None,
+        "switching to another session must immediately halt outgoing line_sender"
+    );
+
+    // Advance clock well past remaining line delays -> session A must NOT receive line 2 or 3.
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1_000));
+    vcx.run_until_parked();
+    let sent_a_after_wait =
+        String::from_utf8_lossy(&session_sent_bytes(vcx, &view, session_a)[before_a.len()..])
+            .into_owned();
+    assert!(
+        !sent_a_after_wait.contains("echo two") && !sent_a_after_wait.contains("echo three"),
+        "background session must not execute remaining lines after switch: {sent_a_after_wait:?}"
+    );
+
+    // Also verify disconnect immediately stops line_sender on session B.
+    let before_b = session_sent_bytes(vcx, &view, session_b);
+    click(vcx, "terminal.snippet_quick_bar.item.0");
+    vcx.run_until_parked();
+    click(vcx, "terminal.paste.confirm");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_w, app| {
+            view.read(app)
+                .pane_for_test(session_b)
+                .unwrap()
+                .read(app)
+                .line_sender_progress()
+        }),
+        Some((1, 3))
+    );
+    vcx.update(|_w, app| {
+        let pane_b = view.read(app).pane_for_test(session_b).unwrap().clone();
+        pane_b.update(app, |pane, cx| pane.end_for_test(cx));
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_w, app| {
+            view.read(app)
+                .pane_for_test(session_b)
+                .unwrap()
+                .read(app)
+                .line_sender_progress()
+        }),
+        None,
+        "session disconnect must immediately clear line_sender"
+    );
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1_000));
+    vcx.run_until_parked();
+    let sent_b_after_end =
+        String::from_utf8_lossy(&session_sent_bytes(vcx, &view, session_b)[before_b.len()..])
+            .into_owned();
+    assert!(
+        !sent_b_after_end.contains("echo two") && !sent_b_after_end.contains("echo three"),
+        "disconnected session must not send remaining lines: {sent_b_after_end:?}"
+    );
+}
+
+#[gpui::test]
+fn multi_block_drain_records_all_finished_commands_in_chronological_order(cx: &mut TestAppContext) {
+    let (pane, vcx) = pane_with("", cx);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let capture = recorded.clone();
+    vcx.update(|_w, app| {
+        app.subscribe(
+            &pane,
+            move |_pane, req: &crate::app::terminal::PaneRequest, _cx| {
+                if let crate::app::terminal::PaneRequest::RecordCommandHistory {
+                    command,
+                    automated: false,
+                    ..
+                } = req
+                {
+                    capture.borrow_mut().push(command.clone());
+                }
+            },
+        )
+        .detach();
+    });
+
+    // Feed four OSC 133 command blocks in a SINGLE output drain batch (including one secret
+    // command in the middle that must still be excluded).
+    let batch = concat!(
+        "\x1b]133;A\x07$ \x1b]133;B\x07echo first\r\n\x1b]133;C\x07first\r\n\x1b]133;D;0\x07",
+        "\x1b]133;A\x07$ \x1b]133;B\x07MYSQL_PWD=secret mysql\r\n\x1b]133;C\x07\x1b]133;D;0\x07",
+        "\x1b]133;A\x07$ \x1b]133;B\x07echo second\r\n\x1b]133;C\x07second\r\n\x1b]133;D;0\x07",
+        "\x1b]133;A\x07$ \x1b]133;B\x07echo third\r\n\x1b]133;C\x07third\r\n\x1b]133;D;0\x07",
+    );
+    vcx.update(|_w, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(batch.as_bytes(), cx)
+        });
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(
+        *recorded.borrow(),
+        vec![
+            "echo first".to_owned(),
+            "echo second".to_owned(),
+            "echo third".to_owned(),
+        ],
+        "all non-secret commands finishing in a single drain must be recorded in order"
+    );
+
+    // A follow-up block must only record the new fourth command without re-emitting earlier ones.
+    let next =
+        "\x1b]133;A\x07$ \x1b]133;B\x07echo fourth\r\n\x1b]133;C\x07fourth\r\n\x1b]133;D;0\x07";
+    vcx.update(|_w, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(next.as_bytes(), cx));
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        *recorded.borrow(),
+        vec![
+            "echo first".to_owned(),
+            "echo second".to_owned(),
+            "echo third".to_owned(),
+            "echo fourth".to_owned(),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12. R9: Bilingual copy completeness
 // ---------------------------------------------------------------------------
 
 #[test]
