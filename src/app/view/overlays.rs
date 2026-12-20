@@ -4697,8 +4697,39 @@ impl ShelluneView {
         .with_cwd(cwd)
         .with_exit_code(exit_code);
         if self.command_history.record(entry) {
-            let _ = self.command_history_store.save(&self.command_history);
+            self.save_command_history_if_safe();
         }
+    }
+
+    /// Persists `command_history` to `command-history.json` only when no read problem
+    /// is active, so a corrupt or newer-version file on disk is never overwritten (R9).
+    pub(super) fn save_command_history_if_safe(&mut self) {
+        if self.command_history_read_problem.is_some() {
+            return;
+        }
+        let _ = self.command_history_store.save(&self.command_history);
+    }
+
+    /// Retries reading `command-history.json` after a load failure. When the file
+    /// becomes readable again, replaces the in-memory stand-in and lifts write
+    /// protection so subsequent commands persist normally (R9).
+    pub(super) fn retry_command_history_read(&mut self, cx: &mut Context<Self>) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        match self.command_history_store.load() {
+            Ok(book) => {
+                self.command_history = book;
+                self.command_history_read_problem = None;
+                if let Some(modal) = self.command_history_modal.as_mut() {
+                    modal.selected = 0;
+                }
+                self.toast(Tone::Positive, ops.history_retry_ok, None, cx);
+            }
+            Err(error) => {
+                self.command_history_read_problem = Some(error.to_string());
+                self.toast(Tone::Warning, ops.history_retry_failed, None, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Opens the device-local cross-session command history fuzzy search overlay (R5).
@@ -5062,6 +5093,35 @@ impl ShelluneView {
             }
         }
 
+        let read_problem_banner = self.command_history_read_problem.as_deref().map(|reason| {
+            let text = copy::fill(ops.history_read_problem, &[("reason", reason.trim())]);
+            components::banner(Tone::Warning, metrics)
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .debug_selector(|| "history.read_problem".to_owned())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(colors::TEXT_PRIMARY))
+                        .child(SharedString::from(text)),
+                )
+                .child(
+                    components::compact_button(ops.history_retry_read, Variant::Secondary, metrics)
+                        .id("history.read_problem.retry")
+                        .debug_selector(|| "history.read_problem.retry".to_owned())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.retry_command_history_read(cx);
+                        })),
+                )
+        });
+
         let body = div()
             .flex()
             .flex_col()
@@ -5069,6 +5129,7 @@ impl ShelluneView {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.command_history_key(event, cx);
             }))
+            .children(read_problem_banner)
             .child(
                 div()
                     .debug_selector(|| "history.search".to_owned())
@@ -5110,7 +5171,7 @@ impl ShelluneView {
                                 .debug_selector(|| "history.clear".to_owned())
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.command_history.clear();
-                                    let _ = this.command_history_store.save(&this.command_history);
+                                    this.save_command_history_if_safe();
                                     let ops = copy::terminal_ops_ux::terminal_ops_ux_for(
                                         this.workspace.locale(),
                                     );
@@ -5913,9 +5974,14 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         if self.command_history.record(entry) {
-            let _ = self.command_history_store.save(&self.command_history);
+            self.save_command_history_if_safe();
             cx.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub fn command_history_read_problem_for_test(&self) -> Option<String> {
+        self.command_history_read_problem.clone()
     }
 
     #[cfg(test)]

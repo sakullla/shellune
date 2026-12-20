@@ -1365,6 +1365,10 @@ pub struct ShelluneView {
     command_history_store: shellune_storage::CommandHistoryStore,
     /// In-memory device-local cross-session command history book (R5).
     command_history: shellune_storage::CommandHistoryBook,
+    /// Non-fatal `command-history.json` read problem when the file on disk was damaged
+    /// or written by a newer build; while set, writes stay in memory only so disk is
+    /// never silently overwritten (R5, R9).
+    command_history_read_problem: Option<String>,
     /// Active cross-session command history fuzzy search overlay (R5).
     command_history_modal: Option<CommandHistoryModal>,
     /// Configured minimum command length for inline history suggestions (R5, device-local).
@@ -3979,7 +3983,13 @@ impl ShelluneView {
             )
         });
         let command_history_store = shellune_storage::CommandHistoryStore::at(store.root());
-        let command_history = command_history_store.load().unwrap_or_default();
+        let (command_history, command_history_read_problem) = match command_history_store.load() {
+            Ok(book) => (book, None),
+            Err(error) => (
+                shellune_storage::CommandHistoryBook::default(),
+                Some(error.to_string()),
+            ),
+        };
         let tool_policy_fields = tool_policy::ToolPolicyFields::new(workspace.locale(), cx);
         let terminal_scrollback_field = cx.new(|cx| {
             TextField::with_text(
@@ -4370,6 +4380,7 @@ impl ShelluneView {
             external_editor_field,
             command_history_store,
             command_history,
+            command_history_read_problem,
             command_history_modal: None,
             history_suggest_min_len: None,
             history_suggest_max_len: None,

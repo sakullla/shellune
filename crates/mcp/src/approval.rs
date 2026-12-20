@@ -741,8 +741,9 @@ fn is_remote_path_not_found(error: &McpBackendError) -> bool {
     match error {
         McpBackendError::InvalidInput { reason } | McpBackendError::Internal { reason } => {
             let lower = reason.to_ascii_lowercase();
-            (lower.contains("path '") && lower.ends_with("' was not found"))
-                || lower.contains("no such file")
+            ((lower.starts_with("remote or local path '") || lower.starts_with("remote path '"))
+                && lower.ends_with("' was not found"))
+                || lower.starts_with("no such file")
         }
         _ => false,
     }
@@ -2862,10 +2863,20 @@ mod sftp_write_diff_tests {
             &SftpWriteDiff::NewFile { lines: 1, bytes: 5 }
         );
 
-        // 7. Permission denied / directory / SFTP unavailable -> ReadFailed (never NewFile or empty diff).
+        // 7. Permission denied / directory / SFTP unavailable -> ReadFailed (never NewFile or empty diff),
+        //    including when the remote path itself literally contains "no such file" or "was not found".
         for error in [
             McpBackendError::Internal {
                 reason: "permission denied accessing '/etc/shadow'".to_owned(),
+            },
+            McpBackendError::Internal {
+                reason: "permission denied accessing '/srv/no such file/app.conf'".to_owned(),
+            },
+            McpBackendError::InvalidInput {
+                reason: "cannot read '/srv/no such file/app.conf'".to_owned(),
+            },
+            McpBackendError::InvalidInput {
+                reason: "permission denied for remote path '/tmp/x' was not found".to_owned(),
             },
             McpBackendError::InvalidInput {
                 reason: "'/etc/nginx' is a directory".to_owned(),
@@ -2884,6 +2895,19 @@ mod sftp_write_diff_tests {
             assert!(failed.diff().is_overwrite_warning());
             assert_eq!(failed.recompute("edited"), *failed.diff());
         }
+
+        // 8. Raw anchored "no such file" error still maps to NewFile.
+        let new_posix = SftpWritePreview::from_read_result(
+            Err(McpBackendError::Internal {
+                reason: "No such file or directory".to_owned(),
+            }),
+            "hello",
+            cap,
+        );
+        assert_eq!(
+            new_posix.diff(),
+            &SftpWriteDiff::NewFile { lines: 1, bytes: 5 }
+        );
     }
 
     #[test]

@@ -1425,6 +1425,205 @@ fn multi_block_drain_records_all_finished_commands_in_chronological_order(cx: &m
     );
 }
 
+fn assert_command_history_write_protected_and_recovers(
+    app_cx: &mut TestAppContext,
+    dir_name: &str,
+    initial_bytes: &[u8],
+) {
+    let dir = TempDir::new(dir_name);
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("prod-web", "10.0.1.1", 22, "ops", None)],
+    );
+    let history_path = CommandHistoryStore::at(&dir.path).path();
+    std::fs::write(&history_path, initial_bytes).expect("seed guarded command-history.json");
+
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    let session = live_remote(cx, &view);
+
+    // 1. Read problem must be captured on load (never silently defaulted).
+    let problem = cx.update(|_w, app| view.read(app).command_history_read_problem_for_test());
+    assert!(
+        problem.is_some(),
+        "expected command_history_read_problem to be set for {dir_name}"
+    );
+    assert_eq!(
+        std::fs::read(&history_path).expect("read on-disk history"),
+        initial_bytes,
+        "loading an unreadable command-history.json must not alter disk"
+    );
+
+    // 2. Recording commands via both live terminal OSC 133 drain and test helper stays in-memory only.
+    cx.update(|_w, app| {
+        let pane = view.read(app).pane_for_test(session).unwrap().clone();
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07uname -a\r\n\x1b]133;C\x07Linux\r\n\x1b]133;D;0\x07",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.record_command_history_for_test(
+                CommandHistoryEntry::new(
+                    "systemctl status nginx",
+                    None,
+                    Some("prod-web".to_owned()),
+                    CommandHistorySource::Manual,
+                    1_700_000_010,
+                ),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|_w, app| view.read(app).command_history_entries_for_test().len()),
+        2,
+        "in-memory history should still record commands while disk is protected"
+    );
+    assert_eq!(
+        std::fs::read(&history_path).expect("read after record"),
+        initial_bytes,
+        "recording commands must leave corrupt/future-version command-history.json byte-for-byte untouched"
+    );
+
+    // 3. Opening the overlay shows the warning banner and retry button (including at 720x480).
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.update(|_w, app| view.update(app, |view, cx| view.open_command_history_for_test(cx)));
+    cx.run_until_parked();
+    let banner_bounds = bounds_of(cx, "history.read_problem");
+    let retry_bounds = bounds_of(cx, "history.read_problem.retry");
+    assert_fits_inside(
+        banner_bounds,
+        size(px(720.0), px(480.0)),
+        "history.read_problem",
+    );
+    assert_fits_inside(
+        retry_bounds,
+        size(px(720.0), px(480.0)),
+        "history.read_problem.retry",
+    );
+
+    // 4. Clicking Clear clears in-memory history ONLY and leaves disk byte-for-byte untouched.
+    click(cx, "history.clear");
+    assert_eq!(
+        cx.update(|_w, app| view.read(app).command_history_entries_for_test().len()),
+        0
+    );
+    assert_eq!(
+        std::fs::read(&history_path).expect("read after clear"),
+        initial_bytes,
+        "clicking Clear must leave corrupt/future-version command-history.json byte-for-byte untouched"
+    );
+
+    // 5. Clicking Retry while the file is still broken keeps write protection active.
+    click(cx, "history.read_problem.retry");
+    assert!(
+        cx.update(|_w, app| view
+            .read(app)
+            .command_history_read_problem_for_test()
+            .is_some()),
+        "retry while still unreadable must keep command_history_read_problem set"
+    );
+    assert_eq!(
+        std::fs::read(&history_path).expect("read after failed retry"),
+        initial_bytes
+    );
+
+    // 6. Repair the file on disk with a valid v1 book, click Retry, verify reload and resumed persistence.
+    let mut repaired = shellune_storage::CommandHistoryBook::new();
+    repaired.record(CommandHistoryEntry::new(
+        "uptime",
+        None,
+        Some("prod-web".to_owned()),
+        CommandHistorySource::Manual,
+        1_700_000_020,
+    ));
+    CommandHistoryStore::at(&dir.path)
+        .save(&repaired)
+        .expect("write repaired command-history.json");
+
+    click(cx, "history.read_problem.retry");
+    assert!(
+        cx.update(|_w, app| view
+            .read(app)
+            .command_history_read_problem_for_test()
+            .is_none()),
+        "successful retry must clear command_history_read_problem"
+    );
+    let loaded_entries = cx.update(|_w, app| view.read(app).command_history_entries_for_test());
+    assert_eq!(loaded_entries.len(), 1);
+    assert_eq!(loaded_entries[0].command, "uptime");
+    assert!(
+        cx.debug_bounds("history.row.0").is_some(),
+        "reloaded command entry should render in the command history modal"
+    );
+
+    // New commands now persist to disk again.
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.record_command_history_for_test(
+                CommandHistoryEntry::new(
+                    "free -m",
+                    None,
+                    Some("prod-web".to_owned()),
+                    CommandHistorySource::Manual,
+                    1_700_000_030,
+                ),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let persisted = CommandHistoryStore::at(&dir.path)
+        .load()
+        .expect("load after recovery");
+    assert_eq!(persisted.len(), 2);
+
+    // A fresh window after recovery opens cleanly without the warning banner.
+    let (restarted_view, restarted_cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    restarted_cx.update(|_w, app| {
+        restarted_view.update(app, |view, cx| view.open_command_history_for_test(cx));
+    });
+    restarted_cx.run_until_parked();
+    assert!(
+        restarted_cx.debug_bounds("history.read_problem").is_none(),
+        "restarted window must not show read-problem banner after recovery"
+    );
+    assert!(
+        restarted_cx.debug_bounds("history.row.1").is_some(),
+        "restarted window should display both recovered and newly persisted commands"
+    );
+}
+
+#[gpui::test]
+fn corrupt_command_history_file_is_preserved_byte_for_byte_and_recovers_on_retry(
+    app_cx: &mut TestAppContext,
+) {
+    assert_command_history_write_protected_and_recovers(
+        app_cx,
+        "t8-cmd-history-corrupt",
+        b"{ not valid json !!!",
+    );
+}
+
+#[gpui::test]
+fn future_version_command_history_file_is_preserved_byte_for_byte_and_recovers_on_retry(
+    app_cx: &mut TestAppContext,
+) {
+    assert_command_history_write_protected_and_recovers(
+        app_cx,
+        "t8-cmd-history-future",
+        br#"{"version": 99, "entries": []}"#,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 12. R9: Bilingual copy completeness
 // ---------------------------------------------------------------------------
