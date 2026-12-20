@@ -25,7 +25,7 @@ use shellune_core::{
 };
 use shellune_mcp::{
     ApprovalContext, ApprovalOperation, ApprovalRiskAssessment, ApprovalRiskLevel,
-    ExecuteCommandOptions,
+    ExecuteCommandOptions, SftpWriteDiff, SftpWritePreview,
 };
 use shellune_storage::{
     AiConversation, AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiMessageRole,
@@ -920,6 +920,10 @@ pub struct AiPendingToolApproval {
     pub context: ApprovalContext,
     /// Live risk assessment (re-evaluated whenever the user edits the payload).
     pub risk: ApprovalRiskAssessment,
+    /// Optional preflight SFTP write diff preview + original remote baseline for live re-diff (R7).
+    pub sftp_write_preview: Option<SftpWritePreview>,
+    /// Current structured SFTP write diff (recomputed live when editing `SftpWriteFile`, R7).
+    pub sftp_write_diff: Option<SftpWriteDiff>,
     /// Optional execution options (e.g. wait-for-completion for `execute_terminal_command`).
     pub execute_options: Option<ExecuteCommandOptions>,
     /// Inline payload editor for editable operations (`insert_terminal_text`,
@@ -1320,11 +1324,19 @@ pub struct AiPanelState {
     pub slash_highlight: usize,
     /// Composer text for which the user explicitly dismissed the `/` slash menu with Escape.
     pub slash_dismissed_text: Option<String>,
+    /// Highlighted row inside the `@` multi-context mention popover (R7).
+    pub mention_highlight: usize,
+    /// Composer text for which the user explicitly dismissed the `@` mention menu with Escape.
+    pub mention_dismissed_text: Option<String>,
+    /// Scroll handle for the `@` mention popover list (R7).
+    pub mention_scroll: ScrollHandle,
     /// Last observed non-empty state of `prompt`, so typing normal text does not trigger
     /// full-window re-renders on every keystroke.
     pub prompt_has_text: bool,
     /// Last observed `/` slash-command active state of `prompt`.
     pub prompt_slash_active: bool,
+    /// Last observed `@` mention active state of `prompt` (R7).
+    pub prompt_mention_active: bool,
     /// Multi-line prompt composer (lazily created with GPUI context).
     pub prompt: Option<Entity<TextArea>>,
     /// Concurrent in-flight streaming requests, keyed by `conversation_id` (R4).
@@ -1426,8 +1438,12 @@ impl AiPanelState {
             preview_chip: None,
             slash_highlight: 0,
             slash_dismissed_text: None,
+            mention_highlight: 0,
+            mention_dismissed_text: None,
+            mention_scroll: ScrollHandle::new(),
             prompt_has_text: false,
             prompt_slash_active: false,
+            prompt_mention_active: false,
             prompt: None,
             streams: HashMap::new(),
             next_request_id: 1,
@@ -1745,6 +1761,46 @@ impl AiPanelState {
     }
 }
 
+/// Parsed trailing `@query` mention token in the AI prompt composer (R7).
+///
+/// Only triggers when `@` sits at index 0 or immediately after whitespace so
+/// ordinary email addresses (`user@example.com`) and SSH targets
+/// (`root@10.0.0.1`) never falsely open the mention menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiMentionToken {
+    /// Byte offset of `@` in the composer text.
+    pub start: usize,
+    /// Search query immediately following `@` (no whitespace, no extra `@`).
+    pub query: String,
+}
+
+/// Extracts an active trailing `@query` mention token from `text`, if any (R7).
+#[must_use]
+pub fn parse_ai_mention_token(text: &str) -> Option<AiMentionToken> {
+    if text.is_empty() || text.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let token_start = text.rfind(char::is_whitespace).map_or(0, |ws_idx| {
+        ws_idx + text[ws_idx..].chars().next().map_or(1, char::len_utf8)
+    });
+    let token = &text[token_start..];
+    let query = token.strip_prefix('@')?;
+    if query.contains('@') {
+        return None;
+    }
+    Some(AiMentionToken {
+        start: token_start,
+        query: query.to_owned(),
+    })
+}
+
+/// Removes the active `@query` mention token from `text` after a candidate is selected.
+#[must_use]
+pub fn strip_ai_mention_token(text: &str, token: &AiMentionToken) -> String {
+    let prefix = text.get(..token.start).unwrap_or(text);
+    prefix.to_owned()
+}
+
 /// Allocates a fresh unique `"thread:<uuid>"` identifier without persisting yet (R4).
 #[must_use]
 pub fn new_draft_thread_id() -> String {
@@ -1935,9 +1991,13 @@ fn chips_same_identity(a: &ContextChip, b: &ContextChip) -> bool {
             ContextChip::SelectedTerminalText { text: y, .. },
         ) => x == y,
         (
-            ContextChip::RecentTerminalOutput { text: x, .. },
-            ContextChip::RecentTerminalOutput { text: y, .. },
-        ) => x == y,
+            ContextChip::RecentTerminalOutput {
+                label: lx, text: x, ..
+            },
+            ContextChip::RecentTerminalOutput {
+                label: ly, text: y, ..
+            },
+        ) => lx == ly && x == y,
         _ => false,
     }
 }
@@ -2136,5 +2196,53 @@ mod tests {
         assert!(!AiSurfaceMode::Modal.fills_height());
         assert!(!AiSurfaceMode::Modal.is_fullscreen());
         assert!(AiSurfaceMode::Modal.shows_inline_thread_switcher());
+    }
+
+    #[test]
+    fn parse_ai_mention_token_triggers_at_line_start_or_after_whitespace_and_ignores_emails() {
+        // Line start
+        let at = parse_ai_mention_token("@").expect("bare @");
+        assert_eq!(at.start, 0);
+        assert_eq!(at.query, "");
+        assert_eq!(strip_ai_mention_token("@", &at), "");
+
+        let query = parse_ai_mention_token("@prod-web").expect("@query");
+        assert_eq!(query.start, 0);
+        assert_eq!(query.query, "prod-web");
+        assert_eq!(strip_ai_mention_token("@prod-web", &query), "");
+
+        // After space / newline / tab / full-width CJK space
+        let after_space = parse_ai_mention_token("compare @db").expect("after space");
+        assert_eq!(after_space.start, 8);
+        assert_eq!(after_space.query, "db");
+        assert_eq!(
+            strip_ai_mention_token("compare @db", &after_space),
+            "compare "
+        );
+
+        let after_newline = parse_ai_mention_token("first line\n@nginx").expect("after newline");
+        assert_eq!(after_newline.start, 11);
+        assert_eq!(after_newline.query, "nginx");
+        assert_eq!(
+            strip_ai_mention_token("first line\n@nginx", &after_newline),
+            "first line\n"
+        );
+
+        let after_cjk_space = parse_ai_mention_token("查看\u{3000}@日志").expect("after CJK space");
+        assert_eq!(after_cjk_space.query, "日志");
+        assert_eq!(
+            strip_ai_mention_token("查看\u{3000}@日志", &after_cjk_space),
+            "查看\u{3000}"
+        );
+
+        // Emails, SSH targets, trailing space, slash commands, double @ must NOT trigger
+        assert_eq!(parse_ai_mention_token(""), None);
+        assert_eq!(parse_ai_mention_token("user@example.com"), None);
+        assert_eq!(parse_ai_mention_token("contact ops@example.com"), None);
+        assert_eq!(parse_ai_mention_token("ssh root@10.0.0.1"), None);
+        assert_eq!(parse_ai_mention_token("@prod "), None);
+        assert_eq!(parse_ai_mention_token("@@double"), None);
+        assert_eq!(parse_ai_mention_token("@a@b"), None);
+        assert_eq!(parse_ai_mention_token("/explain"), None);
     }
 }

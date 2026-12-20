@@ -1,0 +1,799 @@
+//! Integration and regression tests for T9 (R7, R9, R10):
+//! - AI `@` multi-context mention popover in both side panel and full-screen AI workspace
+//!   (upward-anchored above bottom composer, searchable across other active sessions' recent
+//!   output, current command blocks, Runbook notes, and desensitized host info; redacts
+//!   secrets on attached chips; ignores email addresses & SSH targets; dismisses on Escape)
+//! - Built-in AI `SftpWriteFile` approval card line-level `SftpWriteDiff` preview (Modified,
+//!   NewFile, BinaryOrTooLarge, ReadFailed, live re-diff on inline edit, high-risk `/etc/*`
+//!   recheck, and zero writes on Deny)
+//! - External MCP `sftp_write_file` approval banner line-level `SftpWriteDiff` preview (all
+//!   variants, live re-diff on inline edit, control/bidi sanitization, and Deny -> zero write)
+//! - Matrix verification across `1120x720` & `720x480`, EN & ZH, Dark & Light themes, plus
+//!   R10 exclusion checks.
+
+use super::*;
+use crate::app::theme::ThemeChoice;
+use shellune_core::NoteScope;
+use shellune_mcp::{
+    ApprovalContext, ApprovalDecision, ApprovalGate as _, ApprovalOperation, ApprovalRequest,
+    EditedApprovalPayload, McpCallerInfo, SftpWriteDiff, SftpWritePreview, approval_channel,
+};
+
+const MENTION_SECRET: &str = "sk-proj-AbCdEf0123456789XyZaBcDeF";
+
+fn connect_host_index(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    index: usize,
+    banner: &[u8],
+) -> SessionId {
+    click(cx, "nav.hosts");
+    let selector = match index {
+        0 => "hosts.connect.0",
+        1 => "hosts.connect.1",
+        _ => panic!("unsupported host index {index}"),
+    };
+    click(cx, selector);
+    let data = banner.to_vec();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![
+                    shellune_ssh::RemoteEvent::Connected,
+                    shellune_ssh::RemoteEvent::Data(data),
+                ],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.pump_remote_once(cx);
+        });
+    });
+    cx.run_until_parked();
+    let session = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("connected session");
+    cx.update(|_window, app| {
+        if let Some(pane) = view.read(app).pane_for_test(session).cloned() {
+            pane.update(app, |pane, cx| {
+                pane.set_presentation(TerminalMode::Integrated, cx);
+            });
+        }
+    });
+    cx.run_until_parked();
+    session
+}
+
+fn focus_ai_prompt(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_ai_prompt_for_test(window, cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn refresh_frame(cx: &mut VisualTestContext) {
+    cx.refresh().expect("refresh test window");
+    cx.run_until_parked();
+}
+
+fn set_ai_prompt_text(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, text: &str) {
+    focus_ai_prompt(cx, view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test(text, cx);
+        });
+    });
+    refresh_frame(cx);
+}
+
+fn feed_session(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    session: SessionId,
+    bytes: &[u8],
+) {
+    cx.update(|_window, app| {
+        if let Some(pane) = view.read(app).pane_for_test(session).cloned() {
+            pane.update(app, |pane, cx| pane.feed_for_test(bytes, cx));
+        }
+    });
+    redraw(cx);
+}
+
+#[gpui::test]
+fn ai_mention_menu_anchors_upward_supports_cross_session_block_note_host_and_redacts_secrets(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-ai-mention-cross-session");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let host_a = stored_host("web-a", "10.0.1.10", 22, "deploy", Some("prod"));
+    let host_b = stored_host("db-b", "10.0.1.20", 22, "ops", Some("prod"));
+    seed(&dir.store(), vec![host_a, host_b]);
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    // Seed one Runbook note on disk before opening the window.
+    let mut note_book = shellune_core::NoteBook::new();
+    note_book
+        .create(
+            "Nginx Incident Runbook",
+            vec!["nginx".to_owned()],
+            NoteScope::Global,
+            "Check upstream keepalive timeouts and reload nginx.",
+            1_700_000_000,
+        )
+        .expect("create note");
+    shellune_storage::NoteStore::at(dir.path())
+        .save(&note_book)
+        .expect("save note store");
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    // Connect Host B first, feed recent output containing a secret token.
+    let session_b = connect_host_index(cx, &view, 1, b"db-b ready\r\n");
+    feed_session(
+        cx,
+        &view,
+        session_b,
+        format!("postgres error: upstream auth token {MENTION_SECRET}\r\n").as_bytes(),
+    );
+
+    // Connect Host A (becomes active) and feed an OSC 133 command block.
+    let session_a = connect_host_index(cx, &view, 0, b"web-a ready\r\n");
+    feed_session(
+        cx,
+        &view,
+        session_a,
+        &block_bytes(
+            "nginx -t",
+            "syntax error in /etc/nginx/nginx.conf",
+            "133;D;1",
+        ),
+    );
+
+    // Open AI side panel on Host A.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    redraw(cx);
+
+    // Typing `@` at line start opens the upward-anchored mention popover with all 4 categories.
+    set_ai_prompt_text(cx, &view, "@");
+    let menu_bounds = bounds_of(cx, "ai.mention_menu");
+    let composer_bounds = bounds_of(cx, "ai.composer");
+    assert!(
+        menu_bounds.bottom() <= composer_bounds.top(),
+        "mention menu ({menu_bounds:?}) must anchor upward above bottom composer ({composer_bounds:?})"
+    );
+    let items = cx.update(|_window, app| view.read(app).ai_mention_items_for_test(app));
+    assert!(
+        items
+            .iter()
+            .any(|(sel, title)| sel.starts_with("ai.mention.session.") && title.contains("db-b")),
+        "expected other active session db-b in mention items: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(sel, title)| sel.starts_with("ai.mention.block.") && title.contains("nginx -t")),
+        "expected current command block in mention items: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(sel, title)| sel.starts_with("ai.mention.note.")
+                && title.contains("Nginx Incident Runbook")),
+        "expected Runbook note in mention items: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(sel, title)| sel.starts_with("ai.mention.host.") && title.contains("web-a")),
+        "expected desensitized host info in mention items: {items:?}"
+    );
+
+    // Search for `db-b` and press Enter to attach other session's recent output chip.
+    set_ai_prompt_text(cx, &view, "Compare @db-b");
+    assert!(cx.debug_bounds("ai.mention_menu").is_some());
+    cx.simulate_keystrokes("enter");
+    refresh_frame(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_mention_items_for_test(app).is_empty()),
+        "mention menu closes after selection"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("Compare ".to_owned()),
+        "only the trailing @query token is removed"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+
+    // Search for the Runbook note and click it.
+    set_ai_prompt_text(cx, &view, "Compare with @Runbook");
+    click(cx, "ai.mention.note.0");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        2
+    );
+
+    // Also attach desensitized host info via Tab key.
+    set_ai_prompt_text(cx, &view, "Compare with @10.0.1.10");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        3
+    );
+
+    // Send the prompt to MockAiServer and verify cross-session output + note + host are
+    // included while the secret from db-b is redacted and credentials are absent.
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Analyzed both hosts and runbook."],
+    ));
+    set_ai_prompt_text(cx, &view, "Diagnose this outage");
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+    let body = server
+        .recorded_requests()
+        .last()
+        .map(|req| req.body.clone())
+        .expect("model request recorded");
+    assert!(
+        body.contains("postgres error: upstream auth token"),
+        "other session db-b output must be sent: {body}"
+    );
+    assert!(
+        !body.contains(MENTION_SECRET),
+        "secret from mentioned session must be redacted before sending: {body}"
+    );
+    assert!(
+        body.contains("Nginx Incident Runbook"),
+        "mentioned note must be sent: {body}"
+    );
+    assert!(
+        body.contains("10.0.1.10"),
+        "mentioned desensitized host metadata must be sent: {body}"
+    );
+    assert!(
+        !body.contains("\"deploy\""),
+        "host username must not leak in desensitized metadata: {body}"
+    );
+
+    // Verify `@` mention also anchors upward in Full-Screen AI workspace (`Destination::Ai`).
+    click(cx, "nav.ai");
+    cx.run_until_parked();
+    redraw(cx);
+    set_ai_prompt_text(cx, &view, "@");
+    let fs_menu = bounds_of(cx, "ai.mention_menu");
+    let fs_composer = bounds_of(cx, "ai.composer");
+    assert!(
+        fs_menu.bottom() <= fs_composer.top(),
+        "fullscreen mention menu ({fs_menu:?}) must anchor upward above composer ({fs_composer:?})"
+    );
+}
+
+#[gpui::test]
+fn ai_mention_menu_ignores_emails_ssh_targets_and_dismisses_on_escape(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t9-ai-mention-emails");
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "ops", None)],
+    );
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    let mut note_book = shellune_core::NoteBook::new();
+    note_book
+        .create("Secret Runbook", vec![], NoteScope::Global, "body", 100)
+        .unwrap();
+    shellune_storage::NoteStore::at(dir.path())
+        .save(&note_book)
+        .unwrap();
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let _session = connect_host_index(cx, &view, 0, b"web ready\r\n");
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    redraw(cx);
+
+    // Ordinary emails and SSH targets must NEVER open the `@` mention menu.
+    for normal_input in [
+        "ops@example.com",
+        "email user@example.com",
+        "check root@10.0.0.1",
+        "connect admin@web.internal:22",
+    ] {
+        set_ai_prompt_text(cx, &view, normal_input);
+        assert!(
+            cx.debug_bounds("ai.mention_menu").is_none(),
+            "normal text {normal_input:?} must not trigger ai.mention_menu"
+        );
+    }
+
+    // Bare `@` opens the menu; Escape dismisses only the menu without closing AI panel.
+    set_ai_prompt_text(cx, &view, "@");
+    assert!(cx.debug_bounds("ai.mention_menu").is_some());
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_mention_items_for_test(app).is_empty()),
+        "bare @ must populate mention candidates"
+    );
+    cx.simulate_keystrokes("escape");
+    refresh_frame(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_mention_items_for_test(app).is_empty()),
+        "Escape must dismiss the mention menu"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()),
+        "Escape dismissed mention menu without closing AI side panel"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("@".to_owned())
+    );
+
+    // Disabling Notes removes note items from `@` mention candidates.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_notes_enabled(false, cx);
+        });
+    });
+    cx.run_until_parked();
+    set_ai_prompt_text(cx, &view, "@Secret");
+    let items = cx.update(|_window, app| view.read(app).ai_mention_items_for_test(app));
+    assert!(
+        items
+            .iter()
+            .all(|(sel, _)| !sel.starts_with("ai.mention.note.")),
+        "disabled Notes module must not expose notes in @ mention menu: {items:?}"
+    );
+}
+
+#[gpui::test]
+fn builtin_ai_sftp_write_approval_renders_all_diff_variants_live_rediff_and_deny_writes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-ai-sftp-diff");
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "ops", None)],
+    );
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let session = connect_host_index(cx, &view, 0, b"web ready\r\n");
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    redraw(cx);
+
+    // 1. Modified file: line-level hunks, added/removed counters, live inline edit re-diff, Deny -> zero write.
+    let old_cfg = "worker_processes 1;\nkeepalive_timeout 30;\n";
+    let new_cfg = "worker_processes 4;\nkeepalive_timeout 65;\nserver_tokens off;\n";
+    let preview = SftpWritePreview::modified(old_cfg.to_owned(), new_cfg);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_present_sftp_write_approval_for_test(
+                session,
+                "/var/app/nginx.conf",
+                new_cfg,
+                preview,
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+
+    assert!(cx.debug_bounds("ai.approval.card").is_some());
+    assert!(cx.debug_bounds("ai.approval.diff").is_some());
+    assert!(cx.debug_bounds("ai.approval.diff.hunk").is_some());
+    assert!(cx.debug_bounds("ai.approval.diff.added").is_some());
+    assert!(cx.debug_bounds("ai.approval.diff.removed").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_pending_approval_risk_high_for_test()),
+        Some(false)
+    );
+
+    // Edit inline and confirm SftpWriteDiff recomputes live.
+    click(cx, "ai.approval.edit");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.approval.payload_editor").is_some());
+    assert!(
+        cx.debug_bounds("ai.approval.diff").is_some(),
+        "live diff preview remains visible while editing inline"
+    );
+    let editor = cx
+        .update(|_window, app| view.read(app).ai_pending_payload_editor_for_test())
+        .expect("payload editor");
+    cx.update(|_window, app| {
+        editor.update(app, |area, cx| {
+            area.replace_all(old_cfg, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let live_diff = cx
+        .update(|_window, app| view.read(app).ai_pending_sftp_diff_for_test())
+        .expect("recomputed diff");
+    assert!(
+        matches!(live_diff, SftpWriteDiff::Modified(ref td) if td.is_empty()),
+        "editing back to original must recompute an unchanged diff live, got {live_diff:?}"
+    );
+    assert!(cx.debug_bounds("ai.approval.diff.unchanged").is_some());
+
+    // Deny -> clears approval with zero write.
+    click(cx, "ai.approval.deny");
+    refresh_frame(cx);
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_pending_approval_risk_high_for_test()
+            .is_none()),
+        "deny must clear pending approval card"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_pending_sftp_diff_for_test().is_none()),
+        "deny must clear pending SFTP write diff"
+    );
+
+    // 2. NewFile summary + payload visible.
+    let created = "export ENV=staging\nexport PORT=8080\n";
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_present_sftp_write_approval_for_test(
+                session,
+                "/var/app/.env.staging",
+                created,
+                SftpWritePreview::new_file(created),
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.approval.diff.new_file").is_some());
+    assert!(cx.debug_bounds("ai.approval.payload").is_some());
+
+    // 3. BinaryOrTooLarge warning (never fabricates empty diff).
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_present_sftp_write_approval_for_test(
+                session,
+                "/var/app/blob.dat",
+                "replacement",
+                SftpWritePreview::binary_or_too_large(Some(512 * 1024)),
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("ai.approval.diff.binary_or_large")
+            .is_some()
+    );
+    assert!(
+        matches!(
+            cx.update(|_window, app| view.read(app).ai_pending_sftp_diff_for_test()),
+            Some(SftpWriteDiff::BinaryOrTooLarge {
+                remote_bytes: Some(524_288)
+            })
+        ),
+        "BinaryOrTooLarge must never fabricate an empty/unchanged diff"
+    );
+
+    // 4. ReadFailed warning + high-risk `/etc/*` target.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_present_sftp_write_approval_for_test(
+                session,
+                "/etc/nginx/nginx.conf",
+                "user www-data;\n",
+                SftpWritePreview::read_failed("permission denied"),
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.approval.high_risk").is_some());
+    assert!(cx.debug_bounds("ai.approval.diff.read_failed").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_pending_approval_risk_high_for_test()),
+        Some(true)
+    );
+}
+
+#[gpui::test]
+fn mcp_sftp_write_approval_banner_renders_diff_variants_live_rediff_and_deny_writes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let session = live_remote(cx, &view);
+
+    let (gate, mut receiver) = approval_channel();
+    let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+
+    let push_sftp_approval = |remote_path: &str, content: &str, preview: SftpWritePreview| {
+        gate.request_for_session_with_preview(
+            ApprovalRequest {
+                request_id: uuid::Uuid::new_v4(),
+                caller: McpCallerInfo {
+                    client_name: "claude-code".to_owned(),
+                    client_version: Some("1.0".to_owned()),
+                    session_id: "mcp-1".to_owned(),
+                },
+                operation: ApprovalOperation::SftpWriteFile {
+                    session_id: session.to_string(),
+                    session_label: "web".to_owned(),
+                    remote_path: remote_path.to_owned(),
+                    content: content.to_owned(),
+                },
+                timeout_secs: 120,
+            },
+            ApprovalContext::default(),
+            None,
+            Some(preview),
+        )
+    };
+
+    // 1. Modified file + live edit re-diff + Deny -> zero writes.
+    let old_text = "port = 8080\nlog_level = info\n";
+    let new_text = "port = 9090\nlog_level = debug\nmetrics = true\n";
+    let mut modified_fut = push_sftp_approval(
+        "/etc/app/config.toml",
+        new_text,
+        SftpWritePreview::modified(old_text.to_owned(), new_text),
+    );
+    assert!(modified_fut.as_mut().poll(&mut poll).is_pending());
+    let pending = receiver.try_recv().expect("pending sftp approval");
+    cx.update(|_, app| view.update(app, |v, cx| v.mcp_push_approval_for_test(pending, cx)));
+    redraw(cx);
+
+    assert!(cx.debug_bounds("mcp.approval.high_risk").is_some());
+    assert!(cx.debug_bounds("mcp.approval.diff").is_some());
+    assert!(cx.debug_bounds("mcp.approval.diff.hunk").is_some());
+    assert!(cx.debug_bounds("mcp.approval.diff.added").is_some());
+    assert!(cx.debug_bounds("mcp.approval.diff.removed").is_some());
+
+    // Enter inline edit mode, modify proposed text back to `old_text`, verify live diff updates.
+    click(cx, "mcp.approval.edit");
+    redraw(cx);
+    assert!(cx.debug_bounds("mcp.approval.edit_input").is_some());
+    assert!(cx.debug_bounds("mcp.approval.diff").is_some());
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.mcp_set_approval_edit_text_for_test(old_text, cx)
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("mcp.approval.diff.unchanged").is_some(),
+        "live re-diff in MCP banner must reflect edited text immediately"
+    );
+
+    // Deny and confirm caller receives Denied (zero write).
+    click(cx, "mcp.approval.deny");
+    cx.run_until_parked();
+    let std::task::Poll::Ready(Ok(ApprovalDecision::Denied { .. })) =
+        modified_fut.as_mut().poll(&mut poll)
+    else {
+        panic!("expected Denied decision on MCP sftp_write_file rejection");
+    };
+
+    // 2. NewFile -> approve with edit returns edited content.
+    let initial_new = "hello\n";
+    let mut new_fut = push_sftp_approval(
+        "/tmp/new.txt",
+        initial_new,
+        SftpWritePreview::new_file(initial_new),
+    );
+    assert!(new_fut.as_mut().poll(&mut poll).is_pending());
+    let pending_new = receiver.try_recv().unwrap();
+    cx.update(|_, app| view.update(app, |v, cx| v.mcp_push_approval_for_test(pending_new, cx)));
+    redraw(cx);
+    assert!(cx.debug_bounds("mcp.approval.diff.new_file").is_some());
+    click(cx, "mcp.approval.edit");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.mcp_set_approval_edit_text_for_test("hello\nworld\n", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "mcp.approval.approve");
+    cx.run_until_parked();
+    let std::task::Poll::Ready(Ok(ApprovalDecision::ApprovedWithEdit(
+        EditedApprovalPayload::SftpWriteFile { content },
+    ))) = new_fut.as_mut().poll(&mut poll)
+    else {
+        panic!("expected ApprovedWithEdit with edited SFTP content");
+    };
+    assert_eq!(content, "hello\nworld\n");
+
+    // 3. BinaryOrTooLarge & ReadFailed fallbacks.
+    let mut bin_fut = push_sftp_approval(
+        "/tmp/image.bin",
+        "text",
+        SftpWritePreview::binary_or_too_large(Some(400_000)),
+    );
+    assert!(bin_fut.as_mut().poll(&mut poll).is_pending());
+    let pending_bin = receiver.try_recv().unwrap();
+    cx.update(|_, app| view.update(app, |v, cx| v.mcp_push_approval_for_test(pending_bin, cx)));
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("mcp.approval.diff.binary_or_large")
+            .is_some()
+    );
+    click(cx, "mcp.approval.deny");
+    cx.run_until_parked();
+
+    let mut err_fut = push_sftp_approval(
+        "/root/protected.conf",
+        "text",
+        SftpWritePreview::read_failed("permission denied"),
+    );
+    assert!(err_fut.as_mut().poll(&mut poll).is_pending());
+    let pending_err = receiver.try_recv().unwrap();
+    cx.update(|_, app| view.update(app, |v, cx| v.mcp_push_approval_for_test(pending_err, cx)));
+    redraw(cx);
+    assert!(cx.debug_bounds("mcp.approval.diff.read_failed").is_some());
+    click(cx, "mcp.approval.deny");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn t9_matrix_standard_compact_locales_themes_keep_mention_and_diff_within_bounds(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-matrix-layout");
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("web-a", "10.0.1.1", 22, "ops", None),
+            stored_host("db-b", "10.0.1.2", 22, "ops", None),
+        ],
+    );
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let _session_b = connect_host_index(cx, &view, 1, b"db-b ready\r\n");
+    let session_a = connect_host_index(cx, &view, 0, b"web-a ready\r\n");
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+
+    let sizes = [
+        ("standard", size(px(1120.0), px(720.0))),
+        ("compact", size(px(720.0), px(480.0))),
+    ];
+    let locales = [Locale::English, Locale::Chinese];
+    let themes = [ThemeChoice::Dark, ThemeChoice::Light];
+
+    for (size_name, win_size) in sizes {
+        cx.simulate_resize(win_size);
+        for locale in locales {
+            for theme_choice in themes {
+                cx.update(|_window, app| {
+                    view.update(app, |view, cx| {
+                        view.workspace_mut_for_test().set_locale(locale);
+                        view.set_theme_choice_for_test(theme_choice, cx);
+                    });
+                });
+                cx.run_until_parked();
+                redraw(cx);
+
+                // Verify R10: single left navigation rail, no dual persistent activity bar.
+                assert!(
+                    cx.debug_bounds("activity_bar.right").is_none(),
+                    "R10 violation: no right persistent activity bar"
+                );
+
+                // Verify `@` mention popover stays upward and inside viewport.
+                set_ai_prompt_text(cx, &view, "@");
+                let menu = bounds_of(cx, "ai.mention_menu");
+                let composer = bounds_of(cx, "ai.composer");
+                assert!(
+                    menu.bottom() <= composer.top(),
+                    "{size_name}/{locale:?}/{theme_choice:?}: mention menu ({menu:?}) must stay above composer ({composer:?})"
+                );
+                assert!(
+                    menu.left() >= px(-1.0)
+                        && menu.right() <= win_size.width + px(1.0)
+                        && menu.top() >= px(-1.0),
+                    "{size_name}/{locale:?}/{theme_choice:?}: mention menu ({menu:?}) out of viewport ({win_size:?})"
+                );
+                set_ai_prompt_text(cx, &view, "");
+
+                // Verify SFTP write diff approval card & decision buttons stay inside viewport.
+                let preview = SftpWritePreview::modified("old = 1\n".to_owned(), "old = 2\n");
+                cx.update(|_window, app| {
+                    view.update(app, |view, cx| {
+                        view.ai_present_sftp_write_approval_for_test(
+                            session_a,
+                            "/var/app/cfg.ini",
+                            "old = 2\n",
+                            preview,
+                            cx,
+                        );
+                    });
+                });
+                redraw(cx);
+                let card = bounds_of(cx, "ai.approval.card");
+                let diff = bounds_of(cx, "ai.approval.diff");
+                let approve = bounds_of(cx, "ai.approval.approve");
+                let deny = bounds_of(cx, "ai.approval.deny");
+                assert!(
+                    card.right() <= win_size.width + px(1.0)
+                        && diff.size.height > px(0.0)
+                        && approve.bottom() <= win_size.height + px(1.0)
+                        && deny.bottom() <= win_size.height + px(1.0),
+                    "{size_name}/{locale:?}/{theme_choice:?}: approval card/buttons clipped: card={card:?} approve={approve:?} deny={deny:?} win={win_size:?}"
+                );
+                click(cx, "ai.approval.deny");
+                cx.run_until_parked();
+            }
+        }
+    }
+}
+
+#[test]
+fn diff_text_sanitization_and_r10_dependency_exclusions_hold() {
+    // Control characters, ANSI escapes, and Unicode bidi overrides must be neutralized.
+    let hostile = "safe\x1b[31mred\u{202E}evil\tindented";
+    let sanitized = ShelluneView::sanitize_diff_text_for_test(hostile, 64);
+    assert!(!sanitized.contains('\x1b'));
+    assert!(!sanitized.contains('\u{202E}'));
+    assert!(sanitized.contains("\\x1b"));
+    assert!(sanitized.contains('\u{FFFD}'));
+    assert!(sanitized.contains("    indented"));
+
+    let long = "a".repeat(500);
+    let truncated = ShelluneView::sanitize_diff_text_for_test(&long, 32);
+    assert!(truncated.ends_with('…'));
+    assert_eq!(truncated.chars().count(), 33);
+
+    // R10: verify workspace and desktop Cargo manifests introduce zero WebView,
+    // C-audio (cpal/alsa-sys/rodio), or forbidden heavy protocol dependencies.
+    let root_toml =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let desktop_toml = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/crates/desktop/Cargo.toml"
+    ))
+    .unwrap();
+    for forbidden in [
+        "wry",
+        "webview",
+        "cpal",
+        "rodio",
+        "alsa-sys",
+        "libpulse-sys",
+    ] {
+        assert!(
+            !root_toml.contains(forbidden) && !desktop_toml.contains(forbidden),
+            "R10 exclusion violated: forbidden dependency {forbidden:?} found in Cargo.toml"
+        );
+    }
+}

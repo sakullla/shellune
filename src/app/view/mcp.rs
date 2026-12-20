@@ -12,6 +12,7 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     SharedString, Stateful, Window, div, px, relative,
 };
+use shellune_core::diff::{DiffLineKind, TextDiff};
 use shellune_core::{HostId, NoteId, SecretString, SessionId, SessionKind, SessionState};
 use shellune_mcp::{
     APPROVAL_GATED_TOOL_NAMES, ActiveMcpSession, AppendNoteResult, ApprovalOperation,
@@ -24,9 +25,10 @@ use shellune_mcp::{
     McpServerConfig, McpServerError, McpSessionSummary, McpSftpDeleteResult, McpSftpListDirResult,
     McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult, McpSftpWriteFileResult,
     McpSnippetListResponse, McpSnippetSummary, McpTerminalOutput, ReadableTerminalOutput,
-    SearchNotesQuery, TerminalSessionPreflight, TokenEmbedMode, UpdateNoteInput, approval_channel,
-    assess_approval_risk_with_context, enforce_bounded_terminal_text, generate_token,
-    probe_local_mcp_endpoint, redact_sensitive_text_with_secret, truncate_tail_utf8,
+    SearchNotesQuery, SftpWriteDiff, SftpWritePreview, TerminalSessionPreflight, TokenEmbedMode,
+    UpdateNoteInput, approval_channel, assess_approval_risk_with_context,
+    enforce_bounded_terminal_text, generate_token, probe_local_mcp_endpoint,
+    redact_sensitive_text_with_secret, truncate_tail_utf8,
 };
 use shellune_ssh::SharedSshTransport;
 use shellune_storage::{
@@ -152,6 +154,462 @@ const APPROVAL_FOLD_CHARS: usize = 400;
 
 /// At or below this many seconds left, the approval countdown turns to the danger tone.
 const APPROVAL_URGENT_SECS: u64 = 10;
+
+/// Maximum diff rows shown while an approval card/banner is collapsed.
+const SFTP_DIFF_COLLAPSED_LINES: usize = 24;
+
+/// Maximum diff rows shown when expanded so massive diffs stay responsive.
+const SFTP_DIFF_EXPANDED_LINES: usize = 240;
+
+/// Maximum characters rendered per diff line before truncating cleanly.
+const SFTP_DIFF_MAX_LINE_CHARS: usize = 320;
+
+/// Maximum characters rendered for a preflight read-failure explanation.
+const SFTP_DIFF_MAX_REASON_CHARS: usize = 240;
+
+/// Maximum height of the scrollable SFTP write diff box, before zoom.
+const SFTP_DIFF_VIEW_MAX_HEIGHT: f32 = 220.0;
+
+/// Fixed gutter width for one line-number column inside the SFTP diff preview, before zoom.
+const SFTP_DIFF_LINE_NUM_WIDTH: f32 = 34.0;
+
+/// Whether a Unicode scalar is a bidirectional override/isolate control that could
+/// visually spoof code in an approval diff preview.
+const fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Sanitizes control/escape/bidi characters and truncates `raw` cleanly to `max_chars`
+/// for safe rendering inside approval diff previews (R7, R9).
+pub(super) fn sanitize_diff_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_add(4)));
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        if ch == '\t' {
+            let spaces = 4usize.min(max_chars.saturating_sub(count));
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            count += spaces;
+        } else if is_bidi_control(ch) {
+            out.push('\u{FFFD}');
+            count += 1;
+        } else if ch.is_control() {
+            let escaped = format!("\\x{:02x}", ch as u32);
+            for ec in escaped.chars() {
+                if count >= max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push(ec);
+                count += 1;
+            }
+            if truncated {
+                break;
+            }
+        } else {
+            out.push(ch);
+            count += 1;
+        }
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+/// Formats a byte count cleanly for SFTP write diff summaries.
+pub(super) fn format_diff_byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Scrubs secrets from any `ReadFailed` error reason inside an [`SftpWritePreview`].
+pub(super) fn redact_sftp_write_preview_error(
+    preview: SftpWritePreview,
+    active_token: Option<&SecretString>,
+) -> SftpWritePreview {
+    match preview.diff {
+        SftpWriteDiff::ReadFailed(reason) => {
+            let scrubbed = redact_sensitive_text_with_secret(&reason, active_token);
+            SftpWritePreview::read_failed(scrubbed.text)
+        }
+        _ => preview,
+    }
+}
+
+/// Counts total displayable rows (hunk headers + diff lines) in an [`SftpWriteDiff`].
+fn sftp_write_diff_total_rows(diff: &SftpWriteDiff) -> usize {
+    match diff {
+        SftpWriteDiff::Modified(text_diff) if !text_diff.truncated => text_diff
+            .hunks
+            .iter()
+            .map(|hunk| 1 + hunk.lines.len())
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Whether `diff` has enough rows to offer an Expand/Collapse toggle.
+pub(super) fn sftp_write_diff_is_long(diff: &SftpWriteDiff) -> bool {
+    sftp_write_diff_total_rows(diff) > SFTP_DIFF_COLLAPSED_LINES
+}
+
+/// Whether `diff` already displays line-level hunks so the raw read-only well would be redundant.
+pub(super) fn sftp_write_diff_replaces_raw_well(diff: &SftpWriteDiff) -> bool {
+    matches!(
+        diff,
+        SftpWriteDiff::Modified(text_diff) if !text_diff.truncated && !text_diff.hunks.is_empty()
+    )
+}
+
+fn render_text_diff_hunks(
+    prefix: &'static str,
+    text_diff: &TextDiff,
+    expanded: bool,
+    metrics: theme::Metrics,
+    locale: copy::Locale,
+) -> Stateful<Div> {
+    let strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
+    let max_rows = if expanded {
+        SFTP_DIFF_EXPANDED_LINES
+    } else {
+        SFTP_DIFF_COLLAPSED_LINES
+    };
+    let total_rows: usize = text_diff
+        .hunks
+        .iter()
+        .map(|hunk| 1 + hunk.lines.len())
+        .sum();
+    let num_w = metrics.scale(SFTP_DIFF_LINE_NUM_WIDTH);
+    let added_bg = theme::faded(theme::swatch(palette::POSITIVE), 0.14);
+    let removed_bg = theme::faded(theme::swatch(palette::DANGER), 0.14);
+    let hunk_bg = theme::faded(theme::swatch(palette::ACCENT), 0.10);
+
+    let mut scroll = div()
+        .id(SharedString::from(format!("{prefix}.diff.scroll")))
+        .debug_selector(move || format!("{prefix}.diff.hunks"))
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .max_h(metrics.scale(SFTP_DIFF_VIEW_MAX_HEIGHT))
+        .overflow_y_scroll()
+        .font_family(crate::app::terminal::monospace_family())
+        .text_size(metrics.caption_size());
+
+    let mut shown = 0usize;
+    'outer: for hunk in &text_diff.hunks {
+        if shown >= max_rows {
+            break;
+        }
+        shown += 1;
+        scroll = scroll.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::HALF))
+                .py(px(2.0))
+                .bg(hunk_bg)
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .debug_selector(move || format!("{prefix}.diff.hunk"))
+                .child(SharedString::from(hunk.header())),
+        );
+        for line in &hunk.lines {
+            if shown >= max_rows {
+                break 'outer;
+            }
+            shown += 1;
+            let (bg, marker, marker_color, text_color, kind_sel) = match line.kind {
+                DiffLineKind::Added => (
+                    Some(added_bg),
+                    "+",
+                    theme::swatch(palette::POSITIVE),
+                    theme::swatch(palette::TEXT_PRIMARY),
+                    "added",
+                ),
+                DiffLineKind::Removed => (
+                    Some(removed_bg),
+                    "-",
+                    theme::swatch(palette::DANGER),
+                    theme::swatch(palette::TEXT_PRIMARY),
+                    "removed",
+                ),
+                DiffLineKind::Context => (
+                    None,
+                    " ",
+                    theme::swatch(palette::TEXT_MUTED),
+                    theme::swatch(palette::TEXT_SECONDARY),
+                    "context",
+                ),
+            };
+            let old_num = line.old_line.map_or_else(String::new, |n| n.to_string());
+            let new_num = line.new_line.map_or_else(String::new, |n| n.to_string());
+            let safe_text = sanitize_diff_text(&line.text, SFTP_DIFF_MAX_LINE_CHARS);
+            scroll = scroll.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .px(metrics.scale(spacing::HALF))
+                    .py(px(1.0))
+                    .when_some(bg, |row, color| row.bg(color))
+                    .debug_selector(move || format!("{prefix}.diff.{kind_sel}"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(num_w)
+                            .text_right()
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(SharedString::from(old_num)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(num_w)
+                            .text_right()
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(SharedString::from(new_num)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(marker_color)
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(text_color)
+                            .child(SharedString::from(safe_text)),
+                    ),
+            );
+        }
+    }
+
+    let omitted = total_rows.saturating_sub(shown);
+    if omitted > 0 {
+        let template = if expanded {
+            strings.diff_cap_reached
+        } else {
+            strings.diff_more_lines
+        };
+        let note = copy::fill(template, &[("count", &omitted.to_string())]);
+        scroll = scroll.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::HALF))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .debug_selector(move || format!("{prefix}.diff.omitted"))
+                .child(SharedString::from(note)),
+        );
+    }
+
+    scroll
+}
+
+/// Shared structured SFTP write change-preview component rendered inside both
+/// the built-in AI approval card (`src/app/view/ai.rs`) and the external MCP
+/// approval banner (`src/app/view/mcp.rs`) (R7, R9).
+pub(super) fn render_sftp_write_diff_preview(
+    prefix: &'static str,
+    diff: &SftpWriteDiff,
+    expanded: bool,
+    live_editing: bool,
+    metrics: theme::Metrics,
+    locale: copy::Locale,
+) -> Div {
+    let strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
+    let heading_text = if live_editing {
+        strings.diff_live_heading
+    } else {
+        strings.diff_heading
+    };
+
+    let mut head = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .gap(metrics.scale(spacing::TIGHT))
+        .child(
+            div()
+                .text_size(metrics.caption_size())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(heading_text),
+        );
+
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .gap(metrics.scale(spacing::HAIRLINE))
+        .p(metrics.scale(spacing::TIGHT))
+        .rounded(px(radius::MEDIUM))
+        .border_1()
+        .border_color(if diff.is_overwrite_warning() {
+            theme::faded(theme::swatch(palette::WARNING), 0.55)
+        } else {
+            theme::swatch(palette::BORDER_SUBTLE)
+        })
+        .bg(theme::swatch(palette::CANVAS))
+        .debug_selector(move || format!("{prefix}.diff"));
+
+    match diff {
+        SftpWriteDiff::Modified(text_diff) if text_diff.truncated => {
+            head = head
+                .child(
+                    components::chip(strings.diff_truncated_badge, Tone::Warning, metrics)
+                        .debug_selector(move || format!("{prefix}.diff.truncated")),
+                )
+                .child(
+                    components::chip(format!("+{}", text_diff.added), Tone::Positive, metrics)
+                        .debug_selector(move || format!("{prefix}.diff.added_count")),
+                )
+                .child(
+                    components::chip(format!("-{}", text_diff.removed), Tone::Danger, metrics)
+                        .debug_selector(move || format!("{prefix}.diff.removed_count")),
+                );
+            let msg = copy::fill(
+                strings.diff_truncated_summary,
+                &[
+                    ("old_lines", &text_diff.old_lines.to_string()),
+                    ("new_lines", &text_diff.new_lines.to_string()),
+                    ("added", &text_diff.added.to_string()),
+                    ("removed", &text_diff.removed.to_string()),
+                ],
+            );
+            container = container.child(head).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .child(SharedString::from(msg)),
+            );
+        }
+        SftpWriteDiff::Modified(text_diff) if text_diff.is_empty() => {
+            head = head.child(
+                components::chip(strings.diff_unchanged_badge, Tone::Neutral, metrics)
+                    .debug_selector(move || format!("{prefix}.diff.unchanged")),
+            );
+            let msg = copy::fill(
+                strings.diff_unchanged_summary,
+                &[("lines", &text_diff.new_lines.to_string())],
+            );
+            container = container.child(head).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(SharedString::from(msg)),
+            );
+        }
+        SftpWriteDiff::Modified(text_diff) => {
+            head = head
+                .child(
+                    components::chip(format!("+{}", text_diff.added), Tone::Positive, metrics)
+                        .debug_selector(move || format!("{prefix}.diff.added_count")),
+                )
+                .child(
+                    components::chip(format!("-{}", text_diff.removed), Tone::Danger, metrics)
+                        .debug_selector(move || format!("{prefix}.diff.removed_count")),
+                );
+            container = container.child(head).child(render_text_diff_hunks(
+                prefix, text_diff, expanded, metrics, locale,
+            ));
+        }
+        SftpWriteDiff::NewFile { lines, bytes } => {
+            head = head.child(
+                components::chip(strings.diff_new_file_badge, Tone::Positive, metrics)
+                    .debug_selector(move || format!("{prefix}.diff.new_file")),
+            );
+            let size = format_diff_byte_size(*bytes as u64);
+            let msg = copy::fill(
+                strings.diff_new_file_summary,
+                &[("lines", &lines.to_string()), ("size", &size)],
+            );
+            container = container.child(head).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(SharedString::from(msg)),
+            );
+        }
+        SftpWriteDiff::BinaryOrTooLarge { remote_bytes } => {
+            head = head.child(
+                components::chip(strings.diff_overwrite_risk_badge, Tone::Warning, metrics)
+                    .debug_selector(move || format!("{prefix}.diff.binary_or_large")),
+            );
+            let msg = match remote_bytes {
+                Some(bytes) => copy::fill(
+                    strings.diff_binary_or_large_sized,
+                    &[("size", &format_diff_byte_size(*bytes))],
+                ),
+                None => strings.diff_binary_or_large.to_owned(),
+            };
+            container = container.child(head).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .child(SharedString::from(msg)),
+            );
+        }
+        SftpWriteDiff::ReadFailed(reason) => {
+            head = head.child(
+                components::chip(strings.diff_overwrite_risk_badge, Tone::Warning, metrics)
+                    .debug_selector(move || format!("{prefix}.diff.read_failed")),
+            );
+            let safe_reason = sanitize_diff_text(reason, SFTP_DIFF_MAX_REASON_CHARS);
+            let msg = copy::fill(strings.diff_read_failed, &[("reason", &safe_reason)]);
+            container = container.child(head).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .child(SharedString::from(msg)),
+            );
+        }
+    }
+
+    container
+}
 
 /// Whether approval content is long enough to start folded in the banner.
 pub(super) fn approval_content_is_long(content: &str) -> bool {
@@ -3737,6 +4195,49 @@ impl ShelluneView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn mcp_set_approval_edit_text_for_test(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp
+            .approval_edit_area
+            .update(cx, |area, cx| area.replace_all(text, cx));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sanitize_diff_text_for_test(raw: &str, max_chars: usize) -> String {
+        sanitize_diff_text(raw, max_chars)
+    }
+
+    /// Reads a bounded raw UTF-8 text file via multiplexed SFTP for `sftp_write_file`
+    /// preflight line-diff computation (R7).
+    pub(super) fn internal_tool_sftp_read_file_for_diff(
+        &self,
+        session_id: &str,
+        path: String,
+        max_bytes: usize,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSftpReadFileResult, McpBackendError>> {
+        match self.mcp_resolve_sftp_transport(session_id, cx) {
+            Ok((transport, _)) => spawn_sftp_operation(exec_sftp_read_file(
+                transport,
+                session_id.to_owned(),
+                path,
+                max_bytes,
+                None,
+                false,
+            )),
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                rx
+            }
+        }
+    }
+
     /// Writes approved UTF-8 text to a remote file via multiplexed SFTP (R3, R7, R11).
     #[allow(dead_code)]
     pub(super) fn internal_tool_sftp_write_file(
@@ -4596,37 +5097,52 @@ impl ShelluneView {
     /// from Reject's menu), Reject, Reject's menu, then Approve - so F6 landing on Reject
     /// puts Approve two Tabs away and leaves past Approve (R8, ADR-4).
     fn mcp_banner_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
-        let Some((request_id, has_clickable_target, editable, original_long, has_content, total)) =
-            self.mcp.with_displayed_approval(|_, displayed, total| {
-                let req = displayed.request();
-                let clickable_target = matches!(
-                    req.operation,
-                    ApprovalOperation::InsertTerminalText { .. }
-                        | ApprovalOperation::ExecuteTerminalCommand { .. }
-                        | ApprovalOperation::AppendNote { .. }
-                        | ApprovalOperation::UpdateNote { .. }
-                        | ApprovalOperation::SftpWriteFile { .. }
-                        | ApprovalOperation::SftpUploadFile { .. }
-                        | ApprovalOperation::SftpDownloadFile { .. }
-                        | ApprovalOperation::SftpDeletePath { .. }
-                        | ApprovalOperation::SftpRenamePath { .. }
-                );
-                let editable = approval_operation_is_editable(&req.operation);
-                let original_long = approval_content_is_long(req.operation.full_content());
-                (
-                    req.request_id,
-                    clickable_target,
-                    editable,
-                    original_long,
-                    !matches!(req.operation, ApprovalOperation::ConnectHost { .. }),
-                    total,
-                )
-            })
+        let Some((
+            request_id,
+            has_clickable_target,
+            editable,
+            original_long,
+            sftp_preview,
+            has_content,
+            total,
+        )) = self.mcp.with_displayed_approval(|_, displayed, total| {
+            let req = displayed.request();
+            let clickable_target = matches!(
+                req.operation,
+                ApprovalOperation::InsertTerminalText { .. }
+                    | ApprovalOperation::ExecuteTerminalCommand { .. }
+                    | ApprovalOperation::AppendNote { .. }
+                    | ApprovalOperation::UpdateNote { .. }
+                    | ApprovalOperation::SftpWriteFile { .. }
+                    | ApprovalOperation::SftpUploadFile { .. }
+                    | ApprovalOperation::SftpDownloadFile { .. }
+                    | ApprovalOperation::SftpDeletePath { .. }
+                    | ApprovalOperation::SftpRenamePath { .. }
+            );
+            let editable = approval_operation_is_editable(&req.operation);
+            let original_long = approval_content_is_long(req.operation.full_content())
+                || displayed
+                    .sftp_write_diff()
+                    .is_some_and(sftp_write_diff_is_long);
+            (
+                req.request_id,
+                clickable_target,
+                editable,
+                original_long,
+                displayed.sftp_write_preview().cloned(),
+                !matches!(req.operation, ApprovalOperation::ConnectHost { .. }),
+                total,
+            )
+        })
         else {
             return Vec::new();
         };
         let long_content = if editable && self.mcp.approval_edited_for == Some(request_id) {
-            approval_content_is_long(self.mcp.approval_edit_area.read(cx).text())
+            let edited_text = self.mcp.approval_edit_area.read(cx).text();
+            approval_content_is_long(edited_text)
+                || sftp_preview
+                    .as_ref()
+                    .is_some_and(|preview| sftp_write_diff_is_long(&preview.recompute(edited_text)))
         } else {
             original_long
         };
@@ -5138,13 +5654,14 @@ impl ShelluneView {
                 self.mcp_command_progress()
             };
         }
-        let (index, request, context, instance, total) =
+        let (index, request, context, instance, sftp_write_preview, total) =
             self.mcp.with_displayed_approval(|idx, pending, total| {
                 (
                     idx,
                     pending.request().clone(),
                     pending.context(),
                     pending.session_tag(),
+                    pending.sftp_write_preview().cloned(),
                     total,
                 )
             })?;
@@ -5211,7 +5728,16 @@ impl ShelluneView {
         let original_content = request.operation.full_content().to_owned();
         let full_content = effective_operation.full_content();
         let full_content_copy = full_content.to_owned();
-        let long_content = approval_content_is_long(full_content);
+        let sftp_write_diff = match &effective_operation {
+            ApprovalOperation::SftpWriteFile { content, .. } => sftp_write_preview
+                .as_ref()
+                .map(|preview| preview.recompute(content)),
+            _ => None,
+        };
+        let long_content = approval_content_is_long(full_content)
+            || sftp_write_diff
+                .as_ref()
+                .is_some_and(sftp_write_diff_is_long);
         let expanded = !long_content || self.mcp.approval_expanded == Some(request_id);
         let shown_content = if expanded {
             full_content.to_owned()
@@ -5878,6 +6404,11 @@ impl ShelluneView {
             }
             row
         });
+        let diff_replaces_raw = !editing
+            && sftp_write_diff
+                .as_ref()
+                .is_some_and(sftp_write_diff_replaces_raw_well);
+
         let body = div()
             .id("mcp.approval.body")
             .debug_selector(|| "mcp.approval.body".to_owned())
@@ -5913,7 +6444,27 @@ impl ShelluneView {
             .children(risk_callout)
             .when(
                 !matches!(effective_operation, ApprovalOperation::ConnectHost { .. }),
-                |body| body.child(content_head).child(content_box),
+                |body| {
+                    let diff_preview = sftp_write_diff.as_ref().map(|diff| {
+                        render_sftp_write_diff_preview(
+                            "mcp.approval",
+                            diff,
+                            expanded,
+                            editing,
+                            metrics,
+                            locale,
+                        )
+                    });
+                    if editing {
+                        body.child(content_head)
+                            .child(content_box)
+                            .children(diff_preview)
+                    } else {
+                        body.child(content_head)
+                            .children(diff_preview)
+                            .when(!diff_replaces_raw, |body| body.child(content_box))
+                    }
+                },
             )
             .children(deny_reason_row);
 

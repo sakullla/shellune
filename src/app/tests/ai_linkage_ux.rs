@@ -433,6 +433,7 @@ async fn the_linkage_settings_fit_the_minimum_window_in_both_languages(cx: &mut 
             });
         });
         click(cx, "settings.category.workspace");
+        scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.nav.terminal-linkage");
         click(cx, "settings.ai.nav.terminal-linkage");
         redraw(cx);
         let window = cx.update(|window, _app| window.viewport_size());

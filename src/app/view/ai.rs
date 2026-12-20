@@ -33,8 +33,8 @@ use shellune_mcp::{
     ApprovalContext, ApprovalOperation, CreateNoteInput, DEFAULT_COMMAND_BLOCKS_LIMIT,
     DEFAULT_LIST_SNIPPETS_LIMIT, DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES,
     DEFAULT_SEARCH_NOTES_LIMIT, DEFAULT_SFTP_LIST_LIMIT, DEFAULT_SFTP_READ_MAX_BYTES,
-    ExecuteCommandOptions, SearchNotesQuery, UpdateNoteInput, assess_approval_risk_with_context,
-    redact_sensitive_text_with_secret, tool_catalog_for,
+    ExecuteCommandOptions, SearchNotesQuery, SftpWritePreview, UpdateNoteInput,
+    assess_approval_risk_with_context, redact_sensitive_text_with_secret, tool_catalog_for,
 };
 use shellune_storage::{AiHistoryMessage, AiMessageRole, AiStoredToolRecord, AiStoredUsage};
 use shellune_terminal::{BlockStatus, CommandBlockId};
@@ -50,11 +50,13 @@ use crate::app::ai::{
     AiSurfaceMode, AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
     ai_error_looks_like_unsupported_tools, ai_tool_is_read_only, default_base_url_for_protocol,
     estimate_tokens, filter_model_candidates, format_compact_tokens, format_conversation_markdown,
-    is_protocol_default_base_url, new_draft_thread_id, parse_optional_output_limit,
+    is_protocol_default_base_url, new_draft_thread_id, parse_ai_mention_token,
+    parse_optional_output_limit, strip_ai_mention_token,
 };
 use crate::app::components::{self, ButtonSize, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
+use crate::app::layout::Node;
 use crate::app::markdown::{
     CodeAction, MarkdownOptions, count_markdown_find_matches, parse_markdown_cached,
     render_markdown, selectable_plain_text,
@@ -171,6 +173,71 @@ enum AiSlashKind {
     NewChat,
     /// Prompts to clear the current conversation.
     ClearChat,
+}
+
+/// Maximum height of the upward-anchored `@` mention popover, before zoom.
+const AI_MENTION_MENU_MAX_HEIGHT: f32 = 240.0;
+
+/// Maximum number of candidates shown inside the `@` mention popover.
+const AI_MENTION_MAX_ITEMS: usize = 24;
+
+/// Category grouping inside the `@` multi-context mention popover (R7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiMentionCategory {
+    Session,
+    CommandBlock,
+    Note,
+    Host,
+}
+
+impl AiMentionCategory {
+    fn heading(self, locale: copy::Locale) -> &'static str {
+        let strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
+        match self {
+            Self::Session => strings.mention_group_sessions,
+            Self::CommandBlock => strings.mention_group_blocks,
+            Self::Note => strings.mention_group_notes,
+            Self::Host => strings.mention_group_hosts,
+        }
+    }
+}
+
+/// What selecting one `@` mention item attaches as a standard desensitized context chip (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AiMentionKind {
+    SessionOutput(SessionId),
+    CommandBlock(CommandBlockId),
+    Note(NoteId),
+    HostMetadata(HostId),
+}
+
+/// One searchable entry offered by the AI composer `@` mention popover (R7).
+#[derive(Clone, Debug)]
+struct AiMentionItem {
+    selector: String,
+    category: AiMentionCategory,
+    icon: Icon,
+    title: String,
+    badge: Option<(String, Tone)>,
+    detail: Option<String>,
+    search_haystack: String,
+    kind: AiMentionKind,
+}
+
+fn collect_mention_session_ids(node: &Node, out: &mut Vec<SessionId>) {
+    match node {
+        Node::Leaf(leaf) => {
+            if let Some(session_id) = leaf.session()
+                && !out.contains(&session_id)
+            {
+                out.push(session_id);
+            }
+        }
+        Node::Split { first, second, .. } => {
+            collect_mention_session_ids(first, out);
+            collect_mention_session_ids(second, out);
+        }
+    }
 }
 
 /// One `/` slash command entry offered in the AI composer (built-in or user custom, R2, R4).
@@ -853,6 +920,8 @@ impl ShelluneView {
         self.ai_panel.renaming_thread = None;
         self.ai_panel.slash_highlight = 0;
         self.ai_panel.slash_dismissed_text = None;
+        self.ai_panel.mention_highlight = 0;
+        self.ai_panel.mention_dismissed_text = None;
         self.ai_panel.keyboard_reply = None;
     }
 
@@ -921,12 +990,15 @@ impl ShelluneView {
         self.ai_panel.edit_snapshot = loaded.edit_snapshot;
         self.ai_panel.slash_dismissed_text = None;
         self.ai_panel.slash_highlight = 0;
+        self.ai_panel.mention_dismissed_text = None;
+        self.ai_panel.mention_highlight = 0;
         if let Some(area) = self.ai_panel.prompt.clone() {
             let text = loaded.text.clone();
             area.update(cx, |area, cx| area.replace_all(&text, cx));
         }
         self.ai_panel.prompt_has_text = !loaded.text.trim().is_empty();
         self.ai_panel.prompt_slash_active = loaded.text.trim_start().starts_with('/');
+        self.ai_panel.prompt_mention_active = parse_ai_mention_token(&loaded.text).is_some();
         self.ai_panel.draft_conversation = Some(next_conv_id.to_owned());
     }
 
@@ -967,6 +1039,14 @@ impl ShelluneView {
                 self.ai_panel.slash_dismissed_text = Some(area.read(cx).text().to_owned());
             }
             self.ai_panel.slash_highlight = 0;
+            cx.notify();
+            return true;
+        }
+        if !self.ai_mention_matches(cx).is_empty() {
+            if let Some(area) = self.ai_panel.prompt.as_ref() {
+                self.ai_panel.mention_dismissed_text = Some(area.read(cx).text().to_owned());
+            }
+            self.ai_panel.mention_highlight = 0;
             cx.notify();
             return true;
         }
@@ -1268,6 +1348,90 @@ impl ShelluneView {
         if !self
             .ai_panel
             .push_context_chip_dedup(ContextChip::CommandBlock(block))
+        {
+            self.toast(
+                Tone::Info,
+                copy::ai_for(self.workspace.locale()).chip_already_attached,
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Explicitly attaches one specific terminal session's recent output lines
+    /// (last 100 lines, bounded to `MAX_CONTEXT_CHIP_CHARS`) as a desensitized chip (R7).
+    pub fn ai_attach_session_recent_output(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_enabled {
+            return;
+        }
+        let Some(pane) = self.pane_for(session_id).cloned() else {
+            self.toast(
+                Tone::Warning,
+                copy::ai_for(self.workspace.locale()).attach_requires_terminal,
+                None,
+                cx,
+            );
+            return;
+        };
+        let bounded = pane.read(cx).tail_text(100, MAX_CONTEXT_CHIP_CHARS);
+        let text = bounded.text.trim_end().to_owned();
+        if text.trim().is_empty() {
+            self.toast(
+                Tone::Warning,
+                copy::ai_for(self.workspace.locale()).no_terminal_output_toast,
+                None,
+                cx,
+            );
+            return;
+        }
+        let conv_id = self.ai_conversation_id();
+        self.ai_sync_composer_draft(&conv_id, cx);
+        let lines = bounded.lines_returned.max(text.lines().count().max(1));
+        let label = Some(self.tab_trusted_title(session_id));
+        if !self
+            .ai_panel
+            .push_context_chip_dedup(ContextChip::RecentTerminalOutput {
+                label,
+                lines,
+                text,
+                unredacted: false,
+            })
+        {
+            self.toast(
+                Tone::Info,
+                copy::ai_for(self.workspace.locale()).chip_already_attached,
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Attaches desensitized metadata for one saved host by id (zero credentials, R7).
+    pub fn ai_attach_host_metadata_by_id(&mut self, host_id: HostId, cx: &mut Context<Self>) {
+        if !self.ai_enabled {
+            return;
+        }
+        let Some(record) = self.book.connection(host_id) else {
+            self.toast(
+                Tone::Warning,
+                copy::ai_for(self.workspace.locale()).no_host_toast,
+                None,
+                cx,
+            );
+            return;
+        };
+        let conv_id = self.ai_conversation_id();
+        self.ai_sync_composer_draft(&conv_id, cx);
+        let meta = HostMetadataContext::from_connection(&record);
+        if !self
+            .ai_panel
+            .push_context_chip_dedup(ContextChip::HostMetadata(meta))
         {
             self.toast(
                 Tone::Info,
@@ -1892,20 +2056,27 @@ impl ShelluneView {
             area.set_frameless(true, cx);
             area
         });
-        // Fix leading-whitespace slash-command detection (R2): check `trim_start().starts_with('/')`.
+        // Fix leading-whitespace slash-command detection (R2) and `@` mention detection (R7).
         cx.observe(&area, |this, area, cx| {
             let text = area.read(cx).text();
             let has_text = !text.trim().is_empty();
             let slash_active = text.trim_start().starts_with('/');
+            let mention_active = parse_ai_mention_token(text).is_some();
             if this.ai_panel.slash_dismissed_text.as_deref() != Some(text) {
                 this.ai_panel.slash_dismissed_text = None;
                 this.ai_panel.slash_highlight = 0;
             }
+            if this.ai_panel.mention_dismissed_text.as_deref() != Some(text) {
+                this.ai_panel.mention_dismissed_text = None;
+                this.ai_panel.mention_highlight = 0;
+            }
             let send_toggled = has_text != this.ai_panel.prompt_has_text;
             let slash_changed = slash_active || this.ai_panel.prompt_slash_active;
+            let mention_changed = mention_active || this.ai_panel.prompt_mention_active;
             this.ai_panel.prompt_has_text = has_text;
             this.ai_panel.prompt_slash_active = slash_active;
-            if send_toggled || slash_changed {
+            this.ai_panel.prompt_mention_active = mention_active;
+            if send_toggled || slash_changed || mention_changed {
                 cx.notify();
             }
         })
@@ -2013,6 +2184,295 @@ impl ShelluneView {
                     area.update(cx, |area, cx| area.replace_all("", cx));
                 }
                 self.ai_panel.pending_clear = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Searchable `@` multi-context mention candidates for the active AI composer
+    /// (other & current open terminal sessions' recent output, current terminal
+    /// command blocks, Runbook notes when enabled, and desensitized host metadata) (R7).
+    fn ai_mention_matches(&self, cx: &App) -> Vec<AiMentionItem> {
+        let Some(area) = self.ai_panel.prompt.as_ref() else {
+            return Vec::new();
+        };
+        let raw = area.read(cx).text();
+        if self.ai_panel.mention_dismissed_text.as_deref() == Some(raw) {
+            return Vec::new();
+        }
+        let Some(token) = parse_ai_mention_token(raw) else {
+            return Vec::new();
+        };
+        let query = token.query.to_lowercase();
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let mention_strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
+        let mut candidates = Vec::new();
+
+        // 1. Open terminal sessions in the current window (other sessions first so
+        //    cross-session referencing from a side panel surfaces peers immediately).
+        let mut session_ids = Vec::new();
+        for tab in self.workspace.layout().tabs() {
+            collect_mention_session_ids(tab.root(), &mut session_ids);
+        }
+        let mut other_sessions = Vec::new();
+        let mut active_sessions = Vec::new();
+        let mut open_host_ids = Vec::new();
+        for sid in session_ids {
+            if self.is_closed(sid) {
+                continue;
+            }
+            let Some(pane) = self.pane_for(sid) else {
+                continue;
+            };
+            let Some(session) = self.workspace.session(sid) else {
+                continue;
+            };
+            let (protocol, host_id) = match session.kind() {
+                SessionKind::Local { .. } => ("local", None),
+                SessionKind::Remote { host } => ("ssh", Some(*host)),
+                SessionKind::Serial { host } => ("serial", Some(*host)),
+                SessionKind::Telnet { host } => ("telnet", Some(*host)),
+                SessionKind::Rdp { host } => ("rdp", Some(*host)),
+                SessionKind::Vnc { host } => ("vnc", Some(*host)),
+            };
+            if let Some(hid) = host_id
+                && !open_host_ids.contains(&hid)
+            {
+                open_host_ids.push(hid);
+            }
+            let title = self.tab_trusted_title(sid);
+            let cwd = pane.read(cx).directory();
+            let is_active = self.active == Some(sid);
+            let badge = if is_active {
+                Some((
+                    mention_strings.mention_badge_current.to_owned(),
+                    Tone::Accent,
+                ))
+            } else {
+                Some((protocol.to_ascii_uppercase(), Tone::Neutral))
+            };
+            let detail = match cwd.as_deref().filter(|d| !d.is_empty()) {
+                Some(dir) => format!("{} · {dir}", mention_strings.mention_session_output_detail),
+                None => mention_strings.mention_session_output_detail.to_owned(),
+            };
+            let haystack = format!(
+                "{title} {protocol} {} terminal session output 终端 会话 输出",
+                cwd.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
+            let entry = (sid, title, badge, detail, haystack);
+            if is_active {
+                active_sessions.push(entry);
+            } else {
+                other_sessions.push(entry);
+            }
+        }
+        for (idx, (sid, title, badge, detail, search_haystack)) in other_sessions
+            .into_iter()
+            .chain(active_sessions)
+            .enumerate()
+        {
+            candidates.push(AiMentionItem {
+                selector: format!("ai.mention.session.{idx}"),
+                category: AiMentionCategory::Session,
+                icon: Icon::Terminal,
+                title,
+                badge,
+                detail: Some(detail),
+                search_haystack,
+                kind: AiMentionKind::SessionOutput(sid),
+            });
+        }
+
+        // 2. Current active terminal's recent OSC 133/633 command blocks.
+        if let Some(pane) = self.active_pane() {
+            let (_, blocks) = pane.read(cx).recent_command_blocks(AI_ATTACH_BLOCKS);
+            for (idx, block) in blocks.rev().enumerate() {
+                let (status, tone) = match block.status {
+                    BlockStatus::Running => (strings.block_running.to_owned(), Tone::Accent),
+                    BlockStatus::Unknown => (strings.block_ended.to_owned(), Tone::Neutral),
+                    BlockStatus::Exited(code) => (
+                        copy::fill(strings.block_exit, &[("code", &code.to_string())]),
+                        if code == 0 {
+                            Tone::Positive
+                        } else {
+                            Tone::Danger
+                        },
+                    ),
+                };
+                let label = block
+                    .command
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map_or_else(|| format!("#{}", idx + 1), str::to_owned);
+                let detail = block
+                    .duration
+                    .map(block_duration)
+                    .or_else(|| block.cwd.clone());
+                let search_haystack = format!(
+                    "{label} {} {status} command block 命令 命令块",
+                    block.cwd.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                candidates.push(AiMentionItem {
+                    selector: format!("ai.mention.block.{idx}"),
+                    category: AiMentionCategory::CommandBlock,
+                    icon: Icon::Play,
+                    title: label,
+                    badge: Some((status, tone)),
+                    detail,
+                    search_haystack,
+                    kind: AiMentionKind::CommandBlock(block.id),
+                });
+            }
+        }
+
+        // 3. Runbook notes (strictly gated on `notes_enabled`).
+        if self.notes_enabled {
+            let mut notes: Vec<&shellune_core::Note> = self.notes.notes().iter().collect();
+            notes.sort_by_key(|note| std::cmp::Reverse(note.updated_unix()));
+            for (idx, note) in notes.into_iter().enumerate() {
+                let (scope_label, scope_tone) = self.scope_badge_label(note.scope());
+                let tags_text = if note.tags().is_empty() {
+                    None
+                } else {
+                    Some(
+                        note.tags()
+                            .iter()
+                            .map(|tag| format!("#{tag}"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                };
+                let search_haystack = format!(
+                    "{} {} {scope_label} note runbook 笔记",
+                    note.title(),
+                    tags_text.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                candidates.push(AiMentionItem {
+                    selector: format!("ai.mention.note.{idx}"),
+                    category: AiMentionCategory::Note,
+                    icon: Icon::File,
+                    title: note.title().to_owned(),
+                    badge: Some((scope_label, scope_tone)),
+                    detail: tags_text,
+                    search_haystack,
+                    kind: AiMentionKind::Note(note.id()),
+                });
+            }
+        }
+
+        // 4. Desensitized saved host metadata (active/open session hosts first; zero credentials).
+        let (active_host_id, _) = self.active_session_host_and_group();
+        let mut ordered_host_ids = Vec::new();
+        if let Some(hid) = active_host_id {
+            ordered_host_ids.push(hid);
+        }
+        for hid in open_host_ids {
+            if !ordered_host_ids.contains(&hid) {
+                ordered_host_ids.push(hid);
+            }
+        }
+        for record in self.book.connections() {
+            let hid = record.id();
+            if !ordered_host_ids.contains(&hid) {
+                ordered_host_ids.push(hid);
+            }
+        }
+        for (idx, hid) in ordered_host_ids.into_iter().enumerate() {
+            let Some(record) = self.book.connection(hid) else {
+                continue;
+            };
+            let meta = HostMetadataContext::from_connection(&record);
+            let addr_port = match (meta.address.as_deref(), meta.port) {
+                (Some(addr), Some(port)) => format!("{addr}:{port}"),
+                (Some(addr), None) => addr.to_owned(),
+                (None, _) => mention_strings.mention_host_desensitized.to_owned(),
+            };
+            let detail = match meta.group.as_deref() {
+                Some(group) if !group.is_empty() => format!("{addr_port} · {group}"),
+                _ => addr_port.clone(),
+            };
+            let search_haystack = format!(
+                "{} {} {} {} host server 主机",
+                meta.name,
+                meta.protocol,
+                addr_port,
+                meta.group.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
+            candidates.push(AiMentionItem {
+                selector: format!("ai.mention.host.{idx}"),
+                category: AiMentionCategory::Host,
+                icon: Icon::Server,
+                title: meta.name,
+                badge: Some((meta.protocol.to_ascii_uppercase(), Tone::Neutral)),
+                detail: Some(detail),
+                search_haystack,
+                kind: AiMentionKind::HostMetadata(hid),
+            });
+        }
+
+        candidates
+            .into_iter()
+            .filter(|item| query.is_empty() || item.search_haystack.contains(&query))
+            .take(AI_MENTION_MAX_ITEMS)
+            .collect()
+    }
+
+    /// Removes the active `@query` token from the AI composer and attaches the
+    /// chosen standard desensitized context chip (R7).
+    fn ai_apply_mention_item(
+        &mut self,
+        item: AiMentionItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_ai_prompt_field(cx);
+        if let Some(area) = self.ai_panel.prompt.clone() {
+            let raw = area.read(cx).text().to_owned();
+            if let Some(token) = parse_ai_mention_token(&raw) {
+                let remaining = strip_ai_mention_token(&raw, &token);
+                area.update(cx, |area, cx| area.replace_all(&remaining, cx));
+            }
+            window.focus(area.read(cx).focus_handle());
+        }
+        self.ai_panel.mention_highlight = 0;
+        self.ai_panel.mention_dismissed_text = None;
+        self.ai_panel.prompt_mention_active = false;
+
+        match item.kind {
+            AiMentionKind::SessionOutput(session_id) => {
+                self.ai_attach_session_recent_output(session_id, cx);
+            }
+            AiMentionKind::CommandBlock(id) => {
+                if let Some((block, cwd)) = self.active_pane().and_then(|pane| {
+                    let pane_ref = pane.read(cx);
+                    let cwd = pane_ref.directory();
+                    pane_ref.command_block(id).map(|b| (b, cwd))
+                }) {
+                    let exit_code = match block.status {
+                        BlockStatus::Exited(code) => Some(code),
+                        BlockStatus::Running | BlockStatus::Unknown => None,
+                    };
+                    self.ai_attach_command_block(
+                        CommandBlockContext {
+                            command: block.command,
+                            output: block.output,
+                            exit_code,
+                            cwd: block.cwd.or(cwd),
+                            unredacted: false,
+                        },
+                        cx,
+                    );
+                }
+            }
+            AiMentionKind::Note(note_id) => self.ai_attach_note_inline(note_id, cx),
+            AiMentionKind::HostMetadata(host_id) => {
+                self.ai_attach_host_metadata_by_id(host_id, cx);
             }
         }
         cx.notify();
@@ -2291,6 +2751,8 @@ impl ShelluneView {
         self.ai_panel.pending_delete_thread = None;
         self.ai_panel.renaming_thread = None;
         self.ai_panel.slash_dismissed_text = None;
+        self.ai_panel.mention_dismissed_text = None;
+        self.ai_panel.mention_highlight = 0;
         if let Some(area) = self.ai_panel.prompt.clone() {
             area.update(cx, |area, cx| area.replace_all(&text, cx));
             window.focus(area.read(cx).focus_handle());
@@ -2443,6 +2905,9 @@ impl ShelluneView {
                 self.ai_panel.preview_chip = None;
                 self.ai_panel.slash_dismissed_text = None;
                 self.ai_panel.slash_highlight = 0;
+                self.ai_panel.mention_dismissed_text = None;
+                self.ai_panel.mention_highlight = 0;
+                self.ai_panel.prompt_mention_active = false;
                 self.ai_panel.drafts.remove(&conv_id);
                 if let Some(area) = self.ai_panel.prompt.as_ref() {
                     area.update(cx, |area, cx| area.replace_all("", cx));
@@ -3269,6 +3734,7 @@ impl ShelluneView {
             ai_read_approval_risk(),
             None,
             None,
+            None,
             cx,
         );
     }
@@ -3897,7 +4363,98 @@ impl ShelluneView {
             return;
         }
 
-        // Build inline approval card state with optional live payload editor + deny reason field.
+        // For SFTP writes, fetch the current remote file (bounded to 256 KiB) to
+        // compute a structured line-level diff preview before displaying the card (R7).
+        if let ApprovalOperation::SftpWriteFile {
+            session_id,
+            remote_path,
+            content,
+            ..
+        } = &operation
+        {
+            let Some(request_id) = self.ai_panel.streams.get(conv_id).map(|s| s.request_id) else {
+                return;
+            };
+            if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+                stream.running_tool = Some(call.name.clone());
+            }
+            let rx = self.internal_tool_sftp_read_file_for_diff(
+                session_id,
+                remote_path.clone(),
+                DEFAULT_SFTP_READ_MAX_BYTES,
+                cx,
+            );
+            let conv_owned = conv_id.to_owned();
+            let proposed = content.clone();
+            cx.spawn(async move |view, cx| {
+                let read_res = rx.await;
+                let _ = view.update(cx, |this, cx| {
+                    let still_active = this.ai_panel.streams.get(&conv_owned).is_some_and(|s| {
+                        s.request_id == request_id
+                            && !s.cancel.load(std::sync::atomic::Ordering::Acquire)
+                    });
+                    if !still_active {
+                        return;
+                    }
+                    if let Some(stream) = this.ai_panel.streams.get_mut(&conv_owned) {
+                        stream.running_tool = None;
+                    }
+                    let preview = match read_res {
+                        Ok(res) => SftpWritePreview::from_read_result(
+                            res,
+                            &proposed,
+                            DEFAULT_SFTP_READ_MAX_BYTES,
+                        ),
+                        Err(_) => {
+                            SftpWritePreview::read_failed("preflight diff read was cancelled")
+                        }
+                    };
+                    let token = this.mcp.token();
+                    let preview =
+                        super::mcp::redact_sftp_write_preview_error(preview, token.as_ref());
+                    this.ai_present_write_approval(
+                        &conv_owned,
+                        call,
+                        operation,
+                        approval_ctx,
+                        risk,
+                        execute_options,
+                        Some(preview),
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        self.ai_present_write_approval(
+            conv_id,
+            call,
+            operation,
+            approval_ctx,
+            risk,
+            execute_options,
+            None,
+            cx,
+        );
+    }
+
+    /// Constructs the inline payload editor (with live risk + SFTP diff recomputation)
+    /// and presents an approval card for a mutating built-in AI tool call (R3, R7).
+    #[allow(clippy::too_many_arguments)]
+    fn ai_present_write_approval(
+        &mut self,
+        conv_id: &str,
+        call: AiToolCall,
+        operation: ApprovalOperation,
+        approval_ctx: ApprovalContext,
+        risk: shellune_mcp::ApprovalRiskAssessment,
+        execute_options: Option<ExecuteCommandOptions>,
+        sftp_write_preview: Option<SftpWritePreview>,
+        cx: &mut Context<Self>,
+    ) {
         let editable_text = ai_editable_payload_text(&operation);
         let metrics = self.metrics();
         let conv_for_obs = conv_id.to_owned();
@@ -3924,6 +4481,9 @@ impl ShelluneView {
                     }
                     let preview_op = ai_apply_edited_payload(operation, &updated_text);
                     pending.risk = assess_approval_risk_with_context(&preview_op, pending.context);
+                    if let Some(preview) = pending.sftp_write_preview.as_ref() {
+                        pending.sftp_write_diff = Some(preview.recompute(&updated_text));
+                    }
                     cx.notify();
                 }
             })
@@ -3938,11 +4498,12 @@ impl ShelluneView {
             risk,
             execute_options,
             payload_editor,
+            sftp_write_preview,
             cx,
         );
     }
 
-    /// Shows the inline approval card for one tool call (R3, R4).
+    /// Shows the inline approval card for one tool call (R3, R4, R7).
     #[allow(clippy::too_many_arguments)]
     fn ai_present_approval(
         &mut self,
@@ -3953,11 +4514,15 @@ impl ShelluneView {
         risk: shellune_mcp::ApprovalRiskAssessment,
         execute_options: Option<ExecuteCommandOptions>,
         payload_editor: Option<Entity<TextArea>>,
+        sftp_write_preview: Option<SftpWritePreview>,
         cx: &mut Context<Self>,
     ) {
         let deny_placeholder =
             copy::ai_for(self.workspace.locale()).approval_deny_reason_placeholder;
         let deny_reason = cx.new(|cx| TextField::new(deny_placeholder, cx));
+        let sftp_write_diff = sftp_write_preview
+            .as_ref()
+            .map(|preview| preview.diff().clone());
 
         let preflight = operation
             .session_id()
@@ -3979,6 +4544,8 @@ impl ShelluneView {
                 operation,
                 context,
                 risk,
+                sftp_write_preview,
+                sftp_write_diff,
                 execute_options,
                 payload_editor,
                 deny_reason,
@@ -8016,9 +8583,14 @@ impl ShelluneView {
                 })),
             );
         }
-        let long = payload
-            .as_deref()
-            .is_some_and(super::mcp::approval_content_is_long);
+        let diff_long = pending
+            .sftp_write_diff
+            .as_ref()
+            .is_some_and(super::mcp::sftp_write_diff_is_long);
+        let long = diff_long
+            || payload
+                .as_deref()
+                .is_some_and(super::mcp::approval_content_is_long);
         if long && !pending.editing {
             let conv = conv_id.to_owned();
             let (icon, label) = if pending.expanded {
@@ -8205,6 +8777,11 @@ impl ShelluneView {
                 .when(high, |line| line.text_color(theme::swatch(palette::DANGER)))
                 .debug_selector(|| "ai.approval.risk".to_owned()),
         );
+        let diff_replaces_raw = !pending.editing
+            && pending
+                .sftp_write_diff
+                .as_ref()
+                .is_some_and(super::mcp::sftp_write_diff_replaces_raw_well);
         if pending.editing
             && let Some(editor) = &pending.payload_editor
         {
@@ -8216,27 +8793,51 @@ impl ShelluneView {
                     .debug_selector(|| "ai.approval.payload_editor".to_owned())
                     .child(editor.clone()),
             );
-        } else if let Some(text) = payload {
-            let visible = if long && !pending.expanded {
-                super::mcp::folded_approval_content(&text)
-            } else {
-                text
-            };
-            body = body.child(
-                caption(visible)
-                    .font_family(crate::app::terminal::monospace_family())
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .bg(theme::swatch(palette::CANVAS))
-                    .p(metrics.scale(spacing::HALF))
-                    .rounded(px(radius::SMALL))
-                    .debug_selector(|| "ai.approval.payload".to_owned()),
-            );
+            if let Some(diff) = pending.sftp_write_diff.as_ref() {
+                body = body.child(super::mcp::render_sftp_write_diff_preview(
+                    "ai.approval",
+                    diff,
+                    pending.expanded,
+                    true,
+                    metrics,
+                    locale,
+                ));
+            }
         } else {
-            body = body.child(
-                caption(words.approval_read_note.to_owned())
-                    .debug_selector(|| "ai.approval.read_note".to_owned()),
-            );
+            if let Some(diff) = pending.sftp_write_diff.as_ref() {
+                body = body.child(super::mcp::render_sftp_write_diff_preview(
+                    "ai.approval",
+                    diff,
+                    pending.expanded,
+                    false,
+                    metrics,
+                    locale,
+                ));
+            }
+            if !diff_replaces_raw {
+                if let Some(text) = payload {
+                    let visible = if long && !pending.expanded {
+                        super::mcp::folded_approval_content(&text)
+                    } else {
+                        text
+                    };
+                    body = body.child(
+                        caption(visible)
+                            .font_family(crate::app::terminal::monospace_family())
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .bg(theme::swatch(palette::CANVAS))
+                            .p(metrics.scale(spacing::HALF))
+                            .rounded(px(radius::SMALL))
+                            .debug_selector(|| "ai.approval.payload".to_owned()),
+                    );
+                } else {
+                    body = body.child(
+                        caption(words.approval_read_note.to_owned())
+                            .debug_selector(|| "ai.approval.read_note".to_owned()),
+                    );
+                }
+            }
         }
         let conv_options = conv_id.to_owned();
         let conv_deny = conv_id.to_owned();
@@ -9277,6 +9878,169 @@ impl ShelluneView {
             .slash_highlight
             .min(slash_matches.len().saturating_sub(1));
 
+        let mention_matches = if slash_open {
+            Vec::new()
+        } else {
+            self.ai_mention_matches(cx)
+        };
+        let mention_open = !mention_matches.is_empty() && self.open_picker_kind().is_none();
+        let mention_marked = self
+            .ai_panel
+            .mention_highlight
+            .min(mention_matches.len().saturating_sub(1));
+
+        let mention_popover = mention_open.then(|| {
+            let locale = self.workspace.locale();
+            let mention_strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
+            let max_menu_h = (self.viewport_height - metrics.scale(220.0)).clamp(
+                metrics.scale(112.0),
+                metrics.scale(AI_MENTION_MENU_MAX_HEIGHT),
+            );
+            let mut list = div()
+                .id("ai.mention_menu.list")
+                .track_scroll(&self.ai_panel.mention_scroll)
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .max_h(max_menu_h)
+                .overflow_y_scroll()
+                .gap(px(components::HAIRLINE_WIDTH));
+            let hover = theme::swatch(palette::SURFACE_HOVER);
+            let mut last_cat: Option<AiMentionCategory> = None;
+            for (idx, item) in mention_matches.iter().cloned().enumerate() {
+                if last_cat != Some(item.category) {
+                    last_cat = Some(item.category);
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(metrics.scale(spacing::TIGHT))
+                            .pt(metrics.scale(if idx == 0 {
+                                spacing::HAIRLINE
+                            } else {
+                                spacing::HALF
+                            }))
+                            .pb(px(2.0))
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(item.category.heading(locale)),
+                    );
+                }
+                let selected = idx == mention_marked;
+                let selector = item.selector.clone();
+                let title = item.title.clone();
+                let badge = item.badge.clone();
+                let detail = item.detail.clone();
+                let icon = item.icon;
+                list = list.child(
+                    div()
+                        .id(("ai.mention.item", idx))
+                        .debug_selector(move || selector.clone())
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HALF))
+                        .rounded(px(radius::SMALL))
+                        .cursor_pointer()
+                        .when(selected, |row| {
+                            row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                        })
+                        .when(!selected, |row| row.hover(move |style| style.bg(hover)))
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.ai_apply_mention_item(item.clone(), window, cx);
+                        }))
+                        .child(icons::icon(
+                            icon,
+                            metrics.small_icon_size(),
+                            if selected {
+                                theme::swatch(palette::ACCENT)
+                            } else {
+                                theme::swatch(palette::TEXT_MUTED)
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.scale(spacing::TIGHT))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(metrics.caption_size())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .child(SharedString::from(title)),
+                                )
+                                .when_some(detail, |row, text| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(metrics.caption_size())
+                                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                                            .child(SharedString::from(text)),
+                                    )
+                                }),
+                        )
+                        .when_some(badge, |row, (label, tone)| {
+                            row.child(components::chip(label, tone, metrics).flex_none())
+                        }),
+                );
+            }
+            // Anchor upward above the bottom composer card so the popover never
+            // covers the input field or shifts the transcript layout (R7, R9).
+            div()
+                .absolute()
+                .bottom_full()
+                .left_0()
+                .right_0()
+                .mb(metrics.scale(spacing::HALF))
+                .occlude()
+                .child(
+                    div()
+                        .id("ai.mention_menu")
+                        .debug_selector(|| "ai.mention_menu".to_owned())
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(components::HAIRLINE_WIDTH))
+                        .p(metrics.scale(spacing::HALF))
+                        .rounded(px(radius::MEDIUM))
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .bg(theme::swatch(palette::OVERLAY))
+                        .elevation(Elevation::Overlay)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .px(metrics.scale(spacing::TIGHT))
+                                .pb(px(2.0))
+                                .border_b_1()
+                                .border_color(theme::swatch(palette::BORDER_SUBTLE))
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(mention_strings.mention_menu_hint),
+                        )
+                        .child(list),
+                )
+        });
+
         let slash_popover = slash_open.then(|| {
             let mut menu = div()
                 .id("ai.slash_menu")
@@ -9424,6 +10188,7 @@ impl ShelluneView {
         card = card.child(self.ai_composer_bar(conversation, mode, action_button, cx));
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
@@ -9482,6 +10247,46 @@ impl ShelluneView {
                         _ => {}
                     }
                 }
+                let mention_matches = this.ai_mention_matches(cx);
+                if !mention_matches.is_empty() && modifiers.number_of_modifiers() == 0 {
+                    match event.keystroke.key.as_str() {
+                        "down" => {
+                            let last = mention_matches.len().saturating_sub(1);
+                            this.ai_panel.mention_highlight =
+                                (this.ai_panel.mention_highlight + 1).min(last);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "up" => {
+                            this.ai_panel.mention_highlight =
+                                this.ai_panel.mention_highlight.saturating_sub(1);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "enter" | "tab" => {
+                            let idx = this
+                                .ai_panel
+                                .mention_highlight
+                                .min(mention_matches.len().saturating_sub(1));
+                            this.ai_apply_mention_item(mention_matches[idx].clone(), window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "escape" => {
+                            if let Some(area) = this.ai_panel.prompt.as_ref() {
+                                this.ai_panel.mention_dismissed_text =
+                                    Some(area.read(cx).text().to_owned());
+                            }
+                            this.ai_panel.mention_highlight = 0;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if (event.keystroke.key == "tab" && modifiers.number_of_modifiers() == 0)
                     || (event.keystroke.key == "down"
                         && modifiers.alt
@@ -9508,6 +10313,7 @@ impl ShelluneView {
                     }
                 }
             }))
+            .children(mention_popover)
             .children(slash_popover)
             .child(card)
     }
@@ -15537,6 +16343,123 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_global_rule_open_for_test(&self) -> bool {
         self.ai_panel.settings_global_rule.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_mention_items_for_test(&self, cx: &App) -> Vec<(String, String)> {
+        self.ai_mention_matches(cx)
+            .into_iter()
+            .map(|item| (item.selector, item.title))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_pending_sftp_diff_for_test(&self) -> Option<shellune_mcp::SftpWriteDiff> {
+        let conv_id = self.ai_conversation_id();
+        self.ai_panel
+            .streams
+            .get(&conv_id)
+            .and_then(|s| s.current_approval.as_ref())
+            .and_then(|p| p.sftp_write_diff.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_pending_approval_risk_high_for_test(&self) -> Option<bool> {
+        let conv_id = self.ai_conversation_id();
+        self.ai_panel
+            .streams
+            .get(&conv_id)
+            .and_then(|s| s.current_approval.as_ref())
+            .map(|p| p.risk.is_high())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_pending_payload_editor_for_test(&self) -> Option<Entity<TextArea>> {
+        let conv_id = self.ai_conversation_id();
+        self.ai_panel
+            .streams
+            .get(&conv_id)
+            .and_then(|s| s.current_approval.as_ref())
+            .and_then(|p| p.payload_editor.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_present_sftp_write_approval_for_test(
+        &mut self,
+        session_id: SessionId,
+        remote_path: impl Into<String>,
+        content: impl Into<String>,
+        preview: SftpWritePreview,
+        cx: &mut Context<Self>,
+    ) {
+        let conv_id = self.ai_conversation_id();
+        let scope = self.ai_scope_key();
+        let provider = self
+            .ai_providers
+            .default_provider()
+            .cloned()
+            .unwrap_or_else(|| {
+                AiProviderConfig::new(
+                    "Test",
+                    AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:1/v1",
+                    "test-model",
+                    false,
+                    true,
+                )
+                .expect("test provider")
+            });
+        let model = provider.model().to_owned();
+        if !self.ai_panel.streams.contains_key(&conv_id) {
+            let request_id = self.ai_panel.next_request_id;
+            self.ai_panel.next_request_id += 1;
+            self.ai_panel.streams.insert(
+                conv_id.clone(),
+                AiStreamState::new(
+                    request_id,
+                    Arc::new(AtomicBool::new(false)),
+                    conv_id.clone(),
+                    scope,
+                    Some(session_id),
+                    provider,
+                    model,
+                    None,
+                    true,
+                    String::new(),
+                    Vec::new(),
+                ),
+            );
+        }
+        let session_label = self.tab_trusted_title(session_id);
+        let remote_path = remote_path.into();
+        let content = content.into();
+        let operation = ApprovalOperation::SftpWriteFile {
+            session_id: session_id.to_string(),
+            session_label,
+            remote_path: remote_path.clone(),
+            content: content.clone(),
+        };
+        let risk = assess_approval_risk_with_context(&operation, ApprovalContext::default());
+        let call = AiToolCall::new(
+            "call_sftp_write_test",
+            "sftp_write_file",
+            serde_json::json!({
+                "session_id": session_id.to_string(),
+                "path": remote_path,
+                "content": content,
+            })
+            .to_string(),
+        );
+        self.ai_present_write_approval(
+            &conv_id,
+            call,
+            operation,
+            ApprovalContext::default(),
+            risk,
+            None,
+            Some(preview),
+            cx,
+        );
     }
 
     #[cfg(test)]

@@ -10341,6 +10341,7 @@ pub fn session_logs_for(locale: Locale) -> &'static SessionLogStrings {
     }
 }
 
+pub mod ai_mention_diff_ux;
 pub mod ai_ux;
 pub mod file_search;
 // The redesign's tables (UI/UX redesign): the shared primitives' wording, and one table
