@@ -11,11 +11,16 @@
 //! pager, `htop`) is never recoloured - its layout is the program's. Every highlight maps
 //! to a slot in the ANSI palette so both dark and light terminal themes preserve contrast.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
 
 use alacritty_terminal::vte::ansi::Rgb;
-use regex::{Regex, RegexSet};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use shellune_core::{
+    CustomHighlightRule, HighlightColorSlot, HighlightRuleId, HighlightRuleProblem, HighlightScope,
+    MAX_CUSTOM_HIGHLIGHT_RULES, check_custom_highlight_rules,
+};
 
 use crate::palette::ANSI;
 
@@ -586,6 +591,368 @@ impl UserHighlight {
     }
 }
 
+/// Maximum compiled size (in bytes) of a single custom highlight regex (R5).
+pub const CUSTOM_HIGHLIGHT_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Maximum compiled size (in bytes) of the combined custom highlight `RegexSet` (R5).
+pub const CUSTOM_HIGHLIGHT_SET_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The ANSI palette slot a [`HighlightColorSlot`] paints with (R5).
+///
+/// Mapped from the ANSI palette just like built-in and trigger highlights so dark
+/// and light terminal themes preserve contrast.
+#[must_use]
+pub fn custom_highlight_colour(slot: HighlightColorSlot) -> Rgb {
+    match slot {
+        HighlightColorSlot::Red => ANSI[1],
+        HighlightColorSlot::Yellow => ANSI[3],
+        HighlightColorSlot::Green => ANSI[2],
+        HighlightColorSlot::Blue => ANSI[4],
+        HighlightColorSlot::Magenta => ANSI[5],
+        HighlightColorSlot::Cyan => ANSI[6],
+    }
+}
+
+/// Why a custom highlight rule or rule list failed save-time compilation (R5).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CustomHighlightCompileError {
+    /// Domain metadata validation failed (empty name/pattern, too long, duplicate id, etc.).
+    #[error("{0}")]
+    Rule(#[from] HighlightRuleProblem),
+    /// Regular expression syntax error.
+    #[error("invalid regular expression: {reason}")]
+    InvalidRegex {
+        /// Offending rule identifier, when attributable to one rule.
+        rule_id: Option<HighlightRuleId>,
+        /// Concise one-line regex syntax error message.
+        reason: String,
+    },
+    /// Compiled pattern or combined `RegexSet` exceeded the size limit.
+    #[error("regular expression exceeds compiled size limit ({limit} bytes)")]
+    PatternTooLarge {
+        /// Offending rule identifier, when attributable to one rule.
+        rule_id: Option<HighlightRuleId>,
+        /// Enforced compiled size limit in bytes.
+        limit: usize,
+    },
+}
+
+fn one_line_regex_error(error: &regex::Error) -> String {
+    let text = error.to_string();
+    text.lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map_or_else(
+            || text.clone(),
+            |line| line.strip_prefix("error: ").unwrap_or(line).to_owned(),
+        )
+}
+
+fn map_regex_error(
+    rule_id: Option<HighlightRuleId>,
+    error: &regex::Error,
+) -> CustomHighlightCompileError {
+    match error {
+        regex::Error::CompiledTooBig(limit) => CustomHighlightCompileError::PatternTooLarge {
+            rule_id,
+            limit: *limit,
+        },
+        _ => CustomHighlightCompileError::InvalidRegex {
+            rule_id,
+            reason: one_line_regex_error(error),
+        },
+    }
+}
+
+fn compile_single_custom_rule(
+    rule: &CustomHighlightRule,
+) -> Result<(Regex, String), CustomHighlightCompileError> {
+    rule.validate()?;
+    let source = if rule.is_regex {
+        rule.pattern.clone()
+    } else {
+        regex::escape(&rule.pattern)
+    };
+    let regex = RegexBuilder::new(&source)
+        .case_insensitive(!rule.case_sensitive)
+        .size_limit(CUSTOM_HIGHLIGHT_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(CUSTOM_HIGHLIGHT_REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| map_regex_error(Some(rule.id), &error))?;
+    let set_pattern = if rule.case_sensitive {
+        source
+    } else {
+        format!("(?i:{source})")
+    };
+    Ok((regex, set_pattern))
+}
+
+/// Validates and compile-checks one [`CustomHighlightRule`] before saving (R5).
+///
+/// Rejects metadata violations, invalid regular expressions, and patterns whose
+/// compiled form exceeds [`CUSTOM_HIGHLIGHT_REGEX_SIZE_LIMIT`].
+///
+/// # Errors
+///
+/// Returns [`CustomHighlightCompileError`] describing why the rule cannot be saved.
+pub fn validate_custom_highlight_rule(
+    rule: &CustomHighlightRule,
+) -> Result<(), CustomHighlightCompileError> {
+    compile_single_custom_rule(rule).map(|_| ())
+}
+
+#[derive(Clone, Debug)]
+struct CompiledCustomRule {
+    id: HighlightRuleId,
+    scope: HighlightScope,
+    regex: Regex,
+    colour: Rgb,
+}
+
+/// Precompiled custom keyword / regex highlight rules (R5).
+///
+/// Both the single-pass [`RegexSet`] pre-filter and every active rule's [`Regex`]
+/// are compiled eagerly with explicit size limits at construction time so the
+/// terminal render path performs zero regex compilation.
+///
+/// Global rules are ordered ahead of session-scoped rules so session overrides
+/// naturally take priority when both scopes are compiled together.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledCustomRules {
+    set: Option<RegexSet>,
+    rules: Vec<CompiledCustomRule>,
+}
+
+impl CompiledCustomRules {
+    /// An empty rule set that matches nothing.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Validates and precompiles all rules in `rules`, returning an error on the
+    /// first invalid, duplicated, or oversized pattern.
+    ///
+    /// Disabled rules are still validated and compile-checked so invalid regexes
+    /// cannot slip past save-time checks, but only enabled rules are included in
+    /// the compiled [`RegexSet`] and active match list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CustomHighlightCompileError`] if rule limits are exceeded, an
+    /// identifier is duplicated, or any pattern fails regex compilation or
+    /// exceeds the compiled size limit.
+    pub fn compile(rules: &[CustomHighlightRule]) -> Result<Self, CustomHighlightCompileError> {
+        check_custom_highlight_rules(rules)?;
+        let mut global_enabled = Vec::new();
+        let mut session_enabled = Vec::new();
+        for rule in rules {
+            let (regex, set_pattern) = compile_single_custom_rule(rule)?;
+            if !rule.enabled {
+                continue;
+            }
+            let entry = (
+                CompiledCustomRule {
+                    id: rule.id,
+                    scope: rule.scope,
+                    regex,
+                    colour: custom_highlight_colour(rule.color_slot),
+                },
+                set_pattern,
+            );
+            match rule.scope {
+                HighlightScope::Global => global_enabled.push(entry),
+                HighlightScope::Session => session_enabled.push(entry),
+            }
+        }
+        let mut ordered = global_enabled;
+        ordered.extend(session_enabled);
+        Self::from_ordered(ordered)
+    }
+
+    /// Validates and precompiles only the rules matching `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CustomHighlightCompileError`] if any rule in `scope` is invalid,
+    /// duplicated, or exceeds compiled size limits.
+    pub fn compile_for_scope(
+        rules: &[CustomHighlightRule],
+        scope: HighlightScope,
+    ) -> Result<Self, CustomHighlightCompileError> {
+        let scoped: Vec<CustomHighlightRule> = rules
+            .iter()
+            .filter(|rule| rule.scope == scope)
+            .cloned()
+            .collect();
+        Self::compile(&scoped)
+    }
+
+    /// Compiles every valid rule from `rules`, skipping and reporting any invalid,
+    /// duplicate, or oversized entries so one corrupted persisted rule cannot
+    /// disable the remaining valid rules.
+    #[must_use]
+    pub fn compile_lossy(
+        rules: &[CustomHighlightRule],
+    ) -> (Self, Vec<(HighlightRuleId, CustomHighlightCompileError)>) {
+        let mut seen = HashSet::with_capacity(rules.len().min(MAX_CUSTOM_HIGHLIGHT_RULES));
+        let mut global_enabled = Vec::new();
+        let mut session_enabled = Vec::new();
+        let mut failed = Vec::new();
+        let mut accepted = 0usize;
+
+        for rule in rules {
+            if accepted >= MAX_CUSTOM_HIGHLIGHT_RULES {
+                failed.push((
+                    rule.id,
+                    CustomHighlightCompileError::Rule(HighlightRuleProblem::TooManyRules {
+                        max: MAX_CUSTOM_HIGHLIGHT_RULES,
+                    }),
+                ));
+                continue;
+            }
+            if !seen.insert(rule.id) {
+                failed.push((
+                    rule.id,
+                    CustomHighlightCompileError::Rule(HighlightRuleProblem::DuplicateId {
+                        id: rule.id,
+                    }),
+                ));
+                continue;
+            }
+            match compile_single_custom_rule(rule) {
+                Ok((regex, set_pattern)) => {
+                    accepted += 1;
+                    if !rule.enabled {
+                        continue;
+                    }
+                    let entry = (
+                        CompiledCustomRule {
+                            id: rule.id,
+                            scope: rule.scope,
+                            regex,
+                            colour: custom_highlight_colour(rule.color_slot),
+                        },
+                        set_pattern,
+                    );
+                    match rule.scope {
+                        HighlightScope::Global => global_enabled.push(entry),
+                        HighlightScope::Session => session_enabled.push(entry),
+                    }
+                }
+                Err(error) => failed.push((rule.id, error)),
+            }
+        }
+
+        let mut ordered = global_enabled;
+        ordered.extend(session_enabled);
+        match Self::from_ordered(ordered.clone()) {
+            Ok(compiled) => (compiled, failed),
+            Err(_) => {
+                // Combined set exceeded size limit: add rules greedily while keeping the
+                // set under the limit and report each skipped rule.
+                let mut kept: Vec<(CompiledCustomRule, String)> = Vec::new();
+                let mut compiled = Self::empty();
+                for candidate in ordered {
+                    let rule_id = candidate.0.id;
+                    kept.push(candidate);
+                    match Self::from_ordered(kept.clone()) {
+                        Ok(next) => compiled = next,
+                        Err(error) => {
+                            kept.pop();
+                            failed.push((rule_id, error));
+                        }
+                    }
+                }
+                (compiled, failed)
+            }
+        }
+    }
+
+    fn from_ordered(
+        ordered: Vec<(CompiledCustomRule, String)>,
+    ) -> Result<Self, CustomHighlightCompileError> {
+        if ordered.is_empty() {
+            return Ok(Self::empty());
+        }
+        let set_patterns: Vec<&str> = ordered.iter().map(|(_, pat)| pat.as_str()).collect();
+        let set = RegexSetBuilder::new(&set_patterns)
+            .size_limit(CUSTOM_HIGHLIGHT_SET_SIZE_LIMIT)
+            .dfa_size_limit(CUSTOM_HIGHLIGHT_SET_SIZE_LIMIT)
+            .build()
+            .map_err(|error| map_regex_error(None, &error))?;
+        let rules = ordered.into_iter().map(|(rule, _)| rule).collect();
+        Ok(Self {
+            set: Some(set),
+            rules,
+        })
+    }
+
+    /// Whether no active custom rules are compiled.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Number of active compiled rules.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Whether at least one active rule belongs to `scope`.
+    #[must_use]
+    pub fn has_scope(&self, scope: HighlightScope) -> bool {
+        self.rules.iter().any(|rule| rule.scope == scope)
+    }
+
+    /// Identifiers of active compiled rules in paint order (global before session).
+    #[must_use]
+    pub fn rule_ids(&self) -> Vec<HighlightRuleId> {
+        self.rules.iter().map(|rule| rule.id).collect()
+    }
+
+    /// Visits every non-empty match across all triggered rules in paint order
+    /// (global rules first, session rules second) without allocating.
+    pub fn for_each_match(&self, line: &str, mut visit: impl FnMut(Range<usize>, Rgb)) {
+        self.for_each_rule_match(line, |colour, regex| {
+            for hit in regex.find_iter(line) {
+                let range = hit.range();
+                if !range.is_empty() {
+                    visit(range, colour);
+                }
+            }
+        });
+    }
+
+    /// All non-empty matches in `line`, in paint order (global before session).
+    #[must_use]
+    pub fn matches_line(&self, line: &str) -> Vec<(Range<usize>, Rgb)> {
+        let mut found = Vec::new();
+        self.for_each_match(line, |range, colour| found.push((range, colour)));
+        found
+    }
+
+    /// Calls `visit` once per matched rule (in paint order) using the precompiled
+    /// `RegexSet` pre-filter and precompiled per-rule `Regex`.
+    pub(crate) fn for_each_rule_match(&self, line: &str, mut visit: impl FnMut(Rgb, &Regex)) {
+        let Some(set) = self.set.as_ref() else {
+            return;
+        };
+        if line.is_empty() {
+            return;
+        }
+        let matched = set.matches(line);
+        if !matched.matched_any() {
+            return;
+        }
+        for index in matched.iter() {
+            let rule = &self.rules[index];
+            visit(rule.colour, &rule.regex);
+        }
+    }
+}
+
 /// The highlighted spans of one line, as byte ranges, in order and without overlap.
 ///
 /// Higher-priority categories win over inner tokens: a link wins over its host address
@@ -1015,5 +1382,211 @@ mod tests {
             osc8_target_allowed("1http://x"),
             Err(LinkRefusal::Malformed)
         );
+    }
+
+    #[test]
+    fn custom_highlight_colour_maps_all_semantic_slots() {
+        let mapped: Vec<Rgb> = HighlightColorSlot::ALL
+            .into_iter()
+            .map(custom_highlight_colour)
+            .collect();
+        assert_eq!(
+            mapped,
+            vec![ANSI[1], ANSI[3], ANSI[2], ANSI[4], ANSI[5], ANSI[6]]
+        );
+    }
+
+    #[test]
+    fn compiled_custom_rules_matches_literal_regex_and_case_sensitivity() {
+        let literal = CustomHighlightRule::new(
+            "Bracketed Host",
+            "[prod.db]",
+            false,
+            HighlightColorSlot::Red,
+            HighlightScope::Global,
+        )
+        .expect("valid literal");
+        let mut sensitive = CustomHighlightRule::new(
+            "Exact Token",
+            r"\bCRITICAL\b",
+            true,
+            HighlightColorSlot::Magenta,
+            HighlightScope::Global,
+        )
+        .expect("valid regex");
+        sensitive.case_sensitive = true;
+        let mut disabled = CustomHighlightRule::new(
+            "Disabled",
+            "IGNORED",
+            false,
+            HighlightColorSlot::Green,
+            HighlightScope::Global,
+        )
+        .expect("valid disabled");
+        disabled.enabled = false;
+        let zero_width = CustomHighlightRule::new(
+            "Empty Match Safe",
+            "z*",
+            true,
+            HighlightColorSlot::Cyan,
+            HighlightScope::Session,
+        )
+        .expect("valid regex");
+
+        let compiled = CompiledCustomRules::compile(&[literal, sensitive, disabled, zero_width])
+            .expect("compiles");
+        assert_eq!(compiled.len(), 3);
+        assert!(compiled.has_scope(HighlightScope::Global));
+        assert!(compiled.has_scope(HighlightScope::Session));
+
+        // Literal escapes regex metacharacters and defaults to case-insensitive.
+        let line = "connect [PROD.DB] critical CRITICAL IGNORED zzz";
+        let hits: Vec<(&str, Rgb)> = compiled
+            .matches_line(line)
+            .into_iter()
+            .map(|(range, colour)| (&line[range], colour))
+            .collect();
+        assert_eq!(
+            hits,
+            vec![
+                (
+                    "[PROD.DB]",
+                    custom_highlight_colour(HighlightColorSlot::Red)
+                ),
+                (
+                    "CRITICAL",
+                    custom_highlight_colour(HighlightColorSlot::Magenta)
+                ),
+                ("zzz", custom_highlight_colour(HighlightColorSlot::Cyan)),
+            ]
+        );
+        // Non-matching characters inside `z*` never produce zero-length matches.
+        assert!(compiled.matches_line("plain line").is_empty());
+        assert!(compiled.matches_line("").is_empty());
+    }
+
+    #[test]
+    fn compiled_custom_rules_orders_global_before_session_and_filters_by_scope() {
+        let session = CustomHighlightRule::new(
+            "Session Alert",
+            "ALERT",
+            false,
+            HighlightColorSlot::Cyan,
+            HighlightScope::Session,
+        )
+        .expect("valid");
+        let global = CustomHighlightRule::new(
+            "Global Alert",
+            "ALERT",
+            false,
+            HighlightColorSlot::Red,
+            HighlightScope::Global,
+        )
+        .expect("valid");
+
+        // Even when session rule appears first in input, compiled paint order puts
+        // global before session so session wins on overlap.
+        let combined =
+            CompiledCustomRules::compile(&[session.clone(), global.clone()]).expect("compiles");
+        assert_eq!(combined.rule_ids(), vec![global.id, session.id]);
+        let hits = combined.matches_line("ALERT");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].1, custom_highlight_colour(HighlightColorSlot::Red));
+        assert_eq!(hits[1].1, custom_highlight_colour(HighlightColorSlot::Cyan));
+
+        let global_only = CompiledCustomRules::compile_for_scope(
+            &[session.clone(), global.clone()],
+            HighlightScope::Global,
+        )
+        .expect("compiles global");
+        assert_eq!(global_only.rule_ids(), vec![global.id]);
+        assert!(global_only.has_scope(HighlightScope::Global));
+        assert!(!global_only.has_scope(HighlightScope::Session));
+
+        let session_only = CompiledCustomRules::compile_for_scope(
+            &[session.clone(), global],
+            HighlightScope::Session,
+        )
+        .expect("compiles session");
+        assert_eq!(session_only.rule_ids(), vec![session.id]);
+        assert!(!session_only.has_scope(HighlightScope::Global));
+        assert!(session_only.has_scope(HighlightScope::Session));
+    }
+
+    #[test]
+    fn compiled_custom_rules_rejects_invalid_and_oversized_regexes() {
+        let mut invalid = CustomHighlightRule::new(
+            "Broken",
+            "(unclosed",
+            true,
+            HighlightColorSlot::Red,
+            HighlightScope::Global,
+        )
+        .expect("structural validation passes");
+        assert!(matches!(
+            validate_custom_highlight_rule(&invalid),
+            Err(CustomHighlightCompileError::InvalidRegex { rule_id, .. })
+                if rule_id == Some(invalid.id)
+        ));
+        assert!(matches!(
+            CompiledCustomRules::compile(std::slice::from_ref(&invalid)),
+            Err(CustomHighlightCompileError::InvalidRegex { rule_id, .. })
+                if rule_id == Some(invalid.id)
+        ));
+
+        // Even a disabled rule with invalid regex is rejected at save/compile time.
+        invalid.enabled = false;
+        assert!(matches!(
+            CompiledCustomRules::compile(std::slice::from_ref(&invalid)),
+            Err(CustomHighlightCompileError::InvalidRegex { .. })
+        ));
+
+        // Lookaround is unsupported by the linear-time regex engine.
+        let lookaround = CustomHighlightRule::new(
+            "Lookbehind",
+            "(?<=foo)bar",
+            true,
+            HighlightColorSlot::Yellow,
+            HighlightScope::Global,
+        )
+        .expect("valid metadata");
+        assert!(matches!(
+            validate_custom_highlight_rule(&lookaround),
+            Err(CustomHighlightCompileError::InvalidRegex { .. })
+        ));
+
+        // Oversized regex is rejected by size_limit.
+        let oversized = CustomHighlightRule::new(
+            "Huge",
+            "a{100000}",
+            true,
+            HighlightColorSlot::Red,
+            HighlightScope::Global,
+        )
+        .expect("valid metadata");
+        assert!(matches!(
+            validate_custom_highlight_rule(&oversized),
+            Err(CustomHighlightCompileError::PatternTooLarge { rule_id, .. })
+                if rule_id == Some(oversized.id)
+        ));
+        assert!(matches!(
+            CompiledCustomRules::compile(std::slice::from_ref(&oversized)),
+            Err(CustomHighlightCompileError::PatternTooLarge { .. })
+        ));
+
+        // Lossy compilation skips invalid/oversized/duplicate entries while keeping valid rules.
+        let valid = CustomHighlightRule::new(
+            "Healthy",
+            "READY",
+            false,
+            HighlightColorSlot::Green,
+            HighlightScope::Global,
+        )
+        .expect("valid");
+        let (compiled, failed) =
+            CompiledCustomRules::compile_lossy(&[valid.clone(), valid.clone(), invalid, oversized]);
+        assert_eq!(compiled.rule_ids(), vec![valid.id]);
+        assert_eq!(failed.len(), 3);
+        assert_eq!(compiled.matches_line("READY").len(), 1);
     }
 }

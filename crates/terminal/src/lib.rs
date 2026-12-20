@@ -45,19 +45,23 @@ pub use alacritty_terminal::selection::SelectionType;
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Rgb};
 pub use blocks::{
-    BlockFilter, BlockStatus, CommandBlock, CommandBlockId, CopyPart, MAX_KITTY_COMMAND_BYTES,
-    MAX_NOTICE_BODY, MAX_NOTICE_TITLE, MAX_SIXEL_BYTES, ProgramNotice, RerunCheck,
-    WorkingDirectory,
+    BlockFilter, BlockStatus, CommandBlock, CommandBlockId, CopyPart,
+    DEFAULT_HISTORY_SUGGEST_MAX_LEN, DEFAULT_HISTORY_SUGGEST_MIN_LEN, HistoryCompletionBounds,
+    MAX_HISTORY_SUGGEST_MAX_LEN, MAX_HISTORY_SUGGEST_MIN_LEN, MAX_KITTY_COMMAND_BYTES,
+    MAX_NOTICE_BODY, MAX_NOTICE_TITLE, MAX_SIXEL_BYTES, MIN_HISTORY_SUGGEST_MAX_LEN,
+    MIN_HISTORY_SUGGEST_MIN_LEN, ProgramNotice, RerunCheck, WorkingDirectory,
 };
 pub use core::{
     BoundedTerminalText, CellAttributes, DEFAULT_SCROLLBACK, DetectedLink, FinishedCommand,
     HistoryMatch, LinkKind, MAX_FINISHED_COMMAND, MAX_IMAGE_BYTES, MAX_SCROLLBACK, MIN_SCROLLBACK,
-    PathLink, RenderedCell, RenderedCursor, RenderedRow, RowLink, SIXEL_DA1, ShownPalette,
-    Snapshot, TerminalCore, TerminalEffects, TitleUpdate, VisibleImage, parse_cursor_shape,
-    sanitize_scrollback,
+    PathCompletionToken, PathLink, PathTokenQuote, RenderedCell, RenderedCursor, RenderedRow,
+    RowLink, SIXEL_DA1, ShownPalette, Snapshot, TerminalCore, TerminalEffects, TitleUpdate,
+    VisibleImage, parse_cursor_shape, sanitize_scrollback,
 };
 pub use highlight::{
-    LinkRefusal, PathMatch, UserHighlight, osc8_target_allowed, path_at, paths, trigger_colour,
+    CUSTOM_HIGHLIGHT_REGEX_SIZE_LIMIT, CUSTOM_HIGHLIGHT_SET_SIZE_LIMIT, CompiledCustomRules,
+    CustomHighlightCompileError, LinkRefusal, PathMatch, UserHighlight, custom_highlight_colour,
+    osc8_target_allowed, path_at, paths, trigger_colour, validate_custom_highlight_rule,
 };
 pub use input::{
     Key, KeyModifiers, encode_key, encode_paste, encode_text, paste_needs_confirmation,

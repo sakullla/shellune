@@ -16,6 +16,77 @@ use std::time::{Duration, Instant};
 
 use crate::core::{Matcher, SearchFailure, SearchOptions};
 
+/// Default minimum command length (in characters) eligible for inline history suggestions (R5).
+pub const DEFAULT_HISTORY_SUGGEST_MIN_LEN: usize = 2;
+
+/// Minimum configurable lower bound for history suggestion length filtering (R5).
+pub const MIN_HISTORY_SUGGEST_MIN_LEN: usize = 1;
+
+/// Maximum configurable lower bound for history suggestion length filtering (R5).
+pub const MAX_HISTORY_SUGGEST_MIN_LEN: usize = 64;
+
+/// Default maximum command length (in characters) eligible for inline history suggestions (R5).
+pub const DEFAULT_HISTORY_SUGGEST_MAX_LEN: usize = 256;
+
+/// Minimum configurable upper bound for history suggestion length filtering (R5).
+pub const MIN_HISTORY_SUGGEST_MAX_LEN: usize = 16;
+
+/// Maximum configurable upper bound for history suggestion length filtering (R5).
+pub const MAX_HISTORY_SUGGEST_MAX_LEN: usize = 2_048;
+
+/// Character-length bounds for commands eligible for inline history completion (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryCompletionBounds {
+    /// Minimum command length in Unicode scalar values (`chars`).
+    pub min_len: usize,
+    /// Maximum command length in Unicode scalar values (`chars`).
+    pub max_len: usize,
+}
+
+impl Default for HistoryCompletionBounds {
+    fn default() -> Self {
+        Self {
+            min_len: DEFAULT_HISTORY_SUGGEST_MIN_LEN,
+            max_len: DEFAULT_HISTORY_SUGGEST_MAX_LEN,
+        }
+    }
+}
+
+impl HistoryCompletionBounds {
+    /// Normalizes user-configured bounds into the supported ranges, guaranteeing
+    /// `min_len <= max_len`.
+    #[must_use]
+    pub const fn new(min_len: usize, max_len: usize) -> Self {
+        let min_len = if min_len < MIN_HISTORY_SUGGEST_MIN_LEN {
+            MIN_HISTORY_SUGGEST_MIN_LEN
+        } else if min_len > MAX_HISTORY_SUGGEST_MIN_LEN {
+            MAX_HISTORY_SUGGEST_MIN_LEN
+        } else {
+            min_len
+        };
+        let clamped_max = if max_len < MIN_HISTORY_SUGGEST_MAX_LEN {
+            MIN_HISTORY_SUGGEST_MAX_LEN
+        } else if max_len > MAX_HISTORY_SUGGEST_MAX_LEN {
+            MAX_HISTORY_SUGGEST_MAX_LEN
+        } else {
+            max_len
+        };
+        let max_len = if clamped_max < min_len {
+            min_len
+        } else {
+            clamped_max
+        };
+        Self { min_len, max_len }
+    }
+
+    /// Whether `command` falls within `[min_len, max_len]` characters.
+    #[must_use]
+    pub fn allows(self, command: &str) -> bool {
+        let len = command.chars().count();
+        len >= self.min_len && len <= self.max_len
+    }
+}
+
 /// Stable id of one command block inside a single terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CommandBlockId(u64);
@@ -1226,11 +1297,19 @@ impl BlockBook {
         self.open.as_ref().and_then(|open| open.input_at)
     }
 
-    /// The latest executed command with a printable continuation. Control bytes
-    /// in a shell-reported command must never become input through completion.
-    pub(crate) fn history_suffix(&self, prefix: &str) -> Option<&str> {
+    /// The latest executed command within `bounds` with a printable continuation.
+    /// Control bytes in a shell-reported command must never become input through
+    /// completion.
+    pub(crate) fn history_suffix(
+        &self,
+        prefix: &str,
+        bounds: HistoryCompletionBounds,
+    ) -> Option<&str> {
         self.finished.iter().rev().find_map(|block| {
             if block.duration.is_none() && !matches!(block.status, BlockStatus::Exited(_)) {
+                return None;
+            }
+            if !bounds.allows(&block.command) {
                 return None;
             }
             let suffix = block.command.strip_prefix(prefix)?;
@@ -1238,6 +1317,10 @@ impl BlockBook {
             // whitespace in a visible suggestion exactly as the shell sent it.
             (!suffix.trim().is_empty() && !suffix.chars().any(char::is_control)).then_some(suffix)
         })
+    }
+
+    pub(crate) fn open_command(&self) -> Option<&str> {
+        self.open.as_ref().map(|open| open.command.as_str())
     }
 
     pub(crate) fn output_anchor(&self) -> Option<GridAnchor> {
@@ -1825,12 +1908,57 @@ mod tests {
         };
         record(&mut book, "ls ");
         record(&mut book, "ls\u{3000}");
-        assert_eq!(book.history_suffix("ls"), None);
+        let bounds = HistoryCompletionBounds::default();
+        assert_eq!(book.history_suffix("ls", bounds), None);
         record(&mut book, "ls -la ");
         record(&mut book, "ls  ");
-        assert_eq!(book.history_suffix("ls"), Some(" -la "));
+        assert_eq!(book.history_suffix("ls", bounds), Some(" -la "));
         run(&mut book, "echo 'A → B'", "", 0);
-        assert_eq!(book.history_suffix("echo"), Some(" 'A → B'"));
+        assert_eq!(book.history_suffix("echo", bounds), Some(" 'A → B'"));
+    }
+
+    #[test]
+    fn history_completion_respects_min_and_max_length_bounds() {
+        let mut book = BlockBook::new();
+        run(&mut book, "echo ok", "", 0); // 7 chars
+        run(&mut book, "echo hello world", "", 0); // 16 chars
+        let long = format!("echo {}", "x".repeat(40)); // 45 chars
+        run(&mut book, &long, "", 0);
+
+        // Default bounds (2..=256) pick the newest matching command.
+        let default_bounds = HistoryCompletionBounds::default();
+        assert_eq!(
+            book.history_suffix("echo", default_bounds),
+            Some(&long[4..])
+        );
+
+        // Max length 20 skips the 45-char command and falls back to the 16-char one.
+        let tight_max = HistoryCompletionBounds::new(2, 20);
+        assert_eq!(book.history_suffix("echo", tight_max), Some(" hello world"));
+
+        // Min length 10 skips "echo ok" (7 chars) as well.
+        let mut short_only = BlockBook::new();
+        run(&mut short_only, "echo ok", "", 0);
+        assert_eq!(
+            short_only.history_suffix("echo", HistoryCompletionBounds::new(10, 32)),
+            None
+        );
+
+        // Bounds clamp into supported limits and keep max_len >= min_len.
+        assert_eq!(
+            HistoryCompletionBounds::new(0, 99_999),
+            HistoryCompletionBounds {
+                min_len: MIN_HISTORY_SUGGEST_MIN_LEN,
+                max_len: MAX_HISTORY_SUGGEST_MAX_LEN,
+            }
+        );
+        assert_eq!(
+            HistoryCompletionBounds::new(40, 16),
+            HistoryCompletionBounds {
+                min_len: 40,
+                max_len: 40,
+            }
+        );
     }
 
     #[test]

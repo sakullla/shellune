@@ -45,8 +45,10 @@ use smol_str::SmolStr;
 
 use crate::blocks::{
     BlockBook, BlockFilter, CommandBlock, CommandBlockId, CommandBlockMeta, GridAnchor,
-    IntegrationEvent, IntegrationSplitter, OutputTail, RerunCheck, Segment, WorkingDirectory,
+    HistoryCompletionBounds, IntegrationEvent, IntegrationSplitter, OutputTail, RerunCheck,
+    Segment, WorkingDirectory,
 };
+use crate::highlight::CompiledCustomRules;
 use crate::metrics::GridSize;
 use crate::palette;
 
@@ -1455,6 +1457,42 @@ impl ParserState {
     }
 }
 
+/// Quoting context of a path completion token on the live shell input line (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathTokenQuote {
+    /// Unquoted token (spaces and shell metacharacters are backslash-escaped).
+    None,
+    /// Inside an unclosed single-quoted string (`'...'`).
+    Single,
+    /// Inside an unclosed double-quoted string (`"..."`).
+    Double,
+}
+
+/// Extracted path completion context at the live shell cursor (R5).
+///
+/// Only produced when the terminal is on the primary screen, scrolled to the
+/// live bottom, at the end of the active shell-integration input line, not in
+/// an IME composition, and backed by a trusted [`WorkingDirectory`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathCompletionToken {
+    /// Trusted working directory reported by the shell via OSC 7.
+    pub directory: WorkingDirectory,
+    /// Unescaped path prefix currently being typed (e.g. `"/var/lo"`, `"./src/"`, `"~/.ssh/co"`, `"doc"`).
+    pub prefix: String,
+    /// Directory portion of [`Self::prefix`] up to and including the last `/`
+    /// (empty when completing a bare name inside [`Self::directory`]).
+    pub dir_prefix: String,
+    /// Entry name prefix after the last `/` (empty when [`Self::prefix`] ends with `/`).
+    pub entry_prefix: String,
+    /// Raw slice on the input line that [`Self::prefix`] came from (including any
+    /// backslash escapes, excluding any opening quote).
+    pub raw_prefix: String,
+    /// Quoting context surrounding the token at the cursor.
+    pub quote: PathTokenQuote,
+    /// Whether the active command primarily expects directories (e.g. `cd`, `pushd`, `rmdir`).
+    pub directories_only: bool,
+}
+
 /// Terminal state for one session.
 pub struct TerminalCore {
     term: Term<EffectSink>,
@@ -1473,8 +1511,16 @@ pub struct TerminalCore {
     /// shell said about itself, not something read off the grid. A new terminal
     /// starts without one, which is what a reconnect gets.
     directory: Option<WorkingDirectory>,
+    /// Whether [`Self::directory`] can still be trusted for path completion (R5).
+    ///
+    /// Set to `true` whenever a fresh OSC 7 arrives and cleared when a command
+    /// that enters a nested shell or remote host (such as `sudo` or `ssh`) starts
+    /// running, staying `false` until a new OSC 7 confirms the active directory.
+    directory_trusted: bool,
     /// Command blocks built from those markers. Not from prompt text.
     blocks: BlockBook,
+    /// Character-length bounds for commands eligible for inline history suggestions (R5).
+    history_completion_bounds: HistoryCompletionBounds,
     /// Whether primary-screen output arrived while a command block is running
     /// and has not yet been scraped into `blocks`.
     running_output_dirty: AtomicBool,
@@ -1488,6 +1534,10 @@ pub struct TerminalCore {
     /// Whether plain output has its addresses, links and failures coloured
     /// (see [`crate::highlight`]).
     highlight: bool,
+    /// Precompiled global custom keyword highlight rules (R5).
+    global_custom_highlights: Arc<CompiledCustomRules>,
+    /// Precompiled session-scoped custom keyword highlight rules (R5).
+    session_custom_highlights: Arc<CompiledCustomRules>,
     /// The highlights the user's triggers ask for (R3).
     user_highlights: Vec<crate::highlight::UserHighlight>,
     /// Lines dropped from the front of history, so anchors survive a full scrollback.
@@ -1578,13 +1628,17 @@ impl TerminalCore {
             escape_pending: false,
             splitter: IntegrationSplitter::new(),
             directory: None,
+            directory_trusted: false,
             blocks: BlockBook::new(),
+            history_completion_bounds: HistoryCompletionBounds::default(),
             running_output_dirty: AtomicBool::new(false),
             running_output_refreshed_at: Mutex::new(None),
             parser_state: ParserState::Ground,
             completion_echo: CompletionEcho::Ready,
             presentation: TerminalMode::Classic,
             highlight: true,
+            global_custom_highlights: Arc::new(CompiledCustomRules::empty()),
+            session_custom_highlights: Arc::new(CompiledCustomRules::empty()),
             user_highlights: Vec::new(),
             lines_dropped: 0,
             last_history: 0,
@@ -1814,6 +1868,7 @@ impl TerminalCore {
                     self.blocks.set_directory(&path);
                     effects.directory = Some(path);
                     self.directory = Some(directory);
+                    self.directory_trusted = true;
                 }
             }
         }
@@ -3135,14 +3190,20 @@ impl TerminalCore {
         // highlighted, so a program's own colours always win.
         let alternate = content.mode.contains(TermMode::ALT_SCREEN);
         let builtin = self.highlight && !alternate;
-        // The user's own highlights (R3) do not follow the switch, and like the
-        // built-in ones never recolour a full-screen program.
+        // Custom keyword rules (R5) and trigger highlights (R3) do not follow the
+        // built-in output-highlight switch, and like built-in highlights they
+        // never recolour a full-screen alternate-screen program.
+        let global_custom = (!alternate && !self.global_custom_highlights.is_empty())
+            .then_some(self.global_custom_highlights.as_ref());
+        let session_custom = (!alternate && !self.session_custom_highlights.is_empty())
+            .then_some(self.session_custom_highlights.as_ref());
         let user: &[crate::highlight::UserHighlight] = if alternate {
             &[]
         } else {
             &self.user_highlights
         };
-        let highlight = builtin || !user.is_empty();
+        let highlight =
+            builtin || global_custom.is_some() || session_custom.is_some() || !user.is_empty();
         let mut ink = RowHighlighter::default();
         let mut current_row = 0;
 
@@ -3156,7 +3217,13 @@ impl TerminalCore {
                 continue;
             }
             if highlight && viewport.line != current_row {
-                ink.finish(&mut rows[current_row], builtin, user);
+                ink.finish(
+                    &mut rows[current_row],
+                    builtin,
+                    global_custom,
+                    session_custom,
+                    user,
+                );
                 current_row = viewport.line;
             }
             let row = &mut rows[viewport.line];
@@ -3233,7 +3300,13 @@ impl TerminalCore {
         }
 
         if highlight {
-            ink.finish(&mut rows[current_row], builtin, user);
+            ink.finish(
+                &mut rows[current_row],
+                builtin,
+                global_custom,
+                session_custom,
+                user,
+            );
         }
 
         let images = self.visible_images(display_offset);
@@ -3311,6 +3384,48 @@ impl TerminalCore {
     /// alternate screen, and win over the built-in colours where both match.
     pub fn set_user_highlights(&mut self, highlights: Vec<crate::highlight::UserHighlight>) {
         self.user_highlights = highlights;
+    }
+
+    /// Replaces the precompiled global custom keyword highlight rules (R5).
+    ///
+    /// Accepts either a [`CompiledCustomRules`] value or a shared
+    /// `Arc<CompiledCustomRules>` so broadcasting updated global rules across
+    /// open terminal panes performs zero regex compilation.
+    pub fn set_global_custom_highlights(&mut self, rules: impl Into<Arc<CompiledCustomRules>>) {
+        self.global_custom_highlights = rules.into();
+    }
+
+    /// Currently attached global custom keyword highlight rules (R5).
+    #[must_use]
+    pub fn global_custom_highlights(&self) -> &CompiledCustomRules {
+        &self.global_custom_highlights
+    }
+
+    /// Replaces the precompiled session-scoped custom keyword highlight rules (R5).
+    ///
+    /// Session-scoped rules paint after global custom rules so they override
+    /// global rules where both match the same span.
+    pub fn set_session_custom_highlights(&mut self, rules: impl Into<Arc<CompiledCustomRules>>) {
+        self.session_custom_highlights = rules.into();
+    }
+
+    /// Currently attached session-scoped custom keyword highlight rules (R5).
+    #[must_use]
+    pub fn session_custom_highlights(&self) -> &CompiledCustomRules {
+        &self.session_custom_highlights
+    }
+
+    /// Configured minimum and maximum command lengths eligible for inline
+    /// history suggestions (R5).
+    #[must_use]
+    pub fn history_completion_bounds(&self) -> HistoryCompletionBounds {
+        self.history_completion_bounds
+    }
+
+    /// Updates the minimum and maximum command length bounds for inline history
+    /// suggestions, clamping into supported limits (R5).
+    pub fn set_history_completion_bounds(&mut self, min_len: usize, max_len: usize) {
+        self.history_completion_bounds = HistoryCompletionBounds::new(min_len, max_len);
     }
 
     /// Chooses classic or command-block presentation.
@@ -3721,6 +3836,13 @@ impl TerminalCore {
                 let anchor = self.anchor_now();
                 let cwd = self.directory.as_ref().map(WorkingDirectory::path);
                 self.blocks.output_start(scraped, anchor, now, cwd);
+                if self
+                    .blocks
+                    .open_command()
+                    .is_some_and(is_nested_session_command)
+                {
+                    self.directory_trusted = false;
+                }
                 false
             }
             IntegrationEvent::CommandFinished { exit } => {
@@ -3836,20 +3958,50 @@ impl TerminalCore {
         Some(prefix)
     }
 
-    /// Printable suffix the user can accept at the current shell prompt.
+    /// Whether the last OSC 7 working directory is currently trusted for path
+    /// completion (R5).
     #[must_use]
-    pub fn history_completion(&self) -> Option<&str> {
+    pub fn directory_trusted(&self) -> bool {
+        self.directory.is_some() && self.directory_trusted
+    }
+
+    /// Echoed, visible text on the active shell input line when it is safe to
+    /// offer inline completions (primary screen, live bottom, cursor at end of
+    /// single-line input, echo caught up, no concealed cells) (R5).
+    #[must_use]
+    pub fn live_input_prefix(&self) -> Option<String> {
         let prefix = self.completion_prefix()?;
-        if prefix.trim().is_empty() {
-            return None;
-        }
         let seen = prefix_hash(&prefix).finish();
         match &self.completion_echo {
             CompletionEcho::Appended(expected) if expected.finish() != seen => None,
             CompletionEcho::Changed(previous) if *previous == seen => None,
             CompletionEcho::NextPrompt => None,
-            _ => self.blocks.history_suffix(&prefix),
+            _ => Some(prefix),
         }
+    }
+
+    /// Printable suffix the user can accept at the current shell prompt.
+    #[must_use]
+    pub fn history_completion(&self) -> Option<&str> {
+        let prefix = self.live_input_prefix()?;
+        if prefix.trim().is_empty() {
+            return None;
+        }
+        self.blocks
+            .history_suffix(&prefix, self.history_completion_bounds)
+    }
+
+    /// Extracts the active path completion token when the cursor is on the
+    /// primary screen at the end of a single-line prompt input, no IME
+    /// composition is active, and a trusted [`WorkingDirectory`] is available (R5).
+    #[must_use]
+    pub fn path_completion_token(&self, ime_composing: bool) -> Option<PathCompletionToken> {
+        if ime_composing || !self.directory_trusted {
+            return None;
+        }
+        let directory = self.directory.clone()?;
+        let input = self.live_input_prefix()?;
+        extract_path_completion_token(&input, directory)
     }
 
     /// Hold a hint until the PTY echoes this edit. A submission closes the
@@ -4603,17 +4755,42 @@ fn cells_of_range(
     (*col < cells.len()).then_some((first, *col))
 }
 
+fn paint_regex_matches(
+    row: &mut RenderedRow,
+    text_cells: usize,
+    line: &str,
+    regex: &Regex,
+    colour: Rgb,
+) {
+    let mut at = (0, 0);
+    for hit in regex.find_iter(line) {
+        let range = hit.range();
+        if range.is_empty() {
+            continue;
+        }
+        if let Some((first, last)) = cells_of_range(&row.cells[..text_cells], &range, &mut at) {
+            for cell in &mut row.cells[first..=last] {
+                cell.foreground = colour;
+            }
+        }
+    }
+}
+
 impl RowHighlighter {
     /// Paints one finished row: the built-in highlights on text in the default ink
-    /// when `builtin`, then every user highlight on any text (R3).
+    /// when `builtin`, then global and session custom keyword rules (R5), then
+    /// trigger user highlights (R3).
     fn finish(
         &mut self,
         row: &mut RenderedRow,
         builtin: bool,
+        global_custom: Option<&CompiledCustomRules>,
+        session_custom: Option<&CompiledCustomRules>,
         user: &[crate::highlight::UserHighlight],
     ) {
         let builtin = builtin && self.has_plain;
-        if self.text_cells > 0 && (builtin || !user.is_empty()) {
+        let has_custom = global_custom.is_some() || session_custom.is_some();
+        if self.text_cells > 0 && (builtin || has_custom || !user.is_empty()) {
             self.line.clear();
             for cell in &row.cells[..self.text_cells] {
                 self.line.push_str(&cell.text);
@@ -4644,6 +4821,16 @@ impl RowHighlighter {
         }
         if self.text_cells > 0 {
             let cells = self.text_cells;
+            if let Some(rules) = global_custom {
+                rules.for_each_rule_match(&self.line, |colour, regex| {
+                    paint_regex_matches(row, cells, &self.line, regex, colour);
+                });
+            }
+            if let Some(rules) = session_custom {
+                rules.for_each_rule_match(&self.line, |colour, regex| {
+                    paint_regex_matches(row, cells, &self.line, regex, colour);
+                });
+            }
             for rule in user {
                 let mut at = (0, 0);
                 for range in rule.matches(&self.line) {
@@ -4661,6 +4848,378 @@ impl RowHighlighter {
         self.text_cells = 0;
         self.has_plain = false;
     }
+}
+
+/// Whether a submitted command enters a nested shell, privilege context, or remote
+/// session where the previously reported OSC 7 directory can no longer be trusted
+/// until a fresh OSC 7 arrives (R5).
+fn is_nested_session_command(command: &str) -> bool {
+    for segment in command.split([';', '|', '&']) {
+        let mut words = segment.split_whitespace().peekable();
+        while let Some(&word) = words.peek() {
+            let is_env = word.contains('=')
+                && !word.starts_with('=')
+                && word.split_once('=').is_some_and(|(key, _)| {
+                    !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                });
+            if is_env
+                || matches!(
+                    word,
+                    "env" | "command" | "builtin" | "exec" | "nohup" | "time"
+                )
+            {
+                words.next();
+            } else {
+                break;
+            }
+        }
+        let Some(first) = words.next() else {
+            continue;
+        };
+        let cmd = first.rsplit('/').next().unwrap_or(first);
+        if matches!(
+            cmd,
+            "sudo"
+                | "su"
+                | "doas"
+                | "pkexec"
+                | "runuser"
+                | "ssh"
+                | "slogin"
+                | "mosh"
+                | "telnet"
+                | "chroot"
+                | "nsenter"
+                | "tmux"
+                | "screen"
+        ) {
+            return true;
+        }
+        if matches!(
+            cmd,
+            "docker" | "podman" | "nerdctl" | "kubectl" | "oc" | "crictl"
+        ) && let Some(sub) = words.find(|w| !w.starts_with('-'))
+            && matches!(sub, "exec" | "run" | "attach" | "debug")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `command` commonly accepts bare relative path arguments (without `/`).
+fn is_path_argument_command(command: &str) -> bool {
+    matches!(
+        command,
+        "cd" | "pushd"
+            | "rmdir"
+            | "mkdir"
+            | "ls"
+            | "ll"
+            | "la"
+            | "dir"
+            | "tree"
+            | "cat"
+            | "bat"
+            | "less"
+            | "more"
+            | "head"
+            | "tail"
+            | "vim"
+            | "vi"
+            | "nvim"
+            | "nano"
+            | "emacs"
+            | "code"
+            | "open"
+            | "xdg-open"
+            | "cp"
+            | "mv"
+            | "rm"
+            | "ln"
+            | "touch"
+            | "stat"
+            | "file"
+            | "chmod"
+            | "chown"
+            | "du"
+            | "df"
+            | "tar"
+            | "zip"
+            | "unzip"
+            | "gzip"
+            | "gunzip"
+            | "source"
+            | "."
+            | "find"
+            | "fd"
+            | "rg"
+            | "grep"
+            | "diff"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "sed"
+            | "awk"
+            | "realpath"
+            | "readlink"
+            | "dirname"
+            | "basename"
+            | "scp"
+            | "rsync"
+            | "python"
+            | "python3"
+            | "node"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+    )
+}
+
+fn starts_with_windows_drive_str(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+struct ParsedShellToken {
+    raw_start: usize,
+    raw_end: usize,
+    unescaped: String,
+    quote: PathTokenQuote,
+    ended_with_close_quote: bool,
+    mixed_quote: bool,
+    is_redirection_arg: bool,
+}
+
+fn extract_path_completion_token(
+    input: &str,
+    directory: WorkingDirectory,
+) -> Option<PathCompletionToken> {
+    if input.is_empty() {
+        return None;
+    }
+
+    let mut in_quote = PathTokenQuote::None;
+    let mut escaped = false;
+    let mut tokens: Vec<ParsedShellToken> = Vec::new();
+    let mut current: Option<ParsedShellToken> = None;
+    let mut after_redirect = false;
+
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            let token = current.get_or_insert_with(|| ParsedShellToken {
+                raw_start: idx.saturating_sub(1),
+                raw_end: idx,
+                unescaped: String::new(),
+                quote: PathTokenQuote::None,
+                ended_with_close_quote: false,
+                mixed_quote: false,
+                is_redirection_arg: after_redirect,
+            });
+            after_redirect = false;
+            if token.ended_with_close_quote {
+                token.mixed_quote = true;
+            }
+            token.unescaped.push(ch);
+            token.raw_end = idx + ch.len_utf8();
+            continue;
+        }
+
+        match in_quote {
+            PathTokenQuote::Single => {
+                if ch == '\'' {
+                    in_quote = PathTokenQuote::None;
+                    if let Some(token) = current.as_mut() {
+                        token.ended_with_close_quote = true;
+                    }
+                } else if let Some(token) = current.as_mut() {
+                    token.unescaped.push(ch);
+                    token.raw_end = idx + ch.len_utf8();
+                }
+            }
+            PathTokenQuote::Double => {
+                if ch == '"' {
+                    in_quote = PathTokenQuote::None;
+                    if let Some(token) = current.as_mut() {
+                        token.ended_with_close_quote = true;
+                    }
+                } else if ch == '\\' {
+                    escaped = true;
+                    if let Some(token) = current.as_mut() {
+                        token.raw_end = idx + 1;
+                    }
+                } else if let Some(token) = current.as_mut() {
+                    token.unescaped.push(ch);
+                    token.raw_end = idx + ch.len_utf8();
+                }
+            }
+            PathTokenQuote::None => {
+                if ch == '\\' {
+                    let token = current.get_or_insert_with(|| ParsedShellToken {
+                        raw_start: idx,
+                        raw_end: idx + 1,
+                        unescaped: String::new(),
+                        quote: PathTokenQuote::None,
+                        ended_with_close_quote: false,
+                        mixed_quote: false,
+                        is_redirection_arg: after_redirect,
+                    });
+                    after_redirect = false;
+                    if token.ended_with_close_quote {
+                        token.mixed_quote = true;
+                    }
+                    token.raw_end = idx + 1;
+                    escaped = true;
+                } else if ch == '\'' || ch == '"' {
+                    let next_quote = if ch == '\'' {
+                        PathTokenQuote::Single
+                    } else {
+                        PathTokenQuote::Double
+                    };
+                    if let Some(token) = current.as_mut() {
+                        token.mixed_quote = true;
+                    } else {
+                        current = Some(ParsedShellToken {
+                            raw_start: idx + 1,
+                            raw_end: idx + 1,
+                            unescaped: String::new(),
+                            quote: next_quote,
+                            ended_with_close_quote: false,
+                            mixed_quote: false,
+                            is_redirection_arg: after_redirect,
+                        });
+                        after_redirect = false;
+                    }
+                    in_quote = next_quote;
+                } else if ch.is_whitespace() {
+                    if let Some(token) = current.take() {
+                        tokens.push(token);
+                    }
+                } else if matches!(ch, ';' | '|' | '&' | '(' | ')') {
+                    current = None;
+                    tokens.clear();
+                    after_redirect = false;
+                } else if matches!(ch, '<' | '>') {
+                    if let Some(token) = current.take()
+                        && !token.unescaped.chars().all(|c| c.is_ascii_digit())
+                    {
+                        tokens.push(token);
+                    }
+                    after_redirect = true;
+                } else {
+                    let token = current.get_or_insert_with(|| ParsedShellToken {
+                        raw_start: idx,
+                        raw_end: idx,
+                        unescaped: String::new(),
+                        quote: PathTokenQuote::None,
+                        ended_with_close_quote: false,
+                        mixed_quote: false,
+                        is_redirection_arg: after_redirect,
+                    });
+                    after_redirect = false;
+                    if token.ended_with_close_quote {
+                        token.mixed_quote = true;
+                    }
+                    token.unescaped.push(ch);
+                    token.raw_end = idx + ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    if escaped {
+        return None;
+    }
+    let last = current?;
+    if last.mixed_quote || last.ended_with_close_quote || last.unescaped.is_empty() {
+        return None;
+    }
+
+    let full_raw = input.get(last.raw_start..last.raw_end)?;
+    let (prefix, raw_prefix) = if last.quote == PathTokenQuote::None
+        && let Some(eq_idx) = last.unescaped.rfind('=')
+    {
+        let rhs = &last.unescaped[eq_idx + 1..];
+        if rhs.starts_with('/')
+            || rhs.starts_with("./")
+            || rhs.starts_with("../")
+            || rhs.starts_with("~/")
+        {
+            let raw_eq = full_raw.rfind('=')?;
+            (rhs, &full_raw[raw_eq + 1..])
+        } else {
+            return None;
+        }
+    } else {
+        (last.unescaped.as_str(), full_raw)
+    };
+
+    if prefix.is_empty()
+        || prefix.len() > 4096
+        || prefix.starts_with('-')
+        || prefix.contains("://")
+        || prefix.contains(['$', '*', '?', '[', ']', '`'])
+        || prefix == "~"
+        || (prefix.starts_with('~') && !prefix.starts_with("~/"))
+        || (prefix.contains(':') && !starts_with_windows_drive_str(prefix))
+    {
+        return None;
+    }
+
+    let command_name = tokens
+        .iter()
+        .map(|token| token.unescaped.as_str())
+        .find(|word| {
+            let is_env = word.contains('=')
+                && !word.starts_with('=')
+                && word.split_once('=').is_some_and(|(key, _)| {
+                    !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                });
+            !is_env && !matches!(*word, "env" | "command" | "builtin" | "time" | "nohup")
+        })
+        .map(|word| word.rsplit('/').next().unwrap_or(word));
+
+    let is_command_position = tokens.is_empty() && !last.is_redirection_arg;
+    let explicit_path_syntax = prefix.starts_with('/')
+        || prefix.starts_with("./")
+        || prefix.starts_with("../")
+        || prefix.starts_with("~/")
+        || prefix.contains('/');
+    let directories_only = command_name.is_some_and(|cmd| matches!(cmd, "cd" | "pushd" | "rmdir"))
+        && !last.is_redirection_arg;
+
+    let eligible = explicit_path_syntax
+        || last.is_redirection_arg
+        || (!is_command_position && command_name.is_some_and(is_path_argument_command));
+    if !eligible {
+        return None;
+    }
+
+    let (dir_prefix, entry_prefix) = match prefix.rfind('/') {
+        Some(slash) => (&prefix[..=slash], &prefix[slash + 1..]),
+        None => ("", prefix),
+    };
+
+    Some(PathCompletionToken {
+        directory,
+        prefix: prefix.to_owned(),
+        dir_prefix: dir_prefix.to_owned(),
+        entry_prefix: entry_prefix.to_owned(),
+        raw_prefix: raw_prefix.to_owned(),
+        quote: last.quote,
+        directories_only,
+    })
 }
 
 #[cfg(test)]
@@ -6153,6 +6712,335 @@ mod tests {
         );
         terminal.feed(b"\x1b]133;B\x07echo");
         assert_eq!(terminal.history_completion(), None);
+    }
+
+    #[test]
+    fn custom_highlights_overlay_primary_screen_and_skip_alternate_screen() {
+        use shellune_core::{CustomHighlightRule, HighlightColorSlot, HighlightScope};
+
+        let global_rules = Arc::new(
+            CompiledCustomRules::compile(&[
+                CustomHighlightRule::new(
+                    "Prod Tag",
+                    "prod-db",
+                    false,
+                    HighlightColorSlot::Yellow,
+                    HighlightScope::Global,
+                )
+                .expect("valid"),
+                CustomHighlightRule::new(
+                    "IP Override",
+                    r"10\.0\.\d+\.\d+",
+                    true,
+                    HighlightColorSlot::Magenta,
+                    HighlightScope::Global,
+                )
+                .expect("valid"),
+            ])
+            .expect("compiles global"),
+        );
+        let session_rules = CompiledCustomRules::compile(&[CustomHighlightRule::new(
+            "Session Prod",
+            "prod-db",
+            false,
+            HighlightColorSlot::Cyan,
+            HighlightScope::Session,
+        )
+        .expect("valid")])
+        .expect("compiles session");
+
+        let mut pane_a = TerminalCore::new(80, 10, 100);
+        let mut pane_b = TerminalCore::new(80, 10, 100);
+        // Shared Arc global rules attach to multiple panes without recompiling.
+        pane_a.set_global_custom_highlights(Arc::clone(&global_rules));
+        pane_b.set_global_custom_highlights(Arc::clone(&global_rules));
+        pane_a.set_session_custom_highlights(session_rules);
+
+        // Built-in highlight switch off: custom highlights still apply on primary screen.
+        pane_a.set_highlight(false);
+        pane_a.feed("中文 prod-db 10.0.0.8 \x1b[32mprod-db\x1b[0m".as_bytes());
+        assert_eq!(pane_a.global_custom_highlights().len(), 2);
+        assert_eq!(pane_a.session_custom_highlights().len(), 1);
+
+        let snap_a = pane_a.snapshot();
+        let row_a = &snap_a.rows[0];
+        // "中"(0) "文"(1) " "(2) "prod-db"(3..10): session rule (Cyan) wins over global (Yellow).
+        assert_eq!(row_a.cells[0].text.as_str(), "中");
+        assert!(
+            row_a.cells[3..10]
+                .iter()
+                .all(|c| c.foreground == palette::ANSI[6]),
+            "session custom rule overrides global custom rule"
+        );
+        // "10.0.0.8" (11..19): global custom regex rule (Magenta) applies even with builtin off.
+        assert!(
+            row_a.cells[11..19]
+                .iter()
+                .all(|c| c.foreground == palette::ANSI[5]),
+            "global custom regex rule paints primary screen"
+        );
+        // Program-coloured "prod-db" (20..27) is also painted by explicit custom rule.
+        assert!(
+            row_a.cells[20..27]
+                .iter()
+                .all(|c| c.foreground == palette::ANSI[6]),
+            "custom rule paints over program-coloured text"
+        );
+
+        // Pane B has only global rules, so "prod-db" gets Yellow, and built-in "ok" stays Green.
+        pane_b.feed(b"prod-db 10.0.0.8 ok");
+        assert!(
+            colours_of(&pane_b, "prod-db")
+                .iter()
+                .all(|c| *c == palette::ANSI[3])
+        );
+        assert!(
+            colours_of(&pane_b, "10.0.0.8")
+                .iter()
+                .all(|c| *c == palette::ANSI[5]),
+            "global custom rule wins over built-in address colour"
+        );
+        assert!(
+            colours_of(&pane_b, "ok")
+                .iter()
+                .all(|c| *c == crate::highlight::Kind::Success.colour())
+        );
+
+        // Alternate screen skips both global and session custom highlights.
+        pane_a.feed(b"\x1b[?1049hprod-db 10.0.0.8");
+        assert!(
+            colours_of(&pane_a, "prod-db")
+                .iter()
+                .all(|c| *c == palette::FOREGROUND),
+            "alternate screen must never be recoloured by session custom rules"
+        );
+        assert!(
+            colours_of(&pane_a, "10.0.0.8")
+                .iter()
+                .all(|c| *c == palette::FOREGROUND),
+            "alternate screen must never be recoloured by global custom rules"
+        );
+
+        // Leaving alternate screen restores custom highlights on primary screen.
+        pane_a.feed(b"\x1b[?1049l");
+        let restored = pane_a.snapshot();
+        assert!(
+            restored.rows[0].cells[3..10]
+                .iter()
+                .all(|c| c.foreground == palette::ANSI[6])
+        );
+    }
+
+    #[test]
+    fn history_completion_honors_configured_min_and_max_length_bounds() {
+        let mut terminal = TerminalCore::new(120, 8, 100);
+        let run_cmd = |term: &mut TerminalCore, cmd: &str| {
+            term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+            term.feed(format!("\x1b]633;E;{cmd}\x07").as_bytes());
+            term.feed(cmd.as_bytes());
+            term.feed(b"\x1b]133;C\x07\r\n\x1b]133;D;0\x07");
+        };
+
+        let long_cmd = format!("deploy {}", "a".repeat(270)); // 277 chars > default 256
+        run_cmd(&mut terminal, "deploy ok"); // 9 chars
+        run_cmd(&mut terminal, "deploy staging-eu"); // 17 chars
+        run_cmd(&mut terminal, &long_cmd);
+
+        terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07dep");
+        // Default bounds (2..=256) skip 277-char command and return "deploy staging-eu".
+        assert_eq!(terminal.history_completion(), Some("loy staging-eu"));
+
+        // Expanding max_len makes the long command eligible.
+        terminal.set_history_completion_bounds(2, 512);
+        assert_eq!(
+            terminal.history_completion_bounds(),
+            HistoryCompletionBounds {
+                min_len: 2,
+                max_len: 512,
+            }
+        );
+        assert_eq!(terminal.history_completion(), Some(&long_cmd[3..]));
+
+        // Raising min_len above 17 filters out both "deploy ok" and "deploy staging-eu".
+        terminal.set_history_completion_bounds(20, 100);
+        assert_eq!(terminal.history_completion(), None);
+
+        // Character count (not UTF-8 byte count) is used for Unicode commands.
+        run_cmd(&mut terminal, "echo 你好世界"); // 9 chars (17 bytes)
+        terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ech");
+        terminal.set_history_completion_bounds(10, 64);
+        assert_eq!(terminal.history_completion(), None);
+        terminal.set_history_completion_bounds(9, 64);
+        assert_eq!(terminal.history_completion(), Some("o 你好世界"));
+    }
+
+    #[test]
+    fn path_completion_token_extracts_prefixes_only_under_safe_conditions() {
+        let mut terminal = TerminalCore::new(100, 10, 100);
+
+        // Without OSC 7 working directory, token extraction is disabled.
+        terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cd /var/lo");
+        assert!(!terminal.directory_trusted());
+        assert_eq!(terminal.path_completion_token(false), None);
+
+        // Once OSC 7 arrives, extraction works on primary screen at line end without IME.
+        terminal.feed(b"\x1b]7;file://localhost/home/ops\x07");
+        assert!(terminal.directory_trusted());
+        let token = terminal
+            .path_completion_token(false)
+            .expect("trusted cwd + path prefix");
+        assert_eq!(token.directory.path(), "/home/ops");
+        assert_eq!(token.prefix, "/var/lo");
+        assert_eq!(token.dir_prefix, "/var/");
+        assert_eq!(token.entry_prefix, "lo");
+        assert_eq!(token.raw_prefix, "/var/lo");
+        assert_eq!(token.quote, PathTokenQuote::None);
+        assert!(token.directories_only);
+
+        // IME composition suppresses extraction immediately.
+        assert_eq!(terminal.path_completion_token(true), None);
+
+        // Cursor left (not at line end) suppresses extraction; moving back restores it.
+        terminal.feed(b"\x1b[D");
+        assert_eq!(terminal.path_completion_token(false), None);
+        terminal.feed(b"\x1b[C");
+        assert!(terminal.path_completion_token(false).is_some());
+
+        // Alternate screen suppresses extraction.
+        terminal.feed(b"\x1b[?1049h");
+        assert_eq!(terminal.path_completion_token(false), None);
+        terminal.feed(b"\x1b[?1049l");
+        assert!(terminal.path_completion_token(false).is_some());
+
+        // Pending un-echoed input waits for PTY echo.
+        terminal.note_command_input(b"g");
+        assert_eq!(terminal.path_completion_token(false), None);
+        terminal.feed(b"g");
+        let after_echo = terminal
+            .path_completion_token(false)
+            .expect("echo caught up");
+        assert_eq!(after_echo.prefix, "/var/log");
+
+        // Scrollback offset > 0 suppresses extraction.
+        for i in 0..15 {
+            terminal.feed(format!("\r\nline {i}").as_bytes());
+        }
+        terminal.feed(
+            b"\r\n\x1b]7;file://localhost/home/ops\x07\x1b]133;A\x07$ \x1b]133;B\x07cd ./src/",
+        );
+        terminal.scroll(3);
+        assert_eq!(terminal.path_completion_token(false), None);
+        terminal.scroll_to_bottom();
+        let rel = terminal
+            .path_completion_token(false)
+            .expect("at live bottom");
+        assert_eq!(rel.prefix, "./src/");
+        assert_eq!(rel.dir_prefix, "./src/");
+        assert_eq!(rel.entry_prefix, "");
+        assert!(rel.directories_only);
+
+        // Exercise diverse valid shell forms.
+        let extract = |input: &str| {
+            let mut t = TerminalCore::new(100, 6, 50);
+            t.feed(b"\x1b]7;file://localhost/work\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+            t.feed(input.as_bytes());
+            t.path_completion_token(false)
+        };
+
+        let home = extract("vim ~/.ssh/con").expect("tilde path");
+        assert_eq!(home.dir_prefix, "~/.ssh/");
+        assert_eq!(home.entry_prefix, "con");
+        assert!(!home.directories_only);
+
+        let home_root = extract("~/").expect("command-position tilde dir");
+        assert_eq!(home_root.dir_prefix, "~/");
+        assert_eq!(home_root.entry_prefix, "");
+
+        let bare_cd = extract("cd doc").expect("bare relative arg for cd");
+        assert_eq!(bare_cd.prefix, "doc");
+        assert_eq!(bare_cd.dir_prefix, "");
+        assert_eq!(bare_cd.entry_prefix, "doc");
+        assert!(bare_cd.directories_only);
+
+        let chained = extract("echo ok && cat ./logs/ap").expect("after &&");
+        assert_eq!(chained.prefix, "./logs/ap");
+        assert_eq!(chained.dir_prefix, "./logs/");
+        assert_eq!(chained.entry_prefix, "ap");
+        assert!(!chained.directories_only);
+
+        let escaped_space = extract(r"ls my\ dir/re").expect("escaped space");
+        assert_eq!(escaped_space.prefix, "my dir/re");
+        assert_eq!(escaped_space.dir_prefix, "my dir/");
+        assert_eq!(escaped_space.entry_prefix, "re");
+        assert_eq!(escaped_space.raw_prefix, r"my\ dir/re");
+        assert_eq!(escaped_space.quote, PathTokenQuote::None);
+
+        let dquoted = extract("cat \"my dir/re").expect("double quoted");
+        assert_eq!(dquoted.prefix, "my dir/re");
+        assert_eq!(dquoted.quote, PathTokenQuote::Double);
+
+        let squoted = extract("cat 'my dir/re").expect("single quoted");
+        assert_eq!(squoted.prefix, "my dir/re");
+        assert_eq!(squoted.quote, PathTokenQuote::Single);
+
+        let flag_eq = extract("curl --config=/etc/cu").expect("flag=path");
+        assert_eq!(flag_eq.prefix, "/etc/cu");
+        assert_eq!(flag_eq.dir_prefix, "/etc/");
+        assert_eq!(flag_eq.entry_prefix, "cu");
+        assert_eq!(flag_eq.raw_prefix, "/etc/cu");
+
+        let redir = extract("cat </etc/ho").expect("redirection target");
+        assert_eq!(redir.prefix, "/etc/ho");
+
+        // Negative cases: none of these should trigger path completion.
+        for rejected in [
+            "",
+            "cd ",
+            "cd /var/log ",
+            "cd \"my dir\"",
+            "echo hello",
+            "git sta",
+            "ls -la",
+            "curl https://example.com/api",
+            "scp ops@10.0.0.1:/etc/ho",
+            "ls $HOME/src",
+            "ls src/*.rs",
+            "cd ~",
+            "cd ~root/bin",
+            r"cd foo\",
+        ] {
+            assert_eq!(
+                extract(rejected),
+                None,
+                "{rejected:?} must not yield a path completion token"
+            );
+        }
+
+        // Hidden/concealed input (e.g. password prompt) yields None.
+        let mut concealed = TerminalCore::new(80, 6, 50);
+        concealed.feed(
+            b"\x1b]7;file://localhost/work\x07\x1b]133;A\x07$ \x1b]133;B\x07cd \x1b[8m/etc/ho\x1b[0m",
+        );
+        assert_eq!(concealed.path_completion_token(false), None);
+
+        // Entering sudo / nested ssh untrusts the previous OSC 7 until a new OSC 7 arrives.
+        let mut nested = TerminalCore::new(80, 6, 50);
+        nested.feed(b"\x1b]7;file://localhost/home/alice\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        nested.feed(b"\x1b]633;E;sudo -i\x07sudo -i\x1b]133;C\x07\r\nPassword: ");
+        assert!(!nested.directory_trusted());
+        assert_eq!(nested.path_completion_token(false), None);
+        // Even if the inner shell emits 133;A/B without a fresh OSC 7, stay disabled.
+        nested.feed(b"\r\n\x1b]133;A\x07# \x1b]133;B\x07cd /etc/ng");
+        assert!(!nested.directory_trusted());
+        assert_eq!(nested.path_completion_token(false), None);
+        // A fresh OSC 7 restores trust.
+        nested.feed(b"\x1b]7;file://localhost/root\x07");
+        assert!(nested.directory_trusted());
+        let restored = nested
+            .path_completion_token(false)
+            .expect("fresh OSC 7 restores trust");
+        assert_eq!(restored.directory.path(), "/root");
+        assert_eq!(restored.prefix, "/etc/ng");
     }
 
     #[test]
