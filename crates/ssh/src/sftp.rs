@@ -2475,6 +2475,7 @@ mod tests {
         port: u16,
         known: crate::KnownHostKey,
         task: tokio::task::JoinHandle<()>,
+        #[cfg_attr(not(unix), allow(dead_code))]
         readlink_packets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
