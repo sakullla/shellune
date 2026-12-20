@@ -1477,6 +1477,14 @@ impl AiPanelState {
         }
     }
 
+    /// Resets `@` mention keyboard highlight to row 0 and scrolls the popover list back to top.
+    pub fn reset_mention_navigation(&mut self) {
+        self.mention_highlight = 0;
+        self.mention_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.mention_scroll.scroll_to_item(0);
+    }
+
     /// Removes cached per-turn metadata for `conversation_id` whose stable message id
     /// is greater than or equal to `from_message_id` (R4).
     pub fn prune_turn_metadata(&mut self, conversation_id: &str, from_message_id: u64) {

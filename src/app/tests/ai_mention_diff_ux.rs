@@ -758,6 +758,385 @@ fn t9_matrix_standard_compact_locales_themes_keep_mention_and_diff_within_bounds
     }
 }
 
+#[gpui::test]
+fn ai_mention_keyboard_navigation_scrolls_popover_and_resets_at_compact_size(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t9-ai-mention-scroll");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let host_a = stored_host("web-a", "10.0.1.10", 22, "deploy", Some("prod"));
+    let host_b = stored_host("db-b", "10.0.1.20", 22, "ops", Some("prod"));
+    seed(&dir.store(), vec![host_a, host_b]);
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    // Seed enough Runbook notes so both the full and `@Runbook`-filtered lists overflow the popover height.
+    let mut note_book = shellune_core::NoteBook::new();
+    for idx in 1..=12 {
+        note_book
+            .create(
+                format!("Runbook Note {idx}"),
+                vec!["ops".to_owned()],
+                NoteScope::Global,
+                format!("Procedure body {idx}"),
+                1_700_000_000 + idx as u64,
+            )
+            .expect("create note");
+    }
+    shellune_storage::NoteStore::at(dir.path())
+        .save(&note_book)
+        .expect("save note store");
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+
+    let _session_b = connect_host_index(cx, &view, 1, b"db-b ready\r\n");
+    let session_a = connect_host_index(cx, &view, 0, b"web-a ready\r\n");
+    feed_session(
+        cx,
+        &view,
+        session_a,
+        &block_bytes("systemctl status nginx", "active (running)", "133;D;0"),
+    );
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    redraw(cx);
+
+    set_ai_prompt_text(cx, &view, "@");
+    let items = cx.update(|_window, app| view.read(app).ai_mention_items_for_test(app));
+    assert!(
+        items.len() >= 10,
+        "expected >= 10 mention items across categories to overflow 720x480 list, got {}",
+        items.len()
+    );
+    // Child index must account for category header divs (at least 1 header before item 0,
+    // and >= 4 headers across Session + CommandBlock + Note + Host before the last item).
+    let (first_child, last_child) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.ai_mention_child_index_for_test(0, app),
+            v.ai_mention_child_index_for_test(items.len() - 1, app),
+        )
+    });
+    assert_eq!(
+        first_child, 1,
+        "first item sits after the first category header"
+    );
+    assert!(
+        last_child >= items.len() + 3,
+        "last item child index ({last_child}) must include preceding category headers for {} items",
+        items.len()
+    );
+
+    let list_bounds = bounds_of(cx, "ai.mention_menu.list");
+    let last_idx = items.len() - 1;
+    let initial_last = cx
+        .update(|_window, app| {
+            view.read(app)
+                .ai_mention_item_screen_bounds_for_test(last_idx, app)
+        })
+        .expect("last mention item bounds");
+    assert!(
+        initial_last.bottom() > list_bounds.bottom(),
+        "precondition: last item ({initial_last:?}) should start below 720x480 list viewport ({list_bounds:?})"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()),
+        px(0.0)
+    );
+
+    // Navigate down to the last item via keyboard and verify the viewport scrolls to keep it visible.
+    for _ in 0..items.len() - 1 {
+        cx.simulate_keystrokes("down");
+        refresh_frame(cx);
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_mention_highlight_for_test()),
+        items.len() - 1
+    );
+    let scrolled_y = cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test());
+    assert!(
+        scrolled_y < px(0.0),
+        "pressing Down through overflowing mention list must scroll viewport, got {scrolled_y:?}"
+    );
+    let list_bounds_after_down = bounds_of(cx, "ai.mention_menu.list");
+    let visible_last = cx
+        .update(|_window, app| {
+            view.read(app)
+                .ai_mention_item_screen_bounds_for_test(last_idx, app)
+        })
+        .expect("last mention item bounds after scrolling down");
+    assert!(
+        visible_last.top() >= list_bounds_after_down.top() - px(1.0)
+            && visible_last.bottom() <= list_bounds_after_down.bottom() + px(1.0),
+        "highlighted last item ({visible_last:?}) must be scrolled inside mention list viewport ({list_bounds_after_down:?})"
+    );
+
+    // Navigate back up to item 0 and verify scroll returns to the top.
+    for _ in 0..items.len() - 1 {
+        cx.simulate_keystrokes("up");
+        refresh_frame(cx);
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_mention_highlight_for_test()),
+        0
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()),
+        px(0.0),
+        "navigating Up back to item 0 must scroll back to top"
+    );
+    let visible_first = cx
+        .update(|_window, app| {
+            view.read(app)
+                .ai_mention_item_screen_bounds_for_test(0, app)
+        })
+        .expect("first mention item bounds after scrolling up");
+    let list_bounds_after_up = bounds_of(cx, "ai.mention_menu.list");
+    assert!(
+        visible_first.top() >= list_bounds_after_up.top() - px(1.0)
+            && visible_first.bottom() <= list_bounds_after_up.bottom() + px(1.0),
+        "item 0 ({visible_first:?}) must be visible in viewport ({list_bounds_after_up:?})"
+    );
+
+    // Scroll down again, then verify changing the query resets both highlight and scroll to 0.
+    for _ in 0..6 {
+        cx.simulate_keystrokes("down");
+        refresh_frame(cx);
+    }
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()) < px(0.0)
+    );
+    set_ai_prompt_text(cx, &view, "@Runbook");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_mention_highlight_for_test()),
+        0
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()),
+        px(0.0),
+        "changing @ query must reset mention scroll back to item 0"
+    );
+
+    // Scroll down inside the filtered note list, press Escape, and verify reset on reopen.
+    for _ in 0..10 {
+        cx.simulate_keystrokes("down");
+        refresh_frame(cx);
+    }
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()) < px(0.0)
+    );
+    cx.simulate_keystrokes("escape");
+    refresh_frame(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()),
+        px(0.0),
+        "Escape dismissal must reset mention scroll to top"
+    );
+
+    // Reopen `@Runbook`, scroll down to a below-the-fold item, press Enter to attach, and verify reset.
+    set_ai_prompt_text(cx, &view, "@Runbook ");
+    set_ai_prompt_text(cx, &view, "@Runbook");
+    for _ in 0..10 {
+        cx.simulate_keystrokes("down");
+        refresh_frame(cx);
+    }
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()) < px(0.0)
+    );
+    cx.simulate_keystrokes("enter");
+    refresh_frame(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()),
+        px(0.0),
+        "applying a mention item must reset mention scroll to top"
+    );
+}
+
+#[gpui::test]
+fn sftp_write_short_diff_on_long_file_omits_noop_expand_toggle_in_ai_and_mcp(
+    cx: &mut TestAppContext,
+) {
+    // Build a long file (> 8 lines, > 400 chars) with only a 1-line edit so the diff has <= 24 rows.
+    let mut old_lines = Vec::new();
+    for i in 1..=30 {
+        old_lines.push(format!(
+            "setting_{i:02} = \"value_for_long_config_entry_{i:02}\""
+        ));
+    }
+    let old_long_file = format!("{}\n", old_lines.join("\n"));
+    let mut short_edit_lines = old_lines.clone();
+    short_edit_lines[14] = "setting_15 = \"updated_single_line_value\"".to_owned();
+    let short_diff_new_file = format!("{}\n", short_edit_lines.join("\n"));
+
+    // Build a second edit changing all 30 lines so the diff itself has > 24 rows (truly expandable).
+    let long_diff_new_file = format!(
+        "{}\n",
+        (1..=30)
+            .map(|i| format!("setting_{i:02} = \"completely_rewritten_entry_{i:02}\""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // --- 1. Built-in AI approval card ---
+    let dir = TempDir::new("t9-sftp-diff-expand-ai");
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "ops", None)],
+    );
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let session = connect_host_index(cx, &view, 0, b"web ready\r\n");
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    redraw(cx);
+
+    // Short diff replacing long raw payload -> NO Expand/Collapse button.
+    let short_preview = SftpWritePreview::modified(old_long_file.clone(), &short_diff_new_file);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_present_sftp_write_approval_for_test(
+                session,
+                "/var/app/large.conf",
+                &short_diff_new_file,
+                short_preview,
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.approval.diff").is_some());
+    assert!(
+        cx.debug_bounds("ai.approval.payload").is_none(),
+        "non-truncated Modified diff replaces the raw payload well"
+    );
+    assert!(
+        cx.debug_bounds("ai.approval.expand").is_none(),
+        "short Modified diff on a long file must not show a no-op ai.approval.expand button"
+    );
+
+    // Long diff (> 24 rows) -> Expand/Collapse button MUST be shown.
+    let long_preview = SftpWritePreview::modified(old_long_file.clone(), &long_diff_new_file);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_present_sftp_write_approval_for_test(
+                session,
+                "/var/app/large.conf",
+                &long_diff_new_file,
+                long_preview,
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("ai.approval.expand").is_some(),
+        "long Modified diff (> 24 rows) must render ai.approval.expand"
+    );
+
+    // NewFile with long payload (raw payload well visible) -> Expand/Collapse button MUST be shown.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_present_sftp_write_approval_for_test(
+                session,
+                "/var/app/new_large.conf",
+                &short_diff_new_file,
+                SftpWritePreview::new_file(&short_diff_new_file),
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.approval.payload").is_some());
+    assert!(
+        cx.debug_bounds("ai.approval.expand").is_some(),
+        "NewFile with long payload well must keep ai.approval.expand"
+    );
+
+    // --- 2. MCP approval banner + keyboard stops ---
+    let (gate, mut receiver) = approval_channel();
+    let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+    let push_mcp = |content: &str, preview: SftpWritePreview| {
+        gate.request_for_session_with_preview(
+            ApprovalRequest {
+                request_id: uuid::Uuid::new_v4(),
+                caller: McpCallerInfo {
+                    client_name: "claude-code".to_owned(),
+                    client_version: Some("1.0".to_owned()),
+                    session_id: "mcp-expand".to_owned(),
+                },
+                operation: ApprovalOperation::SftpWriteFile {
+                    session_id: session.to_string(),
+                    session_label: "web".to_owned(),
+                    remote_path: "/var/app/large.conf".to_owned(),
+                    content: content.to_owned(),
+                },
+                timeout_secs: 120,
+            },
+            ApprovalContext::default(),
+            None,
+            Some(preview),
+        )
+    };
+
+    // Short diff on long file -> NO mcp.approval.expand button and NO McpStop::ApprovalExpand stop.
+    let mut short_fut = push_mcp(
+        &short_diff_new_file,
+        SftpWritePreview::modified(old_long_file.clone(), &short_diff_new_file),
+    );
+    assert!(short_fut.as_mut().poll(&mut poll).is_pending());
+    let pending_short = receiver.try_recv().unwrap();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| v.mcp_push_approval_for_test(pending_short, cx));
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("mcp.approval.diff").is_some());
+    assert!(
+        cx.debug_bounds("mcp.approval.expand").is_none(),
+        "short Modified diff on a long file must not show a no-op mcp.approval.expand button"
+    );
+    assert!(
+        !cx.update(|_, app| view.read(app).mcp_banner_has_expand_stop_for_test(app)),
+        "McpStop::ApprovalExpand must not be included when Expand button is hidden"
+    );
+    click(cx, "mcp.approval.deny");
+    cx.run_until_parked();
+
+    // Long diff (> 24 rows) -> mcp.approval.expand button AND McpStop::ApprovalExpand ARE present.
+    let mut long_fut = push_mcp(
+        &long_diff_new_file,
+        SftpWritePreview::modified(old_long_file, &long_diff_new_file),
+    );
+    assert!(long_fut.as_mut().poll(&mut poll).is_pending());
+    let pending_long = receiver.try_recv().unwrap();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| v.mcp_push_approval_for_test(pending_long, cx));
+    });
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("mcp.approval.expand").is_some(),
+        "long Modified diff (> 24 rows) must render mcp.approval.expand"
+    );
+    assert!(
+        cx.update(|_, app| view.read(app).mcp_banner_has_expand_stop_for_test(app)),
+        "McpStop::ApprovalExpand must be included when diff is expandable"
+    );
+    click(cx, "mcp.approval.deny");
+    cx.run_until_parked();
+}
+
 #[test]
 fn diff_text_sanitization_and_r10_dependency_exclusions_hold() {
     // Control characters, ANSI escapes, and Unicode bidi overrides must be neutralized.

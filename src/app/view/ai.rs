@@ -224,6 +224,24 @@ struct AiMentionItem {
     kind: AiMentionKind,
 }
 
+/// Maps `target_idx` in `items` to its direct child index inside `ai.mention_menu.list`,
+/// accounting for the `AiMentionCategory` header divs inserted before each category group.
+fn ai_mention_child_index(items: &[AiMentionItem], target_idx: usize) -> usize {
+    let mut child_idx = 0usize;
+    let mut last_cat: Option<AiMentionCategory> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if last_cat != Some(item.category) {
+            last_cat = Some(item.category);
+            child_idx += 1;
+        }
+        if idx == target_idx {
+            return child_idx;
+        }
+        child_idx += 1;
+    }
+    child_idx
+}
+
 fn collect_mention_session_ids(node: &Node, out: &mut Vec<SessionId>) {
     match node {
         Node::Leaf(leaf) => {
@@ -920,8 +938,8 @@ impl ShelluneView {
         self.ai_panel.renaming_thread = None;
         self.ai_panel.slash_highlight = 0;
         self.ai_panel.slash_dismissed_text = None;
-        self.ai_panel.mention_highlight = 0;
         self.ai_panel.mention_dismissed_text = None;
+        self.ai_panel.reset_mention_navigation();
         self.ai_panel.keyboard_reply = None;
     }
 
@@ -991,7 +1009,7 @@ impl ShelluneView {
         self.ai_panel.slash_dismissed_text = None;
         self.ai_panel.slash_highlight = 0;
         self.ai_panel.mention_dismissed_text = None;
-        self.ai_panel.mention_highlight = 0;
+        self.ai_panel.reset_mention_navigation();
         if let Some(area) = self.ai_panel.prompt.clone() {
             let text = loaded.text.clone();
             area.update(cx, |area, cx| area.replace_all(&text, cx));
@@ -1046,7 +1064,7 @@ impl ShelluneView {
             if let Some(area) = self.ai_panel.prompt.as_ref() {
                 self.ai_panel.mention_dismissed_text = Some(area.read(cx).text().to_owned());
             }
-            self.ai_panel.mention_highlight = 0;
+            self.ai_panel.reset_mention_navigation();
             cx.notify();
             return true;
         }
@@ -2068,7 +2086,7 @@ impl ShelluneView {
             }
             if this.ai_panel.mention_dismissed_text.as_deref() != Some(text) {
                 this.ai_panel.mention_dismissed_text = None;
-                this.ai_panel.mention_highlight = 0;
+                this.ai_panel.reset_mention_navigation();
             }
             let send_toggled = has_text != this.ai_panel.prompt_has_text;
             let slash_changed = slash_active || this.ai_panel.prompt_slash_active;
@@ -2440,8 +2458,8 @@ impl ShelluneView {
             }
             window.focus(area.read(cx).focus_handle());
         }
-        self.ai_panel.mention_highlight = 0;
         self.ai_panel.mention_dismissed_text = None;
+        self.ai_panel.reset_mention_navigation();
         self.ai_panel.prompt_mention_active = false;
 
         match item.kind {
@@ -2752,7 +2770,7 @@ impl ShelluneView {
         self.ai_panel.renaming_thread = None;
         self.ai_panel.slash_dismissed_text = None;
         self.ai_panel.mention_dismissed_text = None;
-        self.ai_panel.mention_highlight = 0;
+        self.ai_panel.reset_mention_navigation();
         if let Some(area) = self.ai_panel.prompt.clone() {
             area.update(cx, |area, cx| area.replace_all(&text, cx));
             window.focus(area.read(cx).focus_handle());
@@ -2906,7 +2924,7 @@ impl ShelluneView {
                 self.ai_panel.slash_dismissed_text = None;
                 self.ai_panel.slash_highlight = 0;
                 self.ai_panel.mention_dismissed_text = None;
-                self.ai_panel.mention_highlight = 0;
+                self.ai_panel.reset_mention_navigation();
                 self.ai_panel.prompt_mention_active = false;
                 self.ai_panel.drafts.remove(&conv_id);
                 if let Some(area) = self.ai_panel.prompt.as_ref() {
@@ -8583,14 +8601,11 @@ impl ShelluneView {
                 })),
             );
         }
-        let diff_long = pending
-            .sftp_write_diff
-            .as_ref()
-            .is_some_and(super::mcp::sftp_write_diff_is_long);
-        let long = diff_long
-            || payload
-                .as_deref()
-                .is_some_and(super::mcp::approval_content_is_long);
+        let long = super::mcp::approval_has_long_preview(
+            payload.as_deref().unwrap_or(""),
+            pending.sftp_write_diff.as_ref(),
+            pending.editing,
+        );
         if long && !pending.editing {
             let conv = conv_id.to_owned();
             let (icon, label) = if pending.expanded {
@@ -9898,6 +9913,7 @@ impl ShelluneView {
             );
             let mut list = div()
                 .id("ai.mention_menu.list")
+                .debug_selector(|| "ai.mention_menu.list".to_owned())
                 .track_scroll(&self.ai_panel.mention_scroll)
                 .flex()
                 .flex_col()
@@ -10254,13 +10270,28 @@ impl ShelluneView {
                             let last = mention_matches.len().saturating_sub(1);
                             this.ai_panel.mention_highlight =
                                 (this.ai_panel.mention_highlight + 1).min(last);
+                            let child_idx = ai_mention_child_index(
+                                &mention_matches,
+                                this.ai_panel.mention_highlight,
+                            );
+                            this.ai_panel.mention_scroll.scroll_to_item(child_idx);
                             cx.stop_propagation();
                             cx.notify();
                             return;
                         }
                         "up" => {
+                            let last = mention_matches.len().saturating_sub(1);
                             this.ai_panel.mention_highlight =
-                                this.ai_panel.mention_highlight.saturating_sub(1);
+                                this.ai_panel.mention_highlight.min(last).saturating_sub(1);
+                            let child_idx = if this.ai_panel.mention_highlight == 0 {
+                                0
+                            } else {
+                                ai_mention_child_index(
+                                    &mention_matches,
+                                    this.ai_panel.mention_highlight,
+                                )
+                            };
+                            this.ai_panel.mention_scroll.scroll_to_item(child_idx);
                             cx.stop_propagation();
                             cx.notify();
                             return;
@@ -10279,7 +10310,7 @@ impl ShelluneView {
                                 this.ai_panel.mention_dismissed_text =
                                     Some(area.read(cx).text().to_owned());
                             }
-                            this.ai_panel.mention_highlight = 0;
+                            this.ai_panel.reset_mention_navigation();
                             cx.stop_propagation();
                             cx.notify();
                             return;
@@ -16351,6 +16382,34 @@ impl ShelluneView {
             .into_iter()
             .map(|item| (item.selector, item.title))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_mention_highlight_for_test(&self) -> usize {
+        self.ai_panel.mention_highlight
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_mention_scroll_offset_y_for_test(&self) -> gpui::Pixels {
+        self.ai_panel.mention_scroll.offset().y
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_mention_child_index_for_test(&self, target_idx: usize, cx: &App) -> usize {
+        let items = self.ai_mention_matches(cx);
+        ai_mention_child_index(&items, target_idx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_mention_item_screen_bounds_for_test(
+        &self,
+        target_idx: usize,
+        cx: &App,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let child_idx = self.ai_mention_child_index_for_test(target_idx, cx);
+        let mut bounds = self.ai_panel.mention_scroll.bounds_for_item(child_idx)?;
+        bounds.origin += self.ai_panel.mention_scroll.offset();
+        Some(bounds)
     }
 
     #[cfg(test)]

@@ -276,6 +276,25 @@ pub(super) fn sftp_write_diff_replaces_raw_well(diff: &SftpWriteDiff) -> bool {
     )
 }
 
+/// Whether an approval preview has foldable content that justifies an Expand/Collapse toggle.
+/// When a non-truncated `SftpWriteDiff::Modified` replaces the raw payload well, foldability
+/// depends solely on the diff's own row count so short diffs on long files never render a no-op
+/// Expand/Collapse control or extra keyboard stop (R7, R9).
+pub(super) fn approval_has_long_preview(
+    full_content: &str,
+    sftp_write_diff: Option<&SftpWriteDiff>,
+    editing: bool,
+) -> bool {
+    let diff_replaces_raw =
+        !editing && sftp_write_diff.is_some_and(sftp_write_diff_replaces_raw_well);
+    let diff_long = sftp_write_diff.is_some_and(sftp_write_diff_is_long);
+    if diff_replaces_raw {
+        diff_long
+    } else {
+        diff_long || approval_content_is_long(full_content)
+    }
+}
+
 fn render_text_diff_hunks(
     prefix: &'static str,
     text_diff: &TextDiff,
@@ -4208,6 +4227,11 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn mcp_banner_has_expand_stop_for_test(&self, cx: &gpui::App) -> bool {
+        self.mcp_banner_stops(cx).contains(&McpStop::ApprovalExpand)
+    }
+
+    #[cfg(test)]
     pub(crate) fn sanitize_diff_text_for_test(raw: &str, max_chars: usize) -> String {
         sanitize_diff_text(raw, max_chars)
     }
@@ -5097,6 +5121,7 @@ impl ShelluneView {
     /// from Reject's menu), Reject, Reject's menu, then Approve - so F6 landing on Reject
     /// puts Approve two Tabs away and leaves past Approve (R8, ADR-4).
     fn mcp_banner_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
+        let edit_request = self.mcp.approval_edit_request;
         let Some((
             request_id,
             has_clickable_target,
@@ -5120,10 +5145,12 @@ impl ShelluneView {
                     | ApprovalOperation::SftpRenamePath { .. }
             );
             let editable = approval_operation_is_editable(&req.operation);
-            let original_long = approval_content_is_long(req.operation.full_content())
-                || displayed
-                    .sftp_write_diff()
-                    .is_some_and(sftp_write_diff_is_long);
+            let editing_req = edit_request == Some(req.request_id);
+            let original_long = approval_has_long_preview(
+                req.operation.full_content(),
+                displayed.sftp_write_diff(),
+                editing_req,
+            );
             (
                 req.request_id,
                 clickable_target,
@@ -5137,16 +5164,16 @@ impl ShelluneView {
         else {
             return Vec::new();
         };
+        let editing = edit_request == Some(request_id);
         let long_content = if editable && self.mcp.approval_edited_for == Some(request_id) {
             let edited_text = self.mcp.approval_edit_area.read(cx).text();
-            approval_content_is_long(edited_text)
-                || sftp_preview
-                    .as_ref()
-                    .is_some_and(|preview| sftp_write_diff_is_long(&preview.recompute(edited_text)))
+            let edited_diff = sftp_preview
+                .as_ref()
+                .map(|preview| preview.recompute(edited_text));
+            approval_has_long_preview(edited_text, edited_diff.as_ref(), editing)
         } else {
             original_long
         };
-        let editing = self.mcp.approval_edit_request == Some(request_id);
         let mut stops = Vec::new();
         if total > 1 {
             stops.extend([McpStop::ApprovalPrev, McpStop::ApprovalNext]);
@@ -5734,10 +5761,8 @@ impl ShelluneView {
                 .map(|preview| preview.recompute(content)),
             _ => None,
         };
-        let long_content = approval_content_is_long(full_content)
-            || sftp_write_diff
-                .as_ref()
-                .is_some_and(sftp_write_diff_is_long);
+        let long_content =
+            approval_has_long_preview(full_content, sftp_write_diff.as_ref(), editing);
         let expanded = !long_content || self.mcp.approval_expanded == Some(request_id);
         let shown_content = if expanded {
             full_content.to_owned()
