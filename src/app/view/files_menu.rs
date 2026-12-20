@@ -189,6 +189,17 @@ impl ShelluneView {
                                     view.files_cd_to_entry(id, &cd_name, cx);
                                 }),
                             )));
+                            let send_name = name.clone();
+                            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+                            lines.push(Some((
+                                sftp_ux.menu_send_path_terminal,
+                                Icon::Terminal,
+                                false,
+                                "files.menu.send_path_terminal",
+                                Box::new(move |view, cx| {
+                                    view.files_send_entry_path_to_terminal(id, &send_name, cx);
+                                }),
+                            )));
                         }
                         FileSource::Local => {
                             let reveal_name = name.clone();
@@ -268,6 +279,17 @@ impl ShelluneView {
                                 "files.menu.download",
                                 Box::new(move |view, cx| {
                                     view.files_ask_download(id, Some(&download), cx)
+                                }),
+                            )));
+                            let send_name = name.clone();
+                            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+                            lines.push(Some((
+                                sftp_ux.menu_send_path_terminal,
+                                Icon::Terminal,
+                                false,
+                                "files.menu.send_path_terminal",
+                                Box::new(move |view, cx| {
+                                    view.files_send_entry_path_to_terminal(id, &send_name, cx);
                                 }),
                             )));
                         }
@@ -378,6 +400,14 @@ impl ShelluneView {
                         false,
                         "files.menu.cd_terminal",
                         Box::new(move |view, cx| view.files_cd_in_terminal(id, None, cx)),
+                    )));
+                    let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+                    lines.push(Some((
+                        sftp_ux.menu_send_path_terminal,
+                        Icon::Terminal,
+                        false,
+                        "files.menu.send_path_terminal",
+                        Box::new(move |view, cx| view.files_send_path_to_terminal(id, None, cx)),
                     )));
                     lines.push(Some((
                         strings.transfers_upload,

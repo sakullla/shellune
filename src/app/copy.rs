@@ -10354,6 +10354,7 @@ pub mod menus_redesign_ux;
 pub mod monitor_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod redesign_ux;
+pub mod sftp_ux;
 pub mod tabs_panes_ux;
 pub mod terminal_linkage_ux;
 pub mod terminal_pane_ux;
@@ -11370,6 +11371,7 @@ mod ux_tests {
             menus_redesign_ux::menus_redesign_ux_for,
             monitor_ux::monitor_ux_for,
             redesign_ux::redesign_ux_for,
+            sftp_ux::sftp_ux_for,
             tabs_panes_ux::tabs_panes_ux_for,
             terminal_linkage_ux::terminal_linkage_for,
             terminal_pane_ux::terminal_pane_ux_for,

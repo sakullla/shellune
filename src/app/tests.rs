@@ -9214,6 +9214,7 @@ struct FileScript {
     answers: Vec<shellune_core::BrowseResponse>,
     sent_ops: Vec<shellune_ssh::FileOpRequest>,
     op_answers: Vec<shellune_ssh::FileOpResponse>,
+    cancelled_ops: Vec<u64>,
     accepting: bool,
 }
 
@@ -9294,11 +9295,23 @@ impl crate::app::files::BrowseChannel for FileAnswers {
     fn drain_ops(&mut self) -> Vec<shellune_ssh::FileOpResponse> {
         std::mem::take(&mut self.0.lock().expect("a free lock").op_answers)
     }
+
+    fn cancel_op(&mut self, request: u64) {
+        self.0
+            .lock()
+            .expect("a free lock")
+            .cancelled_ops
+            .push(request);
+    }
 }
 
 impl FileAnswers {
     fn op_requests(&self) -> Vec<shellune_ssh::FileOpRequest> {
         self.0.lock().expect("a free lock").sent_ops.clone()
+    }
+
+    fn cancelled_ops(&self) -> Vec<u64> {
+        self.0.lock().expect("a free lock").cancelled_ops.clone()
     }
 
     fn reply_op(&self, response: shellune_ssh::FileOpResponse) {
@@ -11998,7 +12011,7 @@ async fn resume_carries_the_checkpoint_and_transfer_again_drops_it(cx: &mut Test
         "the cancelled task stays beside the new one"
     );
 
-    click(cx, "transfers.restart.0");
+    click(cx, "transfers.restart.1");
     let starts = transfers.starts();
     assert!(
         starts
@@ -12108,14 +12121,14 @@ async fn workspace_ux_transfer_keyboard_recovers_only_the_inspected_task(cx: &mu
     click(cx, "files.close");
     go(cx, crate::app::actions::GoToTransfers);
     cx.simulate_resize(narrow_window());
+    // Newest-first (R4): `selected` is at index 0, `failed` is at index 1.
     press_key(cx, "down");
-    repeat(cx, "down");
     press_key(cx, "enter");
     assert_eq!(
         cx.update(|_, app| view.read(app).inspected_transfer(None)),
         Some(selected)
     );
-    assert!(cx.debug_bounds("transfers.center.paths.1").is_some());
+    assert!(cx.debug_bounds("transfers.center.paths.0").is_some());
     press_key(cx, "tab");
     press_key(cx, "enter");
     repeat(cx, "enter");
@@ -12129,6 +12142,7 @@ async fn workspace_ux_transfer_keyboard_recovers_only_the_inspected_task(cx: &mu
         cx.update(|window, app| view.read(app).transfer_list_focused_for_test(None, window)),
         "the global list keeps focus after dispatch"
     );
+    // Resuming prepended `requests[1].transfer` at index 0, shifting `selected` to index 1.
     press_key(cx, "escape");
     assert_eq!(
         cx.update(|_, app| view.read(app).inspected_transfer(None)),
@@ -12139,7 +12153,8 @@ async fn workspace_ux_transfer_keyboard_recovers_only_the_inspected_task(cx: &mu
         cx.debug_bounds("transfers.center.paths.1").is_some(),
         "closing retained the selected task"
     );
-    press_key(cx, "up");
+    // Move down from `selected` (index 1) to `failed` (index 2).
+    press_key(cx, "down");
     press_key(cx, "enter");
     press_key(cx, "tab");
     // The action was available when drawn, but the channel now refuses the command.
@@ -12172,13 +12187,15 @@ async fn workspace_ux_transfer_keyboard_recovers_only_the_inspected_task(cx: &mu
     assert_eq!(first_link.commands().len(), before);
 
     // A disappearing selection never transfers its pending action to its neighbour.
+    // Remaining tasks (newest-first): index 0 = `requests[1].transfer` (active), index 1 = `selected`.
     cx.update(|_, app| view.update(app, |v, cx| v.clear_finished_transfers(Some(first), cx)));
     cx.run_until_parked();
+    press_key(cx, "down");
     press_key(cx, "enter");
     assert_eq!(second_link.starts().len(), 2);
     assert!(second_link.cancels().is_empty());
-    assert!(cx.debug_bounds("transfers.center.paths.0").is_some());
-    press_key(cx, "down");
+    assert!(cx.debug_bounds("transfers.center.paths.1").is_some());
+    press_key(cx, "up");
     press_key(cx, "enter");
     repeat(cx, "enter");
     assert!(second_link.cancels().is_empty());
@@ -19611,6 +19628,7 @@ async fn a_queued_transfer_says_it_is_queued_and_only_a_known_total_draws_a_bar(
     );
 
     // A second task whose size the worker cannot know: bytes, no percentage, no bar.
+    // Under newest-first ordering (R4), `second` is placed at index 0 and `first` shifts to index 1.
     click(cx, "files.upload");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -19631,7 +19649,18 @@ async fn a_queued_transfer_says_it_is_queued_and_only_a_known_total_draws_a_bar(
         "an unknown total is bytes, not a share: {detail}"
     );
     assert!(
-        cx.debug_bounds("transfers.progress.1").is_none(),
+        cx.debug_bounds("transfers.progress.1").is_some(),
+        "first task (with known total) shifted to index 1 and still draws its bar"
+    );
+    assert!(
+        cx.update(|_w, app| {
+            view.read(app)
+                .transfer_tasks()
+                .into_iter()
+                .find(|t| t.id() == second)
+                .and_then(|t| t.state().total())
+                .is_none()
+        }),
         "a bar needs a whole to be a share of"
     );
 }
@@ -40538,18 +40567,19 @@ async fn t4_transfer_strip_overwrite_all_cancel_all_and_retry_failed(cx: &mut Te
         .collect();
     assert_eq!(ids.len(), 2);
 
-    // First hits TargetExists -> click "Replace all", then second hits TargetExists and is auto-decided.
+    // First hits TargetExists -> under newest-first (R4), `ids[0]` is at index 1.
+    // Click "Replace all", then second (`ids[1]`) hits TargetExists and is auto-decided.
     transfers.push(shellune_core::TransferEvent::target_exists(
         ids[0],
         Some(10),
     ));
     pump_files(cx, &view);
-    assert!(cx.debug_bounds("transfers.overwrite.keep_all.0").is_some());
+    assert!(cx.debug_bounds("transfers.overwrite.keep_all.1").is_some());
     assert!(
-        cx.debug_bounds("transfers.overwrite.replace_all.0")
+        cx.debug_bounds("transfers.overwrite.replace_all.1")
             .is_some()
     );
-    click(cx, "transfers.overwrite.replace_all.0");
+    click(cx, "transfers.overwrite.replace_all.1");
     transfers.push(shellune_core::TransferEvent::target_exists(
         ids[1],
         Some(20),
@@ -54585,13 +54615,26 @@ async fn t6_sftp_docking_at_760px_persistence_ops_and_terminal_cd(cx: &mut TestA
         meta,
     });
     pump_files(vcx, &view);
+    // R3: external edit stays watching after upload until Stop Watching is clicked.
+    assert!(
+        vcx.update(|_window, app| view.read(app).has_active_remote_edits_for_test()),
+        "continuous external-edit watch stays active after upload"
+    );
+    let flags = vcx
+        .update(|_window, app| {
+            view.read(app)
+                .remote_edit_watch_flags_for_test(id, "/var/app's dir/config.toml")
+        })
+        .expect("watch flags present");
+    assert!(!flags.3, "conflict flag clears after successful overwrite");
+    click(vcx, "files.edit.discard");
     assert!(
         !vcx.update(|_window, app| view.read(app).has_active_remote_edits_for_test()),
-        "successful upload dismisses edit bar"
+        "stopping watch dismisses edit bar"
     );
     assert!(
         !temp_path.exists(),
-        "synced temp file is cleaned up after successful upload"
+        "clean synced temp file is cleaned up after stopping watch"
     );
     let post_upload_req = remote
         .requests()
@@ -68057,6 +68100,7 @@ mod mcp_redesign_ux;
 mod menus_redesign_ux;
 mod session_logs;
 mod settings_panel_ux;
+mod sftp_ux;
 mod shell_chrome_ux;
 mod tabs_panes_ux;
 mod terminal_linkage_ux;

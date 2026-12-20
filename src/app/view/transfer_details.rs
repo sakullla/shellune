@@ -247,8 +247,7 @@ impl ShelluneView {
         }
         let ids: Vec<_> = self
             .transfers
-            .transfers()
-            .iter()
+            .transfers_newest_first()
             .filter(|t| scope.is_none_or(|s| s == t.session()) && selectable(t))
             .map(Transfer::id)
             .collect();

@@ -327,9 +327,21 @@ impl TransferViews {
         self.queue.transfers()
     }
 
+    /// Every task, newest first, so newly started transfers appear at the top (R4).
+    pub fn transfers_newest_first(&self) -> impl Iterator<Item = &Transfer> {
+        self.queue.transfers().iter().rev()
+    }
+
     /// Tasks of one session, oldest first, for that session's own list.
     pub fn for_session(&self, session: SessionId) -> impl Iterator<Item = &Transfer> {
         self.queue.for_session(session)
+    }
+
+    /// Tasks of one session, newest first, for that session's transfer strip (R4).
+    pub fn for_session_newest_first(&self, session: SessionId) -> Vec<Transfer> {
+        let mut items: Vec<Transfer> = self.queue.for_session(session).cloned().collect();
+        items.reverse();
+        items
     }
 
     /// One task, by identifier.
@@ -1209,6 +1221,35 @@ pub fn default_download_directory() -> String {
         .unwrap_or_default()
 }
 
+/// Vertical scroll tolerance (in pixels) considered "at the top" for auto-following
+/// newly prepended transfer items (R4).
+pub(crate) const TRANSFER_TOP_FOLLOW_EPSILON_PX: f32 = 4.0;
+
+/// Returns `true` when a vertical scroll handle's `y` offset is at the top of the list.
+#[must_use]
+pub(crate) fn is_scroll_at_top(offset_y: f32) -> bool {
+    offset_y >= -TRANSFER_TOP_FOLLOW_EPSILON_PX
+}
+
+/// Computes the vertical `ScrollHandle` offset after prepending one or more new transfer
+/// rows at index 0 (R4):
+/// - If the user was at the top (`offset_y >= -4.0`), stays at `0.0` so the new task is visible.
+/// - If the user had scrolled down to browse history, preserves their reading position by
+///   shifting downward by the height growth `(new_max_y - old_max_y)` rather than jumping to top.
+#[must_use]
+pub(crate) fn next_scroll_offset_after_prepend(
+    current_offset_y: f32,
+    old_max_y: f32,
+    new_max_y: f32,
+) -> f32 {
+    if is_scroll_at_top(current_offset_y) {
+        return 0.0;
+    }
+    let clamped_new_max = new_max_y.max(0.0);
+    let delta = (clamped_new_max - old_max_y.max(0.0)).max(0.0);
+    (current_offset_y - delta).clamp(-clamped_new_max, 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2006,5 +2047,46 @@ mod tests {
         assert_eq!(views.retry_failed_for_session(session_a), 2);
         assert_eq!(views.active_count(session_a), 2);
         let _ = (a1, a2);
+    }
+
+    #[test]
+    fn newest_first_order_and_scroll_follow_rules() {
+        let mut views = TransferViews::new();
+        let session = SessionId::new();
+        let channel = FakeChannel::accepting();
+        views.attach(session, Box::new(channel));
+
+        let first = views
+            .upload(session, "/tmp/first.txt", Some("/srv"))
+            .expect("first");
+        let second = views
+            .upload(session, "/tmp/second.txt", Some("/srv"))
+            .expect("second");
+        let third = views
+            .upload(session, "/tmp/third.txt", Some("/srv"))
+            .expect("third");
+
+        let newest_all: Vec<TransferId> =
+            views.transfers_newest_first().map(Transfer::id).collect();
+        assert_eq!(newest_all, vec![third, second, first]);
+
+        let newest_session: Vec<TransferId> = views
+            .for_session_newest_first(session)
+            .into_iter()
+            .map(|t| t.id())
+            .collect();
+        assert_eq!(newest_session, vec![third, second, first]);
+
+        // At top -> auto-follows newly prepended items at y = 0.0.
+        assert_eq!(next_scroll_offset_after_prepend(0.0, 120.0, 184.0), 0.0);
+        assert_eq!(next_scroll_offset_after_prepend(-2.5, 120.0, 184.0), 0.0);
+
+        // Scrolled down browsing history -> stays pinned on history, never jumps to 0.0.
+        assert_eq!(
+            next_scroll_offset_after_prepend(-100.0, 200.0, 264.0),
+            -164.0
+        );
+        // No height growth -> keeps existing scrolled position.
+        assert_eq!(next_scroll_offset_after_prepend(-80.0, 200.0, 200.0), -80.0);
     }
 }

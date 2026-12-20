@@ -1,0 +1,89 @@
+//! Wording for SFTP external-edit auto-upload watching (R3), multi-format read-only
+//! preview, send-path-to-terminal, column resizing, and drag-and-drop overlays (R4).
+
+use super::Locale;
+
+locale_table! {
+    /// Bilingual copy for SFTP external edit watching, multi-format preview, and file panel UX.
+    SftpUxStrings, ENGLISH_SFTP_UX, CHINESE_SFTP_UX {
+        // External edit auto-upload watcher (R3)
+        edit_title: "Editing externally: {path}", "外部编辑中：{path}";
+        edit_watching: "Auto-upload on save", "保存自动回传";
+        edit_paused: "Auto-upload paused", "已暂停自动回传";
+        edit_manual_mode: "Manual upload", "仅手动回传";
+        edit_uploading: "Uploading…", "回传中…";
+        edit_reloading: "Reloading remote…", "拉取远端中…";
+        edit_synced: "Synced", "已同步";
+        edit_unsynced: "Unsaved changes", "待回传修改";
+        edit_unchanged_skipped: "Saved without content change (not uploaded)", "文件无内容改动，已跳过上传";
+        edit_pending_reconnect: "Session disconnected — local edits are preserved and will not silently overwrite remote after reconnect.", "会话已断开，本地修改已保留；重连后不会静默覆盖远端，请核对后手动回传。";
+        edit_reconnected_confirm: "Session reconnected with pending local edits. Review and click Upload Now to sync, or reload remote.", "会话已重连，检测到断线期间的本地修改；请确认后手动点击「立即回传」，或重新拉取远端。";
+        edit_conflict_banner: "Remote file changed since download ({expected} → {actual}). Choose how to proceed (local copy: {temp}):", "检测到远端文件已变化（{expected} → {actual}），请选择处理方式（本地副本：{temp}）：";
+        edit_error_banner: "Upload failed (local copy preserved at {temp}): {reason}", "回传失败（已保留本地副本 {temp}）：{reason}";
+
+        // External edit actions (R3)
+        edit_upload_now: "Upload Now", "立即回传";
+        edit_pause_auto: "Pause Auto", "暂停自动";
+        edit_resume_auto: "Resume Auto", "恢复自动";
+        edit_switch_manual: "Manual Only", "切手动";
+        edit_switch_auto: "Auto Upload", "切自动";
+        edit_stop_watching: "Stop Watching", "停止监听";
+        edit_conflict_overwrite: "Overwrite Remote", "覆盖远端";
+        edit_conflict_reload: "Reload Remote", "重新拉取远端";
+        edit_conflict_keep_local: "Keep Local", "保留本地稍后处理";
+        edit_reveal_temp: "Reveal Temp", "定位临时文件";
+        edit_open_external: "Open Externally", "外部打开";
+
+        // External edit toasts (R3)
+        toast_auto_uploaded: "Auto-uploaded changes to remote", "已自动回传修改至远端";
+        toast_manual_uploaded: "Uploaded changes to remote", "已回传修改至远端";
+        toast_reloaded_remote: "Reloaded latest remote version", "已重新拉取远端最新版本";
+        toast_keep_local: "Kept local edits; auto-upload paused", "已保留本地修改并暂停自动回传";
+        toast_stopped_clean: "Stopped watching and cleaned up temp file", "已停止监听并清理临时文件";
+        toast_stopped_dirty: "Stopped watching; local unsynced copy preserved", "已停止监听，未同步的本地临时副本已保留";
+        toast_edit_failed: "External edit failed", "外部编辑失败";
+
+        // Multi-format read-only preview (R4)
+        preview_title: "Preview: {path}", "只读预览：{path}";
+        preview_loading: "Loading preview in background…", "正在后台加载预览…";
+        preview_decoding_image: "Decoding image in background…", "正在后台解码图片…";
+        preview_cancel: "Cancel", "取消";
+        preview_download: "Download", "下载";
+        preview_open_external: "Open Externally", "外部打开";
+        preview_close: "Close", "关闭";
+        preview_zoom_fit: "Fit", "适应";
+        preview_format_text: "Text", "文本";
+        preview_format_markdown: "Markdown", "Markdown 文档";
+        preview_format_json: "JSON", "JSON 格式";
+        preview_format_csv: "CSV", "CSV 表格";
+        preview_format_image: "Image", "图片";
+        preview_oversized: "File ({size}) exceeds the {limit} read-only preview limit. Download or open it externally instead.", "文件体积（{size}）超过 {limit} 只读预览上限，请改为下载或外部打开。";
+        preview_binary: "Binary or unsupported file format cannot be previewed inline. Download or open it externally.", "检测到二进制或暂不支持内联预览的文件格式，请改为下载或外部打开。";
+        preview_corrupt_image: "Image could not be decoded ({reason}). Download or open it externally.", "图片解码失败（{reason}），请改为下载或外部打开。";
+        preview_failed: "Preview could not be loaded ({reason}). Download or open it externally.", "预览加载失败（{reason}），请改为下载或外部打开。";
+        preview_truncated_notice: "Preview truncated to stay responsive.", "内容较长，已截断展示以保持流畅。";
+        preview_csv_truncated: "Showing first {shown} rows.", "仅展示前 {shown} 行。";
+
+        // Send path to terminal, column resize, drag-drop (R4)
+        menu_send_path_terminal: "Send Path to Terminal", "发送路径至终端";
+        toast_path_sent: "Sent path to terminal input", "已发送路径至终端输入行";
+        toast_path_no_dir: "No remote directory is currently open", "当前无可用的远端目录";
+        toast_path_control_chars: "Path contains control characters; refused to send to terminal", "路径包含控制字符，已拒绝发送到终端";
+        toast_path_no_terminal: "No active terminal pane for this session", "未找到当前会话的活跃终端";
+        toast_path_disconnected: "Terminal is disconnected; cannot send path", "终端已断开连接，无法发送路径";
+        toast_path_alt_screen: "Terminal is running a full-screen program; skipped sending path", "终端正处于全屏交互程序（如 vim/top），已跳过发送路径";
+        drop_overlay_title: "Drop to upload into {dir}", "松开鼠标以上传至 {dir}";
+        drop_overlay_hint: "Files upload via SFTP; folders upload recursively.", "文件通过 SFTP 上传，文件夹将递归上传。";
+        drop_unresolvable_source: "Could not resolve dropped items as readable local files or folders. Drag from your system file manager or use Upload.", "无法解析拖入的来源（不是可读的本地文件或文件夹），请从系统文件管理器拖入或使用「上传」按钮。";
+        col_resize_tip: "Drag to resize column; double-click to reset", "拖拽调整列宽，双击恢复默认";
+    }
+}
+
+/// The SFTP UX strings in one language.
+#[must_use]
+pub const fn sftp_ux_for(locale: Locale) -> &'static SftpUxStrings {
+    match locale {
+        Locale::English => &ENGLISH_SFTP_UX,
+        Locale::Chinese => &CHINESE_SFTP_UX,
+    }
+}

@@ -18,6 +18,9 @@
 //! says what happened; only the next listing says what the directory holds now.
 
 mod bookmarks;
+pub(crate) mod columns;
+pub(crate) mod external_edit;
+pub(crate) mod preview;
 pub(crate) mod search;
 
 use std::cmp::Ordering;
@@ -51,6 +54,8 @@ pub trait BrowseChannel {
     fn drain_ops(&mut self) -> Vec<FileOpResponse> {
         Vec::new()
     }
+    /// Requests cancellation of an in-flight extended file operation (R4).
+    fn cancel_op(&mut self, _request: u64) {}
 }
 
 impl BrowseChannel for FileLink {
@@ -68,6 +73,10 @@ impl BrowseChannel for FileLink {
 
     fn drain_ops(&mut self) -> Vec<FileOpResponse> {
         FileLink::drain_ops(self)
+    }
+
+    fn cancel_op(&mut self, request: u64) {
+        FileLink::cancel_op(self, request);
     }
 }
 
@@ -1342,6 +1351,13 @@ impl FileViews {
             ));
         }
         Some(request)
+    }
+
+    /// Requests cooperative cancellation of a queued or in-flight remote file op (R4).
+    pub fn cancel_remote_op(&mut self, session: SessionId, request: u64) {
+        if let Some(files) = self.sessions.get_mut(&session) {
+            files.remote.cancel_op(request);
+        }
     }
 
     /// Takes any arrived extended file operation responses since the last call.

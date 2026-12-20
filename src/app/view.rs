@@ -53,8 +53,8 @@ use crate::app::copy::{self, Locale, Strings};
 #[cfg(any(test, feature = "ui-capture"))]
 use crate::app::files::BrowseChannel;
 use crate::app::files::{
-    DeleteTarget, FileSort, FileSource, FileViews, FilesDialog, FilesStop, FollowNote, SortKey,
-    browse_failure_text, display_path, kind_label, local_protocol_to_os, path_crumbs,
+    self, DeleteTarget, FileSort, FileSource, FileViews, FilesDialog, FilesStop, FollowNote,
+    SortKey, browse_failure_text, display_path, kind_label, local_protocol_to_os, path_crumbs,
     path_problem_text, problem_text, transfer_problem_text,
 };
 use crate::app::forwarding::{ForwardCenter, ForwardConfirm};
@@ -84,6 +84,7 @@ use crate::app::terminal::{self, PaneState, SourceEvent, TerminalAttention, Term
 use crate::app::text_area::TextArea;
 use crate::app::text_field::{Browse, TabStop, TextField};
 use crate::app::theme::{self, Elevated, Metrics, Tone, palette, spacing};
+use crate::app::transfers;
 #[cfg(test)]
 use crate::app::transfers::TransferChannel;
 use crate::app::transfers::{
@@ -477,12 +478,10 @@ const TAB_TEAR_OFF_THRESHOLD_PX: f32 = 40.0;
 /// Throttle interval for persisting window bounds to `workspace.json` during move/resize (R5).
 const WINDOW_BOUNDS_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
 const SCALE_REFERENCE_PX: f32 = 100.0;
-const REMOTE_PREVIEW_MAX_HEIGHT: f32 = 180.0;
+const REMOTE_PREVIEW_MAX_HEIGHT: f32 = 240.0;
 
-/// Maximum byte size allowed for lightweight SFTP text preview / external edit (2 MiB, R9/R14).
-const REMOTE_EDIT_MAX_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum preview characters rendered inline in the lightweight read-only viewer (R14).
-const REMOTE_PREVIEW_MAX_CHARS: usize = 16_384;
+/// Maximum byte size allowed for SFTP external edit (2 MiB, R3/R9).
+const REMOTE_EDIT_MAX_BYTES: u64 = shellune_ssh::DEFAULT_PREVIEW_TEXT_MAX_BYTES as u64;
 /// Process-global monotonic nonce for unique temp filenames in `shellune-edit-{pid}` so
 /// concurrent remote edits of identically named files across windows never collide (R5, R9).
 static NEXT_REMOTE_EDIT_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -493,14 +492,59 @@ enum RemoteEditMode {
     External,
 }
 
+/// What a pending `DownloadToTemp` request is being used for (R3, R4).
+#[derive(Clone, Debug)]
+enum PendingRemoteEditKind {
+    Preview {
+        format: files::preview::PreviewFormat,
+        generation: u64,
+    },
+    ExternalInitial,
+    ExternalReload {
+        remote_path: String,
+    },
+}
+
 /// Pending download request before a remote file preview/external edit becomes active.
 #[derive(Clone, Debug)]
 struct PendingRemoteEdit {
     session: SessionId,
-    mode: RemoteEditMode,
+    local_temp_path: std::path::PathBuf,
+    kind: PendingRemoteEditKind,
 }
 
-/// Active remote file preview or controlled external-edit session (R9, R14).
+/// Rendered body of an SFTP multi-format read-only preview (R4).
+#[derive(Clone, Debug)]
+enum PreviewBody {
+    Loading {
+        request_id: u64,
+    },
+    DecodingImage,
+    Image {
+        render: std::sync::Arc<gpui::RenderImage>,
+        width: u32,
+        height: u32,
+        zoom: files::preview::ImageZoom,
+    },
+    Markdown {
+        source: String,
+        truncated: bool,
+    },
+    NumberedLines {
+        format: files::preview::PreviewFormat,
+        lines: Vec<String>,
+        truncated: bool,
+    },
+    Csv(files::preview::CsvTableData),
+    Fallback {
+        kind: files::preview::PreviewFallbackKind,
+        detail: Option<String>,
+        size_bytes: Option<u64>,
+        limit_bytes: Option<u64>,
+    },
+}
+
+/// Active remote file preview or controlled external-edit watch session (R3, R4, R9).
 #[derive(Clone, Debug)]
 struct RemoteEditSession {
     session: SessionId,
@@ -508,11 +552,50 @@ struct RemoteEditSession {
     local_temp_path: std::path::PathBuf,
     meta: shellune_ssh::RemoteFileMeta,
     mode: RemoteEditMode,
-    preview_text: Option<String>,
+    preview_format: files::preview::PreviewFormat,
+    preview_generation: u64,
+    preview_body: Option<PreviewBody>,
+    sync_mode: files::external_edit::ExternalEditSyncMode,
+    baseline_sha256: [u8; 32],
+    local_sha256: [u8; 32],
+    last_observed_stamp: Option<files::external_edit::FileStamp>,
+    dirty: bool,
+    pending_reconnect: bool,
+    reconnected_needs_confirm: bool,
+    reloading: bool,
+    last_upload_auto: bool,
+    last_synced_unix: Option<u64>,
+    unchanged_save_skipped: bool,
     binary_warning: bool,
     conflict: Option<shellune_ssh::RemoteFileMeta>,
     uploading: bool,
+    uploading_sha256: Option<[u8; 32]>,
     last_error: Option<String>,
+}
+
+/// Active drag of a resizable column border in the file list header (R4).
+#[derive(Clone, Copy)]
+struct FilesColumnDrag {
+    column: files::columns::ResizableFileColumn,
+    origin_x: f32,
+    origin_width: f32,
+}
+
+/// Pending scroll adjustment when new transfer tasks are prepended while the user is
+/// viewing older history below the top of the list (R4).
+#[derive(Clone, Copy, Debug)]
+struct PendingTransferScrollAdjust {
+    old_offset_y: f32,
+    old_max_y: f32,
+}
+
+/// Tracks transfer queue lengths and scroll preservation across newest-first prepends (R4).
+#[derive(Default)]
+struct TransferScrollTracker {
+    center_count: usize,
+    strip_counts: HashMap<SessionId, usize>,
+    pending_center_adjust: Option<PendingTransferScrollAdjust>,
+    pending_strip_adjust: HashMap<SessionId, PendingTransferScrollAdjust>,
 }
 
 /// Active drag of the divider between the terminal and the docked file rail.
@@ -738,15 +821,6 @@ const FILES_TRANSFER_DETAILS_CAP_SHARE: f32 = 0.58;
 /// How many placeholder rows a column draws while its listing is on the way.
 const FILES_LOADING_ROWS: usize = 3;
 
-/// The width of a file listing's size column, before text scale.
-const FILES_SIZE_WIDTH: f32 = 64.0;
-
-/// The width of a file listing's modified column, before text scale.
-const FILES_MODIFIED_WIDTH: f32 = 96.0;
-
-/// The width of a remote file listing's POSIX permissions column, before text scale.
-const FILES_PERMISSIONS_WIDTH: f32 = 84.0;
-
 /// The narrowest a remote column is when it still has room for the POSIX permissions
 /// column beside file names, before text scale.
 const FILES_PERMISSIONS_MIN_COLUMN: f32 = 520.0;
@@ -946,6 +1020,10 @@ pub struct ShelluneView {
     files_dock_drag: Option<FilesDockDrag>,
     /// Whether the pointer is hovering the docked file rail divider.
     files_dock_divider_hovered: bool,
+    /// Remembered file-list column widths (Permissions / Modified / Size), persisted locally (R4).
+    files_column_widths: files::columns::FileColumnWidths,
+    /// Active drag of a file-list column resize handle (R4).
+    files_col_drag: Option<FilesColumnDrag>,
     /// User-dragged width of the docked AI/Notes side panel (logical pixels), persisted
     /// to device-local `Preferences::side_panel_width` (R1).
     side_panel_width: Option<f32>,
@@ -1541,6 +1619,12 @@ pub struct ShelluneView {
     active_remote_edits: Vec<RemoteEditSession>,
     /// Pending SFTP temp-file upload-back keys `(session, request_id)` mapped to `remote_path` (R5, R9).
     pending_remote_uploads: HashMap<(SessionId, u64), String>,
+    /// Whether the 500 ms local external-edit watcher timer loop is currently active (R3).
+    external_edit_watching: bool,
+    /// Monotonic generation counter for SFTP read-only previews so stale reads/decodes are discarded (R4).
+    preview_generation_counter: u64,
+    /// Scroll-follow tracker for newest-first transfer queues (R4).
+    transfer_scroll_tracker: TransferScrollTracker,
     /// Global SSH automatic reconnect preference (persisted to `Preferences::auto_reconnect`, R10).
     auto_reconnect_pref: Option<shellune_core::AutoReconnectConfig>,
     /// The folder files were last uploaded from and saved into by a ZMODEM or trzsz
@@ -4057,6 +4141,8 @@ impl ShelluneView {
             files_dock_width: None,
             files_dock_drag: None,
             files_dock_divider_hovered: false,
+            files_column_widths: files::columns::FileColumnWidths::load_from(&data_root),
+            files_col_drag: None,
             side_panel_width: None,
             side_panel_drag: None,
             side_panel_divider_hovered: false,
@@ -4343,6 +4429,9 @@ impl ShelluneView {
             pending_remote_edits: HashMap::new(),
             active_remote_edits: Vec::new(),
             pending_remote_uploads: HashMap::new(),
+            external_edit_watching: false,
+            preview_generation_counter: 0,
+            transfer_scroll_tracker: TransferScrollTracker::default(),
             auto_reconnect_pref: None,
             inband_dirs: inband::InbandDirs::default(),
             auto_reconnects: HashMap::new(),
@@ -9052,7 +9141,7 @@ impl ShelluneView {
         self.raise_close_notice(closed, cx);
         // The connection of this session ends with its terminal, so its file view goes
         // with it instead of keeping a path and a listing that nothing backs any more.
-        self.end_files(id);
+        self.end_files(id, cx);
         // Its notification history goes too; a new session starts with its own (R2).
         self.workspace.forget_notifications(id);
         if self.active == Some(id) {
@@ -9107,6 +9196,7 @@ impl ShelluneView {
         self.session_terminal = true;
         self.security_popover_open = false;
         self.security_reset_reveal();
+        self.cancel_pending_previews_except(Some(id), cx);
         // Hosts and transfers are context panels. Coming back from one of them lands
         // on the workspace, which shows whichever session was selected.
         if self.workspace.destination() != Destination::LocalShells {
@@ -9263,7 +9353,7 @@ impl ShelluneView {
                 self.toast(Tone::Warning, words.disconnected, host, cx);
             }
         }
-        self.end_files(id);
+        self.end_files(id, cx);
         if self
             .transfer_problem
             .as_ref()
@@ -9871,8 +9961,62 @@ impl ShelluneView {
     ///
     /// The page and the panel therefore read one source: a task the worker has not
     /// reported is queued on both, and a completed one is never shown as running.
+    /// Lists are ordered newest-first, preserving scroll position when viewing history (R4).
     fn sync_transfer_section(&mut self) {
-        let items = self.transfers.transfers().to_vec();
+        let items: Vec<Transfer> = self.transfers.transfers_newest_first().cloned().collect();
+        let new_center_count = items.len();
+        if new_center_count > self.transfer_scroll_tracker.center_count {
+            let offset_y = f32::from(self.transfer_inspection.center_scroll.offset().y);
+            let max_y = f32::from(self.transfer_inspection.center_scroll.max_offset().height);
+            if transfers::is_scroll_at_top(offset_y) {
+                self.transfer_inspection
+                    .center_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                self.transfer_scroll_tracker.pending_center_adjust = None;
+            } else {
+                self.transfer_scroll_tracker
+                    .pending_center_adjust
+                    .get_or_insert(PendingTransferScrollAdjust {
+                        old_offset_y: offset_y,
+                        old_max_y: max_y,
+                    });
+            }
+        }
+        self.transfer_scroll_tracker.center_count = new_center_count;
+
+        let mut counts_by_session: HashMap<SessionId, usize> = HashMap::new();
+        for task in &items {
+            *counts_by_session.entry(task.session()).or_insert(0) += 1;
+        }
+        for (&session, &new_count) in &counts_by_session {
+            let prev = self
+                .transfer_scroll_tracker
+                .strip_counts
+                .get(&session)
+                .copied()
+                .unwrap_or(0);
+            if new_count > prev && self.active == Some(session) {
+                let offset_y = f32::from(self.transfers_scroll.offset().y);
+                let max_y = f32::from(self.transfers_scroll.max_offset().height);
+                if transfers::is_scroll_at_top(offset_y) {
+                    self.transfers_scroll
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    self.transfer_scroll_tracker
+                        .pending_strip_adjust
+                        .remove(&session);
+                } else {
+                    self.transfer_scroll_tracker
+                        .pending_strip_adjust
+                        .entry(session)
+                        .or_insert(PendingTransferScrollAdjust {
+                            old_offset_y: offset_y,
+                            old_max_y: max_y,
+                        });
+                }
+            }
+        }
+        self.transfer_scroll_tracker.strip_counts = counts_by_session;
+
         self.transfer_inspection.sync(&items, &self.workspace);
         self.workspace.replace_transfers(items);
     }
@@ -10523,6 +10667,13 @@ impl ShelluneView {
         if needs_files_poll {
             self.watch_files(cx);
         }
+        if self
+            .active_remote_edits
+            .iter()
+            .any(|edit| edit.mode == RemoteEditMode::External)
+        {
+            self.watch_external_edits(cx);
+        }
         if needs_forwards_poll {
             self.watch_forwards(cx);
         }
@@ -10788,6 +10939,103 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.files_upload_remote_edit(session, remote_path, force, cx);
+    }
+
+    /// Detailed external-edit watch flags `(dirty, pending_reconnect, reconnected_needs_confirm, has_conflict, unchanged_skipped)` for tests (R3).
+    #[cfg(test)]
+    pub(crate) fn remote_edit_watch_flags_for_test(
+        &self,
+        session: SessionId,
+        remote_path: &str,
+    ) -> Option<(bool, bool, bool, bool, bool)> {
+        self.active_remote_edits
+            .iter()
+            .find(|e| e.session == session && e.remote_path == remote_path)
+            .map(|e| {
+                (
+                    e.dirty,
+                    e.pending_reconnect,
+                    e.reconnected_needs_confirm,
+                    e.conflict.is_some(),
+                    e.unchanged_save_skipped,
+                )
+            })
+    }
+
+    /// Simulates SSH disconnect while keeping the terminal tab open for reconnect, for tests (R3).
+    #[cfg(test)]
+    pub(crate) fn simulate_files_disconnect_for_test(
+        &mut self,
+        session: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_files(session, cx);
+        cx.notify();
+    }
+
+    /// Simulates SSH reconnect re-attaching a new SFTP channel to an existing session, for tests (R3).
+    #[cfg(test)]
+    pub(crate) fn simulate_files_reconnect_for_test(
+        &mut self,
+        session: SessionId,
+        host: &str,
+        target: &str,
+        channel: Box<dyn crate::app::files::BrowseChannel>,
+        cx: &mut Context<Self>,
+    ) {
+        self.files.attach(session, host, target, channel);
+        self.on_session_reconnected_remote_edits(session, cx);
+        cx.notify();
+    }
+
+    /// Current remembered file-list column widths `(permissions, modified, size)`, for tests (R4).
+    #[cfg(test)]
+    pub(crate) fn files_column_widths_for_test(&self) -> (f32, f32, f32) {
+        (
+            self.files_column_widths.permissions,
+            self.files_column_widths.modified,
+            self.files_column_widths.size,
+        )
+    }
+
+    /// Current preview image zoom preset for `session`, for tests (R4).
+    #[cfg(test)]
+    pub(crate) fn preview_image_zoom_for_test(
+        &self,
+        session: SessionId,
+    ) -> Option<files::preview::ImageZoom> {
+        self.active_remote_edit_for(session)
+            .and_then(|edit| match &edit.preview_body {
+                Some(PreviewBody::Image { zoom, .. }) => Some(*zoom),
+                _ => None,
+            })
+    }
+
+    /// Starts one upload directly on `self.transfers` and syncs the section, for scroll-follow tests (R4).
+    #[cfg(test)]
+    pub(crate) fn start_upload_for_test(
+        &mut self,
+        session: SessionId,
+        local_path: &str,
+        remote_dir: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.transfers.upload(session, local_path, Some(remote_dir));
+        self.sync_transfer_section();
+        cx.notify();
+    }
+
+    /// Requests a directory listing at `path` for `source`, for GPUI tests.
+    #[cfg(test)]
+    pub(crate) fn files_list_at_for_test(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.files.list_at(session, source, path);
+        cx.notify();
     }
 
     /// Enqueues an extended file op response directly into `FileViews::pending_ops` before
@@ -16406,6 +16654,7 @@ impl ShelluneView {
             if !ephemeral {
                 self.files.bind_bookmark_host(id, &host);
             }
+            self.on_session_reconnected_remote_edits(id, cx);
         }
         if let Some(link) = transfer_link {
             self.transfers.attach(id, Box::new(link));
@@ -23582,6 +23831,9 @@ impl ShelluneView {
             .children(remote_edit_bar)
             .children(transfers)
             .child(panes)
+            .when(self.files_col_drag.is_some(), |el| {
+                el.child(self.files_col_drag_canvas(cx))
+            })
     }
 
     /// The files and the terminal, arranged the way the window has room for (R14).
@@ -24666,7 +24918,8 @@ impl ShelluneView {
             }
         }
         if files.is_empty() && dirs.is_empty() {
-            self.toast(Tone::Warning, copy::ux().drop_unsupported_items, None, cx);
+            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+            self.toast(Tone::Warning, sftp_ux.drop_unresolvable_source, None, cx);
             return;
         }
         let mut started = 0;
@@ -24703,7 +24956,8 @@ impl ShelluneView {
             self.toast(Tone::Accent, title, directory, cx);
         }
         if unsupported > 0 {
-            self.toast(Tone::Warning, copy::ux().drop_unsupported_items, None, cx);
+            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+            self.toast(Tone::Warning, sftp_ux.drop_unresolvable_source, None, cx);
         }
         cx.notify();
     }
@@ -24856,6 +25110,7 @@ impl ShelluneView {
     /// asking the connection for a fresh listing either way.
     fn toggle_files(&mut self, id: SessionId, cx: &mut Context<Self>) {
         if self.files.is_open(id) {
+            self.cancel_pending_previews_for_session(id, cx);
             self.close_files_question(id);
             self.files.close(id);
             self.forget_files_filters(id);
@@ -25289,7 +25544,7 @@ impl ShelluneView {
     /// and its entries that nothing backs would keep showing files the user cannot
     /// reach, and a question about one of them would outlive the server it was about.
     /// The poll loop sees at its next tick that no view is left open and stops.
-    fn end_files(&mut self, id: SessionId) {
+    fn end_files(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.close_files_question(id);
         self.forget_files_filters(id);
         self.files_on_close();
@@ -25301,14 +25556,20 @@ impl ShelluneView {
             self.file_bookmarks = None;
             self.restore_focus_pending = true;
         }
+        let stays_open_for_reconnect = self.pane_for(id).is_some();
+        self.cancel_pending_previews_for_session(id, cx);
         self.files.detach(id);
-        self.cleanup_remote_edits_for_session(id);
+        if stays_open_for_reconnect {
+            self.mark_remote_edits_pending_reconnect(id, cx);
+        } else {
+            self.cleanup_remote_edits_for_session(id, cx);
+        }
         // A transfer of this session has nowhere left to go: its connection is the one
         // that just ended, so its tasks are cancelled while the tasks of every other
         // session keep their state (R10). A terminal that stays open (a lost or
         // disconnected line it can reconnect in place) keeps its in-band channel: that
         // belongs to the pane and is attached only when the pane is mounted (R8).
-        if self.pane_for(id).is_some() {
+        if stays_open_for_reconnect {
             self.transfers.detach_connection(id);
         } else {
             self.transfers.detach(id);
@@ -25502,7 +25763,66 @@ impl ShelluneView {
         self.files_cd_in_terminal(id, target, cx);
     }
 
-    /// Returns the controlled local temp directory used for SFTP preview / external edit (R9).
+    /// Inserts a POSIX-shell-escaped remote path into the session's active terminal input line
+    /// WITHOUT sending a trailing newline/Enter (R4).
+    pub(super) fn files_send_path_to_terminal(
+        &mut self,
+        id: SessionId,
+        path_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        let path = path_override.or_else(|| {
+            self.files
+                .browser_in(id, FileSource::Remote)
+                .and_then(|browser| browser.current_directory())
+                .map(str::to_owned)
+        });
+        let Some(path) = path else {
+            self.toast(Tone::Warning, sftp_ux.toast_path_no_dir, None, cx);
+            return;
+        };
+        if path.chars().any(char::is_control) {
+            self.toast(Tone::Warning, sftp_ux.toast_path_control_chars, None, cx);
+            return;
+        }
+        let Some(pane) = self.pane_for(id).cloned() else {
+            self.toast(Tone::Warning, sftp_ux.toast_path_no_terminal, None, cx);
+            return;
+        };
+        let (accepts_input, alt_screen) = {
+            let p = pane.read(cx);
+            (p.state().accepts_input(), p.is_alternate_screen())
+        };
+        if !accepts_input {
+            self.toast(Tone::Warning, sftp_ux.toast_path_disconnected, None, cx);
+            return;
+        }
+        if alt_screen {
+            self.toast(Tone::Warning, sftp_ux.toast_path_alt_screen, None, cx);
+            return;
+        }
+        let quoted = terminal::quote_posix_path(&path);
+        pane.update(cx, |pane, cx| pane.type_text(&quoted, cx));
+        self.toast(Tone::Positive, sftp_ux.toast_path_sent, Some(path), cx);
+    }
+
+    /// Inserts a specific remote file or directory's shell-escaped path into the terminal input line (R4).
+    pub(super) fn files_send_entry_path_to_terminal(
+        &mut self,
+        id: SessionId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .files
+            .browser_in(id, FileSource::Remote)
+            .and_then(|browser| browser.current_directory())
+            .map(|dir| join_path(dir, name));
+        self.files_send_path_to_terminal(id, target, cx);
+    }
+
+    /// Returns the controlled local temp directory used for SFTP preview / external edit (R3, R4, R9).
     fn remote_edit_temp_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("shellune-edit-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -25514,13 +25834,189 @@ impl ShelluneView {
         dir
     }
 
-    fn start_remote_file_open(
-        &mut self,
-        id: SessionId,
-        name: &str,
-        mode: RemoteEditMode,
-        cx: &mut Context<Self>,
-    ) {
+    fn remote_edit_temp_path(name: &str) -> std::path::PathBuf {
+        let safe_name: String = name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let nonce = NEXT_REMOTE_EDIT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::remote_edit_temp_dir().join(format!("{nonce}-{safe_name}"))
+    }
+
+    fn next_preview_generation(&mut self) -> u64 {
+        self.preview_generation_counter = self.preview_generation_counter.wrapping_add(1);
+        self.preview_generation_counter
+    }
+
+    /// Releases any GPU texture owned by a preview body so closing/replacing previews never leaks VRAM (R4).
+    fn release_preview_body(body: Option<PreviewBody>, cx: &mut Context<Self>) {
+        if let Some(PreviewBody::Image { render, .. }) = body {
+            cx.drop_image(render, None);
+        }
+    }
+
+    /// Cancels in-flight preview downloads/decodes for every session except `keep` (R4).
+    fn cancel_pending_previews_except(&mut self, keep: Option<SessionId>, cx: &mut Context<Self>) {
+        let sessions: Vec<SessionId> = self
+            .pending_remote_edits
+            .iter()
+            .filter_map(|(&(sid, _), pending)| {
+                (Some(sid) != keep && matches!(pending.kind, PendingRemoteEditKind::Preview { .. }))
+                    .then_some(sid)
+            })
+            .chain(self.active_remote_edits.iter().filter_map(|edit| {
+                (Some(edit.session) != keep && edit.mode == RemoteEditMode::Preview)
+                    .then_some(edit.session)
+            }))
+            .collect();
+        for sid in sessions {
+            self.cancel_pending_previews_for_session(sid, cx);
+        }
+    }
+
+    /// Cancels any in-flight preview download/decode for `session` and drops any preview image texture (R4).
+    fn cancel_pending_previews_for_session(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        let cancel_keys: Vec<(SessionId, u64)> = self
+            .pending_remote_edits
+            .iter()
+            .filter_map(|(&key, pending)| {
+                (key.0 == session && matches!(pending.kind, PendingRemoteEditKind::Preview { .. }))
+                    .then_some(key)
+            })
+            .collect();
+        for (sid, req_id) in cancel_keys {
+            if let Some(pending) = self.pending_remote_edits.remove(&(sid, req_id)) {
+                let _ = std::fs::remove_file(&pending.local_temp_path);
+            }
+            self.files.cancel_remote_op(sid, req_id);
+        }
+        let mut kept = Vec::with_capacity(self.active_remote_edits.len());
+        for mut edit in self.active_remote_edits.drain(..) {
+            if edit.session == session && edit.mode == RemoteEditMode::Preview {
+                Self::release_preview_body(edit.preview_body.take(), cx);
+                let _ = std::fs::remove_file(&edit.local_temp_path);
+            } else {
+                kept.push(edit);
+            }
+        }
+        self.active_remote_edits = kept;
+    }
+
+    fn start_remote_preview(&mut self, id: SessionId, name: &str, cx: &mut Context<Self>) {
+        let Some(browser) = self.files.browser_in(id, FileSource::Remote) else {
+            return;
+        };
+        let Some(dir) = browser.current_directory().map(str::to_owned) else {
+            return;
+        };
+        let remote_path = join_path(&dir, name);
+        let format = files::preview::PreviewFormat::detect(&remote_path);
+        let limit = format.max_bytes();
+        let entry_size = browser.entry(name).and_then(shellune_core::DirEntry::size);
+
+        // Cancel any previous preview on this session so stale reads or images are dropped.
+        self.cancel_pending_previews_for_session(id, cx);
+        let generation = self.next_preview_generation();
+
+        if let Some(size) = entry_size
+            && size > limit
+        {
+            self.active_remote_edits.push(RemoteEditSession {
+                session: id,
+                remote_path,
+                local_temp_path: std::path::PathBuf::new(),
+                meta: shellune_ssh::RemoteFileMeta {
+                    size,
+                    modified_unix: None,
+                    permissions: None,
+                },
+                mode: RemoteEditMode::Preview,
+                preview_format: format,
+                preview_generation: generation,
+                preview_body: Some(PreviewBody::Fallback {
+                    kind: files::preview::PreviewFallbackKind::Oversized,
+                    detail: None,
+                    size_bytes: Some(size),
+                    limit_bytes: Some(limit),
+                }),
+                sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
+                baseline_sha256: [0; 32],
+                local_sha256: [0; 32],
+                last_observed_stamp: None,
+                dirty: false,
+                pending_reconnect: false,
+                reconnected_needs_confirm: false,
+                reloading: false,
+                last_upload_auto: false,
+                last_synced_unix: None,
+                unchanged_save_skipped: false,
+                binary_warning: false,
+                conflict: None,
+                uploading: false,
+                uploading_sha256: None,
+                last_error: None,
+            });
+            cx.notify();
+            return;
+        }
+
+        let local_temp_path = Self::remote_edit_temp_path(name);
+        if let Some(req_id) = self.files.download_to_temp(
+            id,
+            remote_path.clone(),
+            local_temp_path.clone(),
+            Some(limit),
+        ) {
+            self.pending_remote_edits.insert(
+                (id, req_id),
+                PendingRemoteEdit {
+                    session: id,
+                    local_temp_path: local_temp_path.clone(),
+                    kind: PendingRemoteEditKind::Preview { format, generation },
+                },
+            );
+            self.active_remote_edits.push(RemoteEditSession {
+                session: id,
+                remote_path,
+                local_temp_path,
+                meta: shellune_ssh::RemoteFileMeta {
+                    size: entry_size.unwrap_or(0),
+                    modified_unix: None,
+                    permissions: None,
+                },
+                mode: RemoteEditMode::Preview,
+                preview_format: format,
+                preview_generation: generation,
+                preview_body: Some(PreviewBody::Loading { request_id: req_id }),
+                sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
+                baseline_sha256: [0; 32],
+                local_sha256: [0; 32],
+                last_observed_stamp: None,
+                dirty: false,
+                pending_reconnect: false,
+                reconnected_needs_confirm: false,
+                reloading: false,
+                last_upload_auto: false,
+                last_synced_unix: None,
+                unchanged_save_skipped: false,
+                binary_warning: false,
+                conflict: None,
+                uploading: false,
+                uploading_sha256: None,
+                last_error: None,
+            });
+            self.watch_files(cx);
+            cx.notify();
+        }
+    }
+
+    fn start_remote_external_edit(&mut self, id: SessionId, name: &str, cx: &mut Context<Self>) {
         let zh = self.workspace.locale() == Locale::Chinese;
         let Some(browser) = self.files.browser_in(id, FileSource::Remote) else {
             return;
@@ -25535,9 +26031,9 @@ impl ShelluneView {
             self.toast(
                 Tone::Warning,
                 if zh {
-                    "文件超过 2 MiB 安全预览/外部编辑限制，请改用下载"
+                    "文件超过 2 MiB 外部编辑限制，请改用下载"
                 } else {
-                    "File exceeds the 2 MiB preview/external-edit limit; download it instead"
+                    "File exceeds the 2 MiB external-edit limit; download it instead"
                 },
                 Some(bytes_text(size)),
                 cx,
@@ -25545,57 +26041,158 @@ impl ShelluneView {
             return;
         }
         let remote_path = join_path(&dir, name);
-        let safe_name: String = name
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let nonce = NEXT_REMOTE_EDIT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let local_temp_path = Self::remote_edit_temp_dir().join(format!("{nonce}-{safe_name}"));
+        let local_temp_path = Self::remote_edit_temp_path(name);
         if let Some(req_id) = self.files.download_to_temp(
             id,
             remote_path.clone(),
             local_temp_path.clone(),
             Some(REMOTE_EDIT_MAX_BYTES),
         ) {
-            self.pending_remote_edits
-                .insert((id, req_id), PendingRemoteEdit { session: id, mode });
+            self.pending_remote_edits.insert(
+                (id, req_id),
+                PendingRemoteEdit {
+                    session: id,
+                    local_temp_path,
+                    kind: PendingRemoteEditKind::ExternalInitial,
+                },
+            );
             self.watch_files(cx);
             cx.notify();
         }
     }
 
-    /// Downloads a remote file to a controlled temp path and opens lightweight read-only preview (R9, R14).
+    /// Downloads a remote file to a controlled temp path and opens multi-format read-only preview (R4, R9).
     pub(super) fn files_open_remote_preview(
         &mut self,
         id: SessionId,
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        self.start_remote_file_open(id, name, RemoteEditMode::Preview, cx);
+        self.start_remote_preview(id, name, cx);
     }
 
-    /// Downloads a remote file to a controlled temp path and opens it in the OS default editor (R9, R14).
+    /// Downloads a remote file to a controlled temp path and starts auto-upload external-edit watching (R3, R9).
     pub(super) fn files_open_remote_external_edit(
         &mut self,
         id: SessionId,
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        self.start_remote_file_open(id, name, RemoteEditMode::External, cx);
+        self.start_remote_external_edit(id, name, cx);
     }
 
-    /// Uploads an edited temp file back to the remote server (R9).
+    /// Starts the 500 ms local file watcher loop while any external-edit session is active (R3).
+    fn watch_external_edits(&mut self, cx: &mut Context<Self>) {
+        if self.external_edit_watching {
+            return;
+        }
+        if !self
+            .active_remote_edits
+            .iter()
+            .any(|edit| edit.mode == RemoteEditMode::External)
+        {
+            return;
+        }
+        self.external_edit_watching = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(files::external_edit::EXTERNAL_EDIT_POLL_INTERVAL)
+                    .await;
+                match this.update(cx, |view, cx| view.poll_external_edits(cx)) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Polls every active external-edit local temp file once using stamp + SHA-256 fingerprinting (R3).
+    ///
+    /// Returns whether any external-edit session remains active so the 500 ms timer knows
+    /// whether to keep running.
+    fn poll_external_edits(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut any_external = false;
+        let mut auto_uploads: Vec<(SessionId, String, [u8; 32])> = Vec::new();
+        let mut changed = false;
+
+        for edit in &mut self.active_remote_edits {
+            if edit.mode != RemoteEditMode::External {
+                continue;
+            }
+            any_external = true;
+            if edit.uploading || edit.reloading {
+                continue;
+            }
+            match files::external_edit::poll_local_file(
+                &edit.local_temp_path,
+                edit.last_observed_stamp,
+                edit.baseline_sha256,
+            ) {
+                files::external_edit::LocalPollOutcome::MissingOrUnreadable
+                | files::external_edit::LocalPollOutcome::StampUnchanged => {}
+                files::external_edit::LocalPollOutcome::TouchedWithoutContentChange { stamp } => {
+                    edit.last_observed_stamp = Some(stamp);
+                    edit.local_sha256 = edit.baseline_sha256;
+                    edit.dirty = false;
+                    edit.unchanged_save_skipped = true;
+                    changed = true;
+                }
+                files::external_edit::LocalPollOutcome::ContentChanged { stamp, sha256 } => {
+                    edit.last_observed_stamp = Some(stamp);
+                    edit.local_sha256 = sha256;
+                    edit.dirty = true;
+                    edit.unchanged_save_skipped = false;
+                    changed = true;
+                    if !edit.pending_reconnect
+                        && !edit.reconnected_needs_confirm
+                        && edit.conflict.is_none()
+                        && edit.sync_mode == files::external_edit::ExternalEditSyncMode::Auto
+                        && self.files.can_browse(edit.session)
+                    {
+                        auto_uploads.push((edit.session, edit.remote_path.clone(), sha256));
+                    }
+                }
+            }
+        }
+
+        for (session, remote_path, sha256) in auto_uploads {
+            self.trigger_remote_edit_upload(session, &remote_path, false, true, Some(sha256), cx);
+        }
+
+        if changed {
+            cx.notify();
+        }
+        if !any_external {
+            self.external_edit_watching = false;
+        }
+        any_external
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_external_edits_for_test(&mut self, cx: &mut Context<Self>) -> bool {
+        self.poll_external_edits(cx)
+    }
+
+    /// Uploads an edited temp file back to the remote server (R3, R9).
     fn files_upload_remote_edit(
         &mut self,
         session: SessionId,
         remote_path: &str,
         force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_remote_edit_upload(session, remote_path, force, false, None, cx);
+    }
+
+    fn trigger_remote_edit_upload(
+        &mut self,
+        session: SessionId,
+        remote_path: &str,
+        force: bool,
+        is_auto: bool,
+        precomputed_sha256: Option<[u8; 32]>,
         cx: &mut Context<Self>,
     ) {
         let Some(edit) = self
@@ -25605,14 +26202,22 @@ impl ShelluneView {
         else {
             return;
         };
-        if edit.uploading {
+        if edit.uploading || edit.reloading || edit.pending_reconnect {
             return;
         }
         let local_temp_path = edit.local_temp_path.clone();
         let expected = edit.meta.clone();
+        let sha256 = precomputed_sha256
+            .or_else(|| files::external_edit::sha256_file(&local_temp_path).ok())
+            .unwrap_or(edit.local_sha256);
+        edit.local_sha256 = sha256;
+        edit.last_observed_stamp = files::external_edit::FileStamp::from_path(&local_temp_path);
         edit.uploading = true;
+        edit.uploading_sha256 = Some(sha256);
+        edit.last_upload_auto = is_auto;
         edit.conflict = None;
         edit.last_error = None;
+        edit.unchanged_save_skipped = false;
         if let Some(req_id) = self.files.upload_from_temp(
             session,
             local_temp_path,
@@ -25623,39 +26228,220 @@ impl ShelluneView {
             self.pending_remote_uploads
                 .insert((session, req_id), remote_path.to_owned());
             self.watch_files(cx);
+        } else {
+            edit.uploading = false;
+            edit.uploading_sha256 = None;
+            edit.pending_reconnect = true;
         }
         cx.notify();
     }
 
-    /// Dismisses a remote preview/edit bar and deletes its local temp file.
+    /// Reloads the latest remote file into the active external-edit temp file, replacing local edits (R3).
+    fn files_reload_remote_edit(
+        &mut self,
+        session: SessionId,
+        remote_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self
+            .active_remote_edits
+            .iter_mut()
+            .find(|e| e.session == session && e.remote_path == remote_path)
+        else {
+            return;
+        };
+        if edit.uploading || edit.reloading || edit.pending_reconnect {
+            return;
+        }
+        let local_temp_path = edit.local_temp_path.clone();
+        edit.reloading = true;
+        edit.conflict = None;
+        edit.last_error = None;
+        if let Some(req_id) = self.files.download_to_temp(
+            session,
+            remote_path.to_owned(),
+            local_temp_path.clone(),
+            Some(REMOTE_EDIT_MAX_BYTES),
+        ) {
+            self.pending_remote_edits.insert(
+                (session, req_id),
+                PendingRemoteEdit {
+                    session,
+                    local_temp_path,
+                    kind: PendingRemoteEditKind::ExternalReload {
+                        remote_path: remote_path.to_owned(),
+                    },
+                },
+            );
+            self.watch_files(cx);
+        } else {
+            edit.reloading = false;
+        }
+        cx.notify();
+    }
+
+    /// Resolves a remote conflict by keeping the local temp file and pausing auto-upload (R3).
+    fn files_keep_local_remote_edit(
+        &mut self,
+        session: SessionId,
+        remote_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        if let Some(edit) = self
+            .active_remote_edits
+            .iter_mut()
+            .find(|e| e.session == session && e.remote_path == remote_path)
+        {
+            edit.conflict = None;
+            edit.sync_mode = files::external_edit::ExternalEditSyncMode::Paused;
+            edit.dirty = true;
+            self.toast(
+                Tone::Neutral,
+                sftp_ux.toast_keep_local,
+                Some(remote_path.to_owned()),
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    /// Dismisses a remote preview or stops watching an external edit (R3, R4).
+    ///
+    /// Clean temp files are removed immediately; external edits with unsynced local changes,
+    /// conflicts, errors, or pending reconnect keep their local temp file intact.
     fn files_discard_remote_edit(
         &mut self,
         session: SessionId,
         remote_path: &str,
         cx: &mut Context<Self>,
     ) {
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         if let Some(pos) = self
             .active_remote_edits
             .iter()
             .position(|e| e.session == session && e.remote_path == remote_path)
         {
-            let removed = self.active_remote_edits.remove(pos);
-            let _ = std::fs::remove_file(&removed.local_temp_path);
+            let mut removed = self.active_remote_edits.remove(pos);
+            if removed.mode == RemoteEditMode::Preview {
+                if let Some(PreviewBody::Loading { request_id, .. }) = &removed.preview_body {
+                    let req = *request_id;
+                    self.pending_remote_edits.remove(&(session, req));
+                    self.files.cancel_remote_op(session, req);
+                }
+                Self::release_preview_body(removed.preview_body.take(), cx);
+                if !removed.local_temp_path.as_os_str().is_empty() {
+                    let _ = std::fs::remove_file(&removed.local_temp_path);
+                }
+            } else {
+                let has_unsynced = removed.dirty
+                    || removed.last_error.is_some()
+                    || removed.conflict.is_some()
+                    || removed.pending_reconnect
+                    || removed.reconnected_needs_confirm;
+                if has_unsynced {
+                    self.toast(
+                        Tone::Warning,
+                        sftp_ux.toast_stopped_dirty,
+                        Some(removed.local_temp_path.display().to_string()),
+                        cx,
+                    );
+                } else {
+                    let _ = std::fs::remove_file(&removed.local_temp_path);
+                    self.toast(
+                        Tone::Neutral,
+                        sftp_ux.toast_stopped_clean,
+                        Some(removed.remote_path),
+                        cx,
+                    );
+                }
+            }
             cx.notify();
         }
     }
 
-    /// Cleans up synced/clean temp files belonging to a closed session, retaining any temp
-    /// files whose upload failed so user edits are never silently lost (R9).
-    fn cleanup_remote_edits_for_session(&mut self, session: SessionId) {
+    /// Transitions active external edits of a disconnected session into `PendingReconnect`
+    /// while keeping local temp-file watching alive so offline edits are never lost (R3).
+    fn mark_remote_edits_pending_reconnect(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        self.pending_remote_edits
+            .retain(|(sid, _), pending| *sid != session && pending.session != session);
+        self.pending_remote_uploads
+            .retain(|(sid, _), _| *sid != session);
+        let mut retained = Vec::with_capacity(self.active_remote_edits.len());
+        let mut has_external = false;
+        for mut edit in self.active_remote_edits.drain(..) {
+            if edit.session == session {
+                if edit.mode == RemoteEditMode::Preview {
+                    Self::release_preview_body(edit.preview_body.take(), cx);
+                    if !edit.local_temp_path.as_os_str().is_empty() {
+                        let _ = std::fs::remove_file(&edit.local_temp_path);
+                    }
+                } else {
+                    edit.uploading = false;
+                    edit.uploading_sha256 = None;
+                    edit.reloading = false;
+                    edit.pending_reconnect = true;
+                    edit.reconnected_needs_confirm = false;
+                    has_external = true;
+                    retained.push(edit);
+                }
+            } else {
+                retained.push(edit);
+            }
+        }
+        self.active_remote_edits = retained;
+        if has_external {
+            self.watch_external_edits(cx);
+        }
+    }
+
+    /// Called when an SSH session reconnects: clears `pending_reconnect` and requires explicit
+    /// user confirmation before uploading if any local edits occurred while offline (R3).
+    fn on_session_reconnected_remote_edits(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        let mut has_external = false;
+        for edit in &mut self.active_remote_edits {
+            if edit.session == session && edit.mode == RemoteEditMode::External {
+                has_external = true;
+                if edit.pending_reconnect {
+                    edit.pending_reconnect = false;
+                    if let Ok(sha) = files::external_edit::sha256_file(&edit.local_temp_path) {
+                        edit.local_sha256 = sha;
+                        edit.last_observed_stamp =
+                            files::external_edit::FileStamp::from_path(&edit.local_temp_path);
+                        if sha != edit.baseline_sha256 {
+                            edit.dirty = true;
+                        }
+                    }
+                    if edit.dirty || edit.local_sha256 != edit.baseline_sha256 {
+                        edit.reconnected_needs_confirm = true;
+                    }
+                }
+            }
+        }
+        if has_external {
+            self.watch_external_edits(cx);
+            cx.notify();
+        }
+    }
+
+    /// Cleans up synced/clean temp files belonging to a permanently closed session, retaining
+    /// any temp files with unsynced local modifications or errors so edits are never lost (R3, R9).
+    fn cleanup_remote_edits_for_session(&mut self, session: SessionId, cx: &mut Context<Self>) {
         self.pending_remote_edits
             .retain(|(sid, _), pending| *sid != session && pending.session != session);
         self.pending_remote_uploads
             .retain(|(sid, _), _| *sid != session);
         let mut retained = Vec::new();
-        for edit in self.active_remote_edits.drain(..) {
+        for mut edit in self.active_remote_edits.drain(..) {
             if edit.session == session {
-                if edit.last_error.is_none() && edit.conflict.is_none() {
+                Self::release_preview_body(edit.preview_body.take(), cx);
+                let clean = edit.mode == RemoteEditMode::Preview
+                    || (!edit.dirty
+                        && edit.last_error.is_none()
+                        && edit.conflict.is_none()
+                        && !edit.pending_reconnect
+                        && !edit.reconnected_needs_confirm);
+                if clean && !edit.local_temp_path.as_os_str().is_empty() {
                     let _ = std::fs::remove_file(&edit.local_temp_path);
                 }
             } else {
@@ -25673,7 +26459,20 @@ impl ShelluneView {
             .find(|e| e.session == id)
     }
 
-    /// Renders the lightweight preview / external-edit upload-back banner inside the SFTP panel (R9, R14).
+    fn preview_format_label(
+        format: files::preview::PreviewFormat,
+        sftp_ux: &'static copy::sftp_ux::SftpUxStrings,
+    ) -> &'static str {
+        match format {
+            files::preview::PreviewFormat::Text => sftp_ux.preview_format_text,
+            files::preview::PreviewFormat::Markdown => sftp_ux.preview_format_markdown,
+            files::preview::PreviewFormat::Json => sftp_ux.preview_format_json,
+            files::preview::PreviewFormat::Csv => sftp_ux.preview_format_csv,
+            files::preview::PreviewFormat::Image => sftp_ux.preview_format_image,
+        }
+    }
+
+    /// Renders the SFTP multi-format read-only preview or external-edit auto-upload watch bar (R3, R4, R9).
     fn files_remote_edit_bar(
         &self,
         id: SessionId,
@@ -25681,14 +26480,28 @@ impl ShelluneView {
     ) -> Option<Stateful<Div>> {
         let edit = self.active_remote_edit_for(id)?;
         let metrics = self.metrics();
-        let zh = self.workspace.locale() == Locale::Chinese;
+        let locale = self.workspace.locale();
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(locale);
         let remote_path = edit.remote_path.clone();
         let temp_path = edit.local_temp_path.clone();
-        let tone = if edit.conflict.is_some() || edit.last_error.is_some() || edit.binary_warning {
+        let file_leaf = remote_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&remote_path)
+            .to_owned();
+
+        let is_warning = edit.conflict.is_some()
+            || edit.last_error.is_some()
+            || edit.binary_warning
+            || edit.pending_reconnect
+            || edit.reconnected_needs_confirm
+            || matches!(edit.preview_body, Some(PreviewBody::Fallback { .. }));
+        let tone = if is_warning {
             Tone::Warning
         } else {
             Tone::Accent
         };
+
         let mut bar = div()
             .id("files.edit.bar")
             .debug_selector(|| "files.edit.bar".to_owned())
@@ -25704,212 +26517,743 @@ impl ShelluneView {
             .text_size(metrics.caption_size());
 
         let title = match edit.mode {
-            RemoteEditMode::Preview => {
-                if zh {
-                    format!("只读预览: {}", edit.remote_path)
-                } else {
-                    format!("Preview: {}", edit.remote_path)
-                }
-            }
-            RemoteEditMode::External => {
-                if zh {
-                    format!("外部编辑中: {}", edit.remote_path)
-                } else {
-                    format!("Editing externally: {}", edit.remote_path)
-                }
-            }
+            RemoteEditMode::Preview => copy::fill(sftp_ux.preview_title, &[("path", &remote_path)]),
+            RemoteEditMode::External => copy::fill(sftp_ux.edit_title, &[("path", &remote_path)]),
         };
+
         let mut header = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(metrics.medium_weight())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(title)),
-            );
+            .gap(metrics.scale(spacing::TIGHT));
 
         if edit.mode == RemoteEditMode::Preview {
+            header = header.child(
+                components::tag(
+                    Self::preview_format_label(edit.preview_format, sftp_ux),
+                    metrics,
+                )
+                .debug_selector(|| "files.preview.format".to_owned()),
+            );
+        } else {
+            let status_label = if edit.uploading {
+                sftp_ux.edit_uploading
+            } else if edit.reloading {
+                sftp_ux.edit_reloading
+            } else if edit.pending_reconnect || edit.reconnected_needs_confirm {
+                sftp_ux.edit_unsynced
+            } else {
+                match edit.sync_mode {
+                    files::external_edit::ExternalEditSyncMode::Auto => {
+                        if edit.dirty {
+                            sftp_ux.edit_unsynced
+                        } else if edit.last_synced_unix.is_some() {
+                            sftp_ux.edit_synced
+                        } else {
+                            sftp_ux.edit_watching
+                        }
+                    }
+                    files::external_edit::ExternalEditSyncMode::Paused => sftp_ux.edit_paused,
+                    files::external_edit::ExternalEditSyncMode::Manual => sftp_ux.edit_manual_mode,
+                }
+            };
+            header = header.child(
+                components::tag(status_label, metrics)
+                    .debug_selector(|| "files.edit.status".to_owned()),
+            );
+        }
+
+        header = header.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(metrics.medium_weight())
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .child(SharedString::from(title)),
+        );
+
+        if edit.mode == RemoteEditMode::Preview {
+            if matches!(
+                edit.preview_body,
+                Some(PreviewBody::Loading { .. } | PreviewBody::DecodingImage)
+            ) {
+                let rp_cancel = remote_path.clone();
+                header = header.child(
+                    components::compact_button(sftp_ux.preview_cancel, Variant::Secondary, metrics)
+                        .id("files.preview.cancel")
+                        .debug_selector(|| "files.preview.cancel".to_owned())
+                        .on_click(cx.listener(move |view, _event, _window, cx| {
+                            view.files_discard_remote_edit(id, &rp_cancel, cx);
+                        })),
+                );
+            }
+            if let Some(PreviewBody::Image {
+                width,
+                height,
+                zoom,
+                ..
+            }) = &edit.preview_body
+            {
+                let dims = format!("{width}×{height}");
+                header = header.child(
+                    div()
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(|| "files.preview.dimensions".to_owned())
+                        .child(SharedString::from(dims)),
+                );
+                for (preset, label, sel) in [
+                    (
+                        files::preview::ImageZoom::Fit,
+                        sftp_ux.preview_zoom_fit,
+                        "files.preview.zoom.fit",
+                    ),
+                    (
+                        files::preview::ImageZoom::Percent50,
+                        "50%",
+                        "files.preview.zoom.50",
+                    ),
+                    (
+                        files::preview::ImageZoom::Percent100,
+                        "100%",
+                        "files.preview.zoom.100",
+                    ),
+                    (
+                        files::preview::ImageZoom::Percent200,
+                        "200%",
+                        "files.preview.zoom.200",
+                    ),
+                ] {
+                    let active = *zoom == preset;
+                    let rp_zoom = remote_path.clone();
+                    header = header.child(
+                        components::compact_button(
+                            label,
+                            if active {
+                                Variant::Primary
+                            } else {
+                                Variant::Ghost
+                            },
+                            metrics,
+                        )
+                        .id(sel)
+                        .debug_selector(move || sel.to_owned())
+                        .on_click(cx.listener(
+                            move |view, _event, _window, cx| {
+                                if let Some(item) = view
+                                    .active_remote_edits
+                                    .iter_mut()
+                                    .find(|e| e.session == id && e.remote_path == rp_zoom)
+                                    && let Some(PreviewBody::Image { zoom, .. }) =
+                                        &mut item.preview_body
+                                {
+                                    *zoom = preset;
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    );
+                }
+            }
+            let dl_leaf = file_leaf.clone();
+            header = header.child(
+                components::compact_button(sftp_ux.preview_download, Variant::Secondary, metrics)
+                    .id("files.preview.download")
+                    .debug_selector(|| "files.preview.download".to_owned())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.files_ask_download(id, Some(&dl_leaf), cx);
+                    })),
+            );
             let rp_ext = remote_path.clone();
             let tp_ext = temp_path.clone();
+            let ext_leaf = file_leaf.clone();
             header = header.child(
                 components::compact_button(
-                    if zh {
-                        "外部编辑器打开"
-                    } else {
-                        "Open Externally"
-                    },
+                    sftp_ux.preview_open_external,
                     Variant::Secondary,
                     metrics,
                 )
                 .id("files.edit.switch_external")
                 .debug_selector(|| "files.edit.switch_external".to_owned())
                 .on_click(cx.listener(move |view, _event, _window, cx| {
-                    if let Some(item) = view
-                        .active_remote_edits
-                        .iter_mut()
-                        .find(|e| e.session == id && e.remote_path == rp_ext)
-                    {
-                        item.mode = RemoteEditMode::External;
-                        item.preview_text = None;
+                    if !tp_ext.as_os_str().is_empty() && tp_ext.exists() {
+                        let sha = files::external_edit::sha256_file(&tp_ext).unwrap_or([0; 32]);
+                        let stamp = files::external_edit::FileStamp::from_path(&tp_ext);
+                        if let Some(item) = view
+                            .active_remote_edits
+                            .iter_mut()
+                            .find(|e| e.session == id && e.remote_path == rp_ext)
+                        {
+                            let old_body = item.preview_body.take();
+                            Self::release_preview_body(old_body, cx);
+                            item.mode = RemoteEditMode::External;
+                            item.baseline_sha256 = sha;
+                            item.local_sha256 = sha;
+                            item.last_observed_stamp = stamp;
+                            item.dirty = false;
+                            item.sync_mode = files::external_edit::ExternalEditSyncMode::Auto;
+                        }
+                        #[cfg(not(test))]
+                        cx.open_with_system(&tp_ext);
+                        view.watch_external_edits(cx);
+                        cx.notify();
+                    } else {
+                        view.files_open_remote_external_edit(id, &ext_leaf, cx);
                     }
-                    #[cfg(not(test))]
-                    cx.open_with_system(&tp_ext);
-                    let _ = &tp_ext;
-                    cx.notify();
                 })),
             );
+            let rp_close = remote_path.clone();
+            header = header.child(
+                components::compact_button(sftp_ux.preview_close, Variant::Ghost, metrics)
+                    .id("files.edit.discard")
+                    .debug_selector(|| "files.edit.discard".to_owned())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.files_discard_remote_edit(id, &rp_close, cx);
+                    })),
+            );
         } else {
+            // External edit watch mode controls (R3)
             let rp_up = remote_path.clone();
+            let upload_disabled = edit.uploading || edit.reloading || edit.pending_reconnect;
             header = header.child(
                 components::compact_button(
                     if edit.uploading {
-                        if zh { "上传中..." } else { "Uploading..." }
-                    } else if zh {
-                        "回传至远端"
+                        sftp_ux.edit_uploading
                     } else {
-                        "Upload Back"
+                        sftp_ux.edit_upload_now
                     },
                     Variant::Primary,
                     metrics,
                 )
                 .id("files.edit.upload")
                 .debug_selector(|| "files.edit.upload".to_owned())
-                .on_click(cx.listener(move |view, _event, _window, cx| {
-                    view.files_upload_remote_edit(id, &rp_up, false, cx);
-                })),
+                .when(!upload_disabled, |btn| {
+                    btn.on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.files_upload_remote_edit(id, &rp_up, false, cx);
+                    }))
+                }),
             );
-            if edit.conflict.is_some() {
-                let rp_force = remote_path.clone();
-                header = header.child(
-                    components::compact_button(
-                        if zh {
-                            "强制覆盖远端"
-                        } else {
-                            "Force Overwrite"
-                        },
-                        Variant::Danger,
-                        metrics,
-                    )
-                    .id("files.edit.force_upload")
-                    .debug_selector(|| "files.edit.force_upload".to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_upload_remote_edit(id, &rp_force, true, cx);
-                    })),
-                );
-            }
-            let tp_rev = temp_path.clone();
+            let rp_pause = remote_path.clone();
+            let is_paused = edit.sync_mode == files::external_edit::ExternalEditSyncMode::Paused;
             header = header.child(
                 components::compact_button(
-                    if zh {
-                        "定位临时文件"
+                    if is_paused {
+                        sftp_ux.edit_resume_auto
                     } else {
-                        "Reveal Temp"
+                        sftp_ux.edit_pause_auto
+                    },
+                    Variant::Secondary,
+                    metrics,
+                )
+                .id("files.edit.toggle_pause")
+                .debug_selector(|| "files.edit.toggle_pause".to_owned())
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    if let Some(item) = view
+                        .active_remote_edits
+                        .iter_mut()
+                        .find(|e| e.session == id && e.remote_path == rp_pause)
+                    {
+                        item.sync_mode = match item.sync_mode {
+                            files::external_edit::ExternalEditSyncMode::Paused => {
+                                files::external_edit::ExternalEditSyncMode::Auto
+                            }
+                            _ => files::external_edit::ExternalEditSyncMode::Paused,
+                        };
+                        cx.notify();
+                    }
+                })),
+            );
+            let rp_manual = remote_path.clone();
+            let is_manual = edit.sync_mode == files::external_edit::ExternalEditSyncMode::Manual;
+            header = header.child(
+                components::compact_button(
+                    if is_manual {
+                        sftp_ux.edit_switch_auto
+                    } else {
+                        sftp_ux.edit_switch_manual
                     },
                     Variant::Ghost,
                     metrics,
                 )
-                .id("files.edit.reveal")
-                .debug_selector(|| "files.edit.reveal".to_owned())
-                .on_click(cx.listener(move |_view, _event, _window, cx| {
-                    cx.reveal_path(&tp_rev);
+                .id("files.edit.toggle_manual")
+                .debug_selector(|| "files.edit.toggle_manual".to_owned())
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    if let Some(item) = view
+                        .active_remote_edits
+                        .iter_mut()
+                        .find(|e| e.session == id && e.remote_path == rp_manual)
+                    {
+                        item.sync_mode = match item.sync_mode {
+                            files::external_edit::ExternalEditSyncMode::Manual => {
+                                files::external_edit::ExternalEditSyncMode::Auto
+                            }
+                            _ => files::external_edit::ExternalEditSyncMode::Manual,
+                        };
+                        cx.notify();
+                    }
                 })),
             );
+            let tp_rev = temp_path.clone();
+            header = header.child(
+                components::compact_button(sftp_ux.edit_reveal_temp, Variant::Ghost, metrics)
+                    .id("files.edit.reveal")
+                    .debug_selector(|| "files.edit.reveal".to_owned())
+                    .on_click(cx.listener(move |_view, _event, _window, cx| {
+                        cx.reveal_path(&tp_rev);
+                    })),
+            );
+            let rp_close = remote_path.clone();
+            header = header.child(
+                components::compact_button(sftp_ux.edit_stop_watching, Variant::Ghost, metrics)
+                    .id("files.edit.discard")
+                    .debug_selector(|| "files.edit.discard".to_owned())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.files_discard_remote_edit(id, &rp_close, cx);
+                    })),
+            );
         }
-        let rp_close = remote_path.clone();
-        header = header.child(
-            components::compact_button(if zh { "关闭" } else { "Close" }, Variant::Ghost, metrics)
-                .id("files.edit.discard")
-                .debug_selector(|| "files.edit.discard".to_owned())
-                .on_click(cx.listener(move |view, _event, _window, cx| {
-                    view.files_discard_remote_edit(id, &rp_close, cx);
-                })),
-        );
         bar = bar.child(header);
 
-        if edit.binary_warning {
-            bar = bar.child(
-                div()
-                    .text_color(Tone::Warning.text())
-                    .debug_selector(|| "files.edit.binary_warning".to_owned())
-                    .child(if zh {
-                        "检测到二进制内容（包含 NUL 字节），仅建议下载查看，勿直接以文本编辑回传。"
-                    } else {
-                        "Binary content detected (contains NUL bytes); avoid text editing and download instead."
-                    }),
-            );
-        }
-        if let Some(actual) = &edit.conflict {
-            let msg = if zh {
-                format!(
-                    "检测到远端文件冲突：下载时大小为 {}，当前远端大小为 {}。请确认是否强制覆盖，或保留本地临时副本 {}",
-                    bytes_text(edit.meta.size),
-                    bytes_text(actual.size),
-                    edit.local_temp_path.display()
-                )
-            } else {
-                format!(
-                    "Remote conflict detected: size changed from {} to {}. Force overwrite or keep local copy at {}",
-                    bytes_text(edit.meta.size),
-                    bytes_text(actual.size),
-                    edit.local_temp_path.display()
-                )
-            };
-            bar = bar.child(
-                div()
-                    .whitespace_normal()
-                    .text_color(Tone::Danger.text())
-                    .debug_selector(|| "files.edit.conflict".to_owned())
-                    .child(SharedString::from(msg)),
-            );
-        }
-        if let Some(err) = &edit.last_error {
-            let msg = if zh {
-                format!(
-                    "回传失败（已保留本地临时副本 {}）：{err}",
-                    edit.local_temp_path.display()
-                )
-            } else {
-                format!(
-                    "Upload failed (local copy preserved at {}): {err}",
-                    edit.local_temp_path.display()
-                )
-            };
-            bar = bar.child(
-                div()
-                    .whitespace_normal()
-                    .text_color(Tone::Danger.text())
-                    .debug_selector(|| "files.edit.error".to_owned())
-                    .child(SharedString::from(msg)),
-            );
-        }
-        if edit.mode == RemoteEditMode::Preview
-            && let Some(text) = &edit.preview_text
-        {
-            bar = bar.child(
-                div()
-                    .id("files.edit.preview_body")
-                    .debug_selector(|| "files.edit.preview_body".to_owned())
-                    .max_h(metrics.scale(REMOTE_PREVIEW_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HALF))
-                    .rounded(px(radius::SMALL))
-                    .bg(theme::swatch(palette::CANVAS))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .font_family(terminal::monospace_family())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .whitespace_normal()
-                    .child(SharedString::from(text.clone())),
-            );
+        if edit.mode == RemoteEditMode::External {
+            if edit.pending_reconnect {
+                bar = bar.child(
+                    div()
+                        .whitespace_normal()
+                        .text_color(Tone::Warning.text())
+                        .debug_selector(|| "files.edit.pending_reconnect".to_owned())
+                        .child(sftp_ux.edit_pending_reconnect),
+                );
+            } else if edit.reconnected_needs_confirm {
+                let rp_reload = remote_path.clone();
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .debug_selector(|| "files.edit.reconnected_confirm".to_owned())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_color(Tone::Warning.text())
+                                .child(sftp_ux.edit_reconnected_confirm),
+                        )
+                        .child(
+                            components::compact_button(
+                                sftp_ux.edit_conflict_reload,
+                                Variant::Secondary,
+                                metrics,
+                            )
+                            .id("files.edit.reconnect_reload")
+                            .debug_selector(|| "files.edit.reconnect_reload".to_owned())
+                            .on_click(cx.listener(
+                                move |view, _event, _window, cx| {
+                                    view.files_reload_remote_edit(id, &rp_reload, cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+            if edit.unchanged_save_skipped {
+                bar = bar.child(
+                    div()
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(|| "files.edit.unchanged".to_owned())
+                        .child(sftp_ux.edit_unchanged_skipped),
+                );
+            }
+            if edit.binary_warning {
+                bar = bar.child(
+                    div()
+                        .text_color(Tone::Warning.text())
+                        .debug_selector(|| "files.edit.binary_warning".to_owned())
+                        .child(sftp_ux.preview_binary),
+                );
+            }
+            if let Some(actual) = &edit.conflict {
+                let msg = copy::fill(
+                    sftp_ux.edit_conflict_banner,
+                    &[
+                        ("expected", &bytes_text(edit.meta.size)),
+                        ("actual", &bytes_text(actual.size)),
+                        ("temp", &edit.local_temp_path.display().to_string()),
+                    ],
+                );
+                let rp_force = remote_path.clone();
+                let rp_reload = remote_path.clone();
+                let rp_keep = remote_path.clone();
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .debug_selector(|| "files.edit.conflict".to_owned())
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .text_color(Tone::Danger.text())
+                                .child(SharedString::from(msg)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(metrics.scale(spacing::TIGHT))
+                                .child(
+                                    components::compact_button(
+                                        sftp_ux.edit_conflict_overwrite,
+                                        Variant::Danger,
+                                        metrics,
+                                    )
+                                    .id("files.edit.force_upload")
+                                    .debug_selector(|| "files.edit.force_upload".to_owned())
+                                    .on_click(cx.listener(
+                                        move |view, _event, _window, cx| {
+                                            view.files_upload_remote_edit(id, &rp_force, true, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    components::compact_button(
+                                        sftp_ux.edit_conflict_reload,
+                                        Variant::Secondary,
+                                        metrics,
+                                    )
+                                    .id("files.edit.reload_remote")
+                                    .debug_selector(|| "files.edit.reload_remote".to_owned())
+                                    .on_click(cx.listener(
+                                        move |view, _event, _window, cx| {
+                                            view.files_reload_remote_edit(id, &rp_reload, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    components::compact_button(
+                                        sftp_ux.edit_conflict_keep_local,
+                                        Variant::Ghost,
+                                        metrics,
+                                    )
+                                    .id("files.edit.keep_local")
+                                    .debug_selector(|| "files.edit.keep_local".to_owned())
+                                    .on_click(cx.listener(
+                                        move |view, _event, _window, cx| {
+                                            view.files_keep_local_remote_edit(id, &rp_keep, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            }
+            if let Some(err) = &edit.last_error {
+                let msg = copy::fill(
+                    sftp_ux.edit_error_banner,
+                    &[
+                        ("temp", &edit.local_temp_path.display().to_string()),
+                        ("reason", err),
+                    ],
+                );
+                bar = bar.child(
+                    div()
+                        .whitespace_normal()
+                        .text_color(Tone::Danger.text())
+                        .debug_selector(|| "files.edit.error".to_owned())
+                        .child(SharedString::from(msg)),
+                );
+            }
+        } else if let Some(body) = &edit.preview_body {
+            bar = bar.child(self.render_preview_body(id, &file_leaf, body, cx));
         }
         Some(bar)
+    }
+
+    /// Renders the body section of the SFTP multi-format read-only preview (R4).
+    fn render_preview_body(
+        &self,
+        id: SessionId,
+        file_leaf: &str,
+        body: &PreviewBody,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        let frame = div()
+            .id("files.edit.preview_body")
+            .debug_selector(|| "files.edit.preview_body".to_owned())
+            .max_h(metrics.scale(REMOTE_PREVIEW_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .px(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::HALF))
+            .rounded(px(radius::SMALL))
+            .bg(theme::swatch(palette::CANVAS))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .text_color(theme::swatch(palette::TEXT_PRIMARY));
+
+        match body {
+            PreviewBody::Loading { .. } => frame
+                .debug_selector(|| "files.preview.loading".to_owned())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(sftp_ux.preview_loading),
+            PreviewBody::DecodingImage => frame
+                .debug_selector(|| "files.preview.decoding".to_owned())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(sftp_ux.preview_decoding_image),
+            PreviewBody::Image {
+                render,
+                width,
+                height,
+                zoom,
+            } => {
+                let mut image_el = gpui::img(std::sync::Arc::clone(render));
+                image_el = match zoom.scale_factor() {
+                    None => image_el
+                        .max_w_full()
+                        .max_h(metrics.scale(REMOTE_PREVIEW_MAX_HEIGHT - 16.0))
+                        .object_fit(gpui::ObjectFit::Contain),
+                    Some(scale) => image_el
+                        .w(px((*width as f32 * scale).max(1.0)))
+                        .h(px((*height as f32 * scale).max(1.0))),
+                };
+                frame
+                    .overflow_x_scroll()
+                    .debug_selector(|| "files.preview.image".to_owned())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_w_0()
+                            .child(image_el),
+                    )
+            }
+            PreviewBody::Markdown { source, truncated } => {
+                let blocks = shellune_core::parse_markdown(source);
+                let options = self.markdown_options("files.preview.md", cx);
+                frame
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .debug_selector(|| "files.preview.markdown".to_owned())
+                    .child(crate::app::markdown::render_markdown(
+                        &blocks, &options, metrics,
+                    ))
+                    .when(*truncated, |el| {
+                        el.child(
+                            div()
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(sftp_ux.preview_truncated_notice),
+                        )
+                    })
+            }
+            PreviewBody::NumberedLines {
+                format,
+                lines,
+                truncated,
+            } => {
+                let selector = match format {
+                    files::preview::PreviewFormat::Json => "files.preview.json",
+                    _ => "files.preview.text",
+                };
+                let mut list = frame
+                    .flex()
+                    .flex_col()
+                    .font_family(terminal::monospace_family())
+                    .debug_selector(move || selector.to_owned());
+                let gutter_w = metrics.scale(36.0);
+                for (idx, line) in lines.iter().enumerate() {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(gutter_w)
+                                    .text_right()
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(SharedString::from((idx + 1).to_string())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .child(SharedString::from(line.clone())),
+                            ),
+                    );
+                }
+                if *truncated {
+                    list = list.child(
+                        div()
+                            .pt(metrics.scale(spacing::HAIRLINE))
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(sftp_ux.preview_truncated_notice),
+                    );
+                }
+                list
+            }
+            PreviewBody::Csv(table) => {
+                let mut container = frame
+                    .flex()
+                    .flex_col()
+                    .overflow_x_scroll()
+                    .font_family(terminal::monospace_family())
+                    .debug_selector(|| "files.preview.csv".to_owned());
+                if !table.headers.is_empty() {
+                    let mut hdr = div()
+                        .flex()
+                        .flex_none()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .pb(metrics.scale(spacing::HAIRLINE))
+                        .border_b_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .font_weight(metrics.medium_weight())
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(metrics.scale(28.0))
+                                .text_right()
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child("#"),
+                        );
+                    for col in &table.headers {
+                        hdr = hdr.child(
+                            div()
+                                .flex_none()
+                                .w(metrics.scale(112.0))
+                                .truncate()
+                                .child(SharedString::from(col.clone())),
+                        );
+                    }
+                    container = container.child(hdr);
+                }
+                for (r_idx, row) in table.rows.iter().enumerate() {
+                    let mut line = div()
+                        .flex()
+                        .flex_none()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .py(px(1.0))
+                        .border_b_1()
+                        .border_color(theme::faded(theme::swatch(palette::BORDER), 0.45))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(metrics.scale(28.0))
+                                .text_right()
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(SharedString::from((r_idx + 1).to_string())),
+                        );
+                    for cell in row {
+                        line = line.child(
+                            div()
+                                .flex_none()
+                                .w(metrics.scale(112.0))
+                                .truncate()
+                                .child(SharedString::from(cell.clone())),
+                        );
+                    }
+                    container = container.child(line);
+                }
+                if table.truncated {
+                    let note = copy::fill(
+                        sftp_ux.preview_csv_truncated,
+                        &[("shown", &table.rows.len().to_string())],
+                    );
+                    container = container.child(
+                        div()
+                            .pt(metrics.scale(spacing::HAIRLINE))
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(SharedString::from(note)),
+                    );
+                }
+                container
+            }
+            PreviewBody::Fallback {
+                kind,
+                detail,
+                size_bytes,
+                limit_bytes,
+            } => {
+                let message = match kind {
+                    files::preview::PreviewFallbackKind::Oversized => copy::fill(
+                        sftp_ux.preview_oversized,
+                        &[
+                            ("size", &bytes_text(size_bytes.unwrap_or(0))),
+                            (
+                                "limit",
+                                &bytes_text(limit_bytes.unwrap_or(REMOTE_EDIT_MAX_BYTES)),
+                            ),
+                        ],
+                    ),
+                    files::preview::PreviewFallbackKind::Binary => {
+                        sftp_ux.preview_binary.to_owned()
+                    }
+                    files::preview::PreviewFallbackKind::CorruptImage => copy::fill(
+                        sftp_ux.preview_corrupt_image,
+                        &[("reason", detail.as_deref().unwrap_or("decode error"))],
+                    ),
+                    files::preview::PreviewFallbackKind::Failed => copy::fill(
+                        sftp_ux.preview_failed,
+                        &[("reason", detail.as_deref().unwrap_or("read error"))],
+                    ),
+                };
+                let dl_leaf = file_leaf.to_owned();
+                let ext_leaf = file_leaf.to_owned();
+                frame
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .debug_selector(|| "files.preview.fallback".to_owned())
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_color(Tone::Warning.text())
+                            .child(SharedString::from(message)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(
+                                components::compact_button(
+                                    sftp_ux.preview_download,
+                                    Variant::Primary,
+                                    metrics,
+                                )
+                                .id("files.preview.fallback.download")
+                                .debug_selector(|| "files.preview.fallback.download".to_owned())
+                                .on_click(cx.listener(
+                                    move |view, _event, _window, cx| {
+                                        view.files_ask_download(id, Some(&dl_leaf), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                components::compact_button(
+                                    sftp_ux.preview_open_external,
+                                    Variant::Secondary,
+                                    metrics,
+                                )
+                                .id("files.preview.fallback.open_external")
+                                .debug_selector(|| {
+                                    "files.preview.fallback.open_external".to_owned()
+                                })
+                                .on_click(cx.listener(
+                                    move |view, _event, _window, cx| {
+                                        view.files_open_remote_external_edit(id, &ext_leaf, cx);
+                                    },
+                                )),
+                            ),
+                    )
+            }
+        }
     }
 
     /// Handles extended SFTP operation responses (`CreateEmptyFile`, `DownloadToTemp`, `UploadFromTemp`).
@@ -25919,6 +27263,7 @@ impl ShelluneView {
             return false;
         }
         let zh = self.workspace.locale() == Locale::Chinese;
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         for (session, source, response) in responses {
             match response {
                 shellune_ssh::FileOpResponse::EmptyFileCreated { path, .. } => {
@@ -25940,63 +27285,222 @@ impl ShelluneView {
                     local_temp_path,
                     meta,
                 } => {
-                    let mode = self
-                        .pending_remote_edits
-                        .remove(&(session, request))
-                        .map_or(RemoteEditMode::Preview, |p| p.mode);
-                    let raw = std::fs::read(&local_temp_path).unwrap_or_default();
-                    let binary_warning = raw.iter().take(8192).any(|&b| b == 0);
-                    let preview_text = if mode == RemoteEditMode::Preview && !binary_warning {
-                        let lossy = String::from_utf8_lossy(&raw);
-                        let mut text: String =
-                            lossy.chars().take(REMOTE_PREVIEW_MAX_CHARS).collect();
-                        if lossy.chars().count() > REMOTE_PREVIEW_MAX_CHARS {
-                            text.push_str("\n… (truncated)");
-                        }
-                        Some(text)
-                    } else {
-                        None
+                    let Some(pending) = self.pending_remote_edits.remove(&(session, request))
+                    else {
+                        // Cancelled or stale download (e.g. preview closed or session switched).
+                        let _ = std::fs::remove_file(&local_temp_path);
+                        continue;
                     };
-                    if mode == RemoteEditMode::External && !binary_warning {
-                        #[cfg(not(test))]
-                        cx.open_with_system(&local_temp_path);
+                    let raw = std::fs::read(&local_temp_path).unwrap_or_default();
+                    let sha256 = files::external_edit::sha256_bytes(&raw);
+                    let stamp = files::external_edit::FileStamp::from_path(&local_temp_path);
+                    match pending.kind {
+                        PendingRemoteEditKind::Preview { format, generation } => {
+                            let still_current = self.active_remote_edits.iter().any(|e| {
+                                e.session == session
+                                    && e.mode == RemoteEditMode::Preview
+                                    && e.preview_generation == generation
+                            });
+                            if !still_current {
+                                let _ = std::fs::remove_file(&local_temp_path);
+                                continue;
+                            }
+                            if format == files::preview::PreviewFormat::Image {
+                                if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                                    e.session == session && e.preview_generation == generation
+                                }) {
+                                    edit.meta = meta;
+                                    edit.local_temp_path = local_temp_path;
+                                    edit.preview_body = Some(PreviewBody::DecodingImage);
+                                }
+                                cx.spawn(async move |this, cx| {
+                                    let decoded = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            files::preview::decode_image_bgra(&raw)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |view, cx| {
+                                        let Some(edit) =
+                                            view.active_remote_edits.iter_mut().find(|e| {
+                                                e.session == session
+                                                    && e.mode == RemoteEditMode::Preview
+                                                    && e.preview_generation == generation
+                                            })
+                                        else {
+                                            return;
+                                        };
+                                        let old = edit.preview_body.take();
+                                        Self::release_preview_body(old, cx);
+                                        edit.preview_body = Some(match decoded {
+                                            Ok(pixels) => {
+                                                let (width, height) = (pixels.width, pixels.height);
+                                                PreviewBody::Image {
+                                                    render: pixels.into_render_image(),
+                                                    width,
+                                                    height,
+                                                    zoom: files::preview::ImageZoom::Fit,
+                                                }
+                                            }
+                                            Err(reason) => PreviewBody::Fallback {
+                                                kind: files::preview::PreviewFallbackKind::CorruptImage,
+                                                detail: Some(reason),
+                                                size_bytes: Some(edit.meta.size),
+                                                limit_bytes: Some(format.max_bytes()),
+                                            },
+                                        });
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            } else {
+                                let prepared = files::preview::prepare_text_preview(
+                                    format,
+                                    &remote_path,
+                                    &raw,
+                                );
+                                let body = match prepared {
+                                    files::preview::PreparedTextPreview::Markdown {
+                                        source,
+                                        truncated,
+                                    } => PreviewBody::Markdown { source, truncated },
+                                    files::preview::PreparedTextPreview::NumberedLines {
+                                        format,
+                                        lines,
+                                        truncated,
+                                    } => PreviewBody::NumberedLines {
+                                        format,
+                                        lines,
+                                        truncated,
+                                    },
+                                    files::preview::PreparedTextPreview::Csv(table) => {
+                                        PreviewBody::Csv(table)
+                                    }
+                                    files::preview::PreparedTextPreview::Binary => {
+                                        PreviewBody::Fallback {
+                                            kind: files::preview::PreviewFallbackKind::Binary,
+                                            detail: None,
+                                            size_bytes: Some(meta.size),
+                                            limit_bytes: Some(format.max_bytes()),
+                                        }
+                                    }
+                                };
+                                if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                                    e.session == session && e.preview_generation == generation
+                                }) {
+                                    let old = edit.preview_body.take();
+                                    Self::release_preview_body(old, cx);
+                                    edit.meta = meta;
+                                    edit.local_temp_path = local_temp_path;
+                                    edit.preview_body = Some(body);
+                                }
+                            }
+                        }
+                        PendingRemoteEditKind::ExternalInitial => {
+                            let binary_warning = raw.iter().take(8192).any(|&b| b == 0);
+                            if !binary_warning {
+                                #[cfg(not(test))]
+                                cx.open_with_system(&local_temp_path);
+                            }
+                            let mut kept = Vec::with_capacity(self.active_remote_edits.len());
+                            for mut existing in self.active_remote_edits.drain(..) {
+                                if existing.session == session
+                                    && existing.remote_path == remote_path
+                                {
+                                    Self::release_preview_body(existing.preview_body.take(), cx);
+                                } else {
+                                    kept.push(existing);
+                                }
+                            }
+                            self.active_remote_edits = kept;
+                            self.active_remote_edits.push(RemoteEditSession {
+                                session,
+                                remote_path,
+                                local_temp_path,
+                                meta,
+                                mode: RemoteEditMode::External,
+                                preview_format: files::preview::PreviewFormat::Text,
+                                preview_generation: 0,
+                                preview_body: None,
+                                sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
+                                baseline_sha256: sha256,
+                                local_sha256: sha256,
+                                last_observed_stamp: stamp,
+                                dirty: false,
+                                pending_reconnect: false,
+                                reconnected_needs_confirm: false,
+                                reloading: false,
+                                last_upload_auto: false,
+                                last_synced_unix: None,
+                                unchanged_save_skipped: false,
+                                binary_warning,
+                                conflict: None,
+                                uploading: false,
+                                uploading_sha256: None,
+                                last_error: None,
+                            });
+                            self.watch_external_edits(cx);
+                        }
+                        PendingRemoteEditKind::ExternalReload {
+                            remote_path: target,
+                        } => {
+                            if let Some(edit) = self
+                                .active_remote_edits
+                                .iter_mut()
+                                .find(|e| e.session == session && e.remote_path == target)
+                            {
+                                edit.meta = meta;
+                                edit.baseline_sha256 = sha256;
+                                edit.local_sha256 = sha256;
+                                edit.last_observed_stamp = stamp;
+                                edit.dirty = false;
+                                edit.reloading = false;
+                                edit.conflict = None;
+                                edit.last_error = None;
+                                edit.reconnected_needs_confirm = false;
+                                edit.unchanged_save_skipped = false;
+                            }
+                            self.toast(
+                                Tone::Positive,
+                                sftp_ux.toast_reloaded_remote,
+                                Some(remote_path),
+                                cx,
+                            );
+                        }
                     }
-                    self.active_remote_edits
-                        .retain(|e| !(e.session == session && e.remote_path == remote_path));
-                    self.active_remote_edits.push(RemoteEditSession {
-                        session,
-                        remote_path,
-                        local_temp_path,
-                        meta,
-                        mode,
-                        preview_text,
-                        binary_warning,
-                        conflict: None,
-                        uploading: false,
-                        last_error: None,
-                    });
                 }
                 shellune_ssh::FileOpResponse::UploadedFromTemp {
                     request,
                     remote_path,
-                    meta: _,
+                    meta,
                 } => {
                     self.pending_remote_uploads.remove(&(session, request));
-                    if let Some(pos) = self
+                    let mut was_auto = false;
+                    if let Some(edit) = self
                         .active_remote_edits
-                        .iter()
-                        .position(|e| e.session == session && e.remote_path == remote_path)
+                        .iter_mut()
+                        .find(|e| e.session == session && e.remote_path == remote_path)
                     {
-                        let synced = self.active_remote_edits.remove(pos);
-                        let _ = std::fs::remove_file(&synced.local_temp_path);
+                        was_auto = edit.last_upload_auto;
+                        let synced_sha = edit.uploading_sha256.take().unwrap_or(edit.local_sha256);
+                        edit.meta = meta;
+                        edit.baseline_sha256 = synced_sha;
+                        edit.dirty = edit.local_sha256 != edit.baseline_sha256;
+                        edit.uploading = false;
+                        edit.conflict = None;
+                        edit.last_error = None;
+                        edit.pending_reconnect = false;
+                        edit.reconnected_needs_confirm = false;
+                        edit.unchanged_save_skipped = false;
+                        edit.last_synced_unix = Some(remote::now_unix());
                     }
                     self.files.refresh_after_write(session, FileSource::Remote);
                     self.toast(
                         Tone::Positive,
-                        if zh {
-                            "已回传至远端并清理临时文件"
+                        if was_auto {
+                            sftp_ux.toast_auto_uploaded
                         } else {
-                            "Uploaded changes back to remote"
+                            sftp_ux.toast_manual_uploaded
                         },
                         Some(remote_path),
                         cx,
@@ -26015,19 +27519,66 @@ impl ShelluneView {
                         .find(|e| e.session == session && e.remote_path == remote_path)
                     {
                         edit.uploading = false;
+                        edit.uploading_sha256 = None;
                         edit.conflict = Some(actual);
                     }
                 }
                 shellune_ssh::FileOpResponse::Failed { request, failure } => {
-                    self.pending_remote_edits.remove(&(session, request));
-                    if let Some(up_path) = self.pending_remote_uploads.remove(&(session, request))
+                    let failure_text =
+                        browse_failure_text(&failure, FileSource::Remote, self.strings());
+                    if let Some(pending) = self.pending_remote_edits.remove(&(session, request)) {
+                        match pending.kind {
+                            PendingRemoteEditKind::Preview { format, generation } => {
+                                let _ = std::fs::remove_file(&pending.local_temp_path);
+                                if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                                    e.session == session
+                                        && e.mode == RemoteEditMode::Preview
+                                        && e.preview_generation == generation
+                                }) {
+                                    let old = edit.preview_body.take();
+                                    Self::release_preview_body(old, cx);
+                                    edit.preview_body = Some(PreviewBody::Fallback {
+                                        kind: files::preview::PreviewFallbackKind::Failed,
+                                        detail: Some(failure_text),
+                                        size_bytes: Some(edit.meta.size),
+                                        limit_bytes: Some(format.max_bytes()),
+                                    });
+                                }
+                            }
+                            PendingRemoteEditKind::ExternalReload { remote_path } => {
+                                if let Some(edit) = self
+                                    .active_remote_edits
+                                    .iter_mut()
+                                    .find(|e| e.session == session && e.remote_path == remote_path)
+                                {
+                                    edit.reloading = false;
+                                    edit.last_error = Some(failure_text);
+                                }
+                            }
+                            PendingRemoteEditKind::ExternalInitial => {
+                                let _ = std::fs::remove_file(&pending.local_temp_path);
+                                self.toast(
+                                    Tone::Danger,
+                                    sftp_ux.toast_edit_failed,
+                                    Some(failure_text),
+                                    cx,
+                                );
+                            }
+                        }
+                    } else if let Some(up_path) =
+                        self.pending_remote_uploads.remove(&(session, request))
                         && let Some(edit) = self
                             .active_remote_edits
                             .iter_mut()
                             .find(|e| e.session == session && e.remote_path == up_path)
                     {
                         edit.uploading = false;
-                        edit.last_error = Some(format!("{failure:?}"));
+                        edit.uploading_sha256 = None;
+                        if failure.is_connection_lost() {
+                            edit.pending_reconnect = true;
+                        } else {
+                            edit.last_error = Some(failure_text);
+                        }
                     } else {
                         self.toast(
                             Tone::Danger,
@@ -26036,7 +27587,7 @@ impl ShelluneView {
                             } else {
                                 "File operation failed"
                             },
-                            Some(format!("{failure:?}")),
+                            Some(failure_text),
                             cx,
                         );
                     }
@@ -28444,13 +29995,23 @@ impl ShelluneView {
         let panel_id = files_element_id(source, "panel");
         let focus = self.files_panel_focus(source).clone();
         let panel_scroll = self.files_panel_scroll(source).clone();
+        let drop_target_dir = self
+            .files
+            .browser(id)
+            .and_then(|browser| browser.current_directory())
+            .unwrap_or("/")
+            .to_owned();
         let panel = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .id(panel_id.clone())
+            .when(source == FileSource::Remote, |el| {
+                el.group("files.remote.dropzone")
+            })
             .debug_selector({
                 let panel_id = panel_id.clone();
                 move || panel_id.to_string()
@@ -28493,7 +30054,10 @@ impl ShelluneView {
             // side shows.
             .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
                 if source == FileSource::Remote {
-                    style.bg(theme::swatch(palette::ACCENT_TINT))
+                    style
+                        .bg(theme::swatch(palette::ACCENT_TINT))
+                        .border_2()
+                        .border_color(theme::swatch(palette::ACCENT))
                 } else {
                     style
                 }
@@ -28576,10 +30140,59 @@ impl ShelluneView {
         if let Some(report) = self.files_report(id, source) {
             content = content.child(report);
         }
-        panel.child(content).child(crate::app::scrollbar::bar(
-            files_element_id(source, "panel.scrollbar"),
-            self.files_panel_scroll(source).clone(),
-        ))
+        let drop_overlay = (source == FileSource::Remote).then(|| {
+            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+            let title = copy::fill(sftp_ux.drop_overlay_title, &[("dir", &drop_target_dir)]);
+            div()
+                .hidden()
+                .group_drag_over::<gpui::ExternalPaths>("files.remote.dropzone", |style| {
+                    style.flex()
+                })
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .bg(theme::faded(theme::swatch(palette::ACCENT_TINT), 0.88))
+                .debug_selector(|| "files.remote.drop_overlay".to_owned())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .px(metrics.scale(spacing::LOOSE))
+                        .py(metrics.scale(spacing::BASE))
+                        .rounded(px(radius::LARGE))
+                        .bg(theme::swatch(palette::SURFACE))
+                        .border_2()
+                        .border_color(theme::swatch(palette::ACCENT))
+                        .child(icons::icon(
+                            Icon::Upload,
+                            metrics.icon_size(),
+                            theme::swatch(palette::ACCENT),
+                        ))
+                        .child(
+                            div()
+                                .text_size(metrics.label_size())
+                                .font_weight(metrics.medium_weight())
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(sftp_ux.drop_overlay_hint),
+                        ),
+                )
+        });
+        panel
+            .child(content)
+            .children(drop_overlay)
+            .child(crate::app::scrollbar::bar(
+                files_element_id(source, "panel.scrollbar"),
+                self.files_panel_scroll(source).clone(),
+            ))
     }
 
     /// Clears finished transfers across all sessions or for one session, updating the
@@ -28727,7 +30340,7 @@ impl ShelluneView {
     fn transfers_panel(&self, id: SessionId, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
-        let tasks: Vec<Transfer> = self.transfers.for_session(id).cloned().collect();
+        let tasks: Vec<Transfer> = self.transfers.for_session_newest_first(id);
 
         let mut card = div()
             .flex()
@@ -30004,6 +31617,7 @@ impl ShelluneView {
     /// server's order alone, and the arrow beside the key says which way it runs.
     fn files_list_header(&self, id: SessionId, source: FileSource, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
+        let perms_w = self.files_column_widths.permissions;
         // The header stands where the rows do: the same inset (the rows' unlit edge
         // and padding), so a key's words are above the column they sort.
         div()
@@ -30021,20 +31635,152 @@ impl ShelluneView {
             .child(div().flex_none().w(metrics.hit_target()))
             .child(self.files_sort_cell(id, source, SortKey::Name, cx))
             .when(self.files_permissions_shown(source), |header| {
-                header.child(
-                    div()
-                        .flex_none()
-                        .w(metrics.scale(FILES_PERMISSIONS_WIDTH))
-                        .truncate()
-                        .debug_selector(|| "files.header.permissions".to_owned())
-                        .child(SharedString::from(self.strings().files_permissions)),
-                )
+                header
+                    .child(self.files_col_resize_handle(
+                        source,
+                        files::columns::ResizableFileColumn::Permissions,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(metrics.scale(perms_w))
+                            .truncate()
+                            .debug_selector(|| "files.header.permissions".to_owned())
+                            .child(SharedString::from(self.strings().files_permissions)),
+                    )
             })
             .when(self.files_modified_shown(), |header| {
-                header.child(self.files_sort_cell(id, source, SortKey::Modified, cx))
+                header
+                    .child(self.files_col_resize_handle(
+                        source,
+                        files::columns::ResizableFileColumn::Modified,
+                        cx,
+                    ))
+                    .child(self.files_sort_cell(id, source, SortKey::Modified, cx))
             })
+            .child(self.files_col_resize_handle(
+                source,
+                files::columns::ResizableFileColumn::Size,
+                cx,
+            ))
             .child(self.files_sort_cell(id, source, SortKey::Size, cx))
             .child(div().flex_none().w(files_actions_width(metrics, source)))
+    }
+
+    /// Draggable column-width resize handle rendered before a fixed-width file list column (R4).
+    fn files_col_resize_handle(
+        &self,
+        source: FileSource,
+        column: files::columns::ResizableFileColumn,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        let prefix = match source {
+            FileSource::Remote => "files",
+            FileSource::Local => "files.local",
+        };
+        let col_name = match column {
+            files::columns::ResizableFileColumn::Permissions => "permissions",
+            files::columns::ResizableFileColumn::Modified => "modified",
+            files::columns::ResizableFileColumn::Size => "size",
+        };
+        let selector = format!("{prefix}.col_resize.{col_name}");
+        let active = self
+            .files_col_drag
+            .is_some_and(|drag| drag.column == column);
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(6.0))
+            .h_full()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .tooltip(components::tooltip(sftp_ux.col_resize_tip))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        view.files_col_drag = None;
+                        if view.files_column_widths.reset(column) {
+                            view.files_column_widths.save_to(view.store.root());
+                        }
+                        cx.notify();
+                    } else {
+                        view.files_col_drag = Some(FilesColumnDrag {
+                            column,
+                            origin_x: f32::from(event.position.x),
+                            origin_width: view.files_column_widths.get(column),
+                        });
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(px(if active { 2.0 } else { 1.0 }))
+                    .h(metrics.scale(12.0))
+                    .rounded(px(1.0))
+                    .bg(theme::swatch(if active {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    })),
+            )
+    }
+
+    /// Tracks pointer motion while the user drags a file-list column width handle (R4).
+    fn files_col_drag_canvas(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
+        let view = cx.entity().downgrade();
+        gpui::canvas(
+            |bounds, _window, _app| bounds,
+            move |_bounds, _prepaint, window, _app| {
+                let view_move = view.clone();
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _window, app| {
+                    if phase != gpui::DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = view_move.update(app, |this, cx| {
+                        this.files_drag_column(event.position.x, cx);
+                    });
+                });
+                let view_up = view.clone();
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _window, app| {
+                    if phase != gpui::DispatchPhase::Bubble
+                        || event.button != gpui::MouseButton::Left
+                    {
+                        return;
+                    }
+                    let _ = view_up.update(app, |this, cx| {
+                        if this.files_col_drag.take().is_some() {
+                            this.files_column_widths.save_to(this.store.root());
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+    }
+
+    fn files_drag_column(&mut self, pointer_x: gpui::Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.files_col_drag else {
+            return;
+        };
+        let scale = f32::from(self.metrics().scale(SCALE_REFERENCE_PX)) / SCALE_REFERENCE_PX;
+        // Dragging the handle on the column's left edge leftward widens that column.
+        let delta_logical = (drag.origin_x - f32::from(pointer_x)) / scale.max(0.5);
+        let next = drag.origin_width + delta_logical;
+        if self.files_column_widths.set(drag.column, next) {
+            cx.notify();
+        }
     }
 
     /// One sortable key of a column's header (R14).
@@ -30097,11 +31843,12 @@ impl ShelluneView {
             // right-aligned; the time reads from the left like a word.
             .when(key == SortKey::Size, |cell| {
                 cell.flex_none()
-                    .w(metrics.scale(FILES_SIZE_WIDTH))
+                    .w(metrics.scale(self.files_column_widths.size))
                     .justify_end()
             })
             .when(key == SortKey::Modified, |cell| {
-                cell.flex_none().w(metrics.scale(FILES_MODIFIED_WIDTH))
+                cell.flex_none()
+                    .w(metrics.scale(self.files_column_widths.modified))
             })
             .hover(move |style| style.bg(hover))
             .tooltip(components::tooltip(SharedString::from(tip)))
@@ -30470,7 +32217,7 @@ impl ShelluneView {
                 let mut cell = div()
                     .id(SharedString::from(perms_selector.clone()))
                     .flex_none()
-                    .w(metrics.scale(FILES_PERMISSIONS_WIDTH))
+                    .w(metrics.scale(self.files_column_widths.permissions))
                     .truncate()
                     .font_family(terminal::monospace_family())
                     .text_size(metrics.caption_size())
@@ -30486,7 +32233,7 @@ impl ShelluneView {
                 row.child(
                     div()
                         .flex_none()
-                        .w(metrics.scale(FILES_MODIFIED_WIDTH))
+                        .w(metrics.scale(self.files_column_widths.modified))
                         .truncate()
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -30498,7 +32245,7 @@ impl ShelluneView {
                     .flex()
                     .flex_none()
                     .justify_end()
-                    .w(metrics.scale(FILES_SIZE_WIDTH))
+                    .w(metrics.scale(self.files_column_widths.size))
                     .truncate()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -30666,10 +32413,20 @@ impl ShelluneView {
         } else {
             ControlState::Resting
         };
+        let middle_name = name.to_owned();
         components::compact_row_frame(state, marked && !selected, metrics)
             .id(SharedString::from(row_selector.clone()))
             .debug_selector(move || row_selector.clone())
             .group(row_group)
+            .when(source == FileSource::Remote, |row| {
+                row.on_mouse_down(
+                    gpui::MouseButton::Middle,
+                    cx.listener(move |view, _event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        view.files_send_entry_path_to_terminal(id, &middle_name, cx);
+                    }),
+                )
+            })
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, _window, cx| {
@@ -33556,6 +35313,37 @@ impl Render for ShelluneView {
         self.mcp_settle_banner_focus(window, cx);
         self.sync_preferences_on_render(cx);
         self.monitor_reconcile_on_render(window, cx);
+        if let Some(adjust) = self.transfer_scroll_tracker.pending_center_adjust.take() {
+            let handle = self.transfer_inspection.center_scroll.clone();
+            window.on_next_frame(move |_window, _cx| {
+                let new_max = f32::from(handle.max_offset().height);
+                let next_y = transfers::next_scroll_offset_after_prepend(
+                    adjust.old_offset_y,
+                    adjust.old_max_y,
+                    new_max,
+                );
+                let offset = handle.offset();
+                handle.set_offset(gpui::point(offset.x, px(next_y)));
+            });
+        }
+        if let Some(active_id) = self.active
+            && let Some(adjust) = self
+                .transfer_scroll_tracker
+                .pending_strip_adjust
+                .remove(&active_id)
+        {
+            let handle = self.transfers_scroll.clone();
+            window.on_next_frame(move |_window, _cx| {
+                let new_max = f32::from(handle.max_offset().height);
+                let next_y = transfers::next_scroll_offset_after_prepend(
+                    adjust.old_offset_y,
+                    adjust.old_max_y,
+                    new_max,
+                );
+                let offset = handle.offset();
+                handle.set_offset(gpui::point(offset.x, px(next_y)));
+            });
+        }
         // Lazily register this window in `AppHub` (covers both production launch and
         // `TestAppContext::add_window_view` windows) so cross-window sync, transfer
         // aggregation, and MCP routing always see every open window (R5).
