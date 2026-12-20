@@ -42,6 +42,7 @@ pub mod forwarding;
 pub mod hostkey;
 mod input;
 pub mod keys;
+pub mod monitor;
 mod output;
 pub mod platform;
 pub mod pqc;
@@ -86,6 +87,20 @@ pub use keys::{
     DEFAULT_BCRYPT_ROUNDS, HIGH_BCRYPT_ROUNDS, KeyExportBundle, KeyExportOptions, ManagedKeyError,
     ManagedKeyKind, ManagedKeyPublic, STANDARD_BCRYPT_ROUNDS,
 };
+pub use monitor::{
+    ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerImage, ContainerInfo,
+    ContainerNetwork, ContainerOverview, ContainerPrivilege, ContainerVolume, CpuCounter,
+    DEFAULT_ACTION_MAX_BYTES, DEFAULT_CONTAINER_MAX_BYTES, DEFAULT_HISTORY_CAPACITY,
+    DEFAULT_MONITOR_TIMEOUT, DEFAULT_PROCESS_MAX_BYTES, DEFAULT_RESOURCE_MAX_BYTES, DiskMountUsage,
+    HostSystemInfo, MemoryUsage, MonitorError, NetInterfaceCounter, NetInterfaceRate,
+    PROCESS_PROBE_COMMAND, ProcessEntry, ProcessSignal, RESOURCE_PROBE_COMMAND, RawResourceSample,
+    ResourceSampler, ResourceSnapshot, ResourceTrendPoint, SwapUsage, compute_resource_snapshot,
+    container_action_command, container_logs_command, container_overview_command,
+    container_shell_command, image_remove_command, parse_container_overview, parse_processes,
+    parse_resource_sample, probe_containers, probe_processes, probe_resources,
+    process_signal_command, remove_container_image, run_container_action, send_process_signal,
+    validate_container_ref,
+};
 pub use output::OutputReady;
 pub use pqc::{
     ALG_MLDSA44_ED25519, ALG_MLDSA87_P384, CompositeAlgorithm, CompositeKeyError, CompositeSigner,
@@ -93,13 +108,16 @@ pub use pqc::{
 pub use security::{NegotiatedSecurity, client_config_with_profile, preferred_for_profile};
 pub use session::{
     AUTH_CHALLENGE_TIMEOUT, AuthChallenge, AuthChallengePrompt, CONNECT_TIMEOUT, ConnectRequest,
-    PtySize, RemoteEvent, RemoteSession, SharedSshTransport, ShellSession, TERM_VALUE, TrustAnswer,
+    ExecError, ExecOutput, PtySize, RemoteEvent, RemoteSession, SharedSshTransport, ShellSession,
+    TERM_VALUE, TrustAnswer,
 };
 pub use sftp::{
-    DEFAULT_LIST_DIR_LIMIT, DEFAULT_READ_TEXT_MAX_BYTES, FileLink, FileOpRequest, FileOpResponse,
-    RemoteFileMeta, SftpClient, SftpDeleteResult, SftpDirListing, SftpRenameResult, SftpTextRead,
+    DEFAULT_LIST_DIR_LIMIT, DEFAULT_PREVIEW_IMAGE_MAX_BYTES, DEFAULT_PREVIEW_TEXT_MAX_BYTES,
+    DEFAULT_READ_TEXT_MAX_BYTES, FileLink, FileOpRequest, FileOpResponse, RemoteFileMeta,
+    SftpBytesRead, SftpClient, SftpDeleteResult, SftpDirListing, SftpRenameResult, SftpTextRead,
     SftpTransferResult, SftpWriteResult, remote_file_changed,
 };
 pub use transfer::{TransferCommand, TransferLink, TransferRequest};
+pub use transport::Cancel;
 /// What a session's X11 forwarding is doing, and why it is not (R11).
 pub use x11::{X11Failure, X11Status};

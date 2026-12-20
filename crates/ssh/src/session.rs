@@ -443,6 +443,223 @@ impl SharedSshTransport {
         crate::sftp::SftpClient::open(&self.inner.commands).await
     }
 
+    /// Runs a single non-interactive remote command on an independent SSH `exec` channel
+    /// with strict timeout and byte limits (R1, R2).
+    ///
+    /// The `exec` channel is opened asynchronously off the connection's command loop so a
+    /// slow or unresponsive server never stalls primary PTY I/O or SFTP requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::ConnectionLost`] if the transport is closed or drops mid-call,
+    /// [`ExecError::Unavailable`] if the server refuses to open or execute the channel, or
+    /// [`ExecError::Timeout`] if the command does not finish within `timeout`.
+    pub async fn exec_bounded(
+        &self,
+        command: &str,
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<ExecOutput, ExecError> {
+        self.exec_bounded_inner(command, stdin, timeout, max_bytes, None)
+            .await
+    }
+
+    /// Runs a bounded non-interactive remote command with cooperative cancellation (R1, R2).
+    ///
+    /// Identical to [`Self::exec_bounded`], except firing `cancel` immediately aborts the
+    /// remote channel and returns [`ExecError::Cancelled`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::Cancelled`] when `cancel` fires before completion, or any of
+    /// the errors documented on [`Self::exec_bounded`].
+    pub async fn exec_bounded_cancellable(
+        &self,
+        command: &str,
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        max_bytes: usize,
+        cancel: &crate::transport::Cancel,
+    ) -> Result<ExecOutput, ExecError> {
+        self.exec_bounded_inner(command, stdin, timeout, max_bytes, Some(cancel))
+            .await
+    }
+
+    async fn exec_bounded_inner(
+        &self,
+        command: &str,
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        max_bytes: usize,
+        cancel: Option<&crate::transport::Cancel>,
+    ) -> Result<ExecOutput, ExecError> {
+        if cancel.is_some_and(crate::transport::Cancel::is_cancelled) {
+            return Err(ExecError::Cancelled);
+        }
+        if !self.is_alive() {
+            return Err(ExecError::ConnectionLost(
+                "the SSH connection is no longer open".to_owned(),
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(ExecError::Timeout(timeout));
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (reply, answer) = oneshot::channel();
+        self.inner
+            .commands
+            .send(Command::Exec {
+                command: command.to_owned(),
+                reply,
+            })
+            .map_err(|_| {
+                ExecError::ConnectionLost("the SSH connection is no longer open".to_owned())
+            })?;
+
+        let channel_result = tokio::select! {
+            biased;
+            () = async {
+                if let Some(cancel) = cancel {
+                    cancel.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => return Err(ExecError::Cancelled),
+            () = self.inner.stop.cancelled() => {
+                return Err(ExecError::ConnectionLost(
+                    "the SSH connection closed while opening exec channel".to_owned(),
+                ));
+            }
+            () = tokio::time::sleep_until(deadline) => return Err(ExecError::Timeout(timeout)),
+            result = answer => match result {
+                Ok(opened) => opened,
+                Err(_) => {
+                    return Err(ExecError::ConnectionLost(
+                        "the SSH connection ended before the command started".to_owned(),
+                    ));
+                }
+            },
+        };
+
+        let channel = channel_result.map_err(|failure| match failure {
+            ChannelFailure::Unavailable { reason } => ExecError::Unavailable(reason),
+            ChannelFailure::Lost { reason } => ExecError::ConnectionLost(reason),
+        })?;
+
+        let (mut read, write) = channel.split();
+        let write = Arc::new(write);
+        let stdin_writer = Arc::clone(&write);
+        let stdin_bytes = stdin.map(|bytes| bytes.to_vec());
+        let stdin_task = tokio::spawn(async move {
+            if let Some(bytes) = stdin_bytes {
+                const STDIN_CHUNK: usize = 32 * 1024;
+                for chunk in bytes.chunks(STDIN_CHUNK) {
+                    if stdin_writer.data(chunk).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            let _ = stdin_writer.eof().await;
+        });
+
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+        let mut stdin_guard = AbortOnDrop(Some(stdin_task));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_status: Option<u32> = None;
+        let mut stdout_truncated = false;
+        let mut stderr_truncated = false;
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = async {
+                    if let Some(cancel) = cancel {
+                        cancel.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    drop(stdin_guard);
+                    let _ = write.close().await;
+                    return Err(ExecError::Cancelled);
+                }
+                () = self.inner.stop.cancelled() => {
+                    drop(stdin_guard);
+                    let _ = write.close().await;
+                    return Err(ExecError::ConnectionLost(
+                        "the SSH connection closed while running command".to_owned(),
+                    ));
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    drop(stdin_guard);
+                    let _ = write.close().await;
+                    return Err(ExecError::Timeout(timeout));
+                }
+                message = read.wait() => message,
+            };
+
+            match next {
+                Some(ChannelMsg::Data { data }) => {
+                    if append_bounded_output(&mut stdout, &stderr, &data, max_bytes) {
+                        stdout_truncated = true;
+                        let _ = write.close().await;
+                        break;
+                    }
+                }
+                Some(ChannelMsg::ExtendedData { data, ext }) => {
+                    if ext == 1 {
+                        if append_bounded_output(&mut stderr, &stdout, &data, max_bytes) {
+                            stderr_truncated = true;
+                            let _ = write.close().await;
+                            break;
+                        }
+                    } else if append_bounded_output(&mut stdout, &stderr, &data, max_bytes) {
+                        stdout_truncated = true;
+                        let _ = write.close().await;
+                        break;
+                    }
+                }
+                Some(ChannelMsg::ExitStatus {
+                    exit_status: status,
+                }) => {
+                    exit_status = Some(status);
+                }
+                Some(ChannelMsg::Failure) => {
+                    drop(stdin_guard);
+                    let _ = write.close().await;
+                    return Err(ExecError::Unavailable(
+                        "the server refused the exec request".to_owned(),
+                    ));
+                }
+                Some(ChannelMsg::Eof) => {}
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+
+        if let Some(handle) = stdin_guard.0.take() {
+            handle.abort();
+        }
+        Ok(ExecOutput {
+            stdout,
+            stderr,
+            exit_status,
+            stdout_truncated,
+            stderr_truncated,
+        })
+    }
+
     /// Opens a sibling PTY shell channel over this existing SSH transport (R10).
     ///
     /// Returns immediately with a [`ShellSession`] that delivers
@@ -484,6 +701,96 @@ impl SharedSshTransport {
             closed: false,
             transport: Some(self.clone()),
         })
+    }
+}
+
+/// Bounded output produced by [`SharedSshTransport::exec_bounded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutput {
+    /// Captured standard output bytes (bounded by `max_bytes`).
+    pub stdout: Vec<u8>,
+    /// Captured standard error bytes (bounded by `max_bytes`).
+    pub stderr: Vec<u8>,
+    /// Exit status reported by the remote process, when available.
+    pub exit_status: Option<u32>,
+    /// Whether standard output exceeded `max_bytes` and was truncated.
+    pub stdout_truncated: bool,
+    /// Whether standard error exceeded `max_bytes` and was truncated.
+    pub stderr_truncated: bool,
+}
+
+impl ExecOutput {
+    /// Standard output decoded as lossy UTF-8.
+    #[must_use]
+    pub fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// Standard error decoded as lossy UTF-8.
+    #[must_use]
+    pub fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    /// Whether either stream was truncated to stay within `max_bytes`.
+    #[must_use]
+    pub const fn truncated(&self) -> bool {
+        self.stdout_truncated || self.stderr_truncated
+    }
+
+    /// Whether the remote command exited cleanly with status code `0`.
+    #[must_use]
+    pub const fn succeeded(&self) -> bool {
+        matches!(self.exit_status, Some(0))
+    }
+}
+
+/// Failure returned by [`SharedSshTransport::exec_bounded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecError {
+    /// The underlying SSH transport was closed or dropped before completion.
+    ConnectionLost(String),
+    /// The server refused to open or execute the command channel.
+    Unavailable(String),
+    /// The command exceeded its timeout budget.
+    Timeout(Duration),
+    /// The caller cancelled the command before completion.
+    Cancelled,
+}
+
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectionLost(reason) => write!(formatter, "SSH connection lost: {reason}"),
+            Self::Unavailable(reason) => write!(formatter, "remote exec unavailable: {reason}"),
+            Self::Timeout(duration) => write!(
+                formatter,
+                "remote command timed out after {} ms",
+                duration.as_millis()
+            ),
+            Self::Cancelled => write!(formatter, "remote command cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for ExecError {}
+
+/// Appends `data` into `target` while keeping `target.len() + other.len() <= max_bytes`.
+/// Returns `true` when `data` exceeded the remaining budget and had to be truncated.
+fn append_bounded_output(
+    target: &mut Vec<u8>,
+    other: &[u8],
+    data: &[u8],
+    max_bytes: usize,
+) -> bool {
+    let used = target.len().saturating_add(other.len());
+    let remaining = max_bytes.saturating_sub(used);
+    if data.len() <= remaining {
+        target.extend_from_slice(data);
+        false
+    } else {
+        target.extend_from_slice(&data[..remaining]);
+        true
     }
 }
 
@@ -2063,7 +2370,14 @@ async fn connect_and_shell(
                             let _ = reply.send(open_sftp_channel(&handle).await);
                         }
                         Command::Exec { command, reply } => {
-                            let _ = reply.send(open_exec_channel(&handle, &command).await);
+                            let handle = Arc::clone(&handle);
+                            tokio::spawn(async move {
+                                let result = open_exec_channel(&handle, &command).await;
+                                if let Err(Ok(channel)) = reply.send(result) {
+                                    let _ = channel.eof().await;
+                                    let _ = channel.close().await;
+                                }
+                            });
                         }
                         Command::Resize(next) => {
                             if let Err(error) = write_half
@@ -2187,7 +2501,14 @@ async fn connect_and_shell(
                         let _ = reply.send(open_sftp_channel(&handle).await);
                     }
                     Command::Exec { command, reply } => {
-                        let _ = reply.send(open_exec_channel(&handle, &command).await);
+                        let handle = Arc::clone(&handle);
+                        tokio::spawn(async move {
+                            let result = open_exec_channel(&handle, &command).await;
+                            if let Err(Ok(channel)) = reply.send(result) {
+                                let _ = channel.eof().await;
+                                let _ = channel.close().await;
+                            }
+                        });
                     }
                     // No primary shell is open in this multiplexed/forward-only loop.
                     Command::ClosePrimaryShell
@@ -2245,14 +2566,26 @@ pub(crate) async fn open_exec_channel<H: client::Handler>(
     let channel = handle
         .channel_open_session()
         .await
-        .map_err(|error| ChannelFailure::Lost {
-            reason: error.to_string(),
+        .map_err(|error| match error {
+            russh::Error::ChannelOpenFailure(_) | russh::Error::RequestDenied => {
+                ChannelFailure::Unavailable {
+                    reason: error.to_string(),
+                }
+            }
+            other => ChannelFailure::Lost {
+                reason: other.to_string(),
+            },
         })?;
     channel
         .exec(true, command)
         .await
-        .map_err(|error| ChannelFailure::Lost {
-            reason: error.to_string(),
+        .map_err(|error| match error {
+            russh::Error::RequestDenied => ChannelFailure::Unavailable {
+                reason: "the server refused the exec request".to_owned(),
+            },
+            other => ChannelFailure::Lost {
+                reason: other.to_string(),
+            },
         })?;
     Ok(channel)
 }
@@ -4511,5 +4844,367 @@ mod tests {
             &primary_released,
             &active_extra_shells
         ));
+    }
+
+    #[test]
+    fn shared_transport_exec_bounded_handles_io_truncation_timeout_cancel_and_nonblocking() {
+        use russh::server;
+
+        struct ExecPeer {
+            shell_channel: Option<russh::ChannelId>,
+            stdin_buffers: HashMap<russh::ChannelId, Vec<u8>>,
+            echo_stdin_channels: std::collections::HashSet<russh::ChannelId>,
+        }
+
+        impl server::Handler for ExecPeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _: &str,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: &[(russh::Pty, u32)],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                self.shell_channel = Some(channel);
+                session.channel_success(channel)
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: russh::ChannelId,
+                data: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                let cmd = String::from_utf8_lossy(data).into_owned();
+                match cmd.as_str() {
+                    "ok-io" => {
+                        session.channel_success(channel)?;
+                        session.data(channel, b"hello-out\n".as_slice())?;
+                        session.extended_data(channel, 1, b"hello-err\n".as_slice())?;
+                        session.exit_status_request(channel, 7)?;
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                    }
+                    "echo-stdin" => {
+                        self.echo_stdin_channels.insert(channel);
+                        self.stdin_buffers.insert(channel, Vec::new());
+                        session.channel_success(channel)?;
+                    }
+                    "flood" => {
+                        session.channel_success(channel)?;
+                        let handle = session.handle();
+                        tokio::spawn(async move {
+                            let chunk = vec![b'X'; 4096];
+                            for _ in 0..64 {
+                                if handle.data(channel, chunk.clone()).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            let _ = handle.exit_status_request(channel, 0).await;
+                            let _ = handle.eof(channel).await;
+                            let _ = handle.close(channel).await;
+                        });
+                    }
+                    "hang" => {
+                        session.channel_success(channel)?;
+                        // Deliberately never replies until client closes/times out.
+                    }
+                    "slow-open" => {
+                        // Delay accepting the exec request itself; if the client loop
+                        // awaited open_exec_channel inline, PTY and other execs would block.
+                        let handle = session.handle();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let _ = handle.channel_success(channel).await;
+                            let _ = handle.data(channel, b"late".as_slice()).await;
+                            let _ = handle.eof(channel).await;
+                            let _ = handle.close(channel).await;
+                        });
+                    }
+                    "refuse" => {
+                        session.channel_failure(channel)?;
+                    }
+                    _ => {
+                        session.channel_success(channel)?;
+                        session.data(channel, cmd.into_bytes())?;
+                        session.exit_status_request(channel, 0)?;
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                    }
+                }
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                channel: russh::ChannelId,
+                data: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                if self.shell_channel == Some(channel) {
+                    session.data(channel, data.to_vec())?;
+                } else if self.echo_stdin_channels.contains(&channel)
+                    && let Some(buf) = self.stdin_buffers.get_mut(&channel)
+                {
+                    buf.extend_from_slice(data);
+                }
+                Ok(())
+            }
+
+            async fn channel_eof(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                if self.echo_stdin_channels.remove(&channel) {
+                    let received = self.stdin_buffers.remove(&channel).unwrap_or_default();
+                    session.data(channel, received)?;
+                    session.exit_status_request(channel, 0)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+                Ok(())
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let host_key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[55; 32]));
+        let known = KnownHostKey::Trusted {
+            fingerprint: host_key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            inactivity_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = runtime.spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await
+                && let Ok(running) = server::run_stream(
+                    config,
+                    socket,
+                    ExecPeer {
+                        shell_channel: None,
+                        stdin_buffers: HashMap::new(),
+                        echo_stdin_channels: std::collections::HashSet::new(),
+                    },
+                )
+                .await
+            {
+                let _ = running.await;
+            }
+        });
+
+        let mut session = RemoteSession::connect(ConnectRequest::new(
+            "127.0.0.1",
+            port,
+            "alice",
+            AuthMethod::password("secret"),
+            PtySize::default(),
+            known,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut connected = false;
+            for event in session.drain() {
+                match event {
+                    RemoteEvent::Connected => connected = true,
+                    RemoteEvent::Failed(error) => panic!("connect failed: {error}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let transport = session
+            .shared_transport()
+            .expect("connected session has shared transport");
+
+        runtime.block_on(async {
+            // 1. Normal stdout + stderr + exit status.
+            let out = transport
+                .exec_bounded("ok-io", None, Duration::from_secs(3), 4096)
+                .await
+                .expect("ok-io succeeds");
+            assert_eq!(out.stdout_lossy(), "hello-out\n");
+            assert_eq!(out.stderr_lossy(), "hello-err\n");
+            assert_eq!(out.exit_status, Some(7));
+            assert!(!out.truncated());
+            assert!(!out.succeeded());
+
+            // 2. Stdin delivery + EOF.
+            let echoed = transport
+                .exec_bounded(
+                    "echo-stdin",
+                    Some(b"line1\nline2\n"),
+                    Duration::from_secs(3),
+                    4096,
+                )
+                .await
+                .expect("echo-stdin succeeds");
+            assert_eq!(echoed.stdout, b"line1\nline2\n");
+            assert!(echoed.succeeded());
+
+            // 3. Max-bytes truncation stops runaway producer promptly.
+            let truncated = transport
+                .exec_bounded("flood", None, Duration::from_secs(3), 5000)
+                .await
+                .expect("flood truncates cleanly");
+            assert_eq!(truncated.stdout.len(), 5000);
+            assert!(truncated.stdout_truncated);
+            assert!(truncated.truncated());
+
+            // 4. Timeout.
+            let err = transport
+                .exec_bounded("hang", None, Duration::from_millis(120), 4096)
+                .await
+                .expect_err("hang must time out");
+            assert!(matches!(err, ExecError::Timeout(_)), "{err:?}");
+
+            // 5. Cooperative cancel.
+            let cancel = crate::transport::Cancel::new();
+            let cancel_clone = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                cancel_clone.fire();
+            });
+            let err = transport
+                .exec_bounded_cancellable("hang", None, Duration::from_secs(5), 4096, &cancel)
+                .await
+                .expect_err("hang must cancel");
+            assert_eq!(err, ExecError::Cancelled);
+
+            // 6. Server refusal -> ExecError::Unavailable.
+            let err = transport
+                .exec_bounded("refuse", None, Duration::from_secs(3), 4096)
+                .await
+                .expect_err("refuse must fail");
+            assert!(matches!(err, ExecError::Unavailable(_)), "{err:?}");
+
+            // 7. Non-blocking proof: a slow-opening exec must not block a fast exec or PTY.
+            let slow_transport = transport.clone();
+            let slow_cancel = crate::transport::Cancel::new();
+            let slow_cancel_for_task = slow_cancel.clone();
+            let slow_task = tokio::spawn(async move {
+                slow_transport
+                    .exec_bounded_cancellable(
+                        "slow-open",
+                        None,
+                        Duration::from_secs(5),
+                        4096,
+                        &slow_cancel_for_task,
+                    )
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let started = std::time::Instant::now();
+            let fast = transport
+                .exec_bounded("fast-ping", None, Duration::from_millis(800), 4096)
+                .await
+                .expect("fast exec must not be blocked by slow-open");
+            assert_eq!(fast.stdout_lossy(), "fast-ping");
+            assert!(
+                started.elapsed() < Duration::from_millis(800),
+                "fast exec took {:?}",
+                started.elapsed()
+            );
+            slow_cancel.fire();
+            let _ = slow_task.await;
+        });
+
+        // Primary PTY still echoes cleanly after all exec traffic.
+        session.write(b"pty-ok").expect("pty write");
+        let pty_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut pty_buf = Vec::new();
+        while std::time::Instant::now() < pty_deadline {
+            for event in session.drain() {
+                if let RemoteEvent::Data(bytes) = event {
+                    pty_buf.extend_from_slice(&bytes);
+                }
+            }
+            if pty_buf == b"pty-ok" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pty_buf, b"pty-ok");
+
+        // Closing the primary shell while holding `SharedSshTransport` keeps the transport
+        // alive in the multiplexed loop, where `exec_bounded` continues to work.
+        session.close();
+        let after_primary = runtime
+            .block_on(transport.exec_bounded("fast-ping", None, Duration::from_secs(2), 1024))
+            .expect("transport stays alive after primary shell close");
+        assert_eq!(after_primary.stdout_lossy(), "fast-ping");
+
+        // A disconnected/shut-down transport reports ExecError::ConnectionLost immediately.
+        let (dead_tx, dead_rx) = unbounded_channel();
+        drop(dead_rx);
+        let dead_transport = SharedSshTransport::new(Arc::new(SharedTransportInner::new(
+            dead_tx,
+            crate::transport::Cancel::new(),
+            None,
+            "alice@127.0.0.1:22".to_owned(),
+            CLOSE_ACK_TIMEOUT,
+            "connection",
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        )));
+        let closed_err = runtime
+            .block_on(dead_transport.exec_bounded("fast-ping", None, Duration::from_secs(1), 1024))
+            .expect_err("closed transport must fail");
+        assert!(matches!(closed_err, ExecError::ConnectionLost(_)));
+
+        drop(transport);
+        server_task.abort();
     }
 }

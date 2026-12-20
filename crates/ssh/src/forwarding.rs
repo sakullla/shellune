@@ -13,19 +13,25 @@
 //! "listening" for a socket that is gone.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use russh::client::{self, ChannelOpenHandle};
 use russh::{Channel, ChannelOpenFailure};
 use shellune_core::{ForwardId, ForwardKind};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::session::Command;
+
+/// Minimum interval between throttled mid-transfer [`ForwardEvent::Stats`] reports (R6).
+const STATS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long a start may wait for the server or the configured target.
 const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -188,6 +194,19 @@ pub enum ForwardEvent {
         /// The start that was stopped.
         generation: u64,
     },
+    /// Throttled active connection and traffic byte counters for a listening rule (R6).
+    Stats {
+        /// The rule.
+        id: ForwardId,
+        /// The start this belongs to.
+        generation: u64,
+        /// Number of currently active relayed connections.
+        active_connections: usize,
+        /// Cumulative bytes sent from the local side into the SSH tunnel.
+        tx_bytes: u64,
+        /// Cumulative bytes received from the SSH tunnel to the local side.
+        rx_bytes: u64,
+    },
     /// The connection is gone. No rule on this link is listening any more.
     CarrierLost,
 }
@@ -306,6 +325,174 @@ struct GateInner {
     tasks: Vec<(ForwardId, JoinHandle<()>)>,
 }
 
+/// Per-rule live active connection and traffic byte tracker with throttled reporting (R6).
+struct ForwardStats {
+    id: ForwardId,
+    generation: u64,
+    events: UnboundedSender<ForwardEvent>,
+    alive: Arc<AtomicBool>,
+    active_connections: AtomicUsize,
+    tx_bytes: AtomicU64,
+    rx_bytes: AtomicU64,
+    last_emit: Mutex<Option<Instant>>,
+    emit_interval: Duration,
+}
+
+impl ForwardStats {
+    fn new(
+        id: ForwardId,
+        generation: u64,
+        events: UnboundedSender<ForwardEvent>,
+        alive: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Self::with_interval(id, generation, events, alive, STATS_EMIT_INTERVAL)
+    }
+
+    fn with_interval(
+        id: ForwardId,
+        generation: u64,
+        events: UnboundedSender<ForwardEvent>,
+        alive: Arc<AtomicBool>,
+        emit_interval: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            generation,
+            events,
+            alive,
+            active_connections: AtomicUsize::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            last_emit: Mutex::new(None),
+            emit_interval,
+        })
+    }
+
+    fn deactivate(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
+
+    fn enter(self: &Arc<Self>) -> ActiveConnectionGuard {
+        self.active_connections.fetch_add(1, Ordering::SeqCst);
+        self.emit_now();
+        ActiveConnectionGuard {
+            stats: Arc::clone(self),
+        }
+    }
+
+    fn record_tx(&self, bytes: u64) {
+        if bytes > 0 {
+            self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.maybe_emit();
+        }
+    }
+
+    fn record_rx(&self, bytes: u64) {
+        if bytes > 0 {
+            self.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.maybe_emit();
+        }
+    }
+
+    fn maybe_emit(&self) {
+        if !self.alive.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        let should_emit = match self.last_emit.lock() {
+            Ok(mut last) => match *last {
+                Some(prev) if now.saturating_duration_since(prev) < self.emit_interval => false,
+                _ => {
+                    *last = Some(now);
+                    true
+                }
+            },
+            Err(_) => false,
+        };
+        if should_emit {
+            self.send_snapshot();
+        }
+    }
+
+    fn emit_now(&self) {
+        if !self.alive.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut last) = self.last_emit.lock() {
+            *last = Some(Instant::now());
+        }
+        self.send_snapshot();
+    }
+
+    fn send_snapshot(&self) {
+        let _ = self.events.send(ForwardEvent::Stats {
+            id: self.id,
+            generation: self.generation,
+            active_connections: self.active_connections.load(Ordering::SeqCst),
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+        });
+    }
+}
+
+struct ActiveConnectionGuard {
+    stats: Arc<ForwardStats>,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.stats.active_connections.fetch_sub(1, Ordering::SeqCst);
+        self.stats.emit_now();
+    }
+}
+
+struct CountingStream<S> {
+    inner: S,
+    stats: Arc<ForwardStats>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0 {
+                self.stats.record_tx(delta as u64);
+            }
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &poll
+            && *written > 0
+        {
+            self.stats.record_rx(*written as u64);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// One remote listen the handler may accept a channel for.
 #[derive(Clone)]
 pub(crate) struct InboundRule {
@@ -322,6 +509,7 @@ pub(crate) struct InboundRule {
     /// Local target port.
     pub target_port: u16,
     alive: Arc<AtomicBool>,
+    stats: Arc<ForwardStats>,
 }
 
 impl ForwardGate {
@@ -441,10 +629,12 @@ struct Job {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     bridges: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    stats: Arc<ForwardStats>,
 }
 
 impl Job {
     fn shutdown(self) {
+        self.stats.deactivate();
         let _ = self.stop.send(true);
         self.task.abort();
         if let Ok(mut bridges) = self.bridges.lock() {
@@ -689,6 +879,13 @@ impl ForwardLoop {
                 });
             }
         };
+        let alive = Arc::new(AtomicBool::new(true));
+        let stats = ForwardStats::new(
+            spec.id,
+            spec.generation,
+            self.events.clone(),
+            Arc::clone(&alive),
+        );
         self.gate.install(InboundRule {
             id: spec.id,
             generation: spec.generation,
@@ -696,7 +893,8 @@ impl ForwardLoop {
             listen_port: port,
             target_host,
             target_port,
-            alive: Arc::new(AtomicBool::new(true)),
+            alive,
+            stats: Arc::clone(&stats),
         });
         let (stop, _stop_rx) = watch::channel(false);
         self.jobs.insert(
@@ -707,6 +905,7 @@ impl ForwardLoop {
                 stop,
                 task: tokio::spawn(std::future::pending()),
                 bridges: Arc::new(Mutex::new(Vec::new())),
+                stats,
             },
         );
         let _ = self.events.send(ForwardEvent::Listening {
@@ -732,6 +931,8 @@ impl ForwardLoop {
         let events = self.events.clone();
         let id = spec.id;
         let generation = spec.generation;
+        let alive = Arc::new(AtomicBool::new(true));
+        let stats = ForwardStats::new(id, generation, events.clone(), alive);
         let bound = listener.local_addr().ok();
         let bound_port = bound.map(|addr| addr.port()).unwrap_or(spec.listen_port);
         let bound_host = spec.listen_host.clone();
@@ -741,6 +942,7 @@ impl ForwardLoop {
             open,
             events,
             bridges.clone(),
+            Arc::clone(&stats),
             id,
             generation,
             target,
@@ -754,6 +956,7 @@ impl ForwardLoop {
                 stop,
                 task,
                 bridges,
+                stats,
             },
         );
         let _ = self.events.send(ForwardEvent::Listening {
@@ -841,6 +1044,7 @@ pub(crate) async fn open_inbound(
     reply.accept().await;
     let events = gate.events.clone();
     let alive = Arc::clone(&rule.alive);
+    let stats = Arc::clone(&rule.stats);
     let id = rule.id;
     let generation = rule.generation;
     let target_host = rule.target_host.clone();
@@ -850,7 +1054,7 @@ pub(crate) async fn open_inbound(
             return;
         }
         match TcpStream::connect(socket_text(&target_host, target_port)).await {
-            Ok(stream) => relay(stream, channel).await,
+            Ok(stream) => relay(stream, channel, stats).await,
             Err(error) => {
                 let _ = events.send(ForwardEvent::AttemptFailed {
                     id,
@@ -1010,6 +1214,7 @@ async fn accept_loop(
     open: UnboundedSender<Command>,
     events: UnboundedSender<ForwardEvent>,
     bridges: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    stats: Arc<ForwardStats>,
     id: ForwardId,
     generation: u64,
     target: Option<(String, u16)>,
@@ -1039,6 +1244,7 @@ async fn accept_loop(
                     peer,
                     open.clone(),
                     events.clone(),
+                    Arc::clone(&stats),
                     id,
                     generation,
                     target.clone(),
@@ -1059,6 +1265,7 @@ async fn handle_accepted_connection(
     peer: std::net::SocketAddr,
     open: UnboundedSender<Command>,
     events: UnboundedSender<ForwardEvent>,
+    stats: Arc<ForwardStats>,
     id: ForwardId,
     generation: u64,
     target: Option<(String, u16)>,
@@ -1113,7 +1320,7 @@ async fn handle_accepted_connection(
             if dynamic {
                 let _ = socks_reply(&mut stream, socks_version, true).await;
             }
-            relay(stream, channel).await;
+            relay(stream, channel, stats).await;
         }
         Err(error) => {
             if dynamic {
@@ -1128,10 +1335,23 @@ async fn handle_accepted_connection(
     }
 }
 
-async fn relay(mut local: TcpStream, channel: Channel<client::Msg>) {
-    let mut remote = channel.into_stream();
-    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
-    let _ = local.shutdown().await;
+async fn relay(local: TcpStream, channel: Channel<client::Msg>, stats: Arc<ForwardStats>) {
+    let remote = channel.into_stream();
+    relay_streams(local, remote, stats).await;
+}
+
+async fn relay_streams<L, R>(local: L, mut remote: R, stats: Arc<ForwardStats>)
+where
+    L: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+{
+    let _active = stats.enter();
+    let mut counted = CountingStream {
+        inner: local,
+        stats,
+    };
+    let _ = tokio::io::copy_bidirectional(&mut counted, &mut remote).await;
+    let _ = counted.inner.shutdown().await;
 }
 
 async fn socks_target(stream: &mut TcpStream) -> Result<((String, u16), u8), String> {
@@ -1307,14 +1527,19 @@ mod tests {
     use super::*;
 
     fn rule(host: &str, port: u16) -> InboundRule {
+        let id = ForwardId::new();
+        let (events, _rx) = unbounded_channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let stats = ForwardStats::new(id, 1, events, Arc::clone(&alive));
         InboundRule {
-            id: ForwardId::new(),
+            id,
             generation: 1,
             listen_host: host.to_owned(),
             listen_port: port,
             target_host: "127.0.0.1".to_owned(),
             target_port: 80,
-            alive: Arc::new(AtomicBool::new(true)),
+            alive,
+            stats,
         }
     }
 
@@ -1395,13 +1620,21 @@ mod tests {
             let (open_tx, mut open_rx) = unbounded_channel();
             let (event_tx, _event_rx) = unbounded_channel();
             let bridges = Arc::new(Mutex::new(Vec::new()));
+            let rule_id = ForwardId::new();
+            let stats = ForwardStats::new(
+                rule_id,
+                1,
+                event_tx.clone(),
+                Arc::new(AtomicBool::new(true)),
+            );
             let task = tokio::spawn(accept_loop(
                 listener,
                 stop_rx,
                 open_tx,
                 event_tx,
                 Arc::clone(&bridges),
-                ForwardId::new(),
+                stats,
+                rule_id,
                 1,
                 None,
                 true,
@@ -1493,6 +1726,106 @@ mod tests {
                 .expect_err("oversized SOCKS4 user id must fail");
             assert!(err.contains("too long"), "{err}");
             let _ = client.await;
+        });
+    }
+
+    #[test]
+    fn relay_tracks_active_connections_and_throttles_traffic_stats() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let id = ForwardId::new();
+            let (event_tx, mut event_rx) = unbounded_channel();
+            let stats = ForwardStats::with_interval(
+                id,
+                4,
+                event_tx,
+                Arc::new(AtomicBool::new(true)),
+                Duration::from_millis(500),
+            );
+
+            let (mut local_client_1, local_relay_1) = tokio::io::duplex(4096);
+            let (mut remote_peer_1, remote_relay_1) = tokio::io::duplex(4096);
+            let relay_1 = tokio::spawn(relay_streams(
+                local_relay_1,
+                remote_relay_1,
+                Arc::clone(&stats),
+            ));
+
+            let (mut local_client_2, local_relay_2) = tokio::io::duplex(4096);
+            let (mut remote_peer_2, remote_relay_2) = tokio::io::duplex(4096);
+            let relay_2 = tokio::spawn(relay_streams(
+                local_relay_2,
+                remote_relay_2,
+                Arc::clone(&stats),
+            ));
+
+            // Burst many small writes rapidly on both concurrent connections; throttling
+            // keeps mid-transfer Stats events bounded while byte totals stay exact.
+            for _ in 0..20 {
+                local_client_1.write_all(b"ping-12345").await.unwrap(); // 10 B each -> 200 B tx
+            }
+            let mut got_1 = vec![0u8; 200];
+            remote_peer_1.read_exact(&mut got_1).await.unwrap();
+            remote_peer_1.write_all(&vec![b'R'; 350]).await.unwrap(); // 350 B rx
+            let mut rx_1 = vec![0u8; 350];
+            local_client_1.read_exact(&mut rx_1).await.unwrap();
+
+            local_client_2.write_all(&[b'T'; 120]).await.unwrap(); // 120 B tx
+            let mut got_2 = vec![0u8; 120];
+            remote_peer_2.read_exact(&mut got_2).await.unwrap();
+            remote_peer_2.write_all(&[b'S'; 80]).await.unwrap(); // 80 B rx
+            let mut rx_2 = vec![0u8; 80];
+            local_client_2.read_exact(&mut rx_2).await.unwrap();
+
+            assert_eq!(stats.active_connections.load(Ordering::SeqCst), 2);
+
+            drop(local_client_1);
+            drop(remote_peer_1);
+            drop(local_client_2);
+            drop(remote_peer_2);
+            relay_1.await.expect("relay 1 finishes");
+            relay_2.await.expect("relay 2 finishes");
+
+            let mut events = Vec::new();
+            while let Ok(ev) = event_rx.try_recv() {
+                events.push(ev);
+            }
+            assert!(
+                events.len() <= 6,
+                "throttling must prevent per-packet flooding, got {} events: {events:?}",
+                events.len()
+            );
+            assert!(
+                events.iter().any(|ev| matches!(
+                    ev,
+                    ForwardEvent::Stats {
+                        id: ev_id,
+                        generation: 4,
+                        active_connections: 2,
+                        ..
+                    } if *ev_id == id
+                )),
+                "expected active_connections == 2 during concurrent relays: {events:?}"
+            );
+            assert_eq!(
+                events.last(),
+                Some(&ForwardEvent::Stats {
+                    id,
+                    generation: 4,
+                    active_connections: 0,
+                    tx_bytes: 320,
+                    rx_bytes: 430,
+                })
+            );
+
+            // Once deactivated (on stop/shutdown), no further Stats events are emitted.
+            stats.deactivate();
+            stats.record_tx(100);
+            stats.emit_now();
+            assert!(event_rx.try_recv().is_err());
         });
     }
 }

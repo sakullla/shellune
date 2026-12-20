@@ -17,7 +17,9 @@
 //! Requests and answers are the domain values from shellune-core, which is what lets
 //! the browser's state machine be tested without a server at all.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config, SftpSession};
@@ -27,10 +29,12 @@ use shellune_core::{
     MutationAction, MutationOutcome, MutationStep, is_single_name, join_path, normalize_path,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 use crate::session::Command;
+use crate::transport::Cancel;
 
 /// Chunk size for temp-file download/upload operations (64 KiB).
 const FILE_OP_CHUNK: usize = 64 * 1024;
@@ -40,6 +44,12 @@ pub const DEFAULT_LIST_DIR_LIMIT: usize = 500;
 
 /// Default maximum byte budget for [`SftpClient::read_text_file`] (256 KiB, R7).
 pub const DEFAULT_READ_TEXT_MAX_BYTES: usize = 256 * 1024;
+
+/// Default maximum byte budget for text/Markdown/JSON/CSV SFTP read-only previews (2 MiB, R4).
+pub const DEFAULT_PREVIEW_TEXT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default maximum byte budget for image SFTP read-only previews (10 MiB, R4).
+pub const DEFAULT_PREVIEW_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// The subsystem name a directory listing needs.
 pub const SFTP_SUBSYSTEM: &str = "sftp";
@@ -93,6 +103,19 @@ pub struct SftpTextRead {
     pub total_bytes: u64,
     /// Whether the file was larger than the requested byte limit.
     pub truncated: bool,
+}
+
+/// Bounded raw file content returned by [`SftpClient::read_bytes_bounded`] (R4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpBytesRead {
+    /// Remote file path read.
+    pub path: String,
+    /// Raw file bytes read (always `<= max_bytes`).
+    pub bytes: Vec<u8>,
+    /// Total file size reported by the server (or at least `bytes.len()`).
+    pub total_bytes: u64,
+    /// Remote metadata snapshot observed for the resolved regular file target.
+    pub meta: RemoteFileMeta,
 }
 
 /// Outcome of writing UTF-8 text to a remote file via [`SftpClient::write_text_file`] (R7).
@@ -330,6 +353,117 @@ impl SftpClient {
             bytes_read,
             total_bytes,
             truncated,
+        })
+    }
+
+    /// Reads up to `max_bytes` raw bytes from a remote regular file for image/binary preview (R4).
+    ///
+    /// Inspects `symlink_metadata` and target `metadata` so symlinks to regular files are
+    /// followed safely while directories, broken symlinks, and special files (FIFOs/devices)
+    /// are rejected. Files larger than `max_bytes` are refused before downloading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrowseFailure::Refused`] if the file is not a regular file or exceeds
+    /// `max_bytes`, or another [`BrowseFailure`] on missing-path, permission, or transport errors.
+    pub async fn read_bytes_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<SftpBytesRead, BrowseFailure> {
+        self.read_bytes_bounded_inner(path, max_bytes, None).await
+    }
+
+    /// Reads up to `max_bytes` raw bytes from a remote regular file with cooperative
+    /// cancellation (R4).
+    ///
+    /// Firing `cancel` aborts the read promptly without waiting for the remaining bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrowseFailure::Refused`] when cancelled, oversized, or not a regular file,
+    /// or another [`BrowseFailure`] on SFTP/transport failure.
+    pub async fn read_bytes_bounded_cancellable(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        cancel: &Cancel,
+    ) -> Result<SftpBytesRead, BrowseFailure> {
+        self.read_bytes_bounded_inner(path, max_bytes, Some(cancel))
+            .await
+    }
+
+    async fn read_bytes_bounded_inner(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        cancel: Option<&Cancel>,
+    ) -> Result<SftpBytesRead, BrowseFailure> {
+        validate_non_empty_path(path, "remote path")?;
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Err(BrowseFailure::Refused {
+                reason: "preview cancelled".to_owned(),
+            });
+        }
+        let (metadata, _is_symlink) = inspect_regular_file_target(&self.session, path).await?;
+        let meta = meta_from_sftp(&metadata);
+        if meta.size > max_bytes as u64 {
+            return Err(BrowseFailure::Refused {
+                reason: format!(
+                    "{path} ({} bytes) exceeds the preview limit of {max_bytes} bytes",
+                    meta.size
+                ),
+            });
+        }
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Err(BrowseFailure::Refused {
+                reason: "preview cancelled".to_owned(),
+            });
+        }
+        let mut remote = self
+            .session
+            .open(path)
+            .await
+            .map_err(|error| describe(&error, path))?;
+        let mut bytes = Vec::with_capacity((meta.size as usize).min(max_bytes).min(FILE_OP_CHUNK));
+        let mut chunk = vec![0u8; FILE_OP_CHUNK];
+        loop {
+            let read_result = tokio::select! {
+                biased;
+                () = async {
+                    if let Some(cancel) = cancel {
+                        cancel.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    return Err(BrowseFailure::Refused {
+                        reason: "preview cancelled".to_owned(),
+                    });
+                }
+                res = remote.read(&mut chunk) => res,
+            };
+            let read = read_result.map_err(|error| BrowseFailure::ConnectionLost {
+                reason: error.to_string(),
+            })?;
+            if read == 0 {
+                break;
+            }
+            if bytes.len().saturating_add(read) > max_bytes {
+                return Err(BrowseFailure::Refused {
+                    reason: format!(
+                        "{path} exceeded the preview limit of {max_bytes} bytes while reading"
+                    ),
+                });
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let total_bytes = meta.size.max(bytes.len() as u64);
+        Ok(SftpBytesRead {
+            path: path.to_owned(),
+            bytes,
+            total_bytes,
+            meta,
         })
     }
 
@@ -1001,6 +1135,50 @@ pub enum FileOpResponse {
     },
 }
 
+/// Shared cancellation registry for queued or in-flight [`FileOpRequest`]s (R4).
+#[derive(Default)]
+struct OpCancelRegistry {
+    cancelled: Mutex<HashSet<u64>>,
+    notify: Notify,
+}
+
+impl OpCancelRegistry {
+    fn cancel(&self, request: u64) {
+        if let Ok(mut guard) = self.cancelled.lock() {
+            guard.insert(request);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self, request: u64) -> bool {
+        self.cancelled
+            .lock()
+            .is_ok_and(|guard| guard.contains(&request))
+    }
+
+    fn finish(&self, request: u64) {
+        if let Ok(mut guard) = self.cancelled.lock() {
+            guard.remove(&request);
+        }
+    }
+
+    async fn cancelled(&self, request: u64) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        loop {
+            notified.as_mut().enable();
+            if self.is_cancelled(request) {
+                return;
+            }
+            notified.as_mut().await;
+            if self.is_cancelled(request) {
+                return;
+            }
+            notified.set(self.notify.notified());
+        }
+    }
+}
+
 /// The connection thread's side of the file browser and SFTP file operations.
 ///
 /// The session builds it before the connection exists, so the browser's channels are
@@ -1014,6 +1192,8 @@ pub(crate) struct Wiring {
     pub op_requests: UnboundedReceiver<FileOpRequest>,
     /// File-create and temp-edit responses.
     pub op_responses: UnboundedSender<FileOpResponse>,
+    /// Shared cancellation registry for queued/in-flight file operations.
+    op_cancels: Arc<OpCancelRegistry>,
 }
 
 /// Creates a connected `(FileLink, Wiring)` pair for one SSH connection.
@@ -1022,11 +1202,13 @@ pub(crate) fn channel() -> (FileLink, Wiring) {
     let (responses_tx, responses_rx) = unbounded_channel();
     let (op_requests_tx, op_requests_rx) = unbounded_channel();
     let (op_responses_tx, op_responses_rx) = unbounded_channel();
+    let op_cancels = Arc::new(OpCancelRegistry::default());
     let link = FileLink {
         requests: requests_tx,
         responses: responses_rx,
         op_requests: op_requests_tx,
         op_responses: op_responses_rx,
+        op_cancels: Arc::clone(&op_cancels),
         closed: false,
     };
     let wiring = Wiring {
@@ -1034,6 +1216,7 @@ pub(crate) fn channel() -> (FileLink, Wiring) {
         responses: responses_tx,
         op_requests: op_requests_rx,
         op_responses: op_responses_tx,
+        op_cancels,
     };
     (link, wiring)
 }
@@ -1048,6 +1231,7 @@ pub struct FileLink {
     responses: UnboundedReceiver<BrowseResponse>,
     op_requests: UnboundedSender<FileOpRequest>,
     op_responses: UnboundedReceiver<FileOpResponse>,
+    op_cancels: Arc<OpCancelRegistry>,
     closed: bool,
 }
 
@@ -1065,8 +1249,15 @@ impl FileLink {
             responses,
             op_requests,
             op_responses,
+            op_cancels: Arc::new(OpCancelRegistry::default()),
             closed: false,
         }
+    }
+
+    /// Requests cancellation of a queued or in-flight [`FileOpRequest`] identified by
+    /// `request` (e.g. when closing a preview or switching connections, R4).
+    pub fn cancel_op(&mut self, request: u64) {
+        self.op_cancels.cancel(request);
     }
 
     /// Asks for something, returning whether the request reached the connection.
@@ -1138,6 +1329,7 @@ pub(crate) async fn serve(wiring: Wiring, commands: UnboundedSender<Command>) {
         responses,
         mut op_requests,
         op_responses,
+        op_cancels,
     } = wiring;
     let mut session: Option<SftpSession> = None;
     let mut browse_open = true;
@@ -1166,7 +1358,7 @@ pub(crate) async fn serve(wiring: Wiring, commands: UnboundedSender<Command>) {
                     ops_open = false;
                     continue;
                 };
-                let response = answer_op(&mut session, &commands, op).await;
+                let response = answer_op(&mut session, &commands, &op_cancels, op).await;
                 if op_responses.send(response).is_err() {
                     ops_open = false;
                 }
@@ -1181,9 +1373,19 @@ pub(crate) async fn serve(wiring: Wiring, commands: UnboundedSender<Command>) {
 async fn answer_op(
     session: &mut Option<SftpSession>,
     commands: &UnboundedSender<Command>,
+    op_cancels: &OpCancelRegistry,
     request: FileOpRequest,
 ) -> FileOpResponse {
     let number = request.request();
+    if op_cancels.is_cancelled(number) {
+        op_cancels.finish(number);
+        return FileOpResponse::Failed {
+            request: number,
+            failure: BrowseFailure::Refused {
+                reason: "operation cancelled".to_owned(),
+            },
+        };
+    }
     let result = match request {
         FileOpRequest::CreateEmptyFile {
             directory, name, ..
@@ -1198,7 +1400,15 @@ async fn answer_op(
             ..
         } => match open_session(session, commands).await {
             Ok(sftp) => {
-                download_to_temp(sftp, remote_path, local_temp_path, max_bytes, number).await
+                download_to_temp(
+                    sftp,
+                    remote_path,
+                    local_temp_path,
+                    max_bytes,
+                    number,
+                    op_cancels,
+                )
+                .await
             }
             Err(failure) => Err(failure),
         },
@@ -1215,6 +1425,7 @@ async fn answer_op(
             Err(failure) => Err(failure),
         },
     };
+    op_cancels.finish(number);
     if result
         .as_ref()
         .err()
@@ -1267,22 +1478,81 @@ fn meta_from_sftp(metadata: &russh_sftp::client::fs::Metadata) -> RemoteFileMeta
     }
 }
 
+/// Validates that `metadata` describes a regular file (not a directory, symlink, FIFO,
+/// socket, or device node).
+fn validate_regular_file_metadata(
+    metadata: &russh_sftp::client::fs::Metadata,
+    remote_path: &str,
+    via_symlink: bool,
+) -> Result<(), BrowseFailure> {
+    let subject = if via_symlink {
+        format!("symbolic link target of {remote_path}")
+    } else {
+        remote_path.to_owned()
+    };
+    match metadata.file_type() {
+        FileType::File => Ok(()),
+        FileType::Dir => Err(BrowseFailure::Refused {
+            reason: format!("{subject} is a directory"),
+        }),
+        FileType::Symlink => Err(BrowseFailure::Refused {
+            reason: format!("{subject} is a symbolic link rather than a regular file"),
+        }),
+        FileType::Other => {
+            if metadata.permissions.is_none() {
+                // Minimal SFTP servers occasionally omit POSIX mode bits altogether;
+                // only reject when mode bits prove the target is a special file.
+                Ok(())
+            } else {
+                Err(BrowseFailure::Refused {
+                    reason: format!("{subject} is not a regular file"),
+                })
+            }
+        }
+    }
+}
+
+/// Inspects `remote_path` using `symlink_metadata` first, then follows symlinks with
+/// `metadata` to verify the resolved target is an existing regular file (R3, R4).
+///
+/// Returns `(resolved_target_metadata, is_symlink)`.
+async fn inspect_regular_file_target(
+    session: &SftpSession,
+    remote_path: &str,
+) -> Result<(russh_sftp::client::fs::Metadata, bool), BrowseFailure> {
+    let link_meta = session
+        .symlink_metadata(remote_path)
+        .await
+        .map_err(|error| describe(&error, remote_path))?;
+    if link_meta.file_type() == FileType::Symlink {
+        let target_meta = session
+            .metadata(remote_path)
+            .await
+            .map_err(|error| match error {
+                SftpError::Status(status) if status.status_code == StatusCode::NoSuchFile => {
+                    BrowseFailure::Refused {
+                        reason: format!("{remote_path} is a broken symbolic link"),
+                    }
+                }
+                other => describe(&other, remote_path),
+            })?;
+        validate_regular_file_metadata(&target_meta, remote_path, true)?;
+        Ok((target_meta, true))
+    } else {
+        validate_regular_file_metadata(&link_meta, remote_path, false)?;
+        Ok((link_meta, false))
+    }
+}
+
 async fn download_to_temp(
     session: &SftpSession,
     remote_path: String,
     local_temp_path: PathBuf,
     max_bytes: Option<u64>,
     request: u64,
+    op_cancels: &OpCancelRegistry,
 ) -> Result<FileOpResponse, BrowseFailure> {
-    let metadata = session
-        .metadata(&remote_path)
-        .await
-        .map_err(|error| describe(&error, &remote_path))?;
-    if metadata.is_dir() {
-        return Err(BrowseFailure::Refused {
-            reason: format!("{remote_path} is a directory"),
-        });
-    }
+    let (metadata, _is_symlink) = inspect_regular_file_target(session, &remote_path).await?;
     let meta = meta_from_sftp(&metadata);
     if let Some(limit) = max_bytes
         && meta.size > limit
@@ -1292,6 +1562,11 @@ async fn download_to_temp(
                 "{remote_path} ({} bytes) exceeds the limit of {limit} bytes",
                 meta.size
             ),
+        });
+    }
+    if op_cancels.is_cancelled(request) {
+        return Err(BrowseFailure::Refused {
+            reason: "operation cancelled".to_owned(),
         });
     }
     if let Some(parent) = local_temp_path.parent()
@@ -1315,12 +1590,20 @@ async fn download_to_temp(
     let mut buf = vec![0u8; FILE_OP_CHUNK];
     let mut copied: u64 = 0;
     loop {
-        let read = remote
-            .read(&mut buf)
-            .await
-            .map_err(|error| BrowseFailure::ConnectionLost {
-                reason: error.to_string(),
-            })?;
+        let read_result = tokio::select! {
+            biased;
+            () = op_cancels.cancelled(request) => {
+                drop(local);
+                let _ = tokio::fs::remove_file(&local_temp_path).await;
+                return Err(BrowseFailure::Refused {
+                    reason: "operation cancelled".to_owned(),
+                });
+            }
+            res = remote.read(&mut buf) => res,
+        };
+        let read = read_result.map_err(|error| BrowseFailure::ConnectionLost {
+            reason: error.to_string(),
+        })?;
         if read == 0 {
             break;
         }
@@ -1363,15 +1646,7 @@ async fn upload_from_temp(
     force: bool,
     request: u64,
 ) -> Result<FileOpResponse, BrowseFailure> {
-    let current = session
-        .metadata(&remote_path)
-        .await
-        .map_err(|error| describe(&error, &remote_path))?;
-    if current.is_dir() {
-        return Err(BrowseFailure::Refused {
-            reason: format!("{remote_path} is a directory"),
-        });
-    }
+    let (current, is_symlink) = inspect_regular_file_target(session, &remote_path).await?;
     let actual = meta_from_sftp(&current);
     if !force && remote_file_changed(&expected, &actual) {
         return Ok(FileOpResponse::Conflict {
@@ -1386,11 +1661,15 @@ async fn upload_from_temp(
         .map_err(|error| BrowseFailure::Refused {
             reason: format!("could not read local temp file: {error}"),
         })?;
+    // For symlinks (and existing regular files), open with WRITE | TRUNCATE without
+    // unlinking so the symlink itself is preserved and only its regular target is updated.
+    let flags = if is_symlink {
+        OpenFlags::WRITE | OpenFlags::TRUNCATE
+    } else {
+        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+    };
     let mut remote = session
-        .open_with_flags(
-            &remote_path,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
+        .open_with_flags(&remote_path, flags)
         .await
         .map_err(|error| describe(&error, &remote_path))?;
     let mut buf = vec![0u8; FILE_OP_CHUNK];
@@ -3127,6 +3406,278 @@ mod tests {
                     .list_dir("does_not_exist", DEFAULT_LIST_DIR_LIMIT)
                     .await,
                 Err(BrowseFailure::NotFound { .. })
+            ));
+
+            client.close().await.expect("close sftp");
+        });
+
+        drop(transport);
+        session.close();
+        server.task.abort();
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn validate_regular_file_metadata_rejects_directories_symlinks_and_special_files() {
+        let regular = FileAttributes {
+            permissions: Some(0o100644),
+            ..FileAttributes::empty()
+        };
+        assert!(validate_regular_file_metadata(&regular, "/tmp/a.txt", false).is_ok());
+
+        let dir = FileAttributes {
+            permissions: Some(0o040755),
+            ..FileAttributes::empty()
+        };
+        assert!(matches!(
+            validate_regular_file_metadata(&dir, "/tmp/dir", false),
+            Err(BrowseFailure::Refused { .. })
+        ));
+
+        let fifo = FileAttributes {
+            permissions: Some(0o010644),
+            ..FileAttributes::empty()
+        };
+        assert!(matches!(
+            validate_regular_file_metadata(&fifo, "/tmp/pipe", true),
+            Err(BrowseFailure::Refused { reason }) if reason.contains("not a regular file")
+        ));
+
+        let unknown_mode = FileAttributes::empty();
+        assert!(validate_regular_file_metadata(&unknown_mode, "/tmp/no-mode", false).is_ok());
+    }
+
+    #[test]
+    fn sftp_external_edit_preserves_symlinks_rejects_non_regular_and_supports_bounded_preview_cancel()
+     {
+        use std::time::{Duration, Instant};
+
+        use crate::{ConnectRequest, PtySize, RemoteEvent, RemoteSession};
+        use shellune_core::AuthMethod;
+
+        let Some(sftp_bin) = find_sftp_server_binary() else {
+            eprintln!("SKIPPED sftp symlink/preview test: sftp-server binary not found");
+            return;
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let work_dir = std::env::temp_dir().join(format!("sl-sftp-{short_id}"));
+        std::fs::create_dir_all(&work_dir).expect("create work_dir");
+        let target_file = work_dir.join("real.conf");
+        std::fs::write(&target_file, "initial=1\n").expect("write target");
+        let subdir = work_dir.join("sub");
+        std::fs::create_dir_all(&subdir).expect("create subdir");
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01];
+        let image_file = work_dir.join("preview.png");
+        std::fs::write(&image_file, &png_bytes).expect("write image");
+        let big_file = work_dir.join("big.bin");
+        std::fs::write(&big_file, vec![0xAB; 4096]).expect("write big");
+
+        #[cfg(unix)]
+        let (link_file, link_dir, broken_link, socket_path, _sock_listener) = {
+            let link_file = work_dir.join("conf.link");
+            std::os::unix::fs::symlink(&target_file, &link_file).expect("symlink file");
+            let link_dir = work_dir.join("dir.link");
+            std::os::unix::fs::symlink(&subdir, &link_dir).expect("symlink dir");
+            let broken_link = work_dir.join("broken.link");
+            std::os::unix::fs::symlink(work_dir.join("missing.txt"), &broken_link)
+                .expect("broken symlink");
+            let socket_path = work_dir.join("s.sock");
+            let listener =
+                std::os::unix::net::UnixListener::bind(&socket_path).expect("bind unix socket");
+            (link_file, link_dir, broken_link, socket_path, listener)
+        };
+
+        let server = start_in_process_sftp_server_in_dir(
+            &runtime,
+            Some(sftp_bin),
+            89,
+            Some(work_dir.clone()),
+        );
+        let mut session = RemoteSession::connect(
+            ConnectRequest::new(
+                "127.0.0.1",
+                server.port,
+                "alice",
+                AuthMethod::password("test"),
+                PtySize::default(),
+                server.known,
+            )
+            .without_shell(),
+        );
+        let mut file_link = session.take_file_link().expect("take file link");
+        let transport = session.shared_transport().expect("shared transport");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut connected = false;
+            for event in session.drain() {
+                match event {
+                    RemoteEvent::Connected => connected = true,
+                    RemoteEvent::Failed(err) => panic!("session failed: {err}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for connect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let wait_op = |link: &mut FileLink| -> FileOpResponse {
+            let limit = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(resp) = link.drain_ops().into_iter().next() {
+                    return resp;
+                }
+                assert!(
+                    Instant::now() < limit,
+                    "timed out waiting for FileOpResponse"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            // 1. Download & upload through a symlink updates target while preserving the symlink.
+            let temp_edit = work_dir.join("local-edit.tmp");
+            assert!(file_link.send_op(FileOpRequest::DownloadToTemp {
+                request: 1,
+                remote_path: link_file.to_string_lossy().into_owned(),
+                local_temp_path: temp_edit.clone(),
+                max_bytes: Some(1024 * 1024),
+            }));
+            let meta = match wait_op(&mut file_link) {
+                FileOpResponse::DownloadedToTemp {
+                    request: 1, meta, ..
+                } => meta,
+                other => panic!("expected DownloadedToTemp, got {other:?}"),
+            };
+            assert_eq!(std::fs::read_to_string(&temp_edit).unwrap(), "initial=1\n");
+
+            std::fs::write(&temp_edit, "updated=2\n").expect("modify temp file");
+            assert!(file_link.send_op(FileOpRequest::UploadFromTemp {
+                request: 2,
+                local_temp_path: temp_edit.clone(),
+                remote_path: link_file.to_string_lossy().into_owned(),
+                expected: meta.clone(),
+                force: false,
+            }));
+            match wait_op(&mut file_link) {
+                FileOpResponse::UploadedFromTemp { request: 2, .. } => {}
+                other => panic!("expected UploadedFromTemp, got {other:?}"),
+            }
+            assert!(
+                std::fs::symlink_metadata(&link_file)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "upload through symlink must preserve the symlink entry itself"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target_file).unwrap(),
+                "updated=2\n"
+            );
+
+            // 2. Refuse symlink-to-directory, broken symlink, and Unix socket on both download & upload.
+            for (req_id, bad_path) in [
+                (3u64, &link_dir),
+                (4u64, &broken_link),
+                (5u64, &socket_path),
+            ] {
+                let bad_str = bad_path.to_string_lossy().into_owned();
+                let dl_temp = work_dir.join(format!("bad-{req_id}.tmp"));
+                assert!(file_link.send_op(FileOpRequest::DownloadToTemp {
+                    request: req_id,
+                    remote_path: bad_str.clone(),
+                    local_temp_path: dl_temp,
+                    max_bytes: Some(1024),
+                }));
+                assert!(
+                    matches!(
+                        wait_op(&mut file_link),
+                        FileOpResponse::Failed {
+                            request,
+                            failure: BrowseFailure::Refused { .. }
+                        } if request == req_id
+                    ),
+                    "DownloadToTemp must refuse non-regular path {bad_str}"
+                );
+
+                let up_id = req_id + 10;
+                assert!(file_link.send_op(FileOpRequest::UploadFromTemp {
+                    request: up_id,
+                    local_temp_path: temp_edit.clone(),
+                    remote_path: bad_str.clone(),
+                    expected: meta.clone(),
+                    force: true,
+                }));
+                assert!(
+                    matches!(
+                        wait_op(&mut file_link),
+                        FileOpResponse::Failed {
+                            request,
+                            failure: BrowseFailure::Refused { .. }
+                        } if request == up_id
+                    ),
+                    "UploadFromTemp must refuse non-regular path {bad_str}"
+                );
+            }
+        }
+
+        // 3. FileLink::cancel_op cancels queued DownloadToTemp cleanly without writing file.
+        let cancelled_temp = work_dir.join("cancelled.tmp");
+        file_link.cancel_op(99);
+        assert!(file_link.send_op(FileOpRequest::DownloadToTemp {
+            request: 99,
+            remote_path: image_file.to_string_lossy().into_owned(),
+            local_temp_path: cancelled_temp.clone(),
+            max_bytes: Some(DEFAULT_PREVIEW_IMAGE_MAX_BYTES as u64),
+        }));
+        assert!(matches!(
+            wait_op(&mut file_link),
+            FileOpResponse::Failed {
+                request: 99,
+                failure: BrowseFailure::Refused { ref reason }
+            } if reason.contains("cancelled")
+        ));
+        assert!(!cancelled_temp.exists());
+
+        // 4. SftpClient::read_bytes_bounded & cancellation for image previews.
+        runtime.block_on(async {
+            let client = transport.open_sftp().await.expect("open sftp");
+
+            let read = client
+                .read_bytes_bounded(
+                    &image_file.to_string_lossy(),
+                    DEFAULT_PREVIEW_IMAGE_MAX_BYTES,
+                )
+                .await
+                .expect("read png bytes");
+            assert_eq!(read.bytes, png_bytes);
+            assert_eq!(read.total_bytes, png_bytes.len() as u64);
+
+            let oversized = client
+                .read_bytes_bounded(&big_file.to_string_lossy(), 1024)
+                .await;
+            assert!(matches!(oversized, Err(BrowseFailure::Refused { .. })));
+
+            let cancel = Cancel::new();
+            cancel.fire();
+            let cancelled = client
+                .read_bytes_bounded_cancellable(&image_file.to_string_lossy(), 1024, &cancel)
+                .await;
+            assert!(matches!(
+                cancelled,
+                Err(BrowseFailure::Refused { ref reason }) if reason.contains("cancelled")
             ));
 
             client.close().await.expect("close sftp");
