@@ -198,9 +198,25 @@ pub fn merge_documents(
     // window's own rebase repairs them.
     if let Some(hosts) = merged.pointer_mut("/shared/hosts") {
         repair_hosts(hosts);
+        repair_dynamic_version::<crate::book::HostBook>(
+            hosts,
+            crate::book::HostBook::effective_version,
+        );
     }
     if let Some(groups) = merged.pointer_mut("/shared/groups") {
         repair_groups(groups);
+    }
+    if let Some(forwards) = merged.pointer_mut("/shared/forwards") {
+        repair_dynamic_version::<shellune_core::ForwardBook>(
+            forwards,
+            shellune_core::ForwardBook::effective_version,
+        );
+    }
+    if let Some(snippets) = merged.pointer_mut("/shared/snippets") {
+        repair_dynamic_version::<shellune_core::SnippetBook>(
+            snippets,
+            shellune_core::SnippetBook::effective_version,
+        );
     }
     if let Some(ai_providers) = merged.pointer_mut("/shared/ai_providers") {
         let sources: Vec<&Value> = [
@@ -324,9 +340,12 @@ impl Merger<'_> {
         {
             return Some(Value::from(l.max(r)));
         }
-        // HostTrust dynamically chooses format version 1 or 2 from its entries;
-        // take max here and let repair_known_hosts_version settle the final value.
-        if is_known_hosts_version(path)
+        // Shared books with dynamic format versions (`hosts`, `snippets`,
+        // `forwards`, `known_hosts`) derive their version from their entries;
+        // take max here so disjoint edits with different format versions never
+        // emit a spurious version conflict, then let post-merge repair settle
+        // each book to its exact effective version.
+        if is_dynamic_book_version(path)
             && let (Some(Value::Number(l)), Some(Value::Number(r))) = (local, remote)
             && let (Some(l), Some(r)) = (l.as_u64(), r.as_u64())
         {
@@ -613,15 +632,31 @@ fn is_note_updated_unix(path: &[Segment]) -> bool {
     )
 }
 
-/// Whether `path` points at `/shared/known_hosts/version`.
-fn is_known_hosts_version(path: &[Segment]) -> bool {
+/// Recomputes a dynamically versioned book's stored `version` field from its
+/// merged content so upgrades and downgrades both settle to `effective_version`.
+fn repair_dynamic_version<T: serde::de::DeserializeOwned>(
+    value: &mut Value,
+    effective_version: impl FnOnce(&T) -> u32,
+) {
+    if let Ok(book) = serde_json::from_value::<T>(value.clone())
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("version".to_owned(), Value::from(effective_version(&book)));
+    }
+}
+
+/// Whether `path` points at the dynamic format `version` field of a shared book
+/// (`hosts`, `snippets`, `forwards`, or `known_hosts`).
+fn is_dynamic_book_version(path: &[Segment]) -> bool {
     matches!(
         path,
         [
             Segment::Key(shared),
-            Segment::Key(known_hosts),
+            Segment::Key(book),
             Segment::Key(version),
-        ] if shared == "shared" && known_hosts == "known_hosts" && version == "version"
+        ] if shared == "shared"
+            && matches!(book.as_str(), "hosts" | "snippets" | "forwards" | "known_hosts")
+            && version == "version"
     )
 }
 
@@ -1796,5 +1831,387 @@ mod tests {
         assert!(remote_book.get_slash_template(&remote_triage).is_some());
         assert!(remote_book.get_slash_template(&local_triage).is_none());
         assert!(remote_book.get_slash_template(&remote_diag).is_some());
+    }
+
+    #[test]
+    fn dynamic_book_versions_auto_resolve_across_disjoint_three_way_edits() {
+        use shellune_core::{
+            ConnectionRecord, Endpoint, ForwardBook, ForwardRule, ProxyConfig, ProxyKind,
+            RdpConfig, SnippetBook, SnippetSendMode,
+        };
+
+        // 1. Hosts: v1 -> v2 (proxy on host A) vs v1 -> v3 (tags on host B + audio on RDP).
+        let host_a = host("alpha", 22);
+        let host_b = host("beta", 22);
+        let rdp = RdpConfig::new("win", "10.0.0.20", None::<String>).expect("rdp");
+        let rdp_id = rdp.id();
+        let mut base_hosts = HostBook::new();
+        base_hosts.insert(host_a.clone()).expect("a");
+        base_hosts.insert(host_b.clone()).expect("b");
+        base_hosts
+            .insert_connection(ConnectionRecord::Rdp(rdp.clone()))
+            .expect("rdp");
+        assert_eq!(base_hosts.effective_version(), 1);
+
+        let mut local_hosts_v2 = base_hosts.clone();
+        let mut host_a_proxy = host_a.clone();
+        host_a_proxy
+            .set_proxy(Some(
+                ProxyConfig::new(ProxyKind::Socks5, "127.0.0.1", 1080).expect("proxy"),
+            ))
+            .expect("set proxy");
+        local_hosts_v2
+            .update(host_a_proxy.clone(), host_a.id())
+            .expect("update a");
+        assert_eq!(local_hosts_v2.effective_version(), 2);
+
+        let mut remote_hosts_v3 = base_hosts.clone();
+        let mut host_b_tagged = host_b.clone();
+        host_b_tagged.set_tags(["prod", "web"]).expect("tags");
+        remote_hosts_v3
+            .update(host_b_tagged.clone(), host_b.id())
+            .expect("update b");
+        let mut rdp_audio = rdp.clone();
+        rdp_audio.set_audio(true);
+        remote_hosts_v3
+            .update_connection(ConnectionRecord::Rdp(rdp_audio), rdp_id)
+            .expect("update rdp");
+        assert_eq!(remote_hosts_v3.effective_version(), 3);
+
+        let hosts_v1_merge = merge_documents(
+            &document_from_state(LocalState {
+                hosts: base_hosts.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                hosts: local_hosts_v2.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                hosts: remote_hosts_v3,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("v1->v2 vs v1->v3 hosts merge succeeds");
+        assert!(
+            hosts_v1_merge.conflicts.is_empty(),
+            "unexpected conflicts: {:?}",
+            hosts_v1_merge.conflicts
+        );
+        let merged_hosts_doc = hosts_v1_merge.document.expect("merged hosts doc");
+        assert_eq!(merged_hosts_doc.shared().hosts().effective_version(), 3);
+        assert!(
+            merged_hosts_doc
+                .shared()
+                .hosts()
+                .host(host_a.id())
+                .expect("a")
+                .proxy()
+                .is_some()
+        );
+        assert_eq!(
+            merged_hosts_doc
+                .shared()
+                .hosts()
+                .host(host_b.id())
+                .expect("b")
+                .tags(),
+            &["prod", "web"]
+        );
+        assert!(
+            merged_hosts_doc
+                .shared()
+                .hosts()
+                .connection(rdp_id)
+                .expect("rdp")
+                .audio()
+        );
+
+        // 2. Hosts: v2 -> v1 (local clears only proxy) vs v2 -> v3 (remote tags host B).
+        let base_hosts_v2 = local_hosts_v2;
+        let local_hosts_v1 = base_hosts;
+        let mut remote_hosts_v2_to_v3 = base_hosts_v2.clone();
+        remote_hosts_v2_to_v3
+            .update(host_b_tagged, host_b.id())
+            .expect("update b");
+        assert_eq!(base_hosts_v2.effective_version(), 2);
+        assert_eq!(local_hosts_v1.effective_version(), 1);
+        assert_eq!(remote_hosts_v2_to_v3.effective_version(), 3);
+
+        let hosts_v2_merge = merge_documents(
+            &document_from_state(LocalState {
+                hosts: base_hosts_v2,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                hosts: local_hosts_v1,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                hosts: remote_hosts_v2_to_v3,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("v2->v1 vs v2->v3 hosts merge succeeds");
+        assert!(
+            hosts_v2_merge.conflicts.is_empty(),
+            "unexpected conflicts: {:?}",
+            hosts_v2_merge.conflicts
+        );
+        let merged_hosts_v2_doc = hosts_v2_merge.document.expect("merged doc");
+        assert_eq!(merged_hosts_v2_doc.shared().hosts().effective_version(), 3);
+        assert!(
+            merged_hosts_v2_doc
+                .shared()
+                .hosts()
+                .host(host_a.id())
+                .expect("a")
+                .proxy()
+                .is_none()
+        );
+        assert_eq!(
+            merged_hosts_v2_doc
+                .shared()
+                .hosts()
+                .host(host_b.id())
+                .expect("b")
+                .tags(),
+            &["prod", "web"]
+        );
+
+        // 3. Snippets: v1 -> v2 (tags on snippet A) vs v1 -> v3 (line-by-line on snippet B).
+        let mut base_snippets = SnippetBook::new();
+        let snip_a = base_snippets.create("check", "uptime").expect("a");
+        let snip_b = base_snippets.create("deploy", "step1\nstep2").expect("b");
+        assert_eq!(base_snippets.effective_version(), 1);
+
+        let mut local_snippets_v2 = base_snippets.clone();
+        local_snippets_v2
+            .set_labels(snip_a, ["ops"], None)
+            .expect("tag a");
+        assert_eq!(local_snippets_v2.effective_version(), 2);
+
+        let mut remote_snippets_v3 = base_snippets.clone();
+        remote_snippets_v3
+            .set_send_options(snip_b, SnippetSendMode::LineByLine, Some(250))
+            .expect("send options b");
+        assert_eq!(remote_snippets_v3.effective_version(), 3);
+
+        let snippets_v1_merge = merge_documents(
+            &document_from_state(LocalState {
+                snippets: base_snippets.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                snippets: local_snippets_v2.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                snippets: remote_snippets_v3,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("v1->v2 vs v1->v3 snippets merge succeeds");
+        assert!(
+            snippets_v1_merge.conflicts.is_empty(),
+            "unexpected conflicts: {:?}",
+            snippets_v1_merge.conflicts
+        );
+        let merged_snippets = snippets_v1_merge.document.expect("merged snippets");
+        assert_eq!(merged_snippets.shared().snippets().version(), 3);
+        assert_eq!(merged_snippets.shared().snippets().effective_version(), 3);
+        assert_eq!(
+            merged_snippets
+                .shared()
+                .snippets()
+                .get(snip_a)
+                .expect("a")
+                .tags(),
+            &["ops"]
+        );
+        assert_eq!(
+            merged_snippets
+                .shared()
+                .snippets()
+                .get(snip_b)
+                .expect("b")
+                .send_mode(),
+            SnippetSendMode::LineByLine
+        );
+        assert_eq!(
+            merged_snippets
+                .shared()
+                .snippets()
+                .get(snip_b)
+                .expect("b")
+                .line_delay_ms(),
+            250
+        );
+
+        // 4. Snippets: v2 -> v1 (local removes tags) vs v2 -> v3 (remote adds line-by-line).
+        let base_snippets_v2 = local_snippets_v2;
+        let local_snippets_v1 = base_snippets;
+        let mut remote_snippets_v2_to_v3 = base_snippets_v2.clone();
+        remote_snippets_v2_to_v3
+            .set_send_options(snip_b, SnippetSendMode::LineByLine, Some(300))
+            .expect("send options b");
+
+        let snippets_v2_merge = merge_documents(
+            &document_from_state(LocalState {
+                snippets: base_snippets_v2,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                snippets: local_snippets_v1,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                snippets: remote_snippets_v2_to_v3,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("v2->v1 vs v2->v3 snippets merge succeeds");
+        assert!(
+            snippets_v2_merge.conflicts.is_empty(),
+            "unexpected conflicts: {:?}",
+            snippets_v2_merge.conflicts
+        );
+        let merged_snippets_v2 = snippets_v2_merge.document.expect("merged");
+        assert_eq!(merged_snippets_v2.shared().snippets().version(), 3);
+        assert!(
+            merged_snippets_v2
+                .shared()
+                .snippets()
+                .get(snip_a)
+                .expect("a")
+                .tags()
+                .is_empty()
+        );
+        assert_eq!(
+            merged_snippets_v2
+                .shared()
+                .snippets()
+                .get(snip_b)
+                .expect("b")
+                .line_delay_ms(),
+            300
+        );
+
+        // 5. Forwards: v1 -> v2 (local enables auto_start on rule A) vs v1 -> v1/v2
+        // (remote edits rule B), plus v2 downgrade back to v1 when both sides clear auto_start.
+        let rule_a = ForwardRule::local(
+            host_a.id(),
+            Endpoint::loopback(8080).expect("listen"),
+            Endpoint::new("db.internal", 5432).expect("target"),
+        );
+        let rule_b = ForwardRule::dynamic(host_b.id(), Endpoint::loopback(1080).expect("listen"));
+        let mut base_forwards = ForwardBook::new();
+        base_forwards.insert(rule_a.clone()).expect("a");
+        base_forwards.insert(rule_b.clone()).expect("b");
+        assert_eq!(base_forwards.effective_version(), 1);
+
+        let mut local_forwards_v2 = base_forwards.clone();
+        local_forwards_v2
+            .update(rule_a.clone().with_auto_start(true))
+            .expect("auto_start a");
+        let mut remote_forwards_v2 = base_forwards.clone();
+        remote_forwards_v2
+            .update(
+                rule_b
+                    .clone()
+                    .with_auto_start(true)
+                    .with_label(Some("socks")),
+            )
+            .expect("auto_start b");
+
+        let forwards_merge = merge_documents(
+            &document_from_state(LocalState {
+                forwards: base_forwards.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                forwards: local_forwards_v2,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                forwards: remote_forwards_v2,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("forwards v1->v2 merge succeeds");
+        assert!(
+            forwards_merge.conflicts.is_empty(),
+            "unexpected conflicts: {:?}",
+            forwards_merge.conflicts
+        );
+        let merged_forwards = forwards_merge.document.expect("merged forwards");
+        assert_eq!(merged_forwards.shared().forwards().version(), 2);
+        assert_eq!(merged_forwards.shared().forwards().effective_version(), 2);
+        assert!(
+            merged_forwards
+                .shared()
+                .forwards()
+                .rule(rule_a.id())
+                .expect("a")
+                .auto_start()
+        );
+        assert!(
+            merged_forwards
+                .shared()
+                .forwards()
+                .rule(rule_b.id())
+                .expect("b")
+                .auto_start()
+        );
+
+        // Both sides independently clear the last remaining auto_start flags:
+        // merged forwards book settles cleanly back to version 1.
+        let mut base_both_v2 = ForwardBook::new();
+        base_both_v2
+            .insert(rule_a.clone().with_auto_start(true))
+            .expect("a");
+        base_both_v2
+            .insert(rule_b.clone().with_auto_start(true))
+            .expect("b");
+        let mut local_clear_a = base_both_v2.clone();
+        local_clear_a
+            .update(rule_a.clone().with_auto_start(false))
+            .expect("clear a");
+        let mut remote_clear_b = base_both_v2.clone();
+        remote_clear_b
+            .update(rule_b.clone().with_auto_start(false))
+            .expect("clear b");
+
+        let downgrade_merge = merge_documents(
+            &document_from_state(LocalState {
+                forwards: base_both_v2,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                forwards: local_clear_a,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                forwards: remote_clear_b,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("forwards downgrade merge succeeds");
+        assert!(downgrade_merge.conflicts.is_empty());
+        let downgraded = downgrade_merge.document.expect("merged");
+        assert_eq!(downgraded.shared().forwards().version(), 1);
+        assert_eq!(downgraded.shared().forwards().effective_version(), 1);
     }
 }
