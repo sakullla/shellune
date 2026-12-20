@@ -2344,7 +2344,14 @@ async fn drive_shell_inner(
                             let _ = reply.send(open_sftp_channel(handle).await);
                         }
                         Command::Exec { command, reply } => {
-                            let _ = reply.send(open_exec_channel(handle, &command).await);
+                            let handle = Arc::clone(handle);
+                            tokio::spawn(async move {
+                                let result = open_exec_channel(&handle, &command).await;
+                                if let Err(Ok(channel)) = reply.send(result) {
+                                    let _ = channel.eof().await;
+                                    let _ = channel.close().await;
+                                }
+                            });
                         }
                         Command::Resize(next) => {
                             if let Err(error) = write_half
@@ -2503,7 +2510,14 @@ async fn drive_shell_inner(
                         let _ = reply.send(open_sftp_channel(handle).await);
                     }
                     Command::Exec { command, reply } => {
-                        let _ = reply.send(open_exec_channel(handle, &command).await);
+                        let handle = Arc::clone(handle);
+                        tokio::spawn(async move {
+                            let result = open_exec_channel(&handle, &command).await;
+                            if let Err(Ok(channel)) = reply.send(result) {
+                                let _ = channel.eof().await;
+                                let _ = channel.close().await;
+                            }
+                        });
                     }
                     Command::ClosePrimaryShell
                     | Command::Write(_)

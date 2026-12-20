@@ -1435,7 +1435,7 @@ pub fn container_overview_command(
          if [ -z \"$ENGINE\" ]; then printf -- '---SL:CTR-MISSING---\\n'; exit 0; fi; \
          printf -- '---SL:CTR-ENGINE---\\n%s\\n' \"$ENGINE\"; \
          printf -- '---SL:CTR-PS---\\n'; \
-         if ! {prefix}\"$ENGINE\" ps -a --format '{{{{json .}}}}' 2>&1; then \
+         if ! {prefix}\"$ENGINE\" ps -a --format '{{{{json .}}}}'; then \
            printf -- '\\n---SL:CTR-PS-ERR---\\n'; exit 0; \
          fi; \
          printf -- '\\n---SL:CTR-IMAGES---\\n'; \
@@ -1463,7 +1463,28 @@ pub fn parse_container_overview(
     preference: ContainerEnginePreference,
     privilege: ContainerPrivilege,
 ) -> Result<ContainerOverview, MonitorError> {
-    let sections = split_sections(output);
+    parse_container_overview_with_stderr(output, "", preference, privilege)
+}
+
+/// Parses stdout and stderr produced by [`container_overview_command`] into a
+/// [`ContainerOverview`].
+///
+/// Keeping stderr separate from stdout prevents harmless CLI warnings (such as rootless
+/// Podman `WARN[0000]` lines) from corrupting the JSON section while preserving stderr
+/// diagnostics when `ps` exits non-zero.
+///
+/// # Errors
+///
+/// Returns [`MonitorError::EngineNotFound`], [`MonitorError::PermissionDenied`],
+/// [`MonitorError::DaemonUnavailable`], [`MonitorError::CommandFailed`], or
+/// [`MonitorError::Unsupported`].
+pub fn parse_container_overview_with_stderr(
+    stdout: &str,
+    stderr: &str,
+    preference: ContainerEnginePreference,
+    privilege: ContainerPrivilege,
+) -> Result<ContainerOverview, MonitorError> {
+    let sections = split_sections(stdout);
     if sections.is_empty() {
         return Err(MonitorError::Unsupported(
             "remote host did not return container probe markers".to_owned(),
@@ -1487,7 +1508,8 @@ pub fn parse_container_overview(
 
     let ps_raw = sections.get("CTR-PS").map(String::as_str).unwrap_or("");
     if sections.contains_key("CTR-PS-ERR") {
-        return Err(classify_container_error(engine, privilege, ps_raw));
+        let diag = sanitize_diagnostic(stderr, ps_raw);
+        return Err(classify_container_error(engine, privilege, &diag));
     }
 
     let containers = parse_json_records(ps_raw)?
@@ -1924,7 +1946,12 @@ pub async fn probe_containers(
         cancel,
     )
     .await?;
-    parse_container_overview(&output.stdout_lossy(), preference, privilege)
+    parse_container_overview_with_stderr(
+        &output.stdout_lossy(),
+        &output.stderr_lossy(),
+        preference,
+        privilege,
+    )
 }
 
 /// Executes a container lifecycle action (`Start`/`Stop`/`Restart`/`ForceStop`/`Remove`).
@@ -2415,6 +2442,46 @@ podman
             ),
             Err(MonitorError::CommandFailed { .. })
         ));
+
+        // Rootless Podman WARN on stderr must not corrupt valid JSON stdout.
+        let podman_with_warn = parse_container_overview_with_stderr(
+            podman_out,
+            "WARN[0000] \"/\" is not a shared mount, this could cause issues or missing mounts with rootless containers\n",
+            ContainerEnginePreference::Podman,
+            ContainerPrivilege::CurrentUser,
+        )
+        .expect("stderr warning must not break valid JSON stdout");
+        assert_eq!(podman_with_warn.engine, ContainerEngine::Podman);
+        assert_eq!(podman_with_warn.containers.len(), 1);
+        assert_eq!(podman_with_warn.containers[0].name, "api-server");
+
+        // `ps` failure with empty stdout CTR-PS and diagnostics on stderr classifies accurately.
+        let empty_ps_err = "---SL:CTR-ENGINE---\ndocker\n---SL:CTR-PS---\n---SL:CTR-PS-ERR---\n";
+        assert!(matches!(
+            parse_container_overview_with_stderr(
+                empty_ps_err,
+                "permission denied while trying to connect to the Docker daemon socket\n",
+                ContainerEnginePreference::Auto,
+                ContainerPrivilege::CurrentUser,
+            ),
+            Err(MonitorError::PermissionDenied {
+                engine: ContainerEngine::Docker,
+                privilege: ContainerPrivilege::CurrentUser,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_container_overview_with_stderr(
+                empty_ps_err,
+                "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n",
+                ContainerEnginePreference::Auto,
+                ContainerPrivilege::CurrentUser,
+            ),
+            Err(MonitorError::DaemonUnavailable {
+                engine: ContainerEngine::Docker,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2426,6 +2493,10 @@ podman
         assert!(
             !user_probe.contains("sudo"),
             "CurrentUser mode must never silently invoke sudo"
+        );
+        assert!(
+            !user_probe.contains("ps -a --format '{{json .}}' 2>&1"),
+            "container overview probe must keep ps stderr separated from JSON stdout"
         );
         let sudo_probe =
             container_overview_command(ContainerEnginePreference::Docker, ContainerPrivilege::Sudo);

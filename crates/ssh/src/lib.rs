@@ -96,10 +96,10 @@ pub use monitor::{
     PROCESS_PROBE_COMMAND, ProcessEntry, ProcessSignal, RESOURCE_PROBE_COMMAND, RawResourceSample,
     ResourceSampler, ResourceSnapshot, ResourceTrendPoint, SwapUsage, compute_resource_snapshot,
     container_action_command, container_logs_command, container_overview_command,
-    container_shell_command, image_remove_command, parse_container_overview, parse_processes,
-    parse_resource_sample, probe_containers, probe_processes, probe_resources,
-    process_signal_command, remove_container_image, run_container_action, send_process_signal,
-    validate_container_ref,
+    container_shell_command, image_remove_command, parse_container_overview,
+    parse_container_overview_with_stderr, parse_processes, parse_resource_sample, probe_containers,
+    probe_processes, probe_resources, process_signal_command, remove_container_image,
+    run_container_action, send_process_signal, validate_container_ref,
 };
 pub use output::OutputReady;
 pub use pqc::{

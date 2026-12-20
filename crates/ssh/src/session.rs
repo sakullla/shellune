@@ -579,6 +579,7 @@ impl SharedSshTransport {
         let mut exit_status: Option<u32> = None;
         let mut stdout_truncated = false;
         let mut stderr_truncated = false;
+        let mut saw_close = false;
 
         loop {
             let next = tokio::select! {
@@ -643,13 +644,23 @@ impl SharedSshTransport {
                     ));
                 }
                 Some(ChannelMsg::Eof) => {}
-                Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Close) => {
+                    saw_close = true;
+                    break;
+                }
+                None => break,
                 Some(_) => {}
             }
         }
 
         if let Some(handle) = stdin_guard.0.take() {
             handle.abort();
+        }
+        let truncated = stdout_truncated || stderr_truncated;
+        if !saw_close && !truncated && (!self.is_alive() || exit_status.is_none()) {
+            return Err(ExecError::ConnectionLost(
+                "the SSH connection closed while running command".to_owned(),
+            ));
         }
         Ok(ExecOutput {
             stdout,
@@ -5205,6 +5216,141 @@ mod tests {
         assert!(matches!(closed_err, ExecError::ConnectionLost(_)));
 
         drop(transport);
+        server_task.abort();
+    }
+
+    #[test]
+    fn shared_transport_exec_bounded_reports_connection_lost_when_peer_drops_mid_command() {
+        use russh::server;
+
+        struct DropMidExecPeer {
+            drop_now: Arc<tokio::sync::Notify>,
+        }
+
+        impl server::Handler for DropMidExecPeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                session.data(channel, b"partial-before-drop".as_slice())?;
+                // Drop the carrier abruptly without sending ExitStatus or ChannelMsg::Close.
+                self.drop_now.notify_one();
+                Ok(())
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let host_key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[77; 32]));
+        let known = KnownHostKey::Trusted {
+            fingerprint: host_key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            inactivity_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = runtime.spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let (mut proxy_side, server_side) = tokio::io::duplex(64 * 1024);
+                let bridge = tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut proxy_side).await;
+                });
+                let drop_now = Arc::new(tokio::sync::Notify::new());
+                let drop_wait = Arc::clone(&drop_now);
+                if let Ok(running) =
+                    server::run_stream(config, server_side, DropMidExecPeer { drop_now }).await
+                {
+                    tokio::spawn(async move {
+                        let _ = running.await;
+                    });
+                    drop_wait.notified().await;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    // Aborting the TCP bridge drops `socket` abruptly without sending
+                    // SSH ExitStatus or ChannelMsg::Close.
+                    bridge.abort();
+                }
+            }
+        });
+
+        let mut session = RemoteSession::connect(
+            ConnectRequest::new(
+                "127.0.0.1",
+                port,
+                "alice",
+                AuthMethod::password("secret"),
+                PtySize::default(),
+                known,
+            )
+            .without_shell(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut connected = false;
+            for event in session.drain() {
+                match event {
+                    RemoteEvent::Connected => connected = true,
+                    RemoteEvent::Failed(error) => panic!("connect failed: {error}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let transport = session
+            .shared_transport()
+            .expect("connected session has shared transport");
+        let result = runtime.block_on(transport.exec_bounded(
+            "drop-mid-command",
+            None,
+            Duration::from_secs(3),
+            4096,
+        ));
+        assert!(
+            matches!(result, Err(ExecError::ConnectionLost(_))),
+            "mid-command carrier drop must return ExecError::ConnectionLost, got {result:?}"
+        );
+
+        drop(transport);
+        session.close();
         server_task.abort();
     }
 }
