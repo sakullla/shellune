@@ -492,6 +492,9 @@ const TAB_TEAR_OFF_THRESHOLD_PX: f32 = 40.0;
 const WINDOW_BOUNDS_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
 const SCALE_REFERENCE_PX: f32 = 100.0;
 const REMOTE_PREVIEW_MAX_HEIGHT: f32 = 240.0;
+const REMOTE_PREVIEW_LINE_GUTTER_WIDTH: f32 = 36.0;
+const REMOTE_PREVIEW_CSV_INDEX_WIDTH: f32 = 28.0;
+const REMOTE_PREVIEW_CSV_CELL_WIDTH: f32 = 112.0;
 
 /// Maximum byte size allowed for SFTP external edit (2 MiB, R3/R9).
 const REMOTE_EDIT_MAX_BYTES: u64 = shellune_ssh::DEFAULT_PREVIEW_TEXT_MAX_BYTES as u64;
@@ -27675,7 +27678,7 @@ impl ShelluneView {
                     .flex_col()
                     .font_family(terminal::monospace_family())
                     .debug_selector(move || selector.to_owned());
-                let gutter_w = metrics.scale(36.0);
+                let gutter_w = metrics.scale(REMOTE_PREVIEW_LINE_GUTTER_WIDTH);
                 for (idx, line) in lines.iter().enumerate() {
                     list = list.child(
                         div()
@@ -27729,7 +27732,7 @@ impl ShelluneView {
                         .child(
                             div()
                                 .flex_none()
-                                .w(metrics.scale(28.0))
+                                .w(metrics.scale(REMOTE_PREVIEW_CSV_INDEX_WIDTH))
                                 .text_right()
                                 .text_color(theme::swatch(palette::TEXT_MUTED))
                                 .child("#"),
@@ -27738,7 +27741,7 @@ impl ShelluneView {
                         hdr = hdr.child(
                             div()
                                 .flex_none()
-                                .w(metrics.scale(112.0))
+                                .w(metrics.scale(REMOTE_PREVIEW_CSV_CELL_WIDTH))
                                 .truncate()
                                 .child(SharedString::from(col.clone())),
                         );
@@ -27750,13 +27753,13 @@ impl ShelluneView {
                         .flex()
                         .flex_none()
                         .gap(metrics.scale(spacing::TIGHT))
-                        .py(px(1.0))
+                        .py(px(components::HAIRLINE_WIDTH))
                         .border_b_1()
                         .border_color(theme::faded(theme::swatch(palette::BORDER), 0.45))
                         .child(
                             div()
                                 .flex_none()
-                                .w(metrics.scale(28.0))
+                                .w(metrics.scale(REMOTE_PREVIEW_CSV_INDEX_WIDTH))
                                 .text_right()
                                 .text_color(theme::swatch(palette::TEXT_MUTED))
                                 .child(SharedString::from((r_idx + 1).to_string())),
@@ -27765,7 +27768,7 @@ impl ShelluneView {
                         line = line.child(
                             div()
                                 .flex_none()
-                                .w(metrics.scale(112.0))
+                                .w(metrics.scale(REMOTE_PREVIEW_CSV_CELL_WIDTH))
                                 .truncate()
                                 .child(SharedString::from(cell.clone())),
                         );
@@ -32391,13 +32394,13 @@ impl ShelluneView {
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .absolute()
-            .left(px(-3.0))
+            .left(px(-spacing::NARROW / 2.0))
             .top_0()
             .bottom_0()
             .flex()
             .items_center()
             .justify_center()
-            .w(px(6.0))
+            .w(px(spacing::NARROW))
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .tooltip(components::tooltip(sftp_ux.col_resize_tip))
             .on_mouse_down(
@@ -32423,8 +32426,8 @@ impl ShelluneView {
             .child(
                 div()
                     .w(px(if active { 2.0 } else { 1.0 }))
-                    .h(metrics.scale(12.0))
-                    .rounded(px(1.0))
+                    .h(metrics.scale(spacing::SNUG))
+                    .rounded(px(components::HAIRLINE_WIDTH))
                     .bg(theme::swatch(if active {
                         palette::ACCENT
                     } else {
