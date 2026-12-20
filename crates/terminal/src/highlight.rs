@@ -679,12 +679,7 @@ fn compile_single_custom_rule(
         .dfa_size_limit(CUSTOM_HIGHLIGHT_REGEX_SIZE_LIMIT)
         .build()
         .map_err(|error| map_regex_error(Some(rule.id), &error))?;
-    let set_pattern = if rule.case_sensitive {
-        source
-    } else {
-        format!("(?i:{source})")
-    };
-    Ok((regex, set_pattern))
+    Ok((regex, source))
 }
 
 /// Validates and compile-checks one [`CustomHighlightRule`] before saving (R5).
@@ -701,6 +696,11 @@ pub fn validate_custom_highlight_rule(
     compile_single_custom_rule(rule).map(|_| ())
 }
 
+const _: () = assert!(
+    MAX_CUSTOM_HIGHLIGHT_RULES <= u64::BITS as usize,
+    "CompiledCustomRules bitmask assumes MAX_CUSTOM_HIGHLIGHT_RULES <= 64"
+);
+
 #[derive(Clone, Debug)]
 struct CompiledCustomRule {
     id: HighlightRuleId,
@@ -709,9 +709,42 @@ struct CompiledCustomRule {
     colour: Rgb,
 }
 
+#[derive(Clone, Debug)]
+struct PreparedCustomRule {
+    compiled: CompiledCustomRule,
+    source: String,
+    case_sensitive: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledRuleSet {
+    set: RegexSet,
+    /// Maps each pattern index in `set` back to its paint-order index in
+    /// [`CompiledCustomRules::rules`].
+    rule_indices: Vec<usize>,
+}
+
+fn build_custom_rule_set(
+    patterns: &[&str],
+    rule_indices: Vec<usize>,
+    case_insensitive: bool,
+) -> Result<Option<CompiledRuleSet>, CustomHighlightCompileError> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let set = RegexSetBuilder::new(patterns)
+        .case_insensitive(case_insensitive)
+        .size_limit(CUSTOM_HIGHLIGHT_SET_SIZE_LIMIT)
+        .dfa_size_limit(CUSTOM_HIGHLIGHT_SET_SIZE_LIMIT)
+        .build()
+        .map_err(|error| map_regex_error(None, &error))?;
+    Ok(Some(CompiledRuleSet { set, rule_indices }))
+}
+
 /// Precompiled custom keyword / regex highlight rules (R5).
 ///
-/// Both the single-pass [`RegexSet`] pre-filter and every active rule's [`Regex`]
+/// Both the [`RegexSet`] pre-filters (split by case sensitivity so patterns are
+/// never rewritten with `(?i:...)` wrappers) and every active rule's [`Regex`]
 /// are compiled eagerly with explicit size limits at construction time so the
 /// terminal render path performs zero regex compilation.
 ///
@@ -719,7 +752,8 @@ struct CompiledCustomRule {
 /// naturally take priority when both scopes are compiled together.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledCustomRules {
-    set: Option<RegexSet>,
+    case_insensitive: Option<CompiledRuleSet>,
+    case_sensitive: Option<CompiledRuleSet>,
     rules: Vec<CompiledCustomRule>,
 }
 
@@ -747,19 +781,20 @@ impl CompiledCustomRules {
         let mut global_enabled = Vec::new();
         let mut session_enabled = Vec::new();
         for rule in rules {
-            let (regex, set_pattern) = compile_single_custom_rule(rule)?;
+            let (regex, source) = compile_single_custom_rule(rule)?;
             if !rule.enabled {
                 continue;
             }
-            let entry = (
-                CompiledCustomRule {
+            let entry = PreparedCustomRule {
+                compiled: CompiledCustomRule {
                     id: rule.id,
                     scope: rule.scope,
                     regex,
                     colour: custom_highlight_colour(rule.color_slot),
                 },
-                set_pattern,
-            );
+                source,
+                case_sensitive: rule.case_sensitive,
+            };
             match rule.scope {
                 HighlightScope::Global => global_enabled.push(entry),
                 HighlightScope::Session => session_enabled.push(entry),
@@ -821,20 +856,21 @@ impl CompiledCustomRules {
                 continue;
             }
             match compile_single_custom_rule(rule) {
-                Ok((regex, set_pattern)) => {
+                Ok((regex, source)) => {
                     accepted += 1;
                     if !rule.enabled {
                         continue;
                     }
-                    let entry = (
-                        CompiledCustomRule {
+                    let entry = PreparedCustomRule {
+                        compiled: CompiledCustomRule {
                             id: rule.id,
                             scope: rule.scope,
                             regex,
                             colour: custom_highlight_colour(rule.color_slot),
                         },
-                        set_pattern,
-                    );
+                        source,
+                        case_sensitive: rule.case_sensitive,
+                    };
                     match rule.scope {
                         HighlightScope::Global => global_enabled.push(entry),
                         HighlightScope::Session => session_enabled.push(entry),
@@ -851,10 +887,10 @@ impl CompiledCustomRules {
             Err(_) => {
                 // Combined set exceeded size limit: add rules greedily while keeping the
                 // set under the limit and report each skipped rule.
-                let mut kept: Vec<(CompiledCustomRule, String)> = Vec::new();
+                let mut kept: Vec<PreparedCustomRule> = Vec::new();
                 let mut compiled = Self::empty();
                 for candidate in ordered {
-                    let rule_id = candidate.0.id;
+                    let rule_id = candidate.compiled.id;
                     kept.push(candidate);
                     match Self::from_ordered(kept.clone()) {
                         Ok(next) => compiled = next,
@@ -869,21 +905,30 @@ impl CompiledCustomRules {
         }
     }
 
-    fn from_ordered(
-        ordered: Vec<(CompiledCustomRule, String)>,
-    ) -> Result<Self, CustomHighlightCompileError> {
+    fn from_ordered(ordered: Vec<PreparedCustomRule>) -> Result<Self, CustomHighlightCompileError> {
         if ordered.is_empty() {
             return Ok(Self::empty());
         }
-        let set_patterns: Vec<&str> = ordered.iter().map(|(_, pat)| pat.as_str()).collect();
-        let set = RegexSetBuilder::new(&set_patterns)
-            .size_limit(CUSTOM_HIGHLIGHT_SET_SIZE_LIMIT)
-            .dfa_size_limit(CUSTOM_HIGHLIGHT_SET_SIZE_LIMIT)
-            .build()
-            .map_err(|error| map_regex_error(None, &error))?;
-        let rules = ordered.into_iter().map(|(rule, _)| rule).collect();
+        debug_assert!(ordered.len() <= MAX_CUSTOM_HIGHLIGHT_RULES);
+        let mut ci_patterns: Vec<&str> = Vec::new();
+        let mut ci_indices: Vec<usize> = Vec::new();
+        let mut cs_patterns: Vec<&str> = Vec::new();
+        let mut cs_indices: Vec<usize> = Vec::new();
+        for (index, entry) in ordered.iter().enumerate() {
+            if entry.case_sensitive {
+                cs_patterns.push(entry.source.as_str());
+                cs_indices.push(index);
+            } else {
+                ci_patterns.push(entry.source.as_str());
+                ci_indices.push(index);
+            }
+        }
+        let case_insensitive = build_custom_rule_set(&ci_patterns, ci_indices, true)?;
+        let case_sensitive = build_custom_rule_set(&cs_patterns, cs_indices, false)?;
+        let rules = ordered.into_iter().map(|entry| entry.compiled).collect();
         Ok(Self {
-            set: Some(set),
+            case_insensitive,
+            case_sensitive,
             rules,
         })
     }
@@ -934,19 +979,31 @@ impl CompiledCustomRules {
     }
 
     /// Calls `visit` once per matched rule (in paint order) using the precompiled
-    /// `RegexSet` pre-filter and precompiled per-rule `Regex`.
+    /// `RegexSet` pre-filters and precompiled per-rule `Regex`.
     pub(crate) fn for_each_rule_match(&self, line: &str, mut visit: impl FnMut(Rgb, &Regex)) {
-        let Some(set) = self.set.as_ref() else {
-            return;
-        };
-        if line.is_empty() {
+        if self.rules.is_empty() || line.is_empty() {
             return;
         }
-        let matched = set.matches(line);
-        if !matched.matched_any() {
-            return;
+        let mut matched_mask: u64 = 0;
+        if let Some(ci) = self.case_insensitive.as_ref() {
+            let matched = ci.set.matches(line);
+            if matched.matched_any() {
+                for set_index in matched.iter() {
+                    matched_mask |= 1u64 << ci.rule_indices[set_index];
+                }
+            }
         }
-        for index in matched.iter() {
+        if let Some(cs) = self.case_sensitive.as_ref() {
+            let matched = cs.set.matches(line);
+            if matched.matched_any() {
+                for set_index in matched.iter() {
+                    matched_mask |= 1u64 << cs.rule_indices[set_index];
+                }
+            }
+        }
+        while matched_mask != 0 {
+            let index = matched_mask.trailing_zeros() as usize;
+            matched_mask &= matched_mask - 1;
             let rule = &self.rules[index];
             visit(rule.colour, &rule.regex);
         }
@@ -1588,5 +1645,146 @@ mod tests {
         assert_eq!(compiled.rule_ids(), vec![valid.id]);
         assert_eq!(failed.len(), 3);
         assert_eq!(compiled.matches_line("READY").len(), 1);
+    }
+
+    #[test]
+    fn extended_mode_comment_regexes_pass_validation_and_compile_consistently() {
+        let ci_extended = CustomHighlightRule::new(
+            "Extended CI",
+            "(?x)foo # trailing comment",
+            true,
+            HighlightColorSlot::Yellow,
+            HighlightScope::Global,
+        )
+        .expect("valid metadata");
+        assert!(!ci_extended.case_sensitive);
+
+        let mut cs_extended = CustomHighlightRule::new(
+            "Extended CS",
+            "(?x)Bar # trailing comment",
+            true,
+            HighlightColorSlot::Cyan,
+            HighlightScope::Session,
+        )
+        .expect("valid metadata");
+        cs_extended.case_sensitive = true;
+
+        validate_custom_highlight_rule(&ci_extended).expect("ci (?x) validates");
+        validate_custom_highlight_rule(&cs_extended).expect("cs (?x) validates");
+
+        let compiled = CompiledCustomRules::compile(&[ci_extended.clone(), cs_extended.clone()])
+            .expect("both (?x) rules compile into RegexSets");
+        let (lossy, failed) = CompiledCustomRules::compile_lossy(&[ci_extended, cs_extended]);
+        assert!(
+            failed.is_empty(),
+            "lossy must keep valid (?x) rules: {failed:?}"
+        );
+        assert_eq!(lossy.len(), 2);
+
+        let line = "FOO bar Bar # trailing comment";
+        let hits: Vec<(&str, Rgb)> = compiled
+            .matches_line(line)
+            .into_iter()
+            .map(|(range, colour)| (&line[range], colour))
+            .collect();
+        assert_eq!(
+            hits,
+            vec![
+                ("FOO", custom_highlight_colour(HighlightColorSlot::Yellow)),
+                ("Bar", custom_highlight_colour(HighlightColorSlot::Cyan)),
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_case_sensitivity_preserves_paint_order_up_to_max_rules() {
+        let mut global_cs = CustomHighlightRule::new(
+            "Global CS",
+            "ALERT",
+            false,
+            HighlightColorSlot::Red,
+            HighlightScope::Global,
+        )
+        .expect("valid");
+        global_cs.case_sensitive = true;
+        let global_ci = CustomHighlightRule::new(
+            "Global CI",
+            "alert",
+            false,
+            HighlightColorSlot::Yellow,
+            HighlightScope::Global,
+        )
+        .expect("valid");
+        let session_ci = CustomHighlightRule::new(
+            "Session CI",
+            "alert",
+            false,
+            HighlightColorSlot::Green,
+            HighlightScope::Session,
+        )
+        .expect("valid");
+        let mut session_cs = CustomHighlightRule::new(
+            "Session CS",
+            "ALERT",
+            false,
+            HighlightColorSlot::Cyan,
+            HighlightScope::Session,
+        )
+        .expect("valid");
+        session_cs.case_sensitive = true;
+
+        // Interleave scopes and case sensitivities in input; paint order must be
+        // global_cs -> global_ci -> session_ci -> session_cs.
+        let compiled = CompiledCustomRules::compile(&[
+            session_ci.clone(),
+            global_cs.clone(),
+            session_cs.clone(),
+            global_ci.clone(),
+        ])
+        .expect("compiles");
+        assert_eq!(
+            compiled.rule_ids(),
+            vec![global_cs.id, global_ci.id, session_ci.id, session_cs.id]
+        );
+        let colors: Vec<Rgb> = compiled
+            .matches_line("ALERT")
+            .into_iter()
+            .map(|(_, colour)| colour)
+            .collect();
+        assert_eq!(
+            colors,
+            vec![
+                custom_highlight_colour(HighlightColorSlot::Red),
+                custom_highlight_colour(HighlightColorSlot::Yellow),
+                custom_highlight_colour(HighlightColorSlot::Green),
+                custom_highlight_colour(HighlightColorSlot::Cyan),
+            ]
+        );
+
+        // Exact MAX_CUSTOM_HIGHLIGHT_RULES (64) boundary exercises bit 63 in the bitmask.
+        let max_rules: Vec<CustomHighlightRule> = (0..MAX_CUSTOM_HIGHLIGHT_RULES)
+            .map(|i| {
+                let mut rule = CustomHighlightRule::new(
+                    format!("Rule {i}"),
+                    format!("tok{i:02}"),
+                    false,
+                    HighlightColorSlot::ALL[i % HighlightColorSlot::ALL.len()],
+                    if i % 2 == 0 {
+                        HighlightScope::Global
+                    } else {
+                        HighlightScope::Session
+                    },
+                )
+                .expect("valid");
+                rule.case_sensitive = i % 3 == 0;
+                rule
+            })
+            .collect();
+        let compiled_max = CompiledCustomRules::compile(&max_rules).expect("64 rules compile");
+        assert_eq!(compiled_max.len(), MAX_CUSTOM_HIGHLIGHT_RULES);
+        let hits = compiled_max.matches_line("tok00 tok63");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 0..5);
+        assert_eq!(hits[1].0, 6..11);
     }
 }

@@ -4988,6 +4988,13 @@ fn starts_with_windows_drive_str(text: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
+fn has_explicit_path_prefix(text: &str) -> bool {
+    text.starts_with('/')
+        || text.starts_with("./")
+        || text.starts_with("../")
+        || text.starts_with("~/")
+}
+
 struct ParsedShellToken {
     raw_start: usize,
     raw_end: usize,
@@ -5145,15 +5152,13 @@ fn extract_path_completion_token(
 
     let full_raw = input.get(last.raw_start..last.raw_end)?;
     let (prefix, raw_prefix) = if last.quote == PathTokenQuote::None
-        && let Some(eq_idx) = last.unescaped.rfind('=')
+        && !has_explicit_path_prefix(&last.unescaped)
+        && let Some(eq_idx) = last.unescaped.find('=')
+        && !last.unescaped[..eq_idx].contains('/')
     {
         let rhs = &last.unescaped[eq_idx + 1..];
-        if rhs.starts_with('/')
-            || rhs.starts_with("./")
-            || rhs.starts_with("../")
-            || rhs.starts_with("~/")
-        {
-            let raw_eq = full_raw.rfind('=')?;
+        if has_explicit_path_prefix(rhs) {
+            let raw_eq = full_raw.find('=')?;
             (rhs, &full_raw[raw_eq + 1..])
         } else {
             return None;
@@ -6989,6 +6994,42 @@ mod tests {
         assert_eq!(flag_eq.entry_prefix, "cu");
         assert_eq!(flag_eq.raw_prefix, "/etc/cu");
 
+        let abs_with_eq = extract("cd /data/env=prod/lo").expect("absolute path containing '='");
+        assert_eq!(abs_with_eq.prefix, "/data/env=prod/lo");
+        assert_eq!(abs_with_eq.dir_prefix, "/data/env=prod/");
+        assert_eq!(abs_with_eq.entry_prefix, "lo");
+        assert_eq!(abs_with_eq.raw_prefix, "/data/env=prod/lo");
+        assert!(abs_with_eq.directories_only);
+
+        let rel_with_eq = extract("cat ./dt=2026/ap").expect("relative ./ path containing '='");
+        assert_eq!(rel_with_eq.prefix, "./dt=2026/ap");
+        assert_eq!(rel_with_eq.dir_prefix, "./dt=2026/");
+        assert_eq!(rel_with_eq.entry_prefix, "ap");
+
+        let parent_with_eq =
+            extract("cat ../dt=2026/ap").expect("relative ../ path containing '='");
+        assert_eq!(parent_with_eq.prefix, "../dt=2026/ap");
+        assert_eq!(parent_with_eq.dir_prefix, "../dt=2026/");
+        assert_eq!(parent_with_eq.entry_prefix, "ap");
+
+        let tilde_with_eq = extract("cat ~/dt=2026/ap").expect("tilde path containing '='");
+        assert_eq!(tilde_with_eq.prefix, "~/dt=2026/ap");
+        assert_eq!(tilde_with_eq.dir_prefix, "~/dt=2026/");
+        assert_eq!(tilde_with_eq.entry_prefix, "ap");
+
+        let subdir_with_eq =
+            extract("cd data/env=prod/lo").expect("relative subpath containing '=' after '/'");
+        assert_eq!(subdir_with_eq.prefix, "data/env=prod/lo");
+        assert_eq!(subdir_with_eq.dir_prefix, "data/env=prod/");
+        assert_eq!(subdir_with_eq.entry_prefix, "lo");
+
+        let flag_with_path_eq =
+            extract("curl --config=/etc/app=1/cu").expect("flag=path where path contains '='");
+        assert_eq!(flag_with_path_eq.prefix, "/etc/app=1/cu");
+        assert_eq!(flag_with_path_eq.dir_prefix, "/etc/app=1/");
+        assert_eq!(flag_with_path_eq.entry_prefix, "cu");
+        assert_eq!(flag_with_path_eq.raw_prefix, "/etc/app=1/cu");
+
         let redir = extract("cat </etc/ho").expect("redirection target");
         assert_eq!(redir.prefix, "/etc/ho");
 
@@ -7001,6 +7042,8 @@ mod tests {
             "echo hello",
             "git sta",
             "ls -la",
+            "curl --config=foo",
+            "FOO=bar",
             "curl https://example.com/api",
             "scp ops@10.0.0.1:/etc/ho",
             "ls $HOME/src",
