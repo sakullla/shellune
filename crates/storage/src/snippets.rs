@@ -314,4 +314,58 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn segmented_send_mode_writes_format_3_and_v2_reader_refuses_untouched() {
+        let dir = scratch("v3");
+        let store = SnippetStore::at(&dir);
+        let mut book = SnippetBook::new();
+        let id = book.create("deploy", "step1\nstep2").expect("created");
+        book.set_labels(id, ["ops"], None).expect("tagged");
+        store.save(&book).expect("saves v2");
+        let v2_bytes = std::fs::read_to_string(store.path()).expect("v2");
+        assert!(v2_bytes.contains("\"version\": 2"), "{v2_bytes}");
+
+        book.set_send_options(id, shellune_core::SnippetSendMode::LineByLine, Some(250))
+            .expect("send options");
+        store.save(&book).expect("saves v3");
+        let v3_bytes = std::fs::read_to_string(store.path()).expect("v3");
+        assert!(v3_bytes.contains("\"version\": 3"), "{v3_bytes}");
+        assert!(
+            v3_bytes.contains("\"send_mode\": \"line_by_line\""),
+            "{v3_bytes}"
+        );
+        assert!(v3_bytes.contains("\"line_delay_ms\": 250"), "{v3_bytes}");
+        assert_eq!(store.load().expect("v3 loads"), book);
+
+        let err = load_versioned(&dir, FILE_NAME, 2, LABEL, |book: &SnippetBook| {
+            book.validate()
+        })
+        .expect_err("format 2 reader refuses format 3");
+        assert!(
+            matches!(
+                err,
+                PersistError::UnsupportedVersion {
+                    found: 3,
+                    supported: 2,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("still untouched"),
+            v3_bytes
+        );
+
+        // Reverting to AllAtOnce drops back to exact v2 bytes (tags still present).
+        book.set_send_options(id, shellune_core::SnippetSendMode::AllAtOnce, None)
+            .expect("cleared send options");
+        store.save(&book).expect("saves v2 again");
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("v2 again"),
+            v2_bytes
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

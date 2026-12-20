@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use shellune_core::tool_policy::ToolPolicy;
-use shellune_core::{AutoReconnectConfig, ConnectionDefaults, LocalShell, SshSecurityProfile};
+use shellune_core::{
+    AutoReconnectConfig, ConnectionDefaults, CustomHighlightRule, LocalShell, SshSecurityProfile,
+};
 
 use crate::error::PersistError;
 use crate::store::save_versioned;
@@ -34,6 +36,24 @@ pub const DEFAULT_TERMINAL_SCROLLBACK: u32 = 10_000;
 pub const MIN_TERMINAL_SCROLLBACK: u32 = 1_000;
 /// Maximum allowed terminal scrollback history line limit.
 pub const MAX_TERMINAL_SCROLLBACK: u32 = 100_000;
+/// Default remote monitor polling interval in seconds (R1).
+pub const DEFAULT_MONITOR_INTERVAL_SECS: u16 = 3;
+/// Minimum allowed remote monitor polling interval in seconds (R1).
+pub const MIN_MONITOR_INTERVAL_SECS: u16 = 1;
+/// Maximum allowed remote monitor polling interval in seconds (R1).
+pub const MAX_MONITOR_INTERVAL_SECS: u16 = 60;
+/// Default minimum command length eligible for inline history suggestions (R5).
+pub const DEFAULT_HISTORY_SUGGEST_MIN_LEN: u16 = 2;
+/// Minimum configurable lower bound for history suggestion length filtering (R5).
+pub const MIN_HISTORY_SUGGEST_MIN_LEN: u16 = 1;
+/// Maximum configurable lower bound for history suggestion length filtering (R5).
+pub const MAX_HISTORY_SUGGEST_MIN_LEN: u16 = 64;
+/// Default maximum command length eligible for inline history suggestions (R5).
+pub const DEFAULT_HISTORY_SUGGEST_MAX_LEN: u16 = 256;
+/// Minimum configurable upper bound for history suggestion length filtering (R5).
+pub const MIN_HISTORY_SUGGEST_MAX_LEN: u16 = 16;
+/// Maximum configurable upper bound for history suggestion length filtering (R5).
+pub const MAX_HISTORY_SUGGEST_MAX_LEN: u16 = 2_048;
 
 const LABEL: &str = "preferences";
 
@@ -328,6 +348,39 @@ pub struct Preferences {
     /// application. Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_editor: Option<String>,
+    /// Master switch for the SSH remote monitoring panel (R1, R2). Absent means
+    /// on (`true`). Local to this computer: excluded from `SharedPreferences` and
+    /// portable backups / WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_enabled: Option<bool>,
+    /// Whether the "Resources" tab of SSH remote monitoring is enabled (R1).
+    /// Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_resources_enabled: Option<bool>,
+    /// Whether the "Processes" tab of SSH remote monitoring is enabled (R2).
+    /// Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_processes_enabled: Option<bool>,
+    /// Whether the "Containers" tab of SSH remote monitoring is enabled (R2).
+    /// Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_containers_enabled: Option<bool>,
+    /// Polling interval in seconds for SSH remote monitoring (`1..=60`, default `3`, R1).
+    /// Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_interval_secs: Option<u16>,
+    /// Minimum command length (in characters) eligible for inline history
+    /// suggestions (`1..=64`, default `2`, R5). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_suggest_min_len: Option<u16>,
+    /// Maximum command length (in characters) eligible for inline history
+    /// suggestions (`16..=2048`, default `256`, R5). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_suggest_max_len: Option<u16>,
+    /// Global device-local custom terminal keyword highlight rules (R5).
+    /// Local to this computer: excluded from `SharedPreferences` and sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_highlight_rules: Option<Vec<CustomHighlightRule>>,
 }
 
 impl Preferences {
@@ -472,6 +525,71 @@ impl Preferences {
             .as_deref()
             .map(str::trim)
             .filter(|template| !template.is_empty())
+    }
+
+    /// Whether the SSH remote monitor master toggle is enabled (defaults to `true`, R1).
+    #[must_use]
+    pub fn monitor_enabled(&self) -> bool {
+        self.monitor_enabled.unwrap_or(true)
+    }
+
+    /// Whether the SSH remote monitor "Resources" sub-toggle is enabled (defaults to `true`, R1).
+    #[must_use]
+    pub fn monitor_resources_enabled(&self) -> bool {
+        self.monitor_resources_enabled.unwrap_or(true)
+    }
+
+    /// Whether the SSH remote monitor "Processes" sub-toggle is enabled (defaults to `true`, R2).
+    #[must_use]
+    pub fn monitor_processes_enabled(&self) -> bool {
+        self.monitor_processes_enabled.unwrap_or(true)
+    }
+
+    /// Whether the SSH remote monitor "Containers" sub-toggle is enabled (defaults to `true`, R2).
+    #[must_use]
+    pub fn monitor_containers_enabled(&self) -> bool {
+        self.monitor_containers_enabled.unwrap_or(true)
+    }
+
+    /// Whether SSH remote monitoring has at least one active sub-module (R1, R2).
+    #[must_use]
+    pub fn monitor_any_enabled(&self) -> bool {
+        self.monitor_enabled()
+            && (self.monitor_resources_enabled()
+                || self.monitor_processes_enabled()
+                || self.monitor_containers_enabled())
+    }
+
+    /// Effective SSH remote monitor polling interval, clamped to `1..=60` seconds (default `3`, R1).
+    #[must_use]
+    pub fn monitor_interval_secs(&self) -> u16 {
+        self.monitor_interval_secs
+            .unwrap_or(DEFAULT_MONITOR_INTERVAL_SECS)
+            .clamp(MIN_MONITOR_INTERVAL_SECS, MAX_MONITOR_INTERVAL_SECS)
+    }
+
+    /// Effective minimum command length for inline history suggestions (default `2`, R5).
+    #[must_use]
+    pub fn history_suggest_min_len(&self) -> u16 {
+        self.history_suggest_min_len
+            .unwrap_or(DEFAULT_HISTORY_SUGGEST_MIN_LEN)
+            .clamp(MIN_HISTORY_SUGGEST_MIN_LEN, MAX_HISTORY_SUGGEST_MIN_LEN)
+    }
+
+    /// Effective maximum command length for inline history suggestions (default `256`, R5).
+    /// Always at least [`Self::history_suggest_min_len`].
+    #[must_use]
+    pub fn history_suggest_max_len(&self) -> u16 {
+        self.history_suggest_max_len
+            .unwrap_or(DEFAULT_HISTORY_SUGGEST_MAX_LEN)
+            .clamp(MIN_HISTORY_SUGGEST_MAX_LEN, MAX_HISTORY_SUGGEST_MAX_LEN)
+            .max(self.history_suggest_min_len())
+    }
+
+    /// Device-local global custom terminal highlight rules (defaults to empty, R5).
+    #[must_use]
+    pub fn custom_highlight_rules(&self) -> &[CustomHighlightRule] {
+        self.custom_highlight_rules.as_deref().unwrap_or_default()
     }
 }
 
@@ -634,6 +752,23 @@ mod tests {
                 policy
             }),
             external_editor: Some("code -g {path}:{line}:{col}".to_owned()),
+            monitor_enabled: Some(false),
+            monitor_resources_enabled: Some(true),
+            monitor_processes_enabled: Some(false),
+            monitor_containers_enabled: Some(false),
+            monitor_interval_secs: Some(5),
+            history_suggest_min_len: Some(3),
+            history_suggest_max_len: Some(120),
+            custom_highlight_rules: Some(vec![
+                CustomHighlightRule::new(
+                    "Fatal",
+                    "FATAL",
+                    false,
+                    shellune_core::HighlightColorSlot::Red,
+                    shellune_core::HighlightScope::Global,
+                )
+                .expect("valid rule"),
+            ]),
         };
         store.save(&preferences).expect("saves");
         assert_eq!(store.load(), preferences);
@@ -1056,6 +1191,137 @@ mod tests {
             assert_eq!(applied.files_dual_pane, Some(true));
             assert_eq!(applied.local_show_hidden, Some(false));
             assert_eq!(applied.remote_show_hidden, Some(false));
+        }
+    }
+
+    #[test]
+    fn monitor_history_and_highlight_preferences_default_clamp_and_stay_device_local() {
+        let defaults = Preferences::default();
+        assert!(defaults.monitor_enabled());
+        assert!(defaults.monitor_resources_enabled());
+        assert!(defaults.monitor_processes_enabled());
+        assert!(defaults.monitor_containers_enabled());
+        assert!(defaults.monitor_any_enabled());
+        assert_eq!(
+            defaults.monitor_interval_secs(),
+            DEFAULT_MONITOR_INTERVAL_SECS
+        );
+        assert_eq!(
+            defaults.history_suggest_min_len(),
+            DEFAULT_HISTORY_SUGGEST_MIN_LEN
+        );
+        assert_eq!(
+            defaults.history_suggest_max_len(),
+            DEFAULT_HISTORY_SUGGEST_MAX_LEN
+        );
+        assert!(defaults.custom_highlight_rules().is_empty());
+
+        // Master switch off disables monitor_any_enabled even if sub-toggles stay on.
+        let master_off = Preferences {
+            monitor_enabled: Some(false),
+            monitor_resources_enabled: Some(true),
+            monitor_interval_secs: Some(0),
+            history_suggest_min_len: Some(0),
+            history_suggest_max_len: Some(9_999),
+            ..Preferences::default()
+        };
+        assert!(!master_off.monitor_any_enabled());
+        assert!(master_off.monitor_resources_enabled());
+        assert_eq!(
+            master_off.monitor_interval_secs(),
+            MIN_MONITOR_INTERVAL_SECS
+        );
+        assert_eq!(
+            master_off.history_suggest_min_len(),
+            MIN_HISTORY_SUGGEST_MIN_LEN
+        );
+        assert_eq!(
+            master_off.history_suggest_max_len(),
+            MAX_HISTORY_SUGGEST_MAX_LEN
+        );
+
+        // All sub-toggles off disables monitor_any_enabled even if master switch is on.
+        let all_sub_off = Preferences {
+            monitor_enabled: Some(true),
+            monitor_resources_enabled: Some(false),
+            monitor_processes_enabled: Some(false),
+            monitor_containers_enabled: Some(false),
+            monitor_interval_secs: Some(999),
+            ..Preferences::default()
+        };
+        assert!(!all_sub_off.monitor_any_enabled());
+        assert_eq!(
+            all_sub_off.monitor_interval_secs(),
+            MAX_MONITOR_INTERVAL_SECS
+        );
+
+        // Device-local: never exported into SharedPreferences and never overwritten by sync.
+        let rule = CustomHighlightRule::new(
+            "Timeout",
+            "ETIMEDOUT",
+            false,
+            shellune_core::HighlightColorSlot::Yellow,
+            shellune_core::HighlightScope::Global,
+        )
+        .expect("rule");
+        let local = Preferences {
+            theme: Some("light".to_owned()),
+            monitor_enabled: Some(false),
+            monitor_resources_enabled: Some(false),
+            monitor_processes_enabled: Some(true),
+            monitor_containers_enabled: Some(false),
+            monitor_interval_secs: Some(10),
+            history_suggest_min_len: Some(4),
+            history_suggest_max_len: Some(128),
+            custom_highlight_rules: Some(vec![rule.clone()]),
+            ..Preferences::default()
+        };
+        let remote = Preferences {
+            theme: Some("dark".to_owned()),
+            monitor_enabled: Some(true),
+            monitor_resources_enabled: Some(true),
+            monitor_processes_enabled: Some(false),
+            monitor_containers_enabled: Some(true),
+            monitor_interval_secs: Some(2),
+            history_suggest_min_len: Some(1),
+            history_suggest_max_len: Some(512),
+            custom_highlight_rules: Some(Vec::new()),
+            ..Preferences::default()
+        };
+
+        let shared = crate::portable::SharedPreferences::from_preferences(&remote);
+        let shared_json = serde_json::to_string(&shared).expect("encodes shared");
+        for field in [
+            "monitor_enabled",
+            "monitor_resources_enabled",
+            "monitor_processes_enabled",
+            "monitor_containers_enabled",
+            "monitor_interval_secs",
+            "history_suggest_min_len",
+            "history_suggest_max_len",
+            "custom_highlight_rules",
+        ] {
+            assert!(
+                !shared_json.contains(field),
+                "{field} leaked into SharedPreferences: {shared_json}"
+            );
+        }
+
+        for only_set in [true, false] {
+            let mut applied = local.clone();
+            shared.apply_to(&mut applied, only_set);
+            assert_eq!(applied.theme.as_deref(), Some("dark"));
+            assert_eq!(applied.monitor_enabled, Some(false));
+            assert_eq!(applied.monitor_resources_enabled, Some(false));
+            assert_eq!(applied.monitor_processes_enabled, Some(true));
+            assert_eq!(applied.monitor_containers_enabled, Some(false));
+            assert_eq!(applied.monitor_interval_secs, Some(10));
+            assert_eq!(applied.history_suggest_min_len, Some(4));
+            assert_eq!(applied.history_suggest_max_len, Some(128));
+            assert_eq!(
+                applied.custom_highlight_rules(),
+                std::slice::from_ref(&rule)
+            );
         }
     }
 }

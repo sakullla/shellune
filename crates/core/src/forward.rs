@@ -5,13 +5,17 @@
 //! connection: those are later, explicit actions. Restoring a rule therefore cannot
 //! be mistaken for a listener that is already up.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::host::{HostValidationError, Port};
 use crate::ids::{ForwardId, HostId};
 
-/// The format this build writes for the forwarding document.
+/// The base format this build writes when no rule uses format 2 features.
 pub const FORWARD_FORMAT_VERSION: u32 = 1;
+
+/// The newest format this build reads and writes: a book whose rules enable
+/// `auto_start` (R6).
+pub const FORWARD_MAX_FORMAT_VERSION: u32 = 2;
 
 /// Which tunnel a rule describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +252,12 @@ pub struct ForwardRule {
     target: Option<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    /// Whether this rule starts automatically once its SSH host connects (R6).
+    ///
+    /// Off by default and omitted when false so format 1 documents stay
+    /// byte-identical; enabling it writes the forwarding book as format 2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_start: bool,
 }
 
 /// Stored shape of a rule, checked by [`ForwardRule`]'s constructor rules.
@@ -262,6 +272,8 @@ struct ForwardRuleWire {
     target: Option<Endpoint>,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    auto_start: bool,
 }
 
 fn normalize_label(label: Option<String>) -> Option<String> {
@@ -287,6 +299,7 @@ impl TryFrom<ForwardRuleWire> for ForwardRule {
                     wire.listen,
                     None,
                     label,
+                    wire.auto_start,
                 ))
             }
             ForwardKind::Local | ForwardKind::Remote => {
@@ -303,6 +316,7 @@ impl TryFrom<ForwardRuleWire> for ForwardRule {
                     wire.listen,
                     Some(target),
                     label,
+                    wire.auto_start,
                 ))
             }
         }
@@ -317,6 +331,7 @@ impl ForwardRule {
         listen: Endpoint,
         target: Option<Endpoint>,
         label: Option<String>,
+        auto_start: bool,
     ) -> Self {
         Self {
             id,
@@ -325,6 +340,7 @@ impl ForwardRule {
             listen,
             target,
             label: normalize_label(label),
+            auto_start,
         }
     }
 
@@ -339,6 +355,7 @@ impl ForwardRule {
             listen,
             Some(target),
             None,
+            false,
         )
     }
 
@@ -352,6 +369,7 @@ impl ForwardRule {
             listen,
             Some(target),
             None,
+            false,
         )
     }
 
@@ -365,10 +383,12 @@ impl ForwardRule {
             listen,
             None,
             None,
+            false,
         )
     }
 
-    /// An edit of a saved rule. The id and custom label stay so the file still names the same rule.
+    /// An edit of a saved rule. The id, label, and auto-start setting stay so
+    /// the file still names the same rule.
     ///
     /// # Errors
     ///
@@ -394,6 +414,7 @@ impl ForwardRule {
                     listen,
                     None,
                     self.label.clone(),
+                    self.auto_start,
                 ))
             }
             ForwardKind::Local | ForwardKind::Remote => {
@@ -410,6 +431,7 @@ impl ForwardRule {
                     listen,
                     Some(target),
                     self.label.clone(),
+                    self.auto_start,
                 ))
             }
         }
@@ -463,6 +485,30 @@ impl ForwardRule {
         self.label = normalize_label(label.map(Into::into));
     }
 
+    /// Whether this rule should start automatically when its SSH host connects (R6).
+    #[must_use]
+    pub fn auto_start(&self) -> bool {
+        self.auto_start
+    }
+
+    /// Returns this rule with `auto_start` updated (R6).
+    #[must_use]
+    pub fn with_auto_start(mut self, auto_start: bool) -> Self {
+        self.auto_start = auto_start;
+        self
+    }
+
+    /// Enables or disables automatic startup when its SSH host connects (R6).
+    pub fn set_auto_start(&mut self, auto_start: bool) {
+        self.auto_start = auto_start;
+    }
+
+    /// Whether this rule uses a field only a format 2 forwarding book holds (R6).
+    #[must_use]
+    pub fn needs_format_v2(&self) -> bool {
+        self.auto_start
+    }
+
     /// The same tunnel under a new id.
     ///
     /// Copying a rule does not copy a listener: the new rule is configuration until
@@ -476,6 +522,7 @@ impl ForwardRule {
             self.listen.clone(),
             self.target.clone(),
             self.label.clone(),
+            self.auto_start,
         )
     }
 
@@ -516,13 +563,40 @@ impl ForwardFault {
 
 /// The forwarding rules a user saved.
 ///
-/// The document has a version so a newer build is refused by name instead of being
-/// partially read. It has no field for a live listener, a socket or a secret.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The document has a dynamic version ([`Self::effective_version`]): books
+/// without `auto_start` rules write format 1 byte-for-byte as before, while
+/// books using `auto_start` write format 2 so older builds refuse downgrade by
+/// version rather than failing on an unknown field. It has no field for a live
+/// listener, a socket or a secret.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardBook {
     version: u32,
     rules: Vec<ForwardRule>,
+}
+
+impl PartialEq for ForwardBook {
+    fn eq(&self, other: &Self) -> bool {
+        self.rules == other.rules
+    }
+}
+
+impl Eq for ForwardBook {}
+
+impl Serialize for ForwardBook {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Document<'a> {
+            version: u32,
+            rules: &'a [ForwardRule],
+        }
+
+        Document {
+            version: self.effective_version(),
+            rules: &self.rules,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl Default for ForwardBook {
@@ -545,6 +619,17 @@ impl ForwardBook {
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// The format version this book is written as: 2 when any rule enables
+    /// `auto_start`, 1 otherwise (R6).
+    #[must_use]
+    pub fn effective_version(&self) -> u32 {
+        if self.rules.iter().any(ForwardRule::needs_format_v2) {
+            FORWARD_MAX_FORMAT_VERSION
+        } else {
+            FORWARD_FORMAT_VERSION
+        }
     }
 
     /// Saved rules, in saved order.
@@ -631,9 +716,9 @@ impl ForwardBook {
     /// Returns the reason the document cannot be used, naming the duplicate id
     /// when two rules share one.
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != FORWARD_FORMAT_VERSION {
+        if self.version == 0 || self.version > FORWARD_MAX_FORMAT_VERSION {
             return Err(format!(
-                "format version {} is not the version this build writes ({FORWARD_FORMAT_VERSION})",
+                "format version {} is not a version this build reads ({FORWARD_FORMAT_VERSION}-{FORWARD_MAX_FORMAT_VERSION})",
                 self.version
             ));
         }
@@ -881,5 +966,61 @@ mod tests {
                 "{non_loopback} must not be treated as loopback"
             );
         }
+    }
+
+    #[test]
+    fn auto_start_writes_format_2_and_reverts_to_byte_identical_format_1() {
+        let host = HostId::new();
+        let mut book = ForwardBook::new();
+        let rule = ForwardRule::local(
+            host,
+            listen(8080),
+            Endpoint::new("db.internal", 5432).expect("target"),
+        );
+        let rule_id = rule.id();
+        book.insert(rule.clone()).expect("insert");
+
+        assert_eq!(book.effective_version(), FORWARD_FORMAT_VERSION);
+        let plain = serde_json::to_string(&book).expect("encodes v1");
+        assert!(plain.starts_with(r#"{"version":1,"#), "{plain}");
+        assert!(!plain.contains("auto_start"), "{plain}");
+
+        let auto_rule = rule.with_auto_start(true);
+        assert!(auto_rule.auto_start());
+        assert!(auto_rule.needs_format_v2());
+        assert!(auto_rule.copied().auto_start());
+        assert!(
+            auto_rule
+                .rebuild(
+                    host,
+                    ForwardKind::Local,
+                    listen(18080),
+                    Some(Endpoint::new("db.internal", 5432).expect("target")),
+                )
+                .expect("rebuild")
+                .auto_start()
+        );
+
+        book.update(auto_rule).expect("update");
+        assert_eq!(book.effective_version(), FORWARD_MAX_FORMAT_VERSION);
+        let v2 = serde_json::to_string(&book).expect("encodes v2");
+        assert!(v2.starts_with(r#"{"version":2,"#), "{v2}");
+        assert!(v2.contains(r#""auto_start":true"#), "{v2}");
+
+        let back: ForwardBook = serde_json::from_str(&v2).expect("decodes v2");
+        assert_eq!(back.validate(), Ok(()));
+        assert_eq!(back.version(), 2);
+        assert_eq!(back, book);
+        assert!(back.rule(rule_id).expect("rule").auto_start());
+
+        let mut cleared = back.rule(rule_id).expect("rule").clone();
+        cleared.set_auto_start(false);
+        book.update(cleared).expect("update");
+        assert_eq!(book.effective_version(), FORWARD_FORMAT_VERSION);
+        assert_eq!(serde_json::to_string(&book).expect("encodes v1"), plain);
+
+        let future: ForwardBook =
+            serde_json::from_str(r#"{"version":3,"rules":[]}"#).expect("decodes");
+        assert!(future.validate().is_err());
     }
 }

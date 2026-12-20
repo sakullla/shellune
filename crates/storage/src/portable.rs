@@ -945,7 +945,7 @@ impl ShelluneData {
             for (key, supported) in [
                 ("hosts", MAX_FORMAT_VERSION),
                 ("groups", GROUPS_FORMAT_VERSION),
-                ("forwards", shellune_core::FORWARD_FORMAT_VERSION),
+                ("forwards", shellune_core::FORWARD_MAX_FORMAT_VERSION),
                 ("snippets", shellune_core::SNIPPETS_MAX_FORMAT_VERSION),
                 ("known_hosts", crate::trust::TRUST_FORMAT_VERSION),
                 ("notes", NOTES_FORMAT_VERSION),
@@ -1232,8 +1232,11 @@ impl ShelluneData {
             return Err("the document does not say which platform made it".to_owned());
         }
         let shared = &self.shared;
-        if shared.hosts.version() == 0 {
-            return Err("the hosts use format version 0, which Shellune never wrote".to_owned());
+        if shared.hosts.version() == 0 || shared.hosts.version() > MAX_FORMAT_VERSION {
+            return Err(format!(
+                "the hosts use format version {}, which this build does not read",
+                shared.hosts.version()
+            ));
         }
         shared.hosts.ensure_valid()?;
         if shared.groups.version() == 0 || shared.groups.version() > GROUPS_FORMAT_VERSION {

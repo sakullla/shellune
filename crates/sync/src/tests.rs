@@ -1084,9 +1084,10 @@ fn a_newer_data_set_in_the_cloud_pauses_with_its_name_and_changes_nothing() {
     });
     expect_uploaded(a.service.sync());
 
+    let future_version = shellune_storage::MAX_FORMAT_VERSION + 1;
     let mut value: serde_json::Value =
         serde_json::from_str(&remote_text(&server)).expect("the cloud file is JSON");
-    value["shared"]["hosts"]["version"] = serde_json::json!(3);
+    value["shared"]["hosts"]["version"] = serde_json::json!(future_version);
     value["shared"]["hosts"]["a_later_field"] = serde_json::json!(true);
     let newer = serde_json::to_string_pretty(&value).expect("encodes");
     server.put_file(REMOTE_PATH, newer.as_bytes());
@@ -1103,9 +1104,9 @@ fn a_newer_data_set_in_the_cloud_pauses_with_its_name_and_changes_nothing() {
                 SyncError::NewerFormat {
                     side: FormatSide::Remote,
                     dataset: Some("hosts"),
-                    found: 3,
+                    found,
                     ..
-                }
+                } if found == future_version
             ),
             "{error}"
         );

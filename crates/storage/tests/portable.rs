@@ -2252,3 +2252,282 @@ fn the_ligature_choice_travels_with_the_shared_preferences_and_the_shells_do_not
         "ligatures are off by default"
     );
 }
+
+#[test]
+fn dynamic_format_versions_preserve_legacy_bytes_and_refuse_downgrade_in_portable_documents() {
+    let mut fixture = windows_machine();
+
+    // Baseline export without new fields keeps all inner document versions at 1
+    // and omits every newly added optional key.
+    let legacy_doc =
+        ShelluneData::export_from_vault(&fixture.state, &options(Platform::Windows), None, None)
+            .expect("exports baseline")
+            .document;
+    let legacy_json = String::from_utf8(legacy_doc.to_json().expect("encodes")).expect("utf-8");
+    let legacy_val: serde_json::Value = serde_json::from_str(&legacy_json).expect("json");
+    assert_eq!(legacy_val["shared"]["hosts"]["version"], 1);
+    assert_eq!(legacy_val["shared"]["forwards"]["version"], 1);
+    assert_eq!(legacy_val["shared"]["snippets"]["version"], 1);
+    for key in [
+        "\"tags\"",
+        "\"audio\"",
+        "\"auto_start\"",
+        "\"send_mode\"",
+        "\"line_delay_ms\"",
+    ] {
+        assert!(!legacy_json.contains(key), "{key} leaked into baseline");
+    }
+
+    // Enable HostConfig::tags, RdpConfig::audio, VncConfig::audio,
+    // ForwardRule::auto_start, and Snippet::send_mode/line_delay_ms.
+    let mut web = fixture
+        .state
+        .hosts
+        .host(fixture.password_host)
+        .expect("web")
+        .clone();
+    web.set_tags(["prod", "eu-west"]).expect("tags");
+    fixture
+        .state
+        .hosts
+        .update(web, fixture.password_host)
+        .expect("updated host");
+
+    let mut rdp =
+        shellune_core::RdpConfig::new("win-box", "10.0.0.20", None::<String>).expect("rdp");
+    rdp.set_audio(true);
+    let rdp_id = rdp.id();
+    fixture
+        .state
+        .hosts
+        .insert_connection(ConnectionRecord::Rdp(rdp))
+        .expect("inserted rdp");
+
+    let mut vnc = shellune_core::VncConfig::new("kvm-box", "10.0.0.21").expect("vnc");
+    vnc.set_audio(true);
+    let vnc_id = vnc.id();
+    fixture
+        .state
+        .hosts
+        .insert_connection(ConnectionRecord::Vnc(vnc))
+        .expect("inserted vnc");
+
+    let mut rule = fixture.state.forwards.rules()[0].clone();
+    rule.set_auto_start(true);
+    let rule_id = rule.id();
+    fixture.state.forwards.update(rule).expect("updated rule");
+
+    let snippet_id = fixture.state.snippets.snippets()[0].id();
+    fixture
+        .state
+        .snippets
+        .set_send_options(
+            snippet_id,
+            shellune_core::SnippetSendMode::LineByLine,
+            Some(350),
+        )
+        .expect("set send options");
+
+    let upgraded_doc =
+        ShelluneData::export_from_vault(&fixture.state, &options(Platform::Windows), None, None)
+            .expect("exports upgraded")
+            .document;
+    let upgraded_bytes = upgraded_doc.to_json().expect("encodes");
+    let upgraded_val: serde_json::Value = serde_json::from_slice(&upgraded_bytes).expect("json");
+    assert_eq!(
+        upgraded_val["shared"]["hosts"]["version"],
+        shellune_storage::MAX_FORMAT_VERSION
+    );
+    assert_eq!(
+        upgraded_val["shared"]["forwards"]["version"],
+        shellune_core::FORWARD_MAX_FORMAT_VERSION
+    );
+    assert_eq!(
+        upgraded_val["shared"]["snippets"]["version"],
+        shellune_core::SNIPPETS_MAX_FORMAT_VERSION
+    );
+
+    // Round-trip via ShelluneData::from_json and ApplyMode::Replace onto a clean directory.
+    let parsed = ShelluneData::from_json(&upgraded_bytes).expect("reads upgraded");
+    let root = scratch("v3-upgraded");
+    let data = LocalData::at(&root);
+    parsed
+        .plan(
+            &LocalState::default(),
+            Platform::Windows,
+            ApplyMode::Replace,
+            None,
+        )
+        .expect("planned")
+        .apply(&data, "import")
+        .expect("applied");
+    let loaded = data.load().expect("loads applied");
+    assert_eq!(
+        loaded
+            .hosts
+            .host(fixture.password_host)
+            .expect("web")
+            .tags(),
+        &["prod", "eu-west"]
+    );
+    assert!(loaded.hosts.connection(rdp_id).expect("rdp").audio());
+    assert!(loaded.hosts.connection(vnc_id).expect("vnc").audio());
+    assert!(loaded.forwards.rule(rule_id).expect("forward").auto_start());
+    let loaded_snippet = loaded.snippets.get(snippet_id).expect("snippet");
+    assert_eq!(
+        loaded_snippet.send_mode(),
+        shellune_core::SnippetSendMode::LineByLine
+    );
+    assert_eq!(loaded_snippet.line_delay_ms(), 350);
+
+    // Future/newer inner document versions are rejected by portable.rs without downgrade.
+    for (dataset, future_version, expected_supported) in [
+        (
+            "hosts",
+            shellune_storage::MAX_FORMAT_VERSION + 1,
+            shellune_storage::MAX_FORMAT_VERSION,
+        ),
+        (
+            "forwards",
+            shellune_core::FORWARD_MAX_FORMAT_VERSION + 1,
+            shellune_core::FORWARD_MAX_FORMAT_VERSION,
+        ),
+        (
+            "snippets",
+            shellune_core::SNIPPETS_MAX_FORMAT_VERSION + 1,
+            shellune_core::SNIPPETS_MAX_FORMAT_VERSION,
+        ),
+    ] {
+        let mut tampered = upgraded_val.clone();
+        tampered["shared"][dataset]["version"] = serde_json::json!(future_version);
+        let err = ShelluneData::from_json(&serde_json::to_vec(&tampered).expect("json"))
+            .expect_err("newer inner dataset must be refused");
+        assert_eq!(
+            err,
+            PortableError::UnsupportedVersion {
+                dataset: Some(dataset),
+                found: future_version,
+                supported: expected_supported,
+            }
+        );
+    }
+
+    // Local newer forwards.json is also rejected by LocalData::load without overwriting.
+    let newer_root = scratch("local-newer-forwards");
+    std::fs::create_dir_all(&newer_root).expect("dir");
+    let newer_forwards = r#"{"version":3,"rules":[]}"#;
+    std::fs::write(newer_root.join("forwards.json"), newer_forwards).expect("write");
+    assert_eq!(
+        LocalData::at(&newer_root).load().expect_err("refused"),
+        PortableError::LocalNewer {
+            dataset: "forwards",
+            found: 3,
+            supported: shellune_core::FORWARD_MAX_FORMAT_VERSION,
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(newer_root.join("forwards.json")).expect("untouched"),
+        newer_forwards
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(newer_root);
+}
+
+#[test]
+fn command_history_and_monitor_highlight_preferences_never_enter_portable_export_or_sync() {
+    let root = scratch("local-only-isolation");
+    let mut fixture = windows_machine();
+    let rule = shellune_core::CustomHighlightRule::new(
+        "OOM",
+        "Out of memory",
+        false,
+        shellune_core::HighlightColorSlot::Red,
+        shellune_core::HighlightScope::Global,
+    )
+    .expect("rule");
+    fixture.state.preferences.monitor_enabled = Some(false);
+    fixture.state.preferences.monitor_resources_enabled = Some(false);
+    fixture.state.preferences.monitor_processes_enabled = Some(true);
+    fixture.state.preferences.monitor_containers_enabled = Some(false);
+    fixture.state.preferences.monitor_interval_secs = Some(12);
+    fixture.state.preferences.history_suggest_min_len = Some(4);
+    fixture.state.preferences.history_suggest_max_len = Some(128);
+    fixture.state.preferences.custom_highlight_rules = Some(vec![rule.clone()]);
+    save_state(&root, &fixture.state);
+
+    let history_store = shellune_storage::CommandHistoryStore::at(&root);
+    let mut history = shellune_storage::CommandHistoryBook::new();
+    history.record(shellune_storage::CommandHistoryEntry::new(
+        "cat /etc/local-only-command-marker",
+        Some(fixture.password_host),
+        Some("web".to_owned()),
+        shellune_storage::CommandHistorySource::Manual,
+        1_800_000_000,
+    ));
+    history_store.save(&history).expect("saves command history");
+    let history_before = std::fs::read(history_store.path()).expect("reads history bytes");
+
+    let local_data = LocalData::at(&root);
+    let loaded = local_data.load().expect("loads local data");
+    let exported =
+        ShelluneData::export_from_vault(&loaded, &options(Platform::Windows), None, None)
+            .expect("exports")
+            .document;
+    let exported_text = String::from_utf8(exported.to_json().expect("encodes")).expect("utf-8");
+
+    for forbidden in [
+        "local-only-command-marker",
+        "command_history",
+        "command-history",
+        "monitor_enabled",
+        "monitor_resources_enabled",
+        "monitor_processes_enabled",
+        "monitor_containers_enabled",
+        "monitor_interval_secs",
+        "history_suggest_min_len",
+        "history_suggest_max_len",
+        "custom_highlight_rules",
+    ] {
+        assert!(
+            !exported_text.contains(forbidden),
+            "{forbidden} must never enter portable export: {exported_text}"
+        );
+    }
+
+    // Applying a remote document with Replace mode keeps command-history.json and
+    // device-local monitor/history/highlight preferences completely intact.
+    let mut remote_fixture = windows_machine();
+    remote_fixture.state.preferences.theme = Some("light".to_owned());
+    let remote_doc = ShelluneData::export_from_vault(
+        &remote_fixture.state,
+        &options(Platform::Windows),
+        None,
+        None,
+    )
+    .expect("exports remote")
+    .document;
+    remote_doc
+        .plan(&loaded, Platform::Windows, ApplyMode::Replace, None)
+        .expect("planned")
+        .apply(&local_data, "sync")
+        .expect("applied");
+
+    let after = local_data.load().expect("loads after apply");
+    assert_eq!(after.preferences.theme.as_deref(), Some("light"));
+    assert_eq!(after.preferences.monitor_enabled, Some(false));
+    assert_eq!(after.preferences.monitor_resources_enabled, Some(false));
+    assert_eq!(after.preferences.monitor_processes_enabled, Some(true));
+    assert_eq!(after.preferences.monitor_containers_enabled, Some(false));
+    assert_eq!(after.preferences.monitor_interval_secs, Some(12));
+    assert_eq!(after.preferences.history_suggest_min_len, Some(4));
+    assert_eq!(after.preferences.history_suggest_max_len, Some(128));
+    assert_eq!(after.preferences.custom_highlight_rules(), &[rule]);
+    assert_eq!(
+        std::fs::read(history_store.path()).expect("history still intact"),
+        history_before
+    );
+    assert_eq!(history_store.load().expect("loads history"), history);
+
+    let _ = std::fs::remove_dir_all(root);
+}

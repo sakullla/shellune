@@ -21,10 +21,17 @@ use crate::group::GroupPath;
 use crate::ids::{CredentialId, HostId, KeyId};
 use crate::proxy::ProxyConfig;
 use crate::session::SessionCapabilities;
+use crate::snippet::{MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, SnippetProblem, normalize_tags};
 use crate::task::TransferProtocol;
 
 /// Port used when the user does not specify one.
 pub const DEFAULT_SSH_PORT: u16 = 22;
+
+/// Maximum number of tags one host can carry (shared with snippets and notes).
+pub const MAX_HOST_TAGS: usize = MAX_SNIPPET_TAGS;
+
+/// Maximum length of a single host tag, in characters (shared with snippets and notes).
+pub const MAX_HOST_TAG_CHARS: usize = MAX_SNIPPET_TAG_CHARS;
 
 /// How much an SSH session may forward X11 to the local display (R11).
 ///
@@ -273,6 +280,39 @@ pub enum HostValidationError {
     /// The login script or the trigger list is not usable (R3).
     #[error(transparent)]
     Automation(#[from] AutomationProblem),
+    /// A host tag exceeds [`MAX_HOST_TAG_CHARS`] characters (R6).
+    #[error("a tag is longer than {max} characters; shorten it and save again")]
+    TagTooLong {
+        /// Maximum tag length in characters.
+        max: usize,
+    },
+    /// A host tag contains a control character (R6).
+    #[error("a tag cannot contain control characters")]
+    InvalidTag,
+    /// More than [`MAX_HOST_TAGS`] tags were attached to one host (R6).
+    #[error("a host can carry at most {max} tags")]
+    TooManyTags {
+        /// Maximum number of tags per host.
+        max: usize,
+    },
+}
+
+/// Trims, de-duplicates (case-insensitively), and validates host tags using
+/// the shared 16-tag / 32-character / no-control-character rules (R6).
+///
+/// # Errors
+///
+/// Returns [`HostValidationError::TagTooLong`], [`HostValidationError::InvalidTag`],
+/// or [`HostValidationError::TooManyTags`].
+pub fn normalize_host_tags(
+    tags: impl IntoIterator<Item = impl Into<String>>,
+) -> Result<Vec<String>, HostValidationError> {
+    normalize_tags(tags).map_err(|problem| match problem {
+        SnippetProblem::TagTooLong { max } => HostValidationError::TagTooLong { max },
+        SnippetProblem::InvalidTag => HostValidationError::InvalidTag,
+        SnippetProblem::TooManyTags { max } => HostValidationError::TooManyTags { max },
+        _ => HostValidationError::InvalidTag,
+    })
 }
 
 /// A saved SSH host.
@@ -419,6 +459,12 @@ pub struct HostConfig {
     /// when false so older host records stay byte-identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shell_integration: bool,
+    /// Free-form tags for multi-tag filtering on the Hosts page (R6).
+    ///
+    /// Absent when empty so older records stay byte-identical; a record that
+    /// carries tags makes the host book a format 3 document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 /// The stored shape of a host.
@@ -491,6 +537,9 @@ struct HostConfigWire {
     /// Absent in files written before remote shell integration was stored.
     #[serde(default)]
     shell_integration: bool,
+    /// Absent in format 1 and format 2 files.
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 impl TryFrom<HostConfigWire> for HostConfig {
@@ -509,6 +558,7 @@ impl TryFrom<HostConfigWire> for HostConfig {
         }
         check_login_script(&wire.login_script)?;
         check_triggers(&wire.triggers)?;
+        let tags = normalize_host_tags(wire.tags)?;
         // One place, never two: a stored hierarchy wins, and the label is the
         // one-segment path an earlier build wrote. Reading does not guess a
         // hierarchy out of a label that contains the separator.
@@ -553,6 +603,7 @@ impl TryFrom<HostConfigWire> for HostConfig {
             login_script: wire.login_script,
             triggers: wire.triggers,
             shell_integration: wire.shell_integration,
+            tags,
         })
     }
 }
@@ -623,6 +674,7 @@ impl HostConfig {
             login_script: Vec::new(),
             triggers: Vec::new(),
             shell_integration: false,
+            tags: Vec::new(),
         })
     }
 
@@ -1100,6 +1152,33 @@ impl HostConfig {
         self.proxy.is_some() || !self.login_script.is_empty() || !self.triggers.is_empty()
     }
 
+    /// Whether the record uses anything only a format 3 host file can hold (R6).
+    #[must_use]
+    pub fn needs_format_v3(&self) -> bool {
+        !self.tags.is_empty()
+    }
+
+    /// The tags attached to this host, in saved order (R6).
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    /// Replaces this host's tags after trimming, de-duplicating, and validating
+    /// against [`MAX_HOST_TAGS`] and [`MAX_HOST_TAG_CHARS`] (R6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostValidationError`] without modifying the host when any tag
+    /// is invalid or the tag count exceeds the limit.
+    pub fn set_tags(
+        &mut self,
+        tags: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<(), HostValidationError> {
+        self.tags = normalize_host_tags(tags)?;
+        Ok(())
+    }
+
     /// Chooses the protocol this host's transfers start with.
     ///
     /// The SFTP default is stored as "nothing", so choosing it again leaves a record
@@ -1520,6 +1599,21 @@ pub enum ConnectionValidationError {
     /// The login script or the trigger list is not usable (R3).
     #[error(transparent)]
     Automation(#[from] AutomationProblem),
+    /// A tag exceeds [`MAX_HOST_TAG_CHARS`] characters (R6).
+    #[error("a tag is longer than {max} characters; shorten it and save again")]
+    TagTooLong {
+        /// Maximum tag length in characters.
+        max: usize,
+    },
+    /// A tag contains a control character (R6).
+    #[error("a tag cannot contain control characters")]
+    InvalidTag,
+    /// More than [`MAX_HOST_TAGS`] tags were attached to one connection (R6).
+    #[error("a host can carry at most {max} tags")]
+    TooManyTags {
+        /// Maximum number of tags per host.
+        max: usize,
+    },
 }
 
 /// How much a VNC connection insists on encryption (R18, R20 in the wider sense).
@@ -1683,6 +1777,12 @@ pub struct RdpConfig {
     /// a format 2 document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy: Option<ProxyConfig>,
+    /// Whether remote desktop audio playback (RDPSND) is enabled (R8).
+    ///
+    /// Off by default and omitted when false so older records stay byte-identical;
+    /// enabling it makes the host book a format 3 document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    audio: bool,
 }
 
 /// The stored shape of an RDP connection.
@@ -1715,6 +1815,9 @@ struct RdpConfigWire {
     /// Absent in format 1 files.
     #[serde(default)]
     proxy: Option<ProxyConfig>,
+    /// Absent in format 1 and format 2 files.
+    #[serde(default)]
+    audio: bool,
 }
 
 impl TryFrom<RdpConfigWire> for RdpConfig {
@@ -1739,6 +1842,7 @@ impl TryFrom<RdpConfigWire> for RdpConfig {
             clipboard: wire.clipboard,
             drive_folder: connection_drive_folder(wire.drive_folder)?,
             proxy: wire.proxy,
+            audio: wire.audio,
         })
     }
 }
@@ -1770,6 +1874,7 @@ impl RdpConfig {
             clipboard: true,
             drive_folder: None,
             proxy: None,
+            audio: false,
         })
     }
 
@@ -1981,6 +2086,23 @@ impl RdpConfig {
     pub fn set_proxy(&mut self, proxy: Option<ProxyConfig>) {
         self.proxy = proxy;
     }
+
+    /// Whether remote audio playback (RDPSND) is enabled for this RDP connection (R8).
+    #[must_use]
+    pub fn audio(&self) -> bool {
+        self.audio
+    }
+
+    /// Enables or disables remote audio playback (RDPSND) for this RDP connection (R8).
+    pub fn set_audio(&mut self, audio: bool) {
+        self.audio = audio;
+    }
+
+    /// Whether this record uses a field only a format 3 host book can hold (R8).
+    #[must_use]
+    pub fn needs_format_v3(&self) -> bool {
+        self.audio
+    }
 }
 
 /// A saved VNC connection (R18).
@@ -2024,6 +2146,12 @@ pub struct VncConfig {
     /// The proxy the connection is dialled through, when one is set (R5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy: Option<ProxyConfig>,
+    /// Whether remote desktop audio playback (QEMU Audio `-259`) is enabled (R8).
+    ///
+    /// Off by default and omitted when false so older records stay byte-identical;
+    /// enabling it makes the host book a format 3 document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    audio: bool,
 }
 
 /// The stored shape of a VNC connection.
@@ -2052,6 +2180,9 @@ struct VncConfigWire {
     /// Absent in format 1 files.
     #[serde(default)]
     proxy: Option<ProxyConfig>,
+    /// Absent in format 1 and format 2 files.
+    #[serde(default)]
+    audio: bool,
 }
 
 impl TryFrom<VncConfigWire> for VncConfig {
@@ -2072,6 +2203,7 @@ impl TryFrom<VncConfigWire> for VncConfig {
             credential_id: wire.credential_id,
             clipboard: wire.clipboard,
             proxy: wire.proxy,
+            audio: wire.audio,
         })
     }
 }
@@ -2100,6 +2232,7 @@ impl VncConfig {
             credential_id: None,
             clipboard: true,
             proxy: None,
+            audio: false,
         })
     }
 
@@ -2276,6 +2409,23 @@ impl VncConfig {
     /// Sets or clears the proxy. Only the dialled address changes.
     pub fn set_proxy(&mut self, proxy: Option<ProxyConfig>) {
         self.proxy = proxy;
+    }
+
+    /// Whether remote audio playback (QEMU Audio `-259`) is enabled for this VNC connection (R8).
+    #[must_use]
+    pub fn audio(&self) -> bool {
+        self.audio
+    }
+
+    /// Enables or disables remote audio playback (QEMU Audio `-259`) for this VNC connection (R8).
+    pub fn set_audio(&mut self, audio: bool) {
+        self.audio = audio;
+    }
+
+    /// Whether this record uses a field only a format 3 host book can hold (R8).
+    #[must_use]
+    pub fn needs_format_v3(&self) -> bool {
+        self.audio
     }
 }
 
@@ -3205,6 +3355,36 @@ impl ConnectionRecord {
             || !self.triggers().is_empty()
     }
 
+    /// Tags attached to this connection (SSH hosts, R6).
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        match self {
+            Self::Ssh(host) => host.tags(),
+            Self::Rdp(_) | Self::Vnc(_) | Self::Serial(_) | Self::Telnet(_) => &[],
+        }
+    }
+
+    /// Whether remote audio playback is enabled on this desktop connection (R8).
+    #[must_use]
+    pub fn audio(&self) -> bool {
+        match self {
+            Self::Rdp(config) => config.audio(),
+            Self::Vnc(config) => config.audio(),
+            Self::Ssh(_) | Self::Serial(_) | Self::Telnet(_) => false,
+        }
+    }
+
+    /// Whether the record uses anything only a format 3 host book can hold (R6, R8).
+    #[must_use]
+    pub fn needs_format_v3(&self) -> bool {
+        match self {
+            Self::Ssh(host) => host.needs_format_v3(),
+            Self::Rdp(config) => config.needs_format_v3(),
+            Self::Vnc(config) => config.needs_format_v3(),
+            Self::Serial(_) | Self::Telnet(_) => false,
+        }
+    }
+
     /// The SSH record, when this connection is one.
     ///
     /// Batch targets, SSH imports, forwarding rules and X11 sessions ask for this
@@ -3368,6 +3548,10 @@ impl ConnectionRecord {
             || protocol.label().to_lowercase().contains(&phrase)
             || protocol.wire_name().contains(&phrase)
             || self.target().to_lowercase().contains(&phrase)
+            || self
+                .tags()
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(&phrase))
     }
 }
 
@@ -3394,6 +3578,9 @@ fn host_error(error: HostValidationError) -> ConnectionValidationError {
         }
         HostValidationError::ProxyConflict => ConnectionValidationError::ProxyConflict,
         HostValidationError::Automation(problem) => ConnectionValidationError::Automation(problem),
+        HostValidationError::TagTooLong { max } => ConnectionValidationError::TagTooLong { max },
+        HostValidationError::InvalidTag => ConnectionValidationError::InvalidTag,
+        HostValidationError::TooManyTags { max } => ConnectionValidationError::TooManyTags { max },
     }
 }
 
@@ -5441,5 +5628,80 @@ mod v2_record_tests {
         assert!(record.needs_format_v2());
         assert_eq!(record.login_script().len(), 1);
         assert!(record.proxy().is_none());
+    }
+
+    #[test]
+    fn host_tags_and_desktop_audio_enforce_bounds_and_mark_format_v3() {
+        let mut host = HostConfig::new("prod-web", "10.0.0.10", 22, "ops").expect("host");
+        let plain_json = serde_json::to_string(&host).expect("encodes");
+        assert!(!plain_json.contains("tags"), "{plain_json}");
+        assert!(!host.needs_format_v3());
+
+        host.set_tags([" prod ", "PROD", "", "web", "eu-west"])
+            .expect("valid tags");
+        assert_eq!(host.tags(), &["prod", "web", "eu-west"]);
+        assert!(host.needs_format_v3());
+        let tagged_json = serde_json::to_string(&host).expect("encodes");
+        assert!(tagged_json.contains(r#""tags":["prod","web","eu-west"]"#));
+        let back: HostConfig = serde_json::from_str(&tagged_json).expect("decodes");
+        assert_eq!(back, host);
+        assert!(ConnectionRecord::Ssh(host.clone()).matches("eu-west"));
+        assert!(ConnectionRecord::Ssh(host.clone()).needs_format_v3());
+
+        assert_eq!(
+            host.set_tags(["a".repeat(MAX_HOST_TAG_CHARS + 1)]),
+            Err(HostValidationError::TagTooLong {
+                max: MAX_HOST_TAG_CHARS
+            })
+        );
+        assert_eq!(
+            host.set_tags(["bad\u{0007}tag"]),
+            Err(HostValidationError::InvalidTag)
+        );
+        let too_many: Vec<String> = (0..=MAX_HOST_TAGS).map(|i| format!("t{i}")).collect();
+        assert_eq!(
+            host.set_tags(too_many),
+            Err(HostValidationError::TooManyTags { max: MAX_HOST_TAGS })
+        );
+        // Refused edits leave existing tags intact.
+        assert_eq!(host.tags(), &["prod", "web", "eu-west"]);
+
+        // Clearing tags restores byte-identical legacy serialization.
+        host.set_tags(Vec::<String>::new()).expect("clear");
+        assert!(!host.needs_format_v3());
+        assert_eq!(serde_json::to_string(&host).expect("encodes"), plain_json);
+
+        // RDP and VNC audio default to false (omitted), mark v3 when enabled.
+        let mut rdp = RdpConfig::new("win", "10.0.0.20", None::<String>).expect("rdp");
+        let rdp_plain = serde_json::to_string(&rdp).expect("encodes");
+        assert!(!rdp_plain.contains("audio"), "{rdp_plain}");
+        assert!(!rdp.audio());
+        assert!(!rdp.needs_format_v3());
+        rdp.set_audio(true);
+        assert!(rdp.audio());
+        assert!(rdp.needs_format_v3());
+        assert!(ConnectionRecord::Rdp(rdp.clone()).audio());
+        assert!(ConnectionRecord::Rdp(rdp.clone()).needs_format_v3());
+        let rdp_back: RdpConfig =
+            serde_json::from_str(&serde_json::to_string(&rdp).expect("encodes")).expect("decodes");
+        assert_eq!(rdp_back, rdp);
+        rdp.set_audio(false);
+        assert_eq!(serde_json::to_string(&rdp).expect("encodes"), rdp_plain);
+
+        let mut vnc = VncConfig::new("kvm", "10.0.0.21").expect("vnc");
+        let vnc_plain = serde_json::to_string(&vnc).expect("encodes");
+        assert!(!vnc_plain.contains("audio"), "{vnc_plain}");
+        assert!(!vnc.audio());
+        assert!(!vnc.needs_format_v3());
+        vnc.set_audio(true);
+        assert!(vnc.audio());
+        assert!(vnc.needs_format_v3());
+        assert!(ConnectionRecord::Vnc(vnc.clone()).audio());
+        assert!(ConnectionRecord::Vnc(vnc.clone()).needs_format_v3());
+        let vnc_back: VncConfig =
+            serde_json::from_str(&serde_json::to_string(&vnc).expect("encodes")).expect("decodes");
+        assert_eq!(vnc_back, vnc);
+        vnc.set_audio(false);
+        assert_eq!(serde_json::to_string(&vnc).expect("encodes"), vnc_plain);
     }
 }

@@ -27,12 +27,39 @@ use uuid::Uuid;
 
 use crate::group::GroupPath;
 
-/// The format a library without tags or folders is written as.
+/// The format a library without tags, folders, or segmented send options is written as.
 pub const SNIPPETS_FORMAT_VERSION: u32 = 1;
 
-/// The newest format this build reads and writes: a library whose records carry tags or
-/// a folder (R2).
-pub const SNIPPETS_MAX_FORMAT_VERSION: u32 = 2;
+/// The format a library whose records carry tags or folders (without format 3
+/// segmented send options) is written as.
+pub const SNIPPETS_V2_FORMAT_VERSION: u32 = 2;
+
+/// The newest format this build reads and writes: a library whose records carry
+/// segmented send options (`send_mode` / `line_delay_ms`, R6).
+pub const SNIPPETS_MAX_FORMAT_VERSION: u32 = 3;
+
+/// Maximum allowed inter-line delay when sending a snippet line by line, in
+/// milliseconds (10 seconds, R6).
+pub const MAX_SNIPPET_LINE_DELAY_MS: u32 = 10_000;
+
+/// How a multi-line snippet is sent to a terminal session (R6).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SnippetSendMode {
+    /// Send the entire snippet body at once (default).
+    #[default]
+    AllAtOnce,
+    /// Send the snippet body one line at a time, waiting [`Snippet::line_delay_ms`]
+    /// between consecutive lines.
+    LineByLine,
+}
+
+impl SnippetSendMode {
+    /// Every send mode, in chooser order.
+    pub const ALL: [Self; 2] = [Self::AllAtOnce, Self::LineByLine];
+}
 
 /// The most tags one snippet can carry.
 pub const MAX_SNIPPET_TAGS: usize = 16;
@@ -91,6 +118,11 @@ pub enum SnippetProblem {
         /// The limit that applies.
         max: usize,
     },
+    /// The inter-line delay exceeds [`MAX_SNIPPET_LINE_DELAY_MS`] milliseconds (R6).
+    LineDelayTooLong {
+        /// Maximum allowed delay in milliseconds.
+        max: u32,
+    },
 }
 
 impl fmt::Display for SnippetProblem {
@@ -120,6 +152,12 @@ impl fmt::Display for SnippetProblem {
             Self::InvalidTag => write!(formatter, "a tag cannot contain control characters"),
             Self::TooManyTags { max } => {
                 write!(formatter, "a shortcut command can carry at most {max} tags")
+            }
+            Self::LineDelayTooLong { max } => {
+                write!(
+                    formatter,
+                    "the line delay cannot exceed {max} milliseconds; lower it and save again"
+                )
             }
         }
     }
@@ -184,6 +222,12 @@ pub struct Snippet {
     /// The folder the list files the record under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folder: Option<GroupPath>,
+    /// Optional send mode override (`None` means [`SnippetSendMode::AllAtOnce`], R6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    send_mode: Option<SnippetSendMode>,
+    /// Optional delay in milliseconds between lines when sending line-by-line (0..=10,000, R6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line_delay_ms: Option<u32>,
 }
 
 impl Snippet {
@@ -204,6 +248,8 @@ impl Snippet {
             body,
             tags: Vec::new(),
             folder: None,
+            send_mode: None,
+            line_delay_ms: None,
         })
     }
 
@@ -219,10 +265,34 @@ impl Snippet {
         self.folder.as_ref()
     }
 
+    /// How this snippet is sent to a terminal (defaults to [`SnippetSendMode::AllAtOnce`], R6).
+    #[must_use]
+    pub fn send_mode(&self) -> SnippetSendMode {
+        self.send_mode.unwrap_or_default()
+    }
+
+    /// Inter-line delay in milliseconds when sending line-by-line (defaults to `0`, R6).
+    #[must_use]
+    pub fn line_delay_ms(&self) -> u32 {
+        self.line_delay_ms.unwrap_or(0)
+    }
+
+    /// The explicitly stored inter-line delay, if configured.
+    #[must_use]
+    pub fn line_delay_ms_option(&self) -> Option<u32> {
+        self.line_delay_ms
+    }
+
     /// Whether the record uses a field only a format 2 library holds.
     #[must_use]
     pub fn needs_format_v2(&self) -> bool {
         !self.tags.is_empty() || self.folder.is_some()
+    }
+
+    /// Whether the record uses a field only a format 3 library holds (R6).
+    #[must_use]
+    pub fn needs_format_v3(&self) -> bool {
+        self.send_mode.is_some() || self.line_delay_ms.is_some()
     }
 
     /// The variables the body asks for, in the order they first appear.
@@ -343,6 +413,21 @@ pub fn check_body(body: &str) -> Result<(), SnippetProblem> {
     Ok(())
 }
 
+/// Checks a line delay value for line-by-line snippet sending (R6).
+///
+/// # Errors
+///
+/// Returns [`SnippetProblem::LineDelayTooLong`] when `delay_ms` exceeds
+/// [`MAX_SNIPPET_LINE_DELAY_MS`].
+pub fn check_line_delay_ms(delay_ms: u32) -> Result<(), SnippetProblem> {
+    if delay_ms > MAX_SNIPPET_LINE_DELAY_MS {
+        return Err(SnippetProblem::LineDelayTooLong {
+            max: MAX_SNIPPET_LINE_DELAY_MS,
+        });
+    }
+    Ok(())
+}
+
 /// A versioned library of saved commands.
 ///
 /// The book is the file's content and nothing else: it holds no selection, no draft and
@@ -405,12 +490,15 @@ impl SnippetBook {
         self.version
     }
 
-    /// The format version this library is written as: 2 when any record carries tags
-    /// or a folder, 1 otherwise (R7).
+    /// The format version this library is written as: 3 when any record carries
+    /// segmented send options (`send_mode` / `line_delay_ms`), 2 when any record
+    /// carries tags or a folder, 1 otherwise (R6, R7).
     #[must_use]
     pub fn effective_version(&self) -> u32 {
-        if self.snippets.iter().any(Snippet::needs_format_v2) {
+        if self.snippets.iter().any(Snippet::needs_format_v3) {
             SNIPPETS_MAX_FORMAT_VERSION
+        } else if self.snippets.iter().any(Snippet::needs_format_v2) {
+            SNIPPETS_V2_FORMAT_VERSION
         } else {
             SNIPPETS_FORMAT_VERSION
         }
@@ -533,6 +621,42 @@ impl SnippetBook {
         Ok(())
     }
 
+    /// Configures how one snippet is sent to a terminal (R6).
+    ///
+    /// Choosing [`SnippetSendMode::AllAtOnce`] clears both `send_mode` and
+    /// `line_delay_ms` so records without segmented sending revert to format 1/2
+    /// byte-for-byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnippetProblem::LineDelayTooLong`] if `line_delay_ms` exceeds
+    /// [`MAX_SNIPPET_LINE_DELAY_MS`], or [`SnippetProblem::Unknown`] if `id` is
+    /// not in the library.
+    pub fn set_send_options(
+        &mut self,
+        id: SnippetId,
+        send_mode: SnippetSendMode,
+        line_delay_ms: Option<u32>,
+    ) -> Result<(), SnippetProblem> {
+        if let Some(delay) = line_delay_ms {
+            check_line_delay_ms(delay)?;
+        }
+        let Some(snippet) = self.snippets.iter_mut().find(|snippet| snippet.id == id) else {
+            return Err(SnippetProblem::Unknown { id });
+        };
+        match send_mode {
+            SnippetSendMode::AllAtOnce => {
+                snippet.send_mode = None;
+                snippet.line_delay_ms = None;
+            }
+            SnippetSendMode::LineByLine => {
+                snippet.send_mode = Some(SnippetSendMode::LineByLine);
+                snippet.line_delay_ms = line_delay_ms;
+            }
+        }
+        Ok(())
+    }
+
     /// Removes one record, returning what was removed.
     pub fn remove(&mut self, id: SnippetId) -> Option<Snippet> {
         let index = self.snippets.iter().position(|snippet| snippet.id == id)?;
@@ -580,6 +704,14 @@ impl SnippetBook {
                     "the saved command {} has a blank or repeated tag",
                     snippet.id
                 ));
+            }
+            if let Some(delay) = snippet.line_delay_ms {
+                check_line_delay_ms(delay).map_err(|problem| {
+                    format!(
+                        "the saved command {} has an unusable line delay: {problem}",
+                        snippet.id
+                    )
+                })?;
             }
             if !seen.insert(snippet.id) {
                 return Err(format!(
@@ -1040,7 +1172,7 @@ mod tests {
             book.get(id).map(Snippet::tags),
             Some(&["ops".to_owned(), "deploy".to_owned()][..])
         );
-        assert_eq!(book.effective_version(), SNIPPETS_MAX_FORMAT_VERSION);
+        assert_eq!(book.effective_version(), SNIPPETS_V2_FORMAT_VERSION);
         let tagged = serde_json::to_string(&book).expect("encodes");
         assert!(tagged.starts_with(r#"{"version":2,"#), "{tagged}");
         let back: SnippetBook = serde_json::from_str(&tagged).expect("decodes");
@@ -1050,7 +1182,7 @@ mod tests {
         let folder = GroupPath::parse("prod/web").expect("path");
         book.set_labels(id, Vec::<String>::new(), Some(folder.clone()))
             .expect("filed");
-        assert_eq!(book.effective_version(), SNIPPETS_MAX_FORMAT_VERSION);
+        assert_eq!(book.effective_version(), SNIPPETS_V2_FORMAT_VERSION);
         assert_eq!(book.folders(), vec![folder]);
         book.set_labels(id, Vec::<String>::new(), None)
             .expect("cleared");
@@ -1059,6 +1191,59 @@ mod tests {
             plain,
             "clearing the labels writes the format 1 document again"
         );
+    }
+
+    #[test]
+    fn segmented_send_options_write_format_3_validate_bounds_and_revert_when_cleared() {
+        let mut book = SnippetBook::new();
+        let id = book
+            .create("rollout", "step1\nstep2\nstep3")
+            .expect("created");
+        let plain = serde_json::to_string(&book).expect("encodes v1");
+        assert!(plain.starts_with(r#"{"version":1,"#), "{plain}");
+        assert!(!plain.contains("send_mode"), "{plain}");
+        assert!(!plain.contains("line_delay_ms"), "{plain}");
+
+        assert_eq!(
+            book.set_send_options(
+                id,
+                SnippetSendMode::LineByLine,
+                Some(MAX_SNIPPET_LINE_DELAY_MS + 1),
+            ),
+            Err(SnippetProblem::LineDelayTooLong {
+                max: MAX_SNIPPET_LINE_DELAY_MS
+            })
+        );
+        assert_eq!(book.effective_version(), SNIPPETS_FORMAT_VERSION);
+
+        book.set_send_options(id, SnippetSendMode::LineByLine, Some(300))
+            .expect("valid send options");
+        assert_eq!(book.effective_version(), SNIPPETS_MAX_FORMAT_VERSION);
+        let v3 = serde_json::to_string(&book).expect("encodes v3");
+        assert!(v3.starts_with(r#"{"version":3,"#), "{v3}");
+        assert!(v3.contains(r#""send_mode":"line_by_line""#), "{v3}");
+        assert!(v3.contains(r#""line_delay_ms":300"#), "{v3}");
+
+        let back: SnippetBook = serde_json::from_str(&v3).expect("decodes v3");
+        assert_eq!(back.validate(), Ok(()));
+        assert_eq!(back, book);
+        let saved = back.get(id).expect("snippet");
+        assert_eq!(saved.send_mode(), SnippetSendMode::LineByLine);
+        assert_eq!(saved.line_delay_ms(), 300);
+
+        // Clearing back to AllAtOnce reverts cleanly to format 1 bytes.
+        book.set_send_options(id, SnippetSendMode::AllAtOnce, None)
+            .expect("cleared");
+        assert_eq!(book.effective_version(), SNIPPETS_FORMAT_VERSION);
+        assert_eq!(serde_json::to_string(&book).expect("encodes"), plain);
+
+        // Stored delay past MAX_SNIPPET_LINE_DELAY_MS fails validate().
+        let bad_delay = concat!(
+            r#"{"version":3,"snippets":[{"id":"6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","#,
+            r#""name":"a","body":"ls","send_mode":"line_by_line","line_delay_ms":10001}]}"#
+        );
+        let bad: SnippetBook = serde_json::from_str(bad_delay).expect("decodes");
+        assert!(bad.validate().is_err());
     }
 
     #[test]
@@ -1094,8 +1279,8 @@ mod tests {
         let book: SnippetBook = serde_json::from_str(v1).expect("decodes");
         assert_eq!(book.validate(), Ok(()));
         assert_eq!(serde_json::to_string(&book).expect("encodes"), v1);
-        let v3 = r#"{"version":3,"snippets":[]}"#;
-        let book: SnippetBook = serde_json::from_str(v3).expect("decodes");
+        let v4 = r#"{"version":4,"snippets":[]}"#;
+        let book: SnippetBook = serde_json::from_str(v4).expect("decodes");
         assert!(book.validate().is_err());
     }
 

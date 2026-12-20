@@ -1067,7 +1067,11 @@ mod format_tests {
             assert_eq!(saved_version(&dir), 1, "{what}: a plain book is format 1");
 
             change(&mut book);
-            assert_eq!(book.effective_version(), MAX_FORMAT_VERSION, "{what}");
+            assert_eq!(
+                book.effective_version(),
+                crate::book::FORMAT_V2_VERSION,
+                "{what}"
+            );
             store.save(&book).expect("saves");
             assert_eq!(saved_version(&dir), 2, "{what}: written as format 2");
             let read = store.load().expect("a format 2 file reads");
@@ -1128,17 +1132,73 @@ mod format_tests {
     }
 
     #[test]
+    fn format_3_fields_write_format_3_revert_when_cleared_and_v2_readers_refuse_untouched() {
+        type Mutator = fn(&mut HostBook);
+        let cases: [(&str, Mutator); 3] = [
+            ("host tags", |book| {
+                let mut h = host("tagged");
+                h.set_tags(["prod", "web"]).expect("tags");
+                book.insert(h).expect("inserted");
+            }),
+            ("rdp audio", |book| {
+                let mut rdp = RdpConfig::new("desk", "10.0.0.7", None::<String>).expect("rdp");
+                rdp.set_audio(true);
+                book.insert_connection(ConnectionRecord::Rdp(rdp))
+                    .expect("inserted");
+            }),
+            ("vnc audio", |book| {
+                let mut vnc = shellune_core::VncConfig::new("kvm", "10.0.0.8").expect("vnc");
+                vnc.set_audio(true);
+                book.insert_connection(ConnectionRecord::Vnc(vnc))
+                    .expect("inserted");
+            }),
+        ];
+        for (what, change) in cases {
+            let dir = scratch("v3-content");
+            let store = HostStore::at(&dir);
+            let mut book = HostBook::new();
+            book.insert(host("plain")).expect("inserted");
+            store.save(&book).expect("saves");
+            assert_eq!(saved_version(&dir), 1, "{what}: plain starts as v1");
+
+            change(&mut book);
+            assert_eq!(book.effective_version(), MAX_FORMAT_VERSION, "{what}");
+            store.save(&book).expect("saves");
+            assert_eq!(saved_version(&dir), 3, "{what}: written as v3");
+            let read = store.load().expect("v3 loads");
+            assert_eq!(read, book, "{what}");
+            assert_eq!(read.version(), 3, "{what}");
+
+            let raw = std::fs::read_to_string(store.path()).expect("raw");
+            let err = read_book_supporting(&store.path(), &raw, 2).expect_err("v2 refuses v3");
+            assert!(
+                matches!(
+                    err,
+                    StorageError::UnsupportedVersion {
+                        found: 3,
+                        supported: 2,
+                        ..
+                    }
+                ),
+                "{what}: {err}"
+            );
+            assert_eq!(std::fs::read_to_string(store.path()).expect("raw"), raw);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn a_file_newer_than_this_build_is_named_and_left_alone() {
-        let dir = scratch("v3");
+        let dir = scratch("v4");
         let store = HostStore::at(&dir);
-        let document = r#"{"version":3,"hosts":[],"recents":[],"something":true}"#;
+        let document = r#"{"version":4,"hosts":[],"recents":[],"something":true}"#;
         std::fs::write(store.path(), document).expect("write");
         let error = store.load().expect_err("refused");
         assert!(
             matches!(
                 error,
                 StorageError::UnsupportedVersion {
-                    found: 3,
+                    found: 4,
                     supported: MAX_FORMAT_VERSION,
                     ..
                 }

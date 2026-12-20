@@ -18,11 +18,13 @@ mod automation;
 mod batch;
 pub mod batch_templates;
 mod connection;
+pub mod diff;
 mod error;
 mod files;
 pub mod fingerprint;
 mod forward;
 mod group;
+pub mod highlight;
 mod host;
 mod ids;
 pub mod io_budget;
@@ -71,6 +73,11 @@ pub use connection::{
     DEFAULT_KEEPALIVE_INTERVAL_SECS, DEFAULT_KEEPALIVE_MAX_MISSES, HostConnection, Keepalive,
     MAX_CONNECT_TIMEOUT_SECS, MAX_KEEPALIVE_INTERVAL_SECS, MAX_KEEPALIVE_MAX_MISSES,
 };
+pub use diff::{
+    DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_DIFF_MAX_LINES, DiffHunk, DiffLine, DiffLineKind,
+    DiffOptions, TextDiff, TextDiffKind, compute_line_diff, compute_line_diff_with_options,
+    compute_new_file_diff, looks_binary,
+};
 pub use error::{AgentKind, SecretString, SecurityError};
 pub use files::{
     BrowseFailure, BrowseRequest, BrowseResponse, BrowseState, DirEntry, DirectoryListing,
@@ -79,12 +86,19 @@ pub use files::{
 };
 pub use fingerprint::sha256_fingerprint;
 pub use forward::{
-    BindExposure, Endpoint, FORWARD_FORMAT_VERSION, ForwardBook, ForwardBookError,
-    ForwardBuildError, ForwardFault, ForwardKind, ForwardRule,
+    BindExposure, Endpoint, FORWARD_FORMAT_VERSION, FORWARD_MAX_FORMAT_VERSION, ForwardBook,
+    ForwardBookError, ForwardBuildError, ForwardFault, ForwardKind, ForwardRule,
 };
 pub use group::{
     GROUP_SEPARATOR, GROUPS_FORMAT_VERSION, GroupBook, GroupBookError, GroupPath, GroupPathError,
     MAX_GROUP_DEPTH, MAX_GROUP_SEGMENT_CHARS,
+};
+pub use highlight::{
+    CUSTOM_HIGHLIGHT_RULES_FORMAT_VERSION, CustomHighlightRule, CustomHighlightRuleSet,
+    HighlightColorSlot, HighlightRuleId, HighlightRuleProblem, HighlightScope,
+    MAX_CUSTOM_HIGHLIGHT_NAME_CHARS, MAX_CUSTOM_HIGHLIGHT_PATTERN_CHARS,
+    MAX_CUSTOM_HIGHLIGHT_RULES, check_custom_highlight_rules, check_rule_name, check_rule_pattern,
+    export_custom_highlight_rules_json, import_custom_highlight_rules_json,
 };
 pub use host::{
     AutoReconnectConfig, ConnectionRecord, ConnectionValidationError,
@@ -92,10 +106,11 @@ pub use host::{
     DEFAULT_AUTO_RECONNECT_MAX_DELAY_SECS, DEFAULT_RDP_PORT, DEFAULT_SERIAL_BAUD, DEFAULT_SSH_PORT,
     DEFAULT_TELNET_PORT, DEFAULT_VNC_PORT, HostConfig, HostValidationError, JumpFault,
     MAX_AUTO_RECONNECT_INITIAL_DELAY_SECS, MAX_AUTO_RECONNECT_MAX_ATTEMPTS,
-    MAX_AUTO_RECONNECT_MAX_DELAY_SECS, MAX_SERIAL_BAUD, MAX_SERIAL_DATA_BITS, MIN_SERIAL_BAUD,
-    MIN_SERIAL_DATA_BITS, Port, ProtocolKind, RdpCertificatePolicy, RdpConfig, SerialConfig,
-    SerialFlow, SerialNewline, SerialParity, SerialStopBits, SshSecurityProfile, TelnetConfig,
-    VncConfig, VncSecurity, X11Forwarding, connection_jump_fault, jump_faults,
+    MAX_AUTO_RECONNECT_MAX_DELAY_SECS, MAX_HOST_TAG_CHARS, MAX_HOST_TAGS, MAX_SERIAL_BAUD,
+    MAX_SERIAL_DATA_BITS, MIN_SERIAL_BAUD, MIN_SERIAL_DATA_BITS, Port, ProtocolKind,
+    RdpCertificatePolicy, RdpConfig, SerialConfig, SerialFlow, SerialNewline, SerialParity,
+    SerialStopBits, SshSecurityProfile, TelnetConfig, VncConfig, VncSecurity, X11Forwarding,
+    connection_jump_fault, jump_faults, normalize_host_tags,
 };
 pub use ids::{
     AiProviderId, CredentialId, ForwardId, HostId, KeyId, NoteId, PaneId, SessionId, TabId,
@@ -123,11 +138,12 @@ pub use session::{
 };
 pub use shell::{LocalShell, LocalShellKind, ShellEnvVar};
 pub use snippet::{
-    MAX_SNIPPET_BODY_CHARS, MAX_SNIPPET_NAME_CHARS, MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS,
-    SNIPPETS_FORMAT_VERSION, SNIPPETS_MAX_FORMAT_VERSION, Snippet, SnippetBook, SnippetId,
-    SnippetProblem, Template, TemplateError, TemplateErrorKind, TemplatePart, TemplateVariable,
-    check_body as check_snippet_body, check_name as check_snippet_name,
-    normalize_tags as normalize_snippet_tags, parse_template,
+    MAX_SNIPPET_BODY_CHARS, MAX_SNIPPET_LINE_DELAY_MS, MAX_SNIPPET_NAME_CHARS,
+    MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, SNIPPETS_FORMAT_VERSION, SNIPPETS_MAX_FORMAT_VERSION,
+    SNIPPETS_V2_FORMAT_VERSION, Snippet, SnippetBook, SnippetId, SnippetProblem, SnippetSendMode,
+    Template, TemplateError, TemplateErrorKind, TemplatePart, TemplateVariable,
+    check_body as check_snippet_body, check_line_delay_ms as check_snippet_line_delay_ms,
+    check_name as check_snippet_name, normalize_tags as normalize_snippet_tags, parse_template,
 };
 pub use syntax::{SyntaxKind, SyntaxSpan, highlight_code};
 pub use task::{

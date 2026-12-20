@@ -74,6 +74,7 @@ mod batch;
 pub mod batch_templates;
 mod biometric;
 mod book;
+mod command_history;
 mod credentials;
 mod error;
 mod forwarding;
@@ -115,8 +116,14 @@ pub use biometric::{
     ScriptedAuthenticator, SystemAuthenticator, VerificationPrompt,
 };
 pub use book::{
-    FORMAT_VERSION, Group, HostBook, HostEdit, LegacyGroupLabel, MAX_FORMAT_VERSION,
-    RecentConnection, RecentHost, UnreadableConnection, host_matches,
+    FORMAT_V2_VERSION, FORMAT_VERSION, Group, HostBook, HostEdit, LegacyGroupLabel,
+    MAX_FORMAT_VERSION, RecentConnection, RecentHost, UnreadableConnection, host_matches,
+};
+pub use command_history::{
+    COMMAND_HISTORY_FORMAT_VERSION, CommandHistoryBook, CommandHistoryEntry, CommandHistorySource,
+    CommandHistoryStore, FILE_NAME as COMMAND_HISTORY_FILE_NAME, MAX_COMMAND_HISTORY_CHARS,
+    MAX_COMMAND_HISTORY_CWD_CHARS, MAX_COMMAND_HISTORY_ENTRIES,
+    MAX_COMMAND_HISTORY_HOST_LABEL_CHARS,
 };
 pub use credentials::{
     AppSecret, CachedSecrets, MemorySecrets, SERVICE, SecretAccess, SecretError, SecretOp,
@@ -151,10 +158,13 @@ pub use portable::{
     TrustConflict, merge_documents, merge_recent_connections, rebase_state,
 };
 pub use preferences::{
-    DEFAULT_TERMINAL_LINE_HEIGHT, DEFAULT_TERMINAL_SCROLLBACK, FILE_NAME as PREFERENCES_FILE_NAME,
-    KeymapEntry, KeymapPreferences, MAX_TERMINAL_LINE_HEIGHT, MAX_TERMINAL_SCROLLBACK,
-    MIN_TERMINAL_LINE_HEIGHT, MIN_TERMINAL_SCROLLBACK, Preferences, PreferencesProblem,
-    PreferencesStore,
+    DEFAULT_HISTORY_SUGGEST_MAX_LEN, DEFAULT_HISTORY_SUGGEST_MIN_LEN,
+    DEFAULT_MONITOR_INTERVAL_SECS, DEFAULT_TERMINAL_LINE_HEIGHT, DEFAULT_TERMINAL_SCROLLBACK,
+    FILE_NAME as PREFERENCES_FILE_NAME, KeymapEntry, KeymapPreferences,
+    MAX_HISTORY_SUGGEST_MAX_LEN, MAX_HISTORY_SUGGEST_MIN_LEN, MAX_MONITOR_INTERVAL_SECS,
+    MAX_TERMINAL_LINE_HEIGHT, MAX_TERMINAL_SCROLLBACK, MIN_HISTORY_SUGGEST_MAX_LEN,
+    MIN_HISTORY_SUGGEST_MIN_LEN, MIN_MONITOR_INTERVAL_SECS, MIN_TERMINAL_LINE_HEIGHT,
+    MIN_TERMINAL_SCROLLBACK, Preferences, PreferencesProblem, PreferencesStore,
 };
 pub use security::{
     DEFAULT_IDLE_LOCK_MINUTES, FILE_NAME as SECURITY_FILE_NAME, LockPolicy, SecurityProblem,

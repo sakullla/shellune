@@ -19,20 +19,24 @@ use shellune_core::{
 
 use crate::error::BookError;
 
-/// The format a book without any format 2 content is written as.
+/// The format a book without any format 2 or format 3 content is written as.
 ///
 /// The version is part of the document rather than of the file name so a future
 /// build can read an older file and either migrate it or refuse it by name.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// The newest format this build reads and writes (R7).
+/// The format written when a book uses format 2 features (proxies, login scripts,
+/// triggers, or Telnet connections) without any format 3 fields.
+pub const FORMAT_V2_VERSION: u32 = 2;
+
+/// The newest format this build reads and writes (R6, R7, R8).
 ///
-/// A book is written as this version only when it holds something an older build
-/// cannot keep: a proxy, a login script or a trigger (on a record or in the global
-/// list), or a Telnet connection. An older build then refuses the whole file by its
-/// version instead of dropping those fields or setting the Telnet record aside, and a
-/// book that uses none of them stays a format 1 file every device can still read.
-pub const MAX_FORMAT_VERSION: u32 = 2;
+/// A book is written as format 3 only when it holds host tags or RDP/VNC audio
+/// settings, and as format 2 when it holds a proxy, login script, trigger, or
+/// Telnet connection. An older build refuses the newer version by number instead
+/// of silently dropping those fields, while books using none of them stay at
+/// format 1 byte-for-byte.
+pub const MAX_FORMAT_VERSION: u32 = 3;
 
 /// One successful connection, recorded only after a connection really happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,15 +424,19 @@ impl HostBook {
         self.version
     }
 
-    /// The format version this book is written as (R7).
+    /// The format version this book is written as (R6, R7, R8).
     ///
-    /// [`MAX_FORMAT_VERSION`] when any record or the global list uses a proxy, a login
-    /// script or a trigger, or any connection is a Telnet one; [`FORMAT_VERSION`]
-    /// otherwise, so a book that uses none of them is written byte for byte as before.
+    /// [`MAX_FORMAT_VERSION`] (3) when any host carries tags or any RDP/VNC
+    /// connection enables remote audio; [`FORMAT_V2_VERSION`] (2) when any
+    /// record or the global list uses a proxy, login script, trigger, or Telnet
+    /// connection; [`FORMAT_VERSION`] (1) otherwise, so older files stay
+    /// byte-identical.
     #[must_use]
     pub fn effective_version(&self) -> u32 {
-        if self.needs_format_v2() {
+        if self.needs_format_v3() {
             MAX_FORMAT_VERSION
+        } else if self.needs_format_v2() {
+            FORMAT_V2_VERSION
         } else {
             FORMAT_VERSION
         }
@@ -443,6 +451,32 @@ impl HostBook {
                 .connections
                 .iter()
                 .any(ConnectionRecord::needs_format_v2)
+    }
+
+    /// Whether the book holds anything only a format 3 file can keep (R6, R8).
+    #[must_use]
+    pub fn needs_format_v3(&self) -> bool {
+        self.hosts.iter().any(HostConfig::needs_format_v3)
+            || self
+                .connections
+                .iter()
+                .any(ConnectionRecord::needs_format_v3)
+    }
+
+    /// Every tag used across all saved hosts, sorted case-insensitively without repeats (R6).
+    #[must_use]
+    pub fn tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = Vec::new();
+        for tag in self.hosts.iter().flat_map(|host| host.tags().iter()) {
+            if !tags
+                .iter()
+                .any(|seen| seen.to_lowercase() == tag.to_lowercase())
+            {
+                tags.push(tag.clone());
+            }
+        }
+        tags.sort_by_key(|tag| tag.to_lowercase());
+        tags
     }
 
     /// The triggers watched in every terminal session (R3).
@@ -1270,4 +1304,8 @@ fn matches(host: &HostConfig, phrase: &str) -> bool {
         host.group_text().unwrap_or_default().to_lowercase(),
     ];
     haystacks.iter().any(|value| value.contains(phrase))
+        || host
+            .tags()
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(phrase))
 }
