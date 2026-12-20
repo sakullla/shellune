@@ -75,10 +75,11 @@ const ROWS: [&str; 37] = [
 ];
 
 /// A group card and one of its rows: the row is the card's own, drawn from the card's
-/// edge to its edge, never inside a second card inset within it.
-const GROUP_ROWS: [(&str, &str); 8] = [
+/// edge to its edge, never inside a second card inset within it. The workspace modules
+/// are not here: they are three chips in one strip, which
+/// `the_workspace_modules_are_one_flat_group_of_switches` checks instead.
+const GROUP_ROWS: [(&str, &str); 7] = [
     ("settings.group.appearance", "settings.row.theme"),
-    ("settings.card.modules", "settings.row.module-notes"),
     ("settings.group.notices", "settings.row.bell-notice"),
     ("settings.group.data", "settings.row.import"),
     ("settings.card.policy.security", "settings.row.ssh_profile"),
@@ -255,9 +256,8 @@ async fn a_settings_hint_cut_to_one_line_says_all_of_it_in_its_tooltip(cx: &mut 
     );
 }
 
-/// The workspace modules are three switches in one flat group: a notice about the MCP
-/// server is a line of that group, with the group's own inset, and the module rows keep
-/// working (ADR-9).
+/// The workspace modules are three switches in one quiet strip: every chip sits inside
+/// the strip's card, and the module switches keep working (ADR-9).
 #[gpui::test]
 async fn the_workspace_modules_are_one_flat_group_of_switches(cx: &mut TestAppContext) {
     let (view, cx) = settings_window(
@@ -275,9 +275,8 @@ async fn the_workspace_modules_are_one_flat_group_of_switches(cx: &mut TestAppCo
     ] {
         let bounds = bounds_of(cx, row);
         assert!(
-            (bounds.left() - card.left()).abs() <= px(2.0)
-                && (card.right() - bounds.right()).abs() <= px(2.0),
-            "{row} spans its group: {bounds:?} in {card:?}"
+            bounds.left() >= card.left() - px(0.5) && bounds.right() <= card.right() + px(0.5),
+            "{row} stays inside its strip: {bounds:?} in {card:?}"
         );
     }
     let notes = cx.update(|_window, app| view.read(app).notes_enabled());

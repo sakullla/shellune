@@ -400,6 +400,8 @@ async fn the_ai_settings_switch_the_failure_hint_and_redaction(cx: &mut TestAppC
     });
     cx.run_until_parked();
     click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.terminal-linkage");
+    redraw(cx);
     scroll_fully_into_view(cx, "settings.scroll", "settings.ai.failure_hint");
     assert!(cx.update(|_window, app| view.read(app).ai_failure_hint_enabled()));
     click(cx, "settings.ai.failure_hint");
@@ -431,6 +433,7 @@ async fn the_linkage_settings_fit_the_minimum_window_in_both_languages(cx: &mut 
             });
         });
         click(cx, "settings.category.workspace");
+        click(cx, "settings.ai.nav.terminal-linkage");
         redraw(cx);
         let window = cx.update(|window, _app| window.viewport_size());
         for row in ["settings.row.ai-failure-hint", "settings.row.ai-redact"] {
@@ -675,6 +678,8 @@ async fn the_linkage_settings_go_with_the_assistant(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("settings.ai.redact").is_none());
 
     cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
+    redraw(cx);
+    click(cx, "settings.ai.nav.terminal-linkage");
     redraw(cx);
     scroll_fully_into_view(cx, "settings.scroll", "settings.page.terminal-linkage");
     assert!(cx.debug_bounds("settings.ai.failure_hint").is_some());

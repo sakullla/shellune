@@ -2829,6 +2829,55 @@ fn show_ai_provider(
     view.capture_ai_provider_editor(cx)
 }
 
+/// The Models & connections tab with its providers listed and no editor open.
+fn show_ai_providers_list(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_settings_item(view, window, cx, Item::AiProviders)
+}
+
+fn show_ai_tool_permissions(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_settings_item(view, window, cx, Item::ToolPermissions)
+}
+
+fn show_ai_rules(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_settings_item(view, window, cx, Item::AiRules)
+}
+
+fn show_ai_terminal_linkage(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_settings_item(view, window, cx, Item::TerminalLinkage)
+}
+
+fn settings_ai_providers_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    settings_page_is_on(view, ("workspace", "ai-providers"))
+}
+
+fn settings_ai_tool_permissions_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    settings_page_is_on(view, ("workspace", "tool-permissions"))
+}
+
+fn settings_ai_rules_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    settings_page_is_on(view, ("workspace", "ai-rules"))
+}
+
+fn settings_ai_terminal_linkage_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    settings_page_is_on(view, ("workspace", "terminal-linkage"))
+}
+
 fn show_ai_conversation(
     view: &mut ShelluneView,
     window: &mut Window,
@@ -5554,6 +5603,50 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_ai_providers,
         install: show_ai_provider,
         ready: |view, cx| view.capture_ai_ready(None, cx),
+    },
+    Scenario {
+        id: "ai-providers-list",
+        title: "AI · 提供商列表",
+        category: Category::Settings,
+        fixture: "two static provider records, none contacted and no secret stored",
+        evidence: "shows the provider cards of the Models & connections tab; the endpoints were never resolved or contacted",
+        start: || page(Destination::Settings),
+        prepare: seed_ai_providers,
+        install: show_ai_providers_list,
+        ready: settings_ai_providers_ready,
+    },
+    Scenario {
+        id: "ai-tool-permissions",
+        title: "AI · 操作权限",
+        category: Category::Settings,
+        fixture: "default preferences; the tool policy nothing has changed",
+        evidence: "shows the capability grants and the two command lists as the default policy holds them",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_ai_tool_permissions,
+        ready: settings_ai_tool_permissions_ready,
+    },
+    Scenario {
+        id: "ai-rules",
+        title: "AI · 规则与快捷指令",
+        category: Category::Settings,
+        fixture: "default preferences; no rule and no slash command is saved",
+        evidence: "shows the rules and slash command sections as an empty book draws them",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_ai_rules,
+        ready: settings_ai_rules_ready,
+    },
+    Scenario {
+        id: "ai-terminal-linkage",
+        title: "AI · 终端联动",
+        category: Category::Settings,
+        fixture: "default preferences; the two linkage switches nothing has changed",
+        evidence: "shows the failure hint and redaction switches as this build's defaults",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_ai_terminal_linkage,
+        ready: settings_ai_terminal_linkage_ready,
     },
     Scenario {
         id: "mcp-configuration",

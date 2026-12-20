@@ -11726,32 +11726,28 @@ impl ShelluneView {
     /// Renders the `Settings -> Workspace -> AI providers` page (R5, R9, R13).
     pub(super) fn settings_ai_providers_page(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
+        let locale = self.workspace.locale();
+        let zh = locale == copy::Locale::Chinese;
+        let strings = copy::ai_for(locale);
+        let manage = self.ai_panel.manage_providers && self.chat_models.is_none();
+        let editing = self.ai_provider_editor.is_some();
 
-        let card = self
-            .settings_surface_card("ai-providers")
-            .p(px(0.0))
-            .gap(px(0.0))
-            .overflow_hidden();
-
-        let mut providers_section = div()
+        let mut page = div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG));
+            .gap(metrics.scale(spacing::SNUG));
 
-        // Keep destructive controls behind an explicit management action.
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .w_full()
-            .min_w_0()
-            .child(
+        // The page's own actions stand at the right of its head: the one way to add a
+        // provider, and the switch that shows the destructive ones.
+        let actions = (!editing).then(|| {
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT));
+            row = row.child(
                 components::compact_button_with_state(
                     strings.add_provider,
                     Variant::Primary,
@@ -11774,42 +11770,44 @@ impl ShelluneView {
                     }
                 })),
             );
-        let manage = self.ai_panel.manage_providers && self.chat_models.is_none();
-        if self.chat_models.is_none()
-            && (!self.ai_providers.providers().is_empty() || !self.ai_history.is_empty())
-        {
-            let zh = self.workspace.locale() == copy::Locale::Chinese;
-            let label = match (zh, manage) {
-                (true, false) => "管理…",
-                (true, true) => "完成",
-                (false, false) => "Manage…",
-                (false, true) => "Done",
-            };
-            actions = actions.child(
-                components::compact_button(label, Variant::Ghost, metrics)
-                    .id("settings.ai.manage")
-                    .debug_selector(|| "settings.ai.manage".to_owned())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ai_panel.manage_providers = !this.ai_panel.manage_providers;
-                        this.ai_panel.pending_clear_all = false;
-                        this.ai_provider_delete = None;
-                        cx.notify();
-                    })),
-            );
-        }
-        if manage && !self.ai_history.is_empty() {
-            actions = actions.child(
-                components::compact_button(strings.clear_all_history, Variant::Ghost, metrics)
-                    .id("settings.ai.clear_history")
-                    .debug_selector(|| "settings.ai.clear_history".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_panel.pending_clear_all = true;
-                        cx.notify();
-                    })),
-            );
-        }
+            if self.chat_models.is_none()
+                && (!self.ai_providers.providers().is_empty() || !self.ai_history.is_empty())
+            {
+                let label = match (zh, manage) {
+                    (true, false) => "管理…",
+                    (true, true) => "完成",
+                    (false, false) => "Manage…",
+                    (false, true) => "Done",
+                };
+                row = row.child(
+                    components::compact_button(label, Variant::Ghost, metrics)
+                        .id("settings.ai.manage")
+                        .debug_selector(|| "settings.ai.manage".to_owned())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ai_panel.manage_providers = !this.ai_panel.manage_providers;
+                            this.ai_panel.pending_clear_all = false;
+                            this.ai_provider_delete = None;
+                            cx.notify();
+                        })),
+                );
+            }
+            if manage && !self.ai_history.is_empty() {
+                row = row.child(
+                    components::compact_button(strings.clear_all_history, Variant::Ghost, metrics)
+                        .id("settings.ai.clear_history")
+                        .debug_selector(|| "settings.ai.clear_history".to_owned())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.ai_panel.pending_clear_all = true;
+                            cx.notify();
+                        })),
+                );
+            }
+            row
+        });
+        page = page.child(self.ai_page_header(super::settings::Item::AiProviders, actions));
+
         if self.ai_panel.pending_clear_all && !self.ai_history.is_empty() {
-            providers_section = providers_section.child(
+            page = page.child(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "settings.ai.clear_history.confirm_bar".to_owned())
                     .flex_row()
@@ -11851,12 +11849,9 @@ impl ShelluneView {
                     ),
             );
         }
-        if self.ai_provider_editor.is_none() {
-            providers_section = providers_section.child(actions);
-        }
 
         if let Some(problem) = self.ai_providers.read_problem() {
-            providers_section = providers_section.child(
+            page = page.child(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "settings.ai.read_error".to_owned())
                     .child(
@@ -11871,7 +11866,7 @@ impl ShelluneView {
         }
 
         if let Some(problem) = self.ai_providers.write_problem() {
-            providers_section = providers_section.child(
+            page = page.child(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "settings.ai.write_error".to_owned())
                     .child(
@@ -11885,110 +11880,136 @@ impl ShelluneView {
             );
         }
 
-        // Provider editor form when open.
+        // The editor takes the page's place under the head, so the list it edits is
+        // never half shown behind it.
         if let Some(editor) = self.ai_provider_editor.as_ref() {
-            return card.child(providers_section.child(self.render_ai_provider_editor(editor, cx)));
+            return page.child(self.render_ai_provider_editor(editor, cx));
         }
 
-        // Configured providers list (flat hairline-divided rows; zero nested card borders).
         if self.ai_providers.providers().is_empty() {
-            providers_section = providers_section.child(
-                div()
-                    .py(metrics.scale(spacing::HALF))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .whitespace_normal()
-                    .debug_selector(|| "settings.ai.empty".to_owned())
-                    .child(strings.no_providers),
-            );
-        } else {
-            let default_id = self.ai_providers.default_provider_id();
-            let mut list = div().flex().flex_col().w_full().min_w_0();
-            for (idx, provider) in self.ai_providers.providers().iter().enumerate() {
-                let id = provider.id();
-                let is_default = default_id == Some(id);
-                let protocol_label = match provider.protocol() {
-                    AiProtocol::OpenAiCompatible => strings.protocol_openai,
-                    AiProtocol::OpenAiResponses => strings.protocol_openai_responses,
-                    AiProtocol::Anthropic => strings.protocol_anthropic,
-                };
-
-                let mut btn_row = div()
-                    .flex()
-                    .flex_wrap()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE));
-
-                if !is_default {
-                    btn_row = btn_row.child(
-                        components::compact_button(strings.set_default, Variant::Ghost, metrics)
-                            .id(("settings.ai.default", idx))
-                            .debug_selector(move || format!("settings.ai.default.{idx}"))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.set_default_ai_provider(id, cx);
+            return page.child(
+                self.settings_surface_card("ai-providers").child(
+                    div()
+                        .debug_selector(|| "settings.ai.empty".to_owned())
+                        .child(components::empty_state(
+                            Icon::Plug,
+                            strings.no_providers,
+                            Some(SharedString::from(if zh {
+                                "添加一个提供商，测试连接后选择默认模型；密钥加密保存在密码库中。"
+                            } else {
+                                "Add a provider, test the connection, then pick a default model. Keys stay encrypted in the vault."
                             })),
-                    );
-                }
+                            None,
+                            metrics,
+                        )),
+                ),
+            );
+        }
+
+        // One card per provider: what it is, where it talks to, and what it answers
+        // with. The default one is the only card with the accent edge.
+        let default_id = self.ai_providers.default_provider_id();
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT));
+        for (idx, provider) in self.ai_providers.providers().iter().enumerate() {
+            let id = provider.id();
+            let is_default = default_id == Some(id);
+            let protocol_label = match provider.protocol() {
+                AiProtocol::OpenAiCompatible => strings.protocol_openai,
+                AiProtocol::OpenAiResponses => strings.protocol_openai_responses,
+                AiProtocol::Anthropic => strings.protocol_anthropic,
+            };
+
+            let mut btn_row = div()
+                .flex()
+                .flex_wrap()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE));
+
+            if !is_default {
                 btn_row = btn_row.child(
-                    components::compact_button(strings.edit_provider, Variant::Ghost, metrics)
-                        .id(("settings.ai.edit", idx))
-                        .debug_selector(move || format!("settings.ai.edit.{idx}"))
+                    components::compact_button(strings.set_default, Variant::Ghost, metrics)
+                        .id(("settings.ai.default", idx))
+                        .debug_selector(move || format!("settings.ai.default.{idx}"))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.open_edit_ai_provider(id, cx);
+                            this.set_default_ai_provider(id, cx);
                         })),
                 );
-                if self.ai_provider_delete == Some(id) {
-                    btn_row = btn_row
-                        .child(
-                            components::compact_button(
-                                strings.delete_provider_confirm,
-                                Variant::Danger,
-                                metrics,
-                            )
-                            .id(("settings.ai.delete.confirm", idx))
-                            .debug_selector(move || format!("settings.ai.delete.confirm.{idx}"))
-                            .on_click(cx.listener(
-                                move |this, _event, _window, cx| {
-                                    this.delete_ai_provider(id, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            components::compact_button(strings.cancel, Variant::Ghost, metrics)
-                                .id(("settings.ai.delete.cancel", idx))
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.ai_provider_delete = None;
-                                    cx.notify();
-                                })),
-                        );
-                } else if manage {
-                    btn_row = btn_row.child(
+            }
+            btn_row = btn_row.child(
+                components::compact_button(strings.edit_provider, Variant::Secondary, metrics)
+                    .id(("settings.ai.edit", idx))
+                    .debug_selector(move || format!("settings.ai.edit.{idx}"))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_edit_ai_provider(id, cx);
+                    })),
+            );
+            if self.ai_provider_delete == Some(id) {
+                btn_row = btn_row
+                    .child(
                         components::compact_button(
-                            strings.delete_provider,
+                            strings.delete_provider_confirm,
                             Variant::Danger,
                             metrics,
                         )
-                        .id(("settings.ai.delete", idx))
-                        .debug_selector(move || format!("settings.ai.delete.{idx}"))
+                        .id(("settings.ai.delete.confirm", idx))
+                        .debug_selector(move || format!("settings.ai.delete.confirm.{idx}"))
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| {
-                                this.ai_provider_delete = Some(id);
-                                cx.notify();
+                                this.delete_ai_provider(id, cx);
                             },
                         )),
+                    )
+                    .child(
+                        components::compact_button(strings.cancel, Variant::Ghost, metrics)
+                            .id(("settings.ai.delete.cancel", idx))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.ai_provider_delete = None;
+                                cx.notify();
+                            })),
                     );
-                }
+            } else if manage {
+                btn_row = btn_row.child(
+                    components::compact_button(strings.delete_provider, Variant::Danger, metrics)
+                        .id(("settings.ai.delete", idx))
+                        .debug_selector(move || format!("settings.ai.delete.{idx}"))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.ai_provider_delete = Some(id);
+                            cx.notify();
+                        })),
+                );
+            }
 
-                let row = div()
+            let model_count = provider.models().len()
+                + usize::from(!provider.models().iter().any(|m| m == provider.model()));
+            let models_label = if zh {
+                format!("{model_count} 个模型")
+            } else {
+                format!("{model_count} models")
+            };
+            let base_url = SharedString::from(provider.base_url().to_owned());
+
+            list = list.child(
+                div()
                     .flex()
                     .flex_col()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .py(metrics.scale(spacing::TIGHT))
-                    .border_t_1()
-                    .border_color(theme::swatch(palette::BORDER))
+                    .gap(metrics.scale(spacing::HALF))
+                    .p(metrics.scale(spacing::BASE))
+                    .rounded(px(radius::LARGE))
+                    .bg(theme::swatch(palette::CARD))
+                    .border_1()
+                    .border_color(theme::swatch(if is_default {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    }))
                     .debug_selector(move || format!("settings.ai.provider.{idx}"))
                     .child(
                         div()
@@ -12009,24 +12030,47 @@ impl ShelluneView {
                                     .gap(metrics.scale(spacing::TIGHT))
                                     .child(
                                         div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(metrics.large_control_height())
+                                            .rounded(px(radius::MEDIUM))
+                                            .bg(theme::swatch(if is_default {
+                                                palette::ACCENT_TINT
+                                            } else {
+                                                palette::SURFACE_SELECTED
+                                            }))
+                                            .child(icons::icon(
+                                                Icon::Plug,
+                                                metrics.icon_size(),
+                                                theme::swatch(if is_default {
+                                                    palette::ACCENT_ON_TINT
+                                                } else {
+                                                    palette::TEXT_SECONDARY
+                                                }),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
                                             .min_w_0()
                                             .truncate()
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_size(metrics.body_size())
                                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                                             .child(SharedString::from(
                                                 self.ai_provider_label(provider),
                                             )),
                                     )
-                                    .when(is_default, |r| {
-                                        r.child(components::settings_pill_badge(
+                                    .when(is_default, |row| {
+                                        row.child(components::settings_pill_badge(
                                             strings.default_badge,
-                                            Tone::Positive,
+                                            Tone::Accent,
                                             metrics,
                                         ))
                                     })
-                                    .when(provider.uses_insecure_remote_http(), |r| {
-                                        r.child(components::settings_pill_badge(
+                                    .when(provider.uses_insecure_remote_http(), |row| {
+                                        row.child(components::settings_pill_badge(
                                             strings.insecure_http_badge,
                                             Tone::Warning,
                                             metrics,
@@ -12037,38 +12081,83 @@ impl ShelluneView {
                     )
                     .child(
                         div()
+                            .id(("settings.ai.provider.url", idx))
                             .w_full()
                             .min_w_0()
                             .truncate()
                             .font_family(crate::app::terminal::monospace_family())
                             .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(SharedString::from(format!(
-                                "{} {} · {} · {} · {}",
-                                provider.models().len()
-                                    + usize::from(
-                                        !provider.models().iter().any(|id| id == provider.model())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .tooltip(components::tooltip(base_url.clone()))
+                            .child(base_url),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .w_full()
+                            .min_w_0()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .gap(metrics.scale(spacing::HAIRLINE))
+                                    .px(metrics.scale(spacing::NARROW))
+                                    .py(px(components::HAIRLINE_WIDTH))
+                                    .rounded(px(radius::SMALL))
+                                    .bg(theme::swatch(palette::SURFACE_SELECTED))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(metrics.caption_size())
+                                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                                            .child(if zh {
+                                                "默认模型"
+                                            } else {
+                                                "Default model"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(crate::app::terminal::monospace_family())
+                                            .text_size(metrics.caption_size())
+                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(provider.model().to_owned())),
                                     ),
-                                if self.workspace.locale() == copy::Locale::Chinese {
-                                    "个模型"
-                                } else {
-                                    "models"
-                                },
-                                provider.model(),
+                            )
+                            .child(components::settings_pill_badge(
+                                models_label,
+                                Tone::Neutral,
+                                metrics,
+                            ))
+                            .child(components::settings_pill_badge(
                                 protocol_label,
+                                Tone::Neutral,
+                                metrics,
+                            ))
+                            .child(components::settings_pill_badge(
                                 if provider.has_api_key() {
                                     strings.key_stored_badge
                                 } else {
                                     strings.key_none_badge
-                                }
-                            ))),
-                    );
-                list = list.child(row);
-            }
-            providers_section = providers_section.child(list);
+                                },
+                                if provider.has_api_key() {
+                                    Tone::Positive
+                                } else {
+                                    Tone::Warning
+                                },
+                                metrics,
+                            )),
+                    ),
+            );
         }
-
-        card.child(providers_section)
+        page.child(list)
     }
 
     // Global, add host and add shortcut retain the first three handles;
@@ -13635,11 +13724,6 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::HALF))
-                .p(metrics.scale(spacing::SNUG))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .bg(theme::swatch(palette::CARD))
                 .debug_selector(|| "settings.ai.models.list".to_owned())
                 .child(
                     div()
@@ -13863,7 +13947,12 @@ impl ShelluneView {
                 .as_ref()
                 .unwrap_or(&self.settings_scroll)
                 .clone();
-            components::field_row(label, metrics)
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
                 .debug_selector(move || format!("settings.ai.editor.row.{index}"))
                 .on_children_prepainted(move |bounds, window, _| {
                     row.set(bounds.last().copied());
@@ -13875,9 +13964,110 @@ impl ShelluneView {
                         window.request_animation_frame();
                     }
                 })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(metrics.label_size())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(label),
+                )
         };
         let action_bounds = measure[4].clone();
         let confirming = self.ai_provider_leave.is_some();
+
+        // A labelled field with no keyboard slot of its own: the name above the
+        // control, so a long choice gets the whole width.
+        let labelled = |label: &'static str, control: Div| {
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(metrics.label_size())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(label),
+                )
+                .child(control)
+        };
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
+
+        // The form reads as three groups - what the provider is, where it is reached,
+        // and what it answers with - instead of one long column of fields.
+        let mut basics = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG));
+        if editor.id.is_none() || expanded {
+            basics = basics.child(labelled(strings.field_preset, preset_row));
+        }
+        basics = basics
+            .child(field(strings.field_name, 0).child(name_control))
+            .children(ai_inline_problem(
+                "settings.ai.editor.name.problem",
+                editor.name_problem.as_deref(),
+                metrics,
+            ));
+        if editor.preset == AiProviderPreset::Custom || expanded {
+            basics = basics.child(labelled(strings.field_protocol, protocol_row));
+        }
+
+        let connection = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(field(strings.field_base_url, 1).child(base_url_control))
+            .children(ai_inline_problem(
+                "settings.ai.editor.base_url.problem",
+                editor.base_url_problem.as_deref(),
+                metrics,
+            ))
+            .child(field(strings.field_api_key, 3).child(api_key_control))
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .whitespace_normal()
+                    .debug_selector(|| "settings.ai.key.help".to_owned())
+                    .child(strings.api_key_help),
+            )
+            .when(editor.protocol == AiProtocol::OpenAiResponses, |group| {
+                group.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .whitespace_normal()
+                        .debug_selector(|| "settings.ai.responses.help".to_owned())
+                        .child(strings.protocol_responses_hint),
+                )
+            });
+
+        let models_group = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(field(strings.field_model, 2).child(model_row))
+            .children(fetch_status)
+            .children(model_catalog)
+            .children(ai_inline_problem(
+                "settings.ai.editor.model.problem",
+                editor.model_problem.as_deref(),
+                metrics,
+            ))
+            .child(labelled(strings.field_models_extra, extra_models_section));
         let mut form = div()
             .flex()
             .flex_col()
@@ -13912,85 +14102,68 @@ impl ShelluneView {
                 }
             }))
             .debug_selector(|| "settings.ai.editor".to_owned())
-            .when(editor.id.is_none() || expanded, |form| {
-                form.child(components::field_row(strings.field_preset, metrics).child(preset_row))
-            })
-            .child(field(strings.field_name, 0).child(name_control))
-            .children(ai_inline_problem(
-                "settings.ai.editor.name.problem",
-                editor.name_problem.as_deref(),
-                metrics,
-            ))
-            .when(
-                editor.preset == AiProviderPreset::Custom || expanded,
-                |form| {
-                    form.child(
-                        components::field_row(strings.field_protocol, metrics).child(protocol_row),
-                    )
-                },
-            )
-            .child(field(strings.field_base_url, 1).child(base_url_control))
-            .children(ai_inline_problem(
-                "settings.ai.editor.base_url.problem",
-                editor.base_url_problem.as_deref(),
-                metrics,
-            ))
-            .child(field(strings.field_model, 2).child(model_row))
-            .children(fetch_status)
-            .children(model_catalog)
-            .children(ai_inline_problem(
-                "settings.ai.editor.model.problem",
-                editor.model_problem.as_deref(),
-                metrics,
-            ))
             .child(
-                components::field_row(strings.field_models_extra, metrics)
-                    .child(extra_models_section),
+                components::form_group(Icon::Settings, if zh { "基础" } else { "Basics" }, metrics)
+                    .child(basics),
             )
-            .child(field(strings.field_api_key, 3).child(api_key_control));
-
-        form = form
             .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .whitespace_normal()
-                    .debug_selector(|| "settings.ai.key.help".to_owned())
-                    .child(strings.api_key_help),
+                components::form_group(Icon::Plug, if zh { "连接" } else { "Connection" }, metrics)
+                    .child(connection),
             )
-            .when(editor.protocol == AiProtocol::OpenAiResponses, |form| {
-                form.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .whitespace_normal()
-                        .debug_selector(|| "settings.ai.responses.help".to_owned())
-                        .child(strings.protocol_responses_hint),
-                )
-            });
+            .child(
+                components::form_group(Icon::Sparkle, if zh { "模型" } else { "Models" }, metrics)
+                    .child(models_group),
+            );
 
-        let zh = self.workspace.locale() == copy::Locale::Chinese;
-        let label = match (zh, expanded) {
-            (true, false) => "展开高级选项",
-            (true, true) => "收起高级选项",
-            (false, false) => "Show advanced options",
-            (false, true) => "Hide advanced options",
-        };
+        // The generation options stay folded behind one disclosure: few providers
+        // need them, and a folded part must not read as a second card.
         form = form.child(
-            components::compact_button(label, Variant::Ghost, metrics)
-                .id("settings.ai.advanced")
-                .debug_selector(|| "settings.ai.advanced".to_owned())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(editor) = this.ai_provider_editor.as_mut() {
-                        editor.advanced = !editor.advanced;
-                        cx.notify();
-                    }
-                })),
+            components::disclosure(
+                expanded,
+                if zh {
+                    "高级选项"
+                } else {
+                    "Advanced options"
+                },
+                if zh {
+                    "最大输出上限与推理强度"
+                } else {
+                    "Max output limit and reasoning effort"
+                },
+                metrics,
+            )
+            .id("settings.ai.advanced")
+            .debug_selector(|| "settings.ai.advanced".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(editor) = this.ai_provider_editor.as_mut() {
+                    editor.advanced = !editor.advanced;
+                    cx.notify();
+                }
+            })),
         );
         if expanded {
-            form = form
+            let advanced = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::SNUG))
                 .child(
-                    components::field_row(strings.field_max_output, metrics)
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(metrics.label_size())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(strings.field_max_output),
+                        )
                         .child(editor.max_output_limit.clone()),
                 )
                 .children(ai_inline_problem(
@@ -13999,9 +14172,31 @@ impl ShelluneView {
                     metrics,
                 ))
                 .child(
-                    components::field_row(strings.field_reasoning_effort, metrics)
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(metrics.label_size())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(strings.field_reasoning_effort),
+                        )
                         .child(effort_row),
                 );
+            form = form.child(
+                components::form_group(
+                    Icon::Settings,
+                    if zh { "生成参数" } else { "Generation" },
+                    metrics,
+                )
+                .child(advanced),
+            );
         }
         if is_editing_with_key {
             let checked = editor.clear_api_key;
@@ -14220,33 +14415,28 @@ impl ShelluneView {
             Some(AiConnectionTestState::Running { .. }) | None => {}
         }
 
-        form.child(
-            div()
-                .on_children_prepainted(move |bounds, _, _| {
-                    action_bounds.set(
-                        bounds
-                            .first()
-                            .zip(bounds.last())
-                            .map(|(first, last)| first.union(last)),
-                    );
-                })
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(metrics.scale(spacing::TIGHT))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(metrics.scale(spacing::HALF))
-                        .child(if test_running {
-                            components::compact_button(
-                                strings.cancel_test,
-                                Variant::Secondary,
-                                metrics,
-                            )
+        let footer = div()
+            .on_children_prepainted(move |bounds, _, _| {
+                action_bounds.set(
+                    bounds
+                        .first()
+                        .zip(bounds.last())
+                        .map(|(first, last)| first.union(last)),
+                );
+            })
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(if test_running {
+                        components::compact_button(strings.cancel_test, Variant::Secondary, metrics)
                             .id("settings.ai.editor.test.cancel")
                             .track_focus(&editor.action_focus[0])
                             .focus(super::files_focus_ring)
@@ -14255,112 +14445,180 @@ impl ShelluneView {
                                 this.cancel_ai_provider_connection_test(cx);
                             }))
                             .into_any_element()
-                        } else {
-                            components::compact_button_with_state(
-                                strings.test_connection,
-                                Variant::Secondary,
-                                if save_pending {
-                                    ControlState::Disabled
-                                } else {
-                                    ControlState::Resting
-                                },
-                                metrics,
-                            )
-                            .id("settings.ai.editor.test")
-                            .track_focus(&editor.action_focus[0])
-                            .focus(super::files_focus_ring)
-                            .debug_selector(|| "settings.ai.editor.test".to_owned())
-                            .when(!save_pending, |button| {
-                                button.on_click(cx.listener(|this, _event, window, cx| {
-                                    this.remember_ai_provider_editor_focus(window, cx);
-                                    this.test_ai_provider_connection(cx);
-                                }))
-                            })
-                            .into_any_element()
+                    } else {
+                        components::compact_button_with_state(
+                            strings.test_connection,
+                            Variant::Secondary,
+                            if save_pending {
+                                ControlState::Disabled
+                            } else {
+                                ControlState::Resting
+                            },
+                            metrics,
+                        )
+                        .id("settings.ai.editor.test")
+                        .track_focus(&editor.action_focus[0])
+                        .focus(super::files_focus_ring)
+                        .debug_selector(|| "settings.ai.editor.test".to_owned())
+                        .when(!save_pending, |button| {
+                            button.on_click(cx.listener(|this, _event, window, cx| {
+                                this.remember_ai_provider_editor_focus(window, cx);
+                                this.test_ai_provider_connection(cx);
+                            }))
                         })
-                        .when(test_running, |row| {
-                            row.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(metrics.scale(spacing::HALF))
-                                    .debug_selector(|| "settings.ai.editor.test.running".to_owned())
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(components::loading_indicator(metrics))
-                                    .child(strings.testing_connection),
-                            )
+                        .into_any_element()
+                    })
+                    .when(test_running, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.scale(spacing::HALF))
+                                .debug_selector(|| "settings.ai.editor.test.running".to_owned())
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(components::loading_indicator(metrics))
+                                .child(strings.testing_connection),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        components::compact_button_with_state(
+                            strings.cancel,
+                            Variant::Ghost,
+                            if save_pending {
+                                ControlState::Disabled
+                            } else {
+                                ControlState::Resting
+                            },
+                            metrics,
+                        )
+                        .id("settings.ai.editor.cancel")
+                        .track_focus(&editor.action_focus[1])
+                        .focus(super::files_focus_ring)
+                        .debug_selector(|| "settings.ai.editor.cancel".to_owned())
+                        .when(!save_pending, |button| {
+                            button.on_click(cx.listener(|this, _event, window, cx| {
+                                this.remember_ai_provider_editor_focus(window, cx);
+                                if this.request_ai_provider_editor_leave(
+                                    AiProviderLeaveIntent::Cancel,
+                                    cx,
+                                ) {
+                                    this.close_ai_provider_editor(cx);
+                                    this.return_from_chat_models(cx);
+                                }
+                            }))
                         }),
+                    )
+                    .child(
+                        components::compact_button_with_state(
+                            if save_pending {
+                                strings.saving_provider
+                            } else {
+                                strings.save_provider
+                            },
+                            Variant::Primary,
+                            if save_pending {
+                                ControlState::Disabled
+                            } else {
+                                ControlState::Resting
+                            },
+                            metrics,
+                        )
+                        .id("settings.ai.editor.save")
+                        .track_focus(&editor.action_focus[2])
+                        .focus(super::files_focus_ring)
+                        .debug_selector(|| "settings.ai.editor.save".to_owned())
+                        .when(!save_pending, |button| {
+                            button.on_click(cx.listener(|this, _event, window, cx| {
+                                this.remember_ai_provider_editor_focus(window, cx);
+                                this.save_ai_provider_editor(cx);
+                            }))
+                        }),
+                    )
+                    .when(save_pending, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| "settings.ai.editor.saving".to_owned())
+                                .child(components::loading_indicator(metrics)),
+                        )
+                    }),
+            );
+
+        // The editor's own head: what it edits, and the way back to the list.
+        let typed_name = editor.name.read(cx).text().trim().to_owned();
+        let head_name = if typed_name.is_empty() {
+            ai_preset_label(editor.preset, self.workspace.locale()).to_owned()
+        } else {
+            typed_name
+        };
+        let head = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::TIGHT))
+            .w_full()
+            .min_w_0()
+            .child(
+                components::icon_label_button(
+                    Icon::ChevronLeft,
+                    if zh { "返回列表" } else { "Back to list" },
+                    Variant::Ghost,
+                    metrics,
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .child(
-                            components::compact_button_with_state(
-                                strings.cancel,
-                                Variant::Ghost,
-                                if save_pending {
-                                    ControlState::Disabled
-                                } else {
-                                    ControlState::Resting
-                                },
-                                metrics,
-                            )
-                            .id("settings.ai.editor.cancel")
-                            .track_focus(&editor.action_focus[1])
-                            .focus(super::files_focus_ring)
-                            .debug_selector(|| "settings.ai.editor.cancel".to_owned())
-                            .when(!save_pending, |button| {
-                                button.on_click(cx.listener(|this, _event, window, cx| {
-                                    this.remember_ai_provider_editor_focus(window, cx);
-                                    if this.request_ai_provider_editor_leave(
-                                        AiProviderLeaveIntent::Cancel,
-                                        cx,
-                                    ) {
-                                        this.close_ai_provider_editor(cx);
-                                        this.return_from_chat_models(cx);
-                                    }
-                                }))
-                            }),
-                        )
-                        .child(
-                            components::compact_button_with_state(
-                                if save_pending {
-                                    strings.saving_provider
-                                } else {
-                                    strings.save_provider
-                                },
-                                Variant::Primary,
-                                if save_pending {
-                                    ControlState::Disabled
-                                } else {
-                                    ControlState::Resting
-                                },
-                                metrics,
-                            )
-                            .id("settings.ai.editor.save")
-                            .track_focus(&editor.action_focus[2])
-                            .focus(super::files_focus_ring)
-                            .debug_selector(|| "settings.ai.editor.save".to_owned())
-                            .when(!save_pending, |button| {
-                                button.on_click(cx.listener(|this, _event, window, cx| {
-                                    this.remember_ai_provider_editor_focus(window, cx);
-                                    this.save_ai_provider_editor(cx);
-                                }))
-                            }),
-                        )
-                        .when(save_pending, |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(|| "settings.ai.editor.saving".to_owned())
-                                    .child(components::loading_indicator(metrics)),
-                            )
-                        }),
-                ),
-        )
+                .id("settings.ai.editor.back")
+                .debug_selector(|| "settings.ai.editor.back".to_owned())
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.remember_ai_provider_editor_focus(window, cx);
+                    if this.request_ai_provider_editor_leave(AiProviderLeaveIntent::Cancel, cx) {
+                        this.close_ai_provider_editor(cx);
+                        this.return_from_chat_models(cx);
+                    }
+                })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .min_w_0()
+                    .text_size(metrics.title_size())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(if editor.id.is_some() {
+                        if zh {
+                            "编辑提供商"
+                        } else {
+                            "Edit provider"
+                        }
+                    } else if zh {
+                        "新增提供商"
+                    } else {
+                        "Add provider"
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(SharedString::from(head_name)),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(head)
+            .child(form.child(footer))
     }
 
     /// Opens the provider editor for a static capture without contacting a provider.

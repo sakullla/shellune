@@ -417,11 +417,12 @@ const TERMINAL: [Item; 12] = [
     Item::ExternalEditor,
 ];
 const CONNECTION: [Item; 2] = [Item::Policy, Item::Triggers];
-const AI_PAGES: [Item; 4] = [
+const AI_PAGES: [Item; 5] = [
     Item::AiProviders,
     Item::ToolPermissions,
     Item::AiRules,
     Item::McpServer,
+    Item::TerminalLinkage,
 ];
 const WORKSPACE: [Item; 6] = [
     Item::Modules,
@@ -431,6 +432,20 @@ const WORKSPACE: [Item; 6] = [
     Item::McpServer,
     Item::TerminalLinkage,
 ];
+
+impl Item {
+    /// The icon drawn in the tab of an AI & Workspace sub-page.
+    fn ai_icon(self) -> Icon {
+        match self {
+            Self::AiProviders => Icon::Plug,
+            Self::ToolPermissions => Icon::Lock,
+            Self::AiRules => Icon::Pencil,
+            Self::McpServer => Icon::Server,
+            Self::TerminalLinkage => Icon::Terminal,
+            _ => Icon::Layers,
+        }
+    }
+}
 const KEYS: [Item; 1] = [Item::Shortcuts];
 const NOTICES: [Item; 3] = [Item::BellNotice, Item::FinishedNotice, Item::DesktopNotify];
 const SECURITY: [Item; 3] = [Item::KeysAndPassword, Item::HostTrust, Item::Lock];
@@ -1390,6 +1405,139 @@ impl ShelluneView {
             )
     }
 
+    /// The tab bar of the AI & Workspace page: one pill per sub-page on a quiet track,
+    /// the selected one raised with its icon in the accent (ADR-9).
+    fn settings_ai_tabs(&self, category: Category, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let active = self.settings_nav.ai_page();
+        let hover = theme::swatch(palette::SURFACE_HOVER);
+        let mut track = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .p(metrics.scale(spacing::HALF))
+            .rounded(px(radius::LARGE))
+            .bg(theme::swatch(palette::SEGMENT_TRACK))
+            .border_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+            .debug_selector(|| "settings.ai.navigation".to_owned());
+        for page in AI_PAGES {
+            if self.settings_item_hidden(page) {
+                continue;
+            }
+            let idx = category
+                .items()
+                .iter()
+                .position(|candidate| *candidate == page)
+                .expect("workspace page");
+            let selected = active == page;
+            let key = format!("settings.ai.nav.{}", page.id());
+            let icon_color = if selected {
+                palette::ACCENT
+            } else {
+                palette::TEXT_MUTED
+            };
+            track = track.child(
+                div()
+                    .id(SharedString::from(key.clone()))
+                    .debug_selector(move || key.clone())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .h(metrics.control_height())
+                    .px(metrics.scale(spacing::SNUG))
+                    .rounded(px(radius::MEDIUM))
+                    .cursor_pointer()
+                    .text_size(metrics.label_size())
+                    .when(selected, |tab| {
+                        tab.bg(theme::swatch(palette::CARD))
+                            .border_1()
+                            .border_color(theme::swatch(palette::BORDER))
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |tab| {
+                        tab.text_color(theme::swatch(palette::TEXT_MUTED))
+                            .border_1()
+                            .border_color(theme::clear())
+                            .hover(move |style| {
+                                style
+                                    .bg(hover)
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            })
+                    })
+                    .child(icons::icon(
+                        page.ai_icon(),
+                        metrics.small_icon_size(),
+                        theme::swatch(icon_color),
+                    ))
+                    .child(page.label(locale))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remember_ai_provider_editor_focus(window, cx);
+                        this.settings_select_item(category, idx, cx);
+                    })),
+            );
+        }
+        track
+    }
+
+    /// The head of one AI & Workspace sub-page: its name, the one line that says what
+    /// it is for, and the page's own actions at the right (ADR-9).
+    pub(super) fn ai_page_header(&self, item: Item, actions: Option<Div>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let hint = item.hint(locale);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(metrics.scale(spacing::SNUG))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(metrics.title_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(item.label(locale)),
+                    )
+                    .when(!hint.is_empty(), |column| {
+                        column.child(
+                            self.settings_hint_line(format!("settings.intro.{}", item.id()), hint),
+                        )
+                    }),
+            )
+            .children(actions)
+    }
+
+    /// An AI sub-page that brings no head of its own: its name and the one line that
+    /// says what it is for, above the page's own body.
+    fn ai_page_with_head(&self, item: Item, body: Div) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(self.metrics().scale(spacing::SNUG))
+            .child(self.ai_page_header(item, None))
+            .child(body)
+    }
+
     /// Reusable section heading above a Settings group card for T10 and T11 sub-pages (R13).
     pub(super) fn settings_section_header(
         &self,
@@ -1595,45 +1743,7 @@ impl ShelluneView {
 
         for &item in category.items() {
             if item == Item::AiProviders {
-                let mut pages = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::HALF))
-                    .debug_selector(|| "settings.ai.navigation".to_owned());
-                for page in AI_PAGES {
-                    let idx = category
-                        .items()
-                        .iter()
-                        .position(|i| *i == page)
-                        .expect("workspace page");
-                    let selected = self.settings_nav.ai_page() == page;
-                    let key = format!("settings.ai.nav.{}", page.id());
-                    pages = pages.child(
-                        components::compact_button(
-                            page.label(locale),
-                            components::Variant::Ghost,
-                            metrics,
-                        )
-                        .id(SharedString::from(key.clone()))
-                        .debug_selector(move || key.clone())
-                        .when(selected, |button| {
-                            button
-                                .bg(theme::swatch(palette::ACCENT_TINT))
-                                .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.remember_ai_provider_editor_focus(window, cx);
-                                this.settings_select_item(category, idx, cx);
-                            },
-                        )),
-                    );
-                }
-                section = section.child(pages);
+                section = section.child(self.settings_ai_tabs(category, cx));
             }
             if !item.own_page()
                 || self.settings_item_hidden(item)
@@ -1645,57 +1755,64 @@ impl ShelluneView {
             let selector = format!("settings.page.{}", item.id());
             let named = !AI_PAGES.contains(&item) && !Self::single_named_item(category, locale);
             let hint = item.hint(locale);
-            section = section.child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .debug_selector(move || selector.clone())
-                    .child(self.settings_item_anchor(item, cx))
-                    .when(named, |block| {
-                        block.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(metrics.scale(spacing::TIGHT))
-                                .child(components::accent_mark(is_highlighted, metrics))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(metrics.scale(spacing::HAIRLINE))
-                                        .child(
-                                            div()
-                                                .text_size(metrics.body_size())
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::swatch(if is_highlighted {
-                                                    palette::ACCENT_ON_TINT
-                                                } else {
-                                                    palette::TEXT_PRIMARY
-                                                }))
-                                                .child(item.label(locale)),
-                                        )
-                                        .when(!hint.is_empty(), |col| {
-                                            col.child(self.settings_hint_line(
-                                                format!("settings.intro.{}", item.id()),
-                                                hint,
-                                            ))
-                                        }),
-                                ),
+            section =
+                section.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .debug_selector(move || selector.clone())
+                        .child(self.settings_item_anchor(item, cx))
+                        .when(named, |block| {
+                            block.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .child(components::accent_mark(is_highlighted, metrics))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(metrics.scale(spacing::HAIRLINE))
+                                            .child(
+                                                div()
+                                                    .text_size(metrics.body_size())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::swatch(if is_highlighted {
+                                                        palette::ACCENT_ON_TINT
+                                                    } else {
+                                                        palette::TEXT_PRIMARY
+                                                    }))
+                                                    .child(item.label(locale)),
+                                            )
+                                            .when(!hint.is_empty(), |col| {
+                                                col.child(self.settings_hint_line(
+                                                    format!("settings.intro.{}", item.id()),
+                                                    hint,
+                                                ))
+                                            }),
+                                    ),
+                            )
+                        })
+                        // An AI sub-page draws its own head (name, one line, its own
+                        // actions), so the generic intro would say it twice.
+                        .when(
+                            !AI_PAGES.contains(&item) && !named && !hint.is_empty(),
+                            |block| {
+                                block.child(self.settings_hint_line(
+                                    format!("settings.intro.{}", item.id()),
+                                    hint,
+                                ))
+                            },
                         )
-                    })
-                    .when(!named && !hint.is_empty(), |block| {
-                        block.child(
-                            self.settings_hint_line(format!("settings.intro.{}", item.id()), hint),
-                        )
-                    })
-                    .child(self.settings_item_body(item, cx)),
-            );
+                        .child(self.settings_item_body(item, cx)),
+                );
         }
         section
     }
@@ -1959,10 +2076,14 @@ impl ShelluneView {
             Item::Sync => self.sync_settings_page(cx),
             Item::Modules => self.settings_modules_page(cx),
             Item::AiProviders => self.settings_ai_providers_page(cx),
-            Item::AiRules => self.settings_ai_rules_page(cx),
-            Item::ToolPermissions => self.settings_tool_permissions_page(cx),
-            Item::TerminalLinkage => self.settings_terminal_linkage_page(cx),
-            Item::McpServer => self.settings_mcp_server_page(cx),
+            Item::AiRules => self.ai_page_with_head(item, self.settings_ai_rules_page(cx)),
+            Item::ToolPermissions => {
+                self.ai_page_with_head(item, self.settings_tool_permissions_page(cx))
+            }
+            Item::TerminalLinkage => {
+                self.ai_page_with_head(item, self.settings_terminal_linkage_page(cx))
+            }
+            Item::McpServer => self.ai_page_with_head(item, self.settings_mcp_server_page(cx)),
             Item::Update => self.update_settings_page(cx),
             _ => self.settings_item_row(item, cx),
         }
@@ -2312,35 +2433,44 @@ impl ShelluneView {
     fn settings_modules_page(&self, cx: &mut Context<Self>) -> Div {
         let strings = copy::ai_for(self.workspace.locale());
         let mcp_strings = copy::mcp_for(self.workspace.locale());
-        // One flat group of three switches: the rows are the card's own, never boxed a
-        // second time inside it (ADR-9).
         let metrics = self.metrics();
+        // One quiet strip of three switches instead of a card of three rows: the
+        // modules are read at a glance on every tab, so they take one line, and the
+        // sentence each one carries is read in its tooltip.
         let module_row =
             |id: &'static str, label: &'static str, hint: &'static str, control: Div| {
                 div()
+                    .id(SharedString::from(format!("settings.module.row.{id}")))
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::BASE))
-                    .px(metrics.scale(spacing::BASE))
-                    .py(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .px(metrics.scale(spacing::SNUG))
+                    .py(metrics.scale(spacing::HALF))
+                    .rounded(px(radius::MEDIUM))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .bg(theme::swatch(palette::SURFACE))
                     .debug_selector(move || format!("settings.row.{id}"))
+                    .tooltip(components::tooltip(hint))
                     .child(
                         div()
                             .flex_none()
                             .text_size(metrics.label_size())
                             .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .child(label),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            self.settings_hint_line(format!("settings.row.{id}.hint"), hint),
-                        ),
                     )
                     .child(control.flex_none())
             };
-        let mut rows = vec![
+        let mut rows = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT));
+        let chips = vec![
             module_row(
                 "module-notes",
                 strings.module_notes_label,
@@ -2375,15 +2505,19 @@ impl ShelluneView {
                 )),
             ),
         ];
+        for chip in chips {
+            rows = rows.child(chip);
+        }
+        let mut card = self.settings_surface_card("modules").child(rows);
         if let Some(error) = self.mcp_visible_error() {
-            rows.push(self.settings_tone_row(
+            card = card.child(self.settings_tone_row(
                 Tone::Danger,
                 "settings.module.mcp.error",
                 error,
                 None,
             ));
         }
-        self.settings_card("modules", rows)
+        card
     }
 
     /// The theme choice.
