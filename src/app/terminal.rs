@@ -8820,7 +8820,7 @@ impl TerminalPane {
     }
 
     /// Current async path completion candidate names, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     #[must_use]
     pub fn path_completion_candidates_for_test(&self) -> Vec<String> {
         self.path_completion
