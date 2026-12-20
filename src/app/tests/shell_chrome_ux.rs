@@ -1809,3 +1809,239 @@ async fn forward_picker_keeps_twin_endpoints_readable_after_long_jumps(cx: &mut 
     scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.preview.route");
     assert!(bounds_of(cx, "forwards.preview.route").size.height > px(22.0));
 }
+
+/// On-demand SSH Monitor side panel: Resources (Overview + Trends with missing-sample gaps,
+/// disk & network selectors), Processes (sort + expand + KILL confirmation & cancel),
+/// Containers (engine/privilege switches + Remove confirmation & cancel), and hidden on
+/// non-SSH sessions across both regular and narrow windows (R1, R2, R9, R10).
+#[gpui::test]
+async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
+    cx: &mut TestAppContext,
+) {
+    use shellune_ssh::monitor::{
+        ContainerEngine, ContainerImage, ContainerInfo, ContainerNetwork, ContainerOverview,
+        ContainerPrivilege, ContainerVolume, CpuCounter, DiskMountUsage, HostSystemInfo,
+        MemoryUsage, NetInterfaceCounter, ProcessEntry, RawResourceSample, SwapUsage,
+    };
+
+    let (view, vcx) = chrome_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    redraw(vcx);
+
+    // Open Monitor via session.more → Tools → Remote monitor.
+    click(vcx, "session.more");
+    click(vcx, "session.more.tools");
+    click(vcx, "session.more.monitor");
+    redraw(vcx);
+    assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+    assert!(vcx.debug_bounds("monitor.side_panel").is_some());
+    assert!(vcx.debug_bounds("side_panel.segmented").is_some());
+
+    // Seed deterministic resource, process, and container snapshots into the monitor state.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id);
+            let mk_sample = |ts: u64, total: u64, idle: u64, rx: u64, tx: u64| RawResourceSample {
+                captured_at_ms: ts,
+                host: HostSystemInfo {
+                    hostname: Some("prod-web-01".to_owned()),
+                    os_name: Some("Ubuntu 24.04.1 LTS".to_owned()),
+                    kernel: Some("Linux 6.8.0".to_owned()),
+                    arch: Some("x86_64".to_owned()),
+                    uptime_secs: Some(92_400),
+                    load_avg: Some([0.42, 0.35, 0.28]),
+                },
+                cpu: Some(CpuCounter { total, idle }),
+                memory: Some(MemoryUsage {
+                    total_bytes: 16 * 1024 * 1024 * 1024,
+                    used_bytes: 6 * 1024 * 1024 * 1024,
+                    available_bytes: 10 * 1024 * 1024 * 1024,
+                    usage_percent: 37.5,
+                }),
+                swap: Some(SwapUsage {
+                    total_bytes: 2 * 1024 * 1024 * 1024,
+                    used_bytes: 256 * 1024 * 1024,
+                    usage_percent: 12.5,
+                }),
+                disks: vec![
+                    DiskMountUsage {
+                        filesystem: "/dev/vda1".to_owned(),
+                        mount_point: "/".to_owned(),
+                        total_bytes: 100 * 1024 * 1024 * 1024,
+                        used_bytes: 40 * 1024 * 1024 * 1024,
+                        available_bytes: 60 * 1024 * 1024 * 1024,
+                        usage_percent: 40.0,
+                    },
+                    DiskMountUsage {
+                        filesystem: "/dev/vdb1".to_owned(),
+                        mount_point: "/data".to_owned(),
+                        total_bytes: 200 * 1024 * 1024 * 1024,
+                        used_bytes: 110 * 1024 * 1024 * 1024,
+                        available_bytes: 90 * 1024 * 1024 * 1024,
+                        usage_percent: 55.0,
+                    },
+                ],
+                net: vec![
+                    NetInterfaceCounter {
+                        name: "eth0".to_owned(),
+                        rx_bytes: rx,
+                        tx_bytes: tx,
+                    },
+                    NetInterfaceCounter {
+                        name: "ens3".to_owned(),
+                        rx_bytes: rx / 2,
+                        tx_bytes: tx / 2,
+                    },
+                ],
+            };
+            st.apply_resource_sample(mk_sample(1_000, 1000, 800, 100_000, 50_000));
+            st.apply_resource_sample(mk_sample(2_000, 2000, 1500, 300_000, 150_000));
+            st.sampler.record_gap(3_000);
+            st.apply_resource_sample(mk_sample(4_000, 3000, 2100, 600_000, 250_000));
+
+            st.apply_processes(vec![
+                ProcessEntry {
+                    pid: 4242,
+                    ppid: Some(1),
+                    user: "ops".to_owned(),
+                    state: "S".to_owned(),
+                    cpu_percent: Some(23.5),
+                    mem_percent: Some(4.2),
+                    rss_kib: Some(65_536),
+                    elapsed: Some("03:12:00".to_owned()),
+                    command: "nginx".to_owned(),
+                    command_line: "/usr/sbin/nginx -g daemon off;".to_owned(),
+                },
+                ProcessEntry {
+                    pid: 99,
+                    ppid: Some(1),
+                    user: "root".to_owned(),
+                    state: "S".to_owned(),
+                    cpu_percent: Some(1.1),
+                    mem_percent: Some(0.5),
+                    rss_kib: Some(8_192),
+                    elapsed: Some("1-02:00:00".to_owned()),
+                    command: "sshd".to_owned(),
+                    command_line: "sshd: /usr/sbin/sshd -D".to_owned(),
+                },
+            ]);
+
+            st.apply_containers(ContainerOverview {
+                engine: ContainerEngine::Docker,
+                privilege: ContainerPrivilege::CurrentUser,
+                containers: vec![ContainerInfo {
+                    id: "abc123def456".to_owned(),
+                    name: "api-server".to_owned(),
+                    image: "ghcr.io/acme/api:1.2".to_owned(),
+                    state: "running".to_owned(),
+                    status: "Up 2 hours".to_owned(),
+                    ports: "0.0.0.0:8080->8080/tcp".to_owned(),
+                    created: "2 hours ago".to_owned(),
+                }],
+                images: vec![ContainerImage {
+                    id: "sha256:9999".to_owned(),
+                    repository: "alpine".to_owned(),
+                    tag: "3.20".to_owned(),
+                    size: "7.8 MB".to_owned(),
+                    created: "2 weeks ago".to_owned(),
+                }],
+                networks: vec![ContainerNetwork {
+                    id: "net1".to_owned(),
+                    name: "bridge".to_owned(),
+                    driver: "bridge".to_owned(),
+                    scope: "local".to_owned(),
+                }],
+                volumes: vec![ContainerVolume {
+                    name: "pgdata".to_owned(),
+                    driver: "local".to_owned(),
+                    mountpoint: "/var/lib/docker/volumes/pgdata/_data".to_owned(),
+                }],
+            });
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+
+    // Resources Overview -> switch to Trends -> switch disk mount and net interface.
+    let viewport = vcx.update(|window, _app| window.viewport_size());
+    assert_fits_inside(
+        bounds_of(vcx, "monitor.side_panel"),
+        viewport,
+        "monitor docked",
+    );
+    click(vcx, "monitor.resources.trends");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.disk.mount.1").is_some());
+    click(vcx, "monitor.disk.mount.1");
+    click(vcx, "monitor.net.iface.1");
+    redraw(vcx);
+
+    // Switch to Processes sub-tab, expand process row, and verify sort works.
+    click(vcx, "monitor.tab.processes");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_active_tab_for_test()),
+        Some(crate::app::monitor::MonitorTab::Processes)
+    );
+    click(vcx, "monitor.processes.sort.mem");
+    click(vcx, "monitor.process.4242");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.process.sig.kill").is_some());
+
+    // Trigger destructive KILL confirmation (directly via state since test pane has no live SSH socket)
+    // and verify Cancel dismisses cleanly.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id);
+            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::ProcessKill {
+                pid: 4242,
+                command: "/usr/sbin/nginx -g daemon off;".to_owned(),
+            });
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    assert!(vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id)));
+    click(vcx, "monitor.confirm.cancel");
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id)),
+        "cancelling KILL confirmation clears pending destructive action"
+    );
+
+    // Switch to Containers sub-tab, verify engine/privilege/sub-tabs render cleanly in Chinese & narrow 720x480.
+    click(vcx, "monitor.tab.containers");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_active_tab_for_test()),
+        Some(crate::app::monitor::MonitorTab::Containers)
+    );
+    click(vcx, "monitor.containers.engine.podman");
+    click(vcx, "monitor.containers.priv.sudo");
+    click(vcx, "monitor.containers.sub.images");
+    click(vcx, "monitor.containers.sub.networks");
+    click(vcx, "monitor.containers.sub.volumes");
+    click(vcx, "monitor.containers.sub.containers");
+    redraw(vcx);
+
+    // Narrow 720x480 + Chinese locale: side panel falls back to full width inside viewport with zero overflow.
+    vcx.update(|window, app| {
+        window.dispatch_action(Box::new(ToggleLanguage), app);
+    });
+    vcx.simulate_resize(narrow_window());
+    vcx.run_until_parked();
+    redraw(vcx);
+    let narrow_vp = vcx.update(|window, _app| window.viewport_size());
+    assert_fits_inside(
+        bounds_of(vcx, "monitor.side_panel"),
+        narrow_vp,
+        "monitor narrow zh",
+    );
+
+    // Close monitor side panel cleanly.
+    click(vcx, "monitor.side.close");
+    redraw(vcx);
+    assert!(!vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+}

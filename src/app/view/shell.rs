@@ -1036,8 +1036,9 @@ impl ShelluneView {
 
     pub(super) fn session_sidebar_label(&self) -> (&'static str, Icon) {
         let locale = self.workspace.locale();
-        match (self.ai_enabled, self.notes_enabled) {
-            (true, true) => (
+        let monitor = self.monitor_available_for_active();
+        match (self.ai_enabled, self.notes_enabled, monitor) {
+            (true, true, _) => (
                 if locale == copy::Locale::Chinese {
                     "AI 助手与笔记"
                 } else {
@@ -1045,8 +1046,13 @@ impl ShelluneView {
                 },
                 Icon::Sidebar,
             ),
-            (true, false) => (copy::ai_for(locale).panel_title, Icon::Sparkle),
-            _ => (copy::notes_for(locale).title, Icon::File),
+            (true, false, _) => (copy::ai_for(locale).panel_title, Icon::Sparkle),
+            (false, true, _) => (copy::notes_for(locale).title, Icon::File),
+            (false, false, true) => (
+                copy::monitor_ux::monitor_ux_for(locale).panel_title,
+                Icon::Monitor,
+            ),
+            (false, false, false) => (copy::notes_for(locale).title, Icon::File),
         }
     }
 
@@ -1066,7 +1072,7 @@ impl ShelluneView {
     }
 
     pub(super) fn toggle_session_sidebar(&mut self, cx: &mut Context<Self>) {
-        use super::SessionSidePanel::{Ai, Notes};
+        use super::SessionSidePanel::{Ai, Monitor, Notes};
         if let Some(id) = self.sidebar_approval()
             && (!self.side_panel_tab_drawn(Ai) || id != self.ai_conversation_id())
         {
@@ -1080,6 +1086,10 @@ impl ShelluneView {
         {
             self.last_side_panel = tab;
             self.close_side_panel(cx);
+        } else if self.monitor_available_for_active()
+            && (self.last_side_panel == Monitor || (!self.ai_enabled && !self.notes_enabled))
+        {
+            self.open_monitor_panel(cx);
         } else if self.notes_enabled && (!self.ai_enabled || self.last_side_panel == Notes) {
             self.toggle_notes_side_panel(cx);
         } else if self.ai_enabled {
@@ -1126,7 +1136,7 @@ impl ShelluneView {
         if browsable {
             controls.push(BarControl::Files);
         }
-        if self.ai_enabled || self.notes_enabled {
+        if self.ai_enabled || self.notes_enabled || self.monitor_available_for(id) {
             controls.push(BarControl::Sidebar);
         }
         controls
@@ -3309,7 +3319,8 @@ impl ShelluneView {
                         | shellune_core::SnippetProblem::TooManyTags { .. } => {
                             tags_field.update(cx, |field, cx| field.set_invalid(true, cx));
                         }
-                        shellune_core::SnippetProblem::Unknown { .. } => {}
+                        shellune_core::SnippetProblem::Unknown { .. }
+                        | shellune_core::SnippetProblem::LineDelayTooLong { .. } => {}
                     }
                 }
                 if let Some(editor) = self.snippet_panel.editor_mut() {

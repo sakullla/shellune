@@ -288,6 +288,184 @@ async fn the_workspace_modules_are_one_flat_group_of_switches(cx: &mut TestAppCo
     );
 }
 
+/// Remote monitoring master switch, sub-module toggles, refresh interval persistence,
+/// automatic panel collapse, entry hiding, zero probing when off, and restart persistence (R1, R2).
+#[gpui::test]
+async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("monitor-settings-persist");
+    seed(
+        &dir.store(),
+        vec![stored_host("prod-api", "10.0.0.12", 22, "ops", None)],
+    );
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, vcx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    vcx.simulate_resize(size(px(1120.0), px(720.0)));
+    vcx.run_until_parked();
+    vcx.update(|window, app| {
+        window.dispatch_action(Box::new(ToggleLanguage), app);
+    });
+    vcx.run_until_parked();
+
+    // Open a live SSH session and open the Monitor side panel via session.more → tools → monitor.
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    redraw(vcx);
+    click(vcx, "session.more");
+    click(vcx, "session.more.tools");
+    assert!(
+        vcx.debug_bounds("session.more.monitor").is_some(),
+        "SSH session tools submenu shows remote monitor entry when enabled"
+    );
+    click(vcx, "session.more.monitor");
+    redraw(vcx);
+    assert!(
+        vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()),
+        "monitor side panel opens on demand"
+    );
+
+    // Go to Settings → Workspace → Modules, adjust interval, and turn off Remote Monitor.
+    vcx.update(|window, app| {
+        window.dispatch_action(Box::new(GoToSettings), app);
+    });
+    vcx.run_until_parked();
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.settings_select_category_for_test("workspace", cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    let card = bounds_of(vcx, "settings.card.modules");
+    for row in [
+        "settings.row.module-monitor",
+        "settings.row.module-monitor-resources",
+        "settings.row.module-monitor-processes",
+        "settings.row.module-monitor-containers",
+        "settings.row.module-monitor-interval",
+    ] {
+        let bounds = bounds_of(vcx, row);
+        assert!(
+            bounds.left() >= card.left() - px(0.5) && bounds.right() <= card.right() + px(0.5),
+            "{row} stays inside modules card: {bounds:?} in {card:?}"
+        );
+    }
+
+    click(vcx, "settings.module.monitor.interval.more");
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_prefs_for_test().interval_secs()),
+        4
+    );
+
+    let probes_before_disable =
+        vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test());
+    click(vcx, "settings.module.monitor");
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_window, app| view.read(app).monitor_prefs_for_test().is_enabled()),
+        "master switch turns off remote monitoring"
+    );
+    assert!(
+        !vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()),
+        "disabling remote monitoring automatically collapses the open monitor panel"
+    );
+
+    // Return to the SSH terminal: entries are hidden and zero probes fire.
+    show_remote_terminal(vcx, &view, id);
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_window, app| view.read(app).monitor_available_for_active_for_test()),
+        "monitor availability is false when disabled in settings"
+    );
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test()),
+        probes_before_disable,
+        "zero probes may be dispatched while remote monitoring is disabled"
+    );
+
+    // Verify persistence across app restart via PreferencesStore + use_saved_preferences_for_test
+    // (under cfg(test), restore_preferences skips ~/.config/shellune), and confirm on a fresh
+    // window that `session.more.monitor` is never drawn in the element tree and zero probes run.
+    let written = vcx.update(|_window, app| view.read(app).current_preferences_for_test());
+    let pref_store = shellune_storage::PreferencesStore::at(dir.path());
+    pref_store.save(&written).expect("save preferences");
+    let saved_prefs = pref_store.load();
+    assert_eq!(saved_prefs.monitor_enabled, Some(false));
+    assert_eq!(saved_prefs.monitor_interval_secs, Some(4));
+
+    let (restarted, rcx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    rcx.simulate_resize(size(px(1120.0), px(720.0)));
+    rcx.update(|_window, app| {
+        restarted.update(app, |v, cx| {
+            v.use_saved_preferences_for_test(&saved_prefs, cx);
+        });
+    });
+    rcx.run_until_parked();
+    assert!(
+        !rcx.update(|_window, app| restarted.read(app).monitor_prefs_for_test().is_enabled()),
+        "disabled state persists across restart"
+    );
+    assert_eq!(
+        rcx.update(|_window, app| restarted.read(app).monitor_prefs_for_test().interval_secs()),
+        4,
+        "refresh interval persists across restart"
+    );
+    let restarted_id = live_remote(rcx, &restarted);
+    show_remote_terminal(rcx, &restarted, restarted_id);
+    redraw(rcx);
+    click(rcx, "session.more");
+    click(rcx, "session.more.tools");
+    assert!(
+        rcx.debug_bounds("session.more.monitor").is_none(),
+        "monitor entry must never be drawn in a session when disabled in settings"
+    );
+    assert_eq!(
+        rcx.update(|_window, app| restarted.read(app).monitor_probe_count_for_test()),
+        0,
+        "fresh restarted window dispatches zero monitor probes while disabled"
+    );
+    press_key(rcx, "escape");
+    press_key(rcx, "escape");
+
+    // Re-enable master toggle and disable ONLY Resources: panel falls back to Processes tab.
+    rcx.update(|window, app| {
+        window.dispatch_action(Box::new(GoToSettings), app);
+    });
+    rcx.run_until_parked();
+    rcx.update(|_window, app| {
+        restarted.update(app, |v, cx| {
+            v.settings_select_category_for_test("workspace", cx);
+        });
+    });
+    rcx.run_until_parked();
+    redraw(rcx);
+    click(rcx, "settings.module.monitor");
+    redraw(rcx);
+    click(rcx, "settings.module.monitor.resources");
+    redraw(rcx);
+    rcx.update(|_window, app| {
+        let prefs = restarted.read(app).monitor_prefs_for_test();
+        assert!(prefs.is_enabled());
+        assert!(!prefs.resources_enabled());
+        assert!(prefs.processes_enabled());
+        assert!(prefs.containers_enabled());
+        assert_eq!(
+            prefs.first_enabled_tab(),
+            Some(crate::app::monitor::MonitorTab::Processes)
+        );
+    });
+
+    // Disabling the remaining sub-toggles hides monitor even while master switch is on.
+    click(rcx, "settings.module.monitor.processes");
+    click(rcx, "settings.module.monitor.containers");
+    redraw(rcx);
+    assert!(
+        !rcx.update(|_window, app| restarted.read(app).monitor_prefs_for_test().any_enabled()),
+        "turning off all three sub-toggles disables monitoring"
+    );
+}
+
 /// The shots added for the redesign reach the state they are named after in a real
 /// view: the session's more menu, the table reply in the full AI page and beside a
 /// terminal, and the workspace settings at both sizes (ADR-9).

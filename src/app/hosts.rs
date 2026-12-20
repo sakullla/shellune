@@ -1802,6 +1802,30 @@ fn localized_host_error(error: &shellune_core::HostValidationError) -> String {
         shellune_core::HostValidationError::Automation(problem) => {
             crate::app::copy::automation_problem_text(problem, crate::app::copy::Locale::current())
         }
+        shellune_core::HostValidationError::TagTooLong { max } => {
+            match crate::app::copy::Locale::current() {
+                crate::app::copy::Locale::English => {
+                    format!("A tag is limited to {max} characters.")
+                }
+                crate::app::copy::Locale::Chinese => format!("标签最多 {max} 个字符。"),
+            }
+        }
+        shellune_core::HostValidationError::InvalidTag => {
+            match crate::app::copy::Locale::current() {
+                crate::app::copy::Locale::English => {
+                    "A tag cannot contain control characters.".to_owned()
+                }
+                crate::app::copy::Locale::Chinese => "标签不能包含控制字符。".to_owned(),
+            }
+        }
+        shellune_core::HostValidationError::TooManyTags { max } => {
+            match crate::app::copy::Locale::current() {
+                crate::app::copy::Locale::English => {
+                    format!("A host can carry at most {max} tags.")
+                }
+                crate::app::copy::Locale::Chinese => format!("每台主机最多 {max} 个标签。"),
+            }
+        }
     }
 }
 
@@ -4661,6 +4685,8 @@ pub enum ConnectionFormField {
     Security,
     /// Whether a desktop connection shares the clipboard with this computer.
     Clipboard,
+    /// Whether a desktop connection plays remote audio locally (R8).
+    Audio,
     /// The local folder a RDP connection offers the remote desktop as a drive.
     DriveFolder,
     /// The device a serial connection opens.
@@ -4687,7 +4713,7 @@ pub enum ConnectionFormField {
 
 impl ConnectionFormField {
     /// Every field, once.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Name,
         Self::Group,
         Self::Address,
@@ -4698,6 +4724,7 @@ impl ConnectionFormField {
         Self::Certificate,
         Self::Security,
         Self::Clipboard,
+        Self::Audio,
         Self::DriveFolder,
         Self::Device,
         Self::Baud,
@@ -4728,6 +4755,7 @@ impl ConnectionFormField {
                 Self::Secret,
                 Self::Certificate,
                 Self::Clipboard,
+                Self::Audio,
                 Self::DriveFolder,
                 Self::ProxyHost,
                 Self::ProxyPort,
@@ -4742,6 +4770,7 @@ impl ConnectionFormField {
                 Self::Secret,
                 Self::Security,
                 Self::Clipboard,
+                Self::Audio,
                 Self::ProxyHost,
                 Self::ProxyPort,
                 Self::ProxyUser,
@@ -4788,6 +4817,10 @@ impl ConnectionFormField {
             Self::Certificate => strings.connection_field_certificate,
             Self::Security => strings.connection_field_security,
             Self::Clipboard => strings.connection_field_clipboard,
+            Self::Audio => {
+                crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::current())
+                    .desktop_audio_field
+            }
             Self::DriveFolder => strings.connection_field_drive_folder,
             Self::Device => strings.connection_field_device,
             Self::Baud => strings.connection_field_baud,
@@ -4827,6 +4860,7 @@ impl ConnectionFormField {
             Self::Certificate => "connection.field.certificate",
             Self::Security => "connection.field.security",
             Self::Clipboard => "connection.field.clipboard",
+            Self::Audio => "connection.field.audio",
             Self::DriveFolder => "connection.field.drive_folder",
             Self::Device => "connection.field.device",
             Self::Baud => "connection.field.baud",
@@ -4883,6 +4917,7 @@ impl ConnectionFormField {
             Self::Certificate
             | Self::Security
             | Self::Clipboard
+            | Self::Audio
             | Self::DriveFolder
             | Self::DataBits
             | Self::Parity
@@ -4920,6 +4955,8 @@ pub struct ProtocolDraft {
     security: VncSecurity,
     /// Whether the clipboard is shared; on unless the record turned it off.
     clipboard: bool,
+    /// Whether remote desktop audio playback is enabled; off by default (R8).
+    audio: bool,
     /// The local folder offered to a RDP desktop; blank maps nothing.
     drive_folder: String,
     /// Whether the system store already holds this connection's password, so a form
@@ -4969,6 +5006,7 @@ impl ProtocolDraft {
             certificate: RdpCertificatePolicy::default(),
             security: VncSecurity::default(),
             clipboard: true,
+            audio: false,
             drive_folder: String::new(),
             has_saved_secret: false,
             device: String::new(),
@@ -5046,6 +5084,7 @@ impl ProtocolDraft {
                 draft.domain = config.domain().unwrap_or_default().to_owned();
                 draft.certificate = config.certificate();
                 draft.clipboard = config.clipboard();
+                draft.audio = config.audio();
                 draft.drive_folder = config.drive_folder().unwrap_or_default().to_owned();
                 draft.remember = config.remembers_secret();
                 draft.has_saved_secret = config.remembers_secret();
@@ -5067,6 +5106,7 @@ impl ProtocolDraft {
                 draft.user = config.user().unwrap_or_default().to_owned();
                 draft.security = config.security();
                 draft.clipboard = config.clipboard();
+                draft.audio = config.audio();
                 draft.remember = config.remembers_secret();
                 draft.has_saved_secret = config.remembers_secret();
                 draft.credential = config.credential_id();
@@ -5160,6 +5200,7 @@ impl ProtocolDraft {
             ConnectionFormField::Certificate
             | ConnectionFormField::Security
             | ConnectionFormField::Clipboard
+            | ConnectionFormField::Audio
             | ConnectionFormField::Parity
             | ConnectionFormField::StopBits
             | ConnectionFormField::Flow
@@ -5202,6 +5243,7 @@ impl ProtocolDraft {
             ConnectionFormField::Certificate
             | ConnectionFormField::Security
             | ConnectionFormField::Clipboard
+            | ConnectionFormField::Audio
             | ConnectionFormField::Parity
             | ConnectionFormField::StopBits
             | ConnectionFormField::Flow
@@ -5256,6 +5298,21 @@ impl ProtocolDraft {
             return false;
         }
         self.clipboard = clipboard;
+        true
+    }
+
+    /// Whether remote desktop audio playback is enabled (R8).
+    #[must_use]
+    pub fn audio(&self) -> bool {
+        self.audio
+    }
+
+    /// Chooses whether remote desktop audio playback is enabled (R8).
+    pub fn set_audio(&mut self, audio: bool) -> bool {
+        if self.audio == audio {
+            return false;
+        }
+        self.audio = audio;
         true
     }
 
@@ -5567,6 +5624,7 @@ impl ProtocolDraft {
                 config.set_domain((!domain.is_empty()).then_some(domain.to_owned()));
                 config.set_certificate(self.certificate);
                 config.set_clipboard(self.clipboard);
+                config.set_audio(self.audio);
                 // A blank folder turns the mapping off; the domain trims it and
                 // refuses a control character on the folder field.
                 config
@@ -5595,6 +5653,7 @@ impl ProtocolDraft {
                     .map_err(|reason| ConnectionProblem::new(ConnectionFormField::Group, reason))?;
                 config.set_security(self.security);
                 config.set_clipboard(self.clipboard);
+                config.set_audio(self.audio);
                 config.set_credential_id(self.credential_id());
                 config.set_remember_secret(self.keeps_secret());
                 config.set_proxy(proxy()?);
@@ -5832,6 +5891,33 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
                 &problem,
                 crate::app::copy::Locale::current(),
             ),
+        ),
+        Refusal::TagTooLong { max } => (
+            ConnectionFormField::Name,
+            match crate::app::copy::Locale::current() {
+                crate::app::copy::Locale::English => {
+                    format!("A tag is limited to {max} characters.")
+                }
+                crate::app::copy::Locale::Chinese => format!("标签最多 {max} 个字符。"),
+            },
+        ),
+        Refusal::InvalidTag => (
+            ConnectionFormField::Name,
+            match crate::app::copy::Locale::current() {
+                crate::app::copy::Locale::English => {
+                    "A tag cannot contain control characters.".to_owned()
+                }
+                crate::app::copy::Locale::Chinese => "标签不能包含控制字符。".to_owned(),
+            },
+        ),
+        Refusal::TooManyTags { max } => (
+            ConnectionFormField::Name,
+            match crate::app::copy::Locale::current() {
+                crate::app::copy::Locale::English => {
+                    format!("A host can carry at most {max} tags.")
+                }
+                crate::app::copy::Locale::Chinese => format!("每台主机最多 {max} 个标签。"),
+            },
         ),
     };
     ConnectionProblem::new(field, reason)
@@ -6155,6 +6241,29 @@ mod tests {
     }
 
     #[test]
+    fn desktop_protocol_draft_audio_defaults_off_and_round_trips() {
+        for protocol in [ProtocolKind::Rdp, ProtocolKind::Vnc] {
+            let fields = ConnectionFormField::of_protocol(protocol);
+            assert!(fields.contains(&ConnectionFormField::Audio));
+            assert!(!ConnectionFormField::Audio.is_text());
+
+            let mut draft = ProtocolDraft::create(protocol);
+            assert!(!draft.audio(), "{protocol:?} audio must default to off");
+            draft.set_text(ConnectionFormField::Address, "10.0.0.42");
+            assert!(draft.set_audio(true));
+            assert!(!draft.set_audio(true));
+
+            let built = draft.build().expect("valid desktop config");
+            let target =
+                crate::app::desktop::DesktopTarget::of_record(built.record()).expect("target");
+            assert!(target.audio());
+
+            let reopened = ProtocolDraft::edit(built.record());
+            assert!(reopened.audio(), "audio flag must survive edit round-trip");
+        }
+    }
+
+    #[test]
     #[ignore = "opt-in RDP/VNC test"]
     fn a_desktop_form_builds_a_record_with_its_own_fields() {
         let mut draft = ProtocolDraft::create(ProtocolKind::Rdp);
@@ -6234,6 +6343,9 @@ mod tests {
         );
         assert!(ConnectionFormField::DriveFolder.is_text());
         assert!(!ConnectionFormField::Clipboard.is_text());
+        assert!(rdp.contains(&ConnectionFormField::Audio));
+        assert!(vnc.contains(&ConnectionFormField::Audio));
+        assert!(!ConnectionFormField::Audio.is_text());
 
         // A new RDP form shares the clipboard and maps nothing.
         let mut draft = ProtocolDraft::create(ProtocolKind::Rdp);

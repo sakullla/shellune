@@ -739,6 +739,20 @@ impl ShelluneView {
             }
         }
 
+        // R1, R2: Remote monitoring palette entry exists ONLY while enabled and on an SSH session.
+        if self.monitor_available_for_active() {
+            let monitor = copy::monitor_ux::monitor_ux_for(locale);
+            entries.push(Entry {
+                command: Command::ToggleMonitorPanel,
+                group: Group::Actions,
+                title: monitor.palette_open_monitor.to_owned(),
+                detail: monitor.palette_open_monitor_detail.to_owned(),
+                shortcut: None,
+                icon: Icon::Monitor,
+                current: self.session_side_panel == Some(super::SessionSidePanel::Monitor),
+            });
+        }
+
         // R1: Built-in AI assistant palette entries exist ONLY while ai_enabled is true.
         if self.ai_enabled {
             let ai = copy::ai_for(locale);
@@ -1606,6 +1620,9 @@ impl ShelluneView {
             Command::OpenNote(id) => self.reveal_note(id, cx),
             Command::NewNote => self.open_new_note_tool(cx),
             Command::ToggleNotesPanel => self.toggle_notes_side_panel(cx),
+            Command::ToggleMonitorPanel => {
+                self.toggle_side_panel_tab(super::SessionSidePanel::Monitor, cx)
+            }
             Command::OpenAiAssistant => self.open_ai_panel(cx),
             Command::AskAiWithSelection => self.ai_attach_active_selection(cx),
             Command::OpenMcpSettings => self.open_mcp_settings(window, cx),

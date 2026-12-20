@@ -1,0 +1,1047 @@
+//! Render-independent state and pure logic for on-demand SSH remote monitoring (R1, R2).
+//!
+//! Each SSH session keeps its own [`SessionMonitorState`] keyed by [`SessionId`]:
+//! resource trend history, process filter/sort state, container engine/privilege choices,
+//! and cancellation handles for in-flight non-interactive probes. Nothing here touches GPUI
+//! layout or starts network I/O on its own; `src/app/view/monitor.rs` drives polling and
+//! rendering on top of this model.
+
+use std::collections::HashMap;
+
+use shellune_core::SessionId;
+use shellune_ssh::Cancel;
+use shellune_ssh::monitor::{
+    ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerImage, ContainerInfo,
+    ContainerNetwork, ContainerOverview, ContainerPrivilege, ContainerVolume, MonitorError,
+    ProcessEntry, RawResourceSample, ResourceSampler, ResourceSnapshot,
+};
+use shellune_storage::{
+    DEFAULT_MONITOR_INTERVAL_SECS, MAX_MONITOR_INTERVAL_SECS, MIN_MONITOR_INTERVAL_SECS,
+    Preferences,
+};
+
+use crate::app::copy::Locale;
+use crate::app::theme::Tone;
+
+/// Number of consecutive transient probe failures before polling stops automatically (R1).
+pub const MAX_CONSECUTIVE_FAILURES: u8 = 3;
+
+/// Device-local SSH remote monitoring preferences (R1, R2).
+///
+/// Each field is stored as an `Option` matching [`Preferences`] so untouched files keep
+/// absent fields out of JSON while explicit user changes persist across restarts without
+/// entering cloud sync.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MonitorPrefs {
+    /// Master switch (`None` = `true`).
+    pub enabled: Option<bool>,
+    /// Resources tab toggle (`None` = `true`).
+    pub resources_enabled: Option<bool>,
+    /// Processes tab toggle (`None` = `true`).
+    pub processes_enabled: Option<bool>,
+    /// Containers tab toggle (`None` = `true`).
+    pub containers_enabled: Option<bool>,
+    /// Polling interval in seconds (`None` = `3`, clamped to `1..=60`).
+    pub interval_secs: Option<u16>,
+}
+
+impl MonitorPrefs {
+    /// Loads monitor preferences from saved [`Preferences`].
+    #[must_use]
+    pub fn from_preferences(saved: &Preferences) -> Self {
+        Self {
+            enabled: saved.monitor_enabled,
+            resources_enabled: saved.monitor_resources_enabled,
+            processes_enabled: saved.monitor_processes_enabled,
+            containers_enabled: saved.monitor_containers_enabled,
+            interval_secs: saved.monitor_interval_secs,
+        }
+    }
+
+    /// Whether the master switch is on.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    /// Whether the Resources sub-tab is enabled.
+    #[must_use]
+    pub fn resources_enabled(&self) -> bool {
+        self.resources_enabled.unwrap_or(true)
+    }
+
+    /// Whether the Processes sub-tab is enabled.
+    #[must_use]
+    pub fn processes_enabled(&self) -> bool {
+        self.processes_enabled.unwrap_or(true)
+    }
+
+    /// Whether the Containers sub-tab is enabled.
+    #[must_use]
+    pub fn containers_enabled(&self) -> bool {
+        self.containers_enabled.unwrap_or(true)
+    }
+
+    /// Whether remote monitoring has at least one active sub-module.
+    #[must_use]
+    pub fn any_enabled(&self) -> bool {
+        self.is_enabled()
+            && (self.resources_enabled() || self.processes_enabled() || self.containers_enabled())
+    }
+
+    /// Whether `tab` is currently enabled (master switch AND tab switch both on).
+    #[must_use]
+    pub fn is_tab_enabled(&self, tab: MonitorTab) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        match tab {
+            MonitorTab::Resources => self.resources_enabled(),
+            MonitorTab::Processes => self.processes_enabled(),
+            MonitorTab::Containers => self.containers_enabled(),
+        }
+    }
+
+    /// Returns all currently enabled sub-tabs in display order.
+    #[must_use]
+    pub fn enabled_tabs(&self) -> Vec<MonitorTab> {
+        MonitorTab::ALL
+            .into_iter()
+            .filter(|tab| self.is_tab_enabled(*tab))
+            .collect()
+    }
+
+    /// First enabled sub-tab, or `None` when monitoring is fully disabled.
+    #[must_use]
+    pub fn first_enabled_tab(&self) -> Option<MonitorTab> {
+        MonitorTab::ALL
+            .into_iter()
+            .find(|tab| self.is_tab_enabled(*tab))
+    }
+
+    /// Effective polling interval in seconds, clamped to `1..=60`.
+    #[must_use]
+    pub fn interval_secs(&self) -> u16 {
+        self.interval_secs
+            .unwrap_or(DEFAULT_MONITOR_INTERVAL_SECS)
+            .clamp(MIN_MONITOR_INTERVAL_SECS, MAX_MONITOR_INTERVAL_SECS)
+    }
+
+    /// Updates polling interval in seconds, clamped to `1..=60`.
+    pub fn set_interval_secs(&mut self, secs: u16) {
+        self.interval_secs = Some(secs.clamp(MIN_MONITOR_INTERVAL_SECS, MAX_MONITOR_INTERVAL_SECS));
+    }
+}
+
+/// Top-level sub-tabs inside the remote Monitor side panel (R1, R2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorTab {
+    /// System metrics overview and history trend charts (R1).
+    #[default]
+    Resources,
+    /// Process list, search, sort, inspection, and signals (R2).
+    Processes,
+    /// Docker / Podman containers, images, networks, and volumes (R2).
+    Containers,
+}
+
+impl MonitorTab {
+    /// All sub-tabs in display order.
+    pub const ALL: [Self; 3] = [Self::Resources, Self::Processes, Self::Containers];
+
+    /// Stable selector suffix.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Resources => "resources",
+            Self::Processes => "processes",
+            Self::Containers => "containers",
+        }
+    }
+}
+
+/// Sub-view switch inside the Resources tab (R1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResourceViewMode {
+    /// Live metric cards and host summary.
+    #[default]
+    Overview,
+    /// Historical line charts with explicit missing-sample gaps.
+    Trend,
+}
+
+/// Sort column for the remote process table (R2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessSortKey {
+    #[default]
+    Cpu,
+    Mem,
+    Pid,
+    Name,
+}
+
+impl ProcessSortKey {
+    /// All sortable columns in toolbar order.
+    pub const ALL: [Self; 4] = [Self::Cpu, Self::Mem, Self::Pid, Self::Name];
+
+    /// Stable selector suffix.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Mem => "mem",
+            Self::Pid => "pid",
+            Self::Name => "name",
+        }
+    }
+}
+
+/// Category switch inside the Containers tab (R2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContainerSubTab {
+    #[default]
+    Containers,
+    Images,
+    Networks,
+    Volumes,
+}
+
+impl ContainerSubTab {
+    /// All container views in order.
+    pub const ALL: [Self; 4] = [
+        Self::Containers,
+        Self::Images,
+        Self::Networks,
+        Self::Volumes,
+    ];
+
+    /// Stable selector suffix.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Containers => "containers",
+            Self::Images => "images",
+            Self::Networks => "networks",
+            Self::Volumes => "volumes",
+        }
+    }
+}
+
+/// Destructive remote monitor operation waiting for explicit user confirmation (R2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MonitorConfirm {
+    /// Send `SIGKILL` to `pid`.
+    ProcessKill { pid: u32, command: String },
+    /// Force-stop (`kill`) or remove (`rm -f`) a container.
+    ContainerAction {
+        engine: ContainerEngine,
+        privilege: ContainerPrivilege,
+        action: ContainerAction,
+        id: String,
+        name: String,
+    },
+    /// Remove a container image (`rmi`).
+    ImageRemove {
+        engine: ContainerEngine,
+        privilege: ContainerPrivilege,
+        id: String,
+        reference: String,
+    },
+}
+
+/// Classified probe error kept in [`SessionMonitorState`] for localized UI display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MonitorFailure {
+    /// Host does not expose compatible Linux/POSIX probes.
+    Unsupported(String),
+    /// Docker/Podman not installed.
+    EngineNotFound(ContainerEnginePreference),
+    /// Container CLI permission denied under the chosen privilege mode.
+    PermissionDenied {
+        engine: ContainerEngine,
+        privilege: ContainerPrivilege,
+        detail: String,
+    },
+    /// Container daemon unreachable.
+    DaemonUnavailable {
+        engine: ContainerEngine,
+        detail: String,
+    },
+    /// Transport timeout, channel error, or command failure.
+    Transient(String),
+}
+
+impl MonitorFailure {
+    /// Converts a [`MonitorError`] from `shellune-ssh` into a UI classification.
+    #[must_use]
+    pub fn from_error(error: &MonitorError) -> Self {
+        match error {
+            MonitorError::Unsupported(detail) => Self::Unsupported(detail.clone()),
+            MonitorError::EngineNotFound { preference } => Self::EngineNotFound(*preference),
+            MonitorError::PermissionDenied {
+                engine,
+                privilege,
+                detail,
+            } => Self::PermissionDenied {
+                engine: *engine,
+                privilege: *privilege,
+                detail: detail.clone(),
+            },
+            MonitorError::DaemonUnavailable { engine, detail } => Self::DaemonUnavailable {
+                engine: *engine,
+                detail: detail.clone(),
+            },
+            MonitorError::Exec(exec) => Self::Transient(exec.to_string()),
+            MonitorError::CommandFailed { detail } => Self::Transient(detail.clone()),
+            MonitorError::InvalidArgument(reason) => Self::Transient(reason.clone()),
+        }
+    }
+
+    /// Whether this failure represents a deterministic host capability or permission
+    /// absence that should immediately stop error-spamming auto-polling (R1, R2).
+    #[must_use]
+    pub fn stops_polling_immediately(&self) -> bool {
+        matches!(
+            self,
+            Self::Unsupported(_) | Self::EngineNotFound(_) | Self::PermissionDenied { .. }
+        )
+    }
+}
+
+/// Per-SSH-session monitoring state (R1, R2).
+#[derive(Debug, Default)]
+pub struct SessionMonitorState {
+    /// Active sub-tab in the monitor panel.
+    pub active_tab: MonitorTab,
+    /// User-toggled pause switch.
+    pub paused: bool,
+    /// Consecutive failures on the active sub-tab.
+    pub consecutive_failures: u8,
+    /// Whether automatic polling has been halted (consecutive failures or unsupported).
+    pub polling_stopped: bool,
+    /// Most recent probe failure for the active sub-tab.
+    pub last_error: Option<MonitorFailure>,
+    /// Whether a probe is currently in flight.
+    pub in_flight: bool,
+    /// Monotonic token incremented whenever in-flight probes must be invalidated.
+    pub generation: u64,
+    /// Cancellation token for the active in-flight probe, if any.
+    pub cancel: Option<Cancel>,
+
+    // --- Resources (R1) ---
+    pub resource_view: ResourceViewMode,
+    pub sampler: ResourceSampler,
+    pub latest_resource: Option<ResourceSnapshot>,
+    pub selected_disk_mount: Option<String>,
+    pub selected_net_iface: Option<String>,
+
+    // --- Processes (R2) ---
+    pub processes: Vec<ProcessEntry>,
+    pub process_filter: String,
+    pub process_sort_key: ProcessSortKey,
+    pub process_sort_desc: bool,
+    pub selected_pid: Option<u32>,
+    pub process_action_busy: bool,
+    pub process_notice: Option<(Tone, String)>,
+
+    // --- Containers (R2) ---
+    pub container_sub_tab: ContainerSubTab,
+    pub engine_pref: ContainerEnginePreference,
+    pub privilege: ContainerPrivilege,
+    pub container_filter: String,
+    pub container_overview: Option<ContainerOverview>,
+    pub container_action_busy: bool,
+    pub container_notice: Option<(Tone, String)>,
+
+    // --- Destructive confirmation (R2) ---
+    pub pending_confirm: Option<MonitorConfirm>,
+}
+
+impl SessionMonitorState {
+    /// Creates a fresh monitor state starting on `initial_tab`.
+    #[must_use]
+    pub fn new(initial_tab: MonitorTab) -> Self {
+        Self {
+            active_tab: initial_tab,
+            process_sort_key: ProcessSortKey::Cpu,
+            process_sort_desc: true,
+            ..Self::default()
+        }
+    }
+
+    /// Cancels any in-flight probe and advances the generation token so late results are ignored.
+    pub fn cancel_in_flight(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.fire();
+        }
+        self.in_flight = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Begins a new probe and returns `(generation, cancel_token)`.
+    pub fn begin_probe(&mut self) -> (u64, Cancel) {
+        self.cancel_in_flight();
+        let cancel = Cancel::new();
+        self.cancel = Some(cancel.clone());
+        self.in_flight = true;
+        (self.generation, cancel)
+    }
+
+    /// Switches sub-tab, cancelling in-flight probes and resetting failure state for the new tab.
+    pub fn select_tab(&mut self, tab: MonitorTab) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.cancel_in_flight();
+        self.active_tab = tab;
+        self.consecutive_failures = 0;
+        self.polling_stopped = false;
+        self.last_error = None;
+        self.pending_confirm = None;
+    }
+
+    /// Ensures `active_tab` is enabled in `prefs`; falls back to the first enabled tab.
+    pub fn reconcile_tab(&mut self, prefs: &MonitorPrefs) -> bool {
+        if prefs.is_tab_enabled(self.active_tab) {
+            return true;
+        }
+        if let Some(next) = prefs.first_enabled_tab() {
+            self.select_tab(next);
+            true
+        } else {
+            self.cancel_in_flight();
+            false
+        }
+    }
+
+    /// Resets failure/stopped state so polling resumes immediately on manual retry.
+    pub fn retry(&mut self) {
+        self.cancel_in_flight();
+        self.consecutive_failures = 0;
+        self.polling_stopped = false;
+        self.last_error = None;
+    }
+
+    /// Toggles pause; pausing immediately cancels any in-flight probe.
+    pub fn toggle_paused(&mut self) {
+        self.paused = !self.paused;
+        if self.paused {
+            self.cancel_in_flight();
+        }
+    }
+
+    /// Whether periodic auto-polling may run right now (assuming panel is visible and connected).
+    #[must_use]
+    pub fn should_poll(&self) -> bool {
+        !self.paused && !self.polling_stopped
+    }
+
+    /// Applies a successful resource probe sample and updates selected disk/interface defaults.
+    pub fn apply_resource_sample(&mut self, sample: RawResourceSample) {
+        self.in_flight = false;
+        self.cancel = None;
+        self.consecutive_failures = 0;
+        self.polling_stopped = false;
+        self.last_error = None;
+        let snapshot = self.sampler.record_sample(sample);
+        if self
+            .selected_disk_mount
+            .as_deref()
+            .is_none_or(|mount| !snapshot.disks.iter().any(|d| d.mount_point == mount))
+        {
+            self.selected_disk_mount = snapshot
+                .disks
+                .iter()
+                .find(|d| d.mount_point == "/")
+                .or_else(|| snapshot.disks.first())
+                .map(|d| d.mount_point.clone());
+        }
+        if self
+            .selected_net_iface
+            .as_deref()
+            .is_none_or(|iface| !snapshot.net.iter().any(|n| n.name == iface))
+        {
+            self.selected_net_iface = snapshot
+                .net
+                .iter()
+                .find(|n| n.name != "lo")
+                .or_else(|| snapshot.net.first())
+                .map(|n| n.name.clone());
+        }
+        self.latest_resource = Some(snapshot);
+    }
+
+    /// Applies a successful process probe result.
+    pub fn apply_processes(&mut self, processes: Vec<ProcessEntry>) {
+        self.in_flight = false;
+        self.cancel = None;
+        self.consecutive_failures = 0;
+        self.polling_stopped = false;
+        self.last_error = None;
+        if let Some(pid) = self.selected_pid
+            && !processes.iter().any(|p| p.pid == pid)
+        {
+            self.selected_pid = None;
+        }
+        self.processes = processes;
+    }
+
+    /// Applies a successful container overview probe result.
+    pub fn apply_containers(&mut self, overview: ContainerOverview) {
+        self.in_flight = false;
+        self.cancel = None;
+        self.consecutive_failures = 0;
+        self.polling_stopped = false;
+        self.last_error = None;
+        self.container_overview = Some(overview);
+    }
+
+    /// Records a probe failure, appending a trend gap on the Resources tab and stopping
+    /// auto-polling immediately for deterministic failures or after [`MAX_CONSECUTIVE_FAILURES`].
+    pub fn apply_failure(&mut self, failure: MonitorFailure, now_ms: u64) {
+        self.in_flight = false;
+        self.cancel = None;
+        if self.active_tab == MonitorTab::Resources {
+            self.sampler.record_gap(now_ms);
+        }
+        if failure.stops_polling_immediately() {
+            self.consecutive_failures = MAX_CONSECUTIVE_FAILURES;
+            self.polling_stopped = true;
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                self.polling_stopped = true;
+            }
+        }
+        self.last_error = Some(failure);
+    }
+
+    /// Cycles or sets the process sort column (clicking active column flips direction).
+    pub fn toggle_process_sort(&mut self, key: ProcessSortKey) {
+        if self.process_sort_key == key {
+            self.process_sort_desc = !self.process_sort_desc;
+        } else {
+            self.process_sort_key = key;
+            self.process_sort_desc = matches!(key, ProcessSortKey::Cpu | ProcessSortKey::Mem);
+        }
+    }
+
+    /// Processes filtered by `process_filter` and ordered by `(process_sort_key, process_sort_desc)`.
+    #[must_use]
+    pub fn filtered_processes(&self) -> Vec<&ProcessEntry> {
+        let query = self.process_filter.trim().to_ascii_lowercase();
+        let mut rows: Vec<&ProcessEntry> = self
+            .processes
+            .iter()
+            .filter(|entry| {
+                if query.is_empty() {
+                    return true;
+                }
+                entry.pid.to_string().contains(&query)
+                    || entry.user.to_ascii_lowercase().contains(&query)
+                    || entry.state.to_ascii_lowercase().contains(&query)
+                    || entry.command.to_ascii_lowercase().contains(&query)
+                    || entry.command_line.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        let desc = self.process_sort_desc;
+        rows.sort_by(|a, b| {
+            let ord = match self.process_sort_key {
+                ProcessSortKey::Cpu => a
+                    .cpu_percent
+                    .unwrap_or(-1.0)
+                    .total_cmp(&b.cpu_percent.unwrap_or(-1.0)),
+                ProcessSortKey::Mem => a
+                    .mem_percent
+                    .unwrap_or(-1.0)
+                    .total_cmp(&b.mem_percent.unwrap_or(-1.0)),
+                ProcessSortKey::Pid => a.pid.cmp(&b.pid),
+                ProcessSortKey::Name => a
+                    .command
+                    .to_ascii_lowercase()
+                    .cmp(&b.command.to_ascii_lowercase()),
+            };
+            let ordered = if desc { ord.reverse() } else { ord };
+            ordered.then_with(|| a.pid.cmp(&b.pid))
+        });
+        rows
+    }
+
+    /// Containers matching `container_filter`.
+    #[must_use]
+    pub fn filtered_containers(&self) -> Vec<&ContainerInfo> {
+        let Some(overview) = self.container_overview.as_ref() else {
+            return Vec::new();
+        };
+        let query = self.container_filter.trim().to_ascii_lowercase();
+        overview
+            .containers
+            .iter()
+            .filter(|c| {
+                query.is_empty()
+                    || c.name.to_ascii_lowercase().contains(&query)
+                    || c.id.to_ascii_lowercase().contains(&query)
+                    || c.image.to_ascii_lowercase().contains(&query)
+                    || c.state.to_ascii_lowercase().contains(&query)
+                    || c.status.to_ascii_lowercase().contains(&query)
+                    || c.ports.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    /// Images matching `container_filter`.
+    #[must_use]
+    pub fn filtered_images(&self) -> Vec<&ContainerImage> {
+        let Some(overview) = self.container_overview.as_ref() else {
+            return Vec::new();
+        };
+        let query = self.container_filter.trim().to_ascii_lowercase();
+        overview
+            .images
+            .iter()
+            .filter(|img| {
+                query.is_empty()
+                    || img.repository.to_ascii_lowercase().contains(&query)
+                    || img.tag.to_ascii_lowercase().contains(&query)
+                    || img.id.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    /// Networks matching `container_filter`.
+    #[must_use]
+    pub fn filtered_networks(&self) -> Vec<&ContainerNetwork> {
+        let Some(overview) = self.container_overview.as_ref() else {
+            return Vec::new();
+        };
+        let query = self.container_filter.trim().to_ascii_lowercase();
+        overview
+            .networks
+            .iter()
+            .filter(|net| {
+                query.is_empty()
+                    || net.name.to_ascii_lowercase().contains(&query)
+                    || net.driver.to_ascii_lowercase().contains(&query)
+                    || net.id.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    /// Volumes matching `container_filter`.
+    #[must_use]
+    pub fn filtered_volumes(&self) -> Vec<&ContainerVolume> {
+        let Some(overview) = self.container_overview.as_ref() else {
+            return Vec::new();
+        };
+        let query = self.container_filter.trim().to_ascii_lowercase();
+        overview
+            .volumes
+            .iter()
+            .filter(|vol| {
+                query.is_empty()
+                    || vol.name.to_ascii_lowercase().contains(&query)
+                    || vol.driver.to_ascii_lowercase().contains(&query)
+                    || vol.mountpoint.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    /// CPU trend series (`None` preserves a visual gap on missing samples).
+    #[must_use]
+    pub fn cpu_trend(&self) -> Vec<Option<f32>> {
+        self.sampler
+            .history()
+            .iter()
+            .map(|p| p.cpu_percent)
+            .collect()
+    }
+
+    /// Memory trend series (`None` preserves a visual gap on missing samples).
+    #[must_use]
+    pub fn memory_trend(&self) -> Vec<Option<f32>> {
+        self.sampler
+            .history()
+            .iter()
+            .map(|p| p.memory_percent)
+            .collect()
+    }
+
+    /// Disk trend series for `selected_disk_mount` (`None` preserves a gap).
+    #[must_use]
+    pub fn selected_disk_trend(&self) -> Vec<Option<f32>> {
+        let Some(mount) = self.selected_disk_mount.as_deref() else {
+            return Vec::new();
+        };
+        self.sampler
+            .history()
+            .iter()
+            .map(|p| {
+                p.disk_percents
+                    .iter()
+                    .find(|(m, _)| m == mount)
+                    .map(|(_, pct)| *pct)
+            })
+            .collect()
+    }
+
+    /// Network RX and TX trend series (bytes/sec) for `selected_net_iface`.
+    #[must_use]
+    pub fn selected_net_trends(&self) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
+        let Some(iface) = self.selected_net_iface.as_deref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut rx = Vec::with_capacity(self.sampler.history().len());
+        let mut tx = Vec::with_capacity(self.sampler.history().len());
+        for point in self.sampler.history() {
+            if let Some((_, r, t)) = point.net_rates.iter().find(|(name, _, _)| name == iface) {
+                rx.push(*r);
+                tx.push(*t);
+            } else {
+                rx.push(None);
+                tx.push(None);
+            }
+        }
+        (rx, tx)
+    }
+}
+
+/// Window-wide container for per-session remote monitor state.
+#[derive(Debug, Default)]
+pub struct MonitorCenter {
+    sessions: HashMap<SessionId, SessionMonitorState>,
+    /// Monotonic token driving the single active window-level polling timer.
+    pub poll_timer_generation: u64,
+    /// Number of probe dispatches started by the view (verified by tests to assert zero probing).
+    #[cfg(test)]
+    pub probe_dispatch_count: usize,
+}
+
+impl MonitorCenter {
+    /// Returns the state for `session`, if already initialized.
+    #[must_use]
+    pub fn get(&self, session: SessionId) -> Option<&SessionMonitorState> {
+        self.sessions.get(&session)
+    }
+
+    /// Returns mutable state for `session`, if already initialized.
+    pub fn get_mut(&mut self, session: SessionId) -> Option<&mut SessionMonitorState> {
+        self.sessions.get_mut(&session)
+    }
+
+    /// Gets or creates state for `session`, reconciling the active tab with `prefs`.
+    pub fn ensure(&mut self, session: SessionId, prefs: &MonitorPrefs) -> &mut SessionMonitorState {
+        let initial = prefs.first_enabled_tab().unwrap_or(MonitorTab::Resources);
+        let state = self
+            .sessions
+            .entry(session)
+            .or_insert_with(|| SessionMonitorState::new(initial));
+        state.reconcile_tab(prefs);
+        state
+    }
+
+    /// Cancels every in-flight probe across all sessions and invalidates the poll timer.
+    pub fn stop_all_polling(&mut self) {
+        self.poll_timer_generation = self.poll_timer_generation.wrapping_add(1);
+        for state in self.sessions.values_mut() {
+            state.cancel_in_flight();
+        }
+    }
+
+    /// Cancels in-flight probes for all sessions except `keep`.
+    pub fn cancel_except(&mut self, keep: Option<SessionId>) {
+        for (id, state) in &mut self.sessions {
+            if Some(*id) != keep {
+                state.cancel_in_flight();
+            }
+        }
+    }
+
+    /// Removes and cancels monitoring state for a closed session.
+    pub fn remove(&mut self, session: SessionId) {
+        if let Some(mut state) = self.sessions.remove(&session) {
+            state.cancel_in_flight();
+        }
+    }
+
+    /// Reconciles every session's active tab against updated [`MonitorPrefs`].
+    pub fn reconcile_all(&mut self, prefs: &MonitorPrefs) {
+        if !prefs.any_enabled() {
+            self.stop_all_polling();
+            return;
+        }
+        for state in self.sessions.values_mut() {
+            state.reconcile_tab(prefs);
+        }
+    }
+}
+
+/// Formats a byte count into a compact human-readable string (e.g. `1.5 GiB`).
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut idx = 0usize;
+    while value >= 1024.0 && idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[idx])
+    } else {
+        format!("{value:.1} {}", UNITS[idx])
+    }
+}
+
+/// Formats a throughput rate in bytes/sec (`None` renders as `—`).
+#[must_use]
+pub fn format_rate(bytes_per_sec: Option<f64>) -> String {
+    let Some(rate) = bytes_per_sec.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return "—".to_owned();
+    };
+    const UNITS: [&str; 4] = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
+    let mut value = rate;
+    let mut idx = 0usize;
+    while value >= 1024.0 && idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{value:.0} B/s")
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[idx])
+    } else {
+        format!("{value:.1} {}", UNITS[idx])
+    }
+}
+
+/// Formats an uptime duration in seconds in the active locale.
+#[must_use]
+pub fn format_uptime(secs: u64, locale: Locale) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    match locale {
+        Locale::Chinese => {
+            if days > 0 {
+                format!("{days} 天 {hours} 小时 {mins} 分")
+            } else if hours > 0 {
+                format!("{hours} 小时 {mins} 分")
+            } else {
+                format!("{mins} 分钟")
+            }
+        }
+        Locale::English => {
+            if days > 0 {
+                format!("{days}d {hours}h {mins}m")
+            } else if hours > 0 {
+                format!("{hours}h {mins}m")
+            } else {
+                format!("{mins}m")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shellune_ssh::monitor::{
+        CpuCounter, DiskMountUsage, HostSystemInfo, MemoryUsage, NetInterfaceCounter,
+    };
+
+    fn sample(ts: u64, cpu_total: u64, cpu_idle: u64) -> RawResourceSample {
+        RawResourceSample {
+            captured_at_ms: ts,
+            host: HostSystemInfo {
+                hostname: Some("web-1".to_owned()),
+                os_name: Some("Ubuntu 24.04".to_owned()),
+                kernel: Some("Linux 6.8".to_owned()),
+                arch: Some("x86_64".to_owned()),
+                uptime_secs: Some(90_000),
+                load_avg: Some([0.25, 0.30, 0.20]),
+            },
+            cpu: Some(CpuCounter {
+                total: cpu_total,
+                idle: cpu_idle,
+            }),
+            memory: Some(MemoryUsage {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                used_bytes: 8 * 1024 * 1024 * 1024,
+                available_bytes: 8 * 1024 * 1024 * 1024,
+                usage_percent: 50.0,
+            }),
+            swap: None,
+            disks: vec![
+                DiskMountUsage {
+                    filesystem: "/dev/vda1".to_owned(),
+                    mount_point: "/boot".to_owned(),
+                    total_bytes: 1000,
+                    used_bytes: 200,
+                    available_bytes: 800,
+                    usage_percent: 20.0,
+                },
+                DiskMountUsage {
+                    filesystem: "/dev/vda2".to_owned(),
+                    mount_point: "/".to_owned(),
+                    total_bytes: 10000,
+                    used_bytes: 4000,
+                    available_bytes: 6000,
+                    usage_percent: 40.0,
+                },
+            ],
+            net: vec![
+                NetInterfaceCounter {
+                    name: "lo".to_owned(),
+                    rx_bytes: 100,
+                    tx_bytes: 100,
+                },
+                NetInterfaceCounter {
+                    name: "eth0".to_owned(),
+                    rx_bytes: ts,
+                    tx_bytes: ts / 2,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn monitor_prefs_defaults_sub_toggles_and_clamping() {
+        let mut prefs = MonitorPrefs::default();
+        assert!(prefs.any_enabled());
+        assert_eq!(prefs.interval_secs(), 3);
+        assert_eq!(prefs.enabled_tabs(), MonitorTab::ALL.to_vec());
+
+        prefs.resources_enabled = Some(false);
+        assert!(prefs.any_enabled());
+        assert_eq!(prefs.first_enabled_tab(), Some(MonitorTab::Processes));
+
+        prefs.processes_enabled = Some(false);
+        prefs.containers_enabled = Some(false);
+        assert!(!prefs.any_enabled());
+        assert_eq!(prefs.first_enabled_tab(), None);
+
+        prefs.set_interval_secs(0);
+        assert_eq!(prefs.interval_secs(), MIN_MONITOR_INTERVAL_SECS);
+        prefs.set_interval_secs(999);
+        assert_eq!(prefs.interval_secs(), MAX_MONITOR_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn three_consecutive_transient_failures_stop_polling_and_leave_trend_gaps() {
+        let mut state = SessionMonitorState::new(MonitorTab::Resources);
+        state.apply_resource_sample(sample(1_000, 1000, 800));
+        state.apply_resource_sample(sample(2_000, 2000, 1400));
+        assert_eq!(state.selected_disk_mount.as_deref(), Some("/"));
+        assert_eq!(state.selected_net_iface.as_deref(), Some("eth0"));
+        assert!(state.should_poll());
+
+        state.apply_failure(MonitorFailure::Transient("timeout 1".to_owned()), 3_000);
+        assert_eq!(state.consecutive_failures, 1);
+        assert!(state.should_poll());
+
+        state.apply_failure(MonitorFailure::Transient("timeout 2".to_owned()), 4_000);
+        assert_eq!(state.consecutive_failures, 2);
+        assert!(state.should_poll());
+
+        state.apply_failure(MonitorFailure::Transient("timeout 3".to_owned()), 5_000);
+        assert_eq!(state.consecutive_failures, 3);
+        assert!(!state.should_poll());
+        assert!(state.polling_stopped);
+
+        // Missing samples remain `None` gaps, never fabricated 0.0.
+        let cpu = state.cpu_trend();
+        assert_eq!(cpu.len(), 5);
+        assert!(cpu[0].is_none()); // first sample has no delta
+        assert!(cpu[1].is_some());
+        assert!(cpu[2].is_none());
+        assert!(cpu[3].is_none());
+        assert!(cpu[4].is_none());
+
+        state.retry();
+        assert!(state.should_poll());
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(state.last_error.is_none());
+    }
+
+    #[test]
+    fn deterministic_engine_missing_or_permission_denied_stops_polling_immediately() {
+        let mut state = SessionMonitorState::new(MonitorTab::Containers);
+        state.apply_failure(
+            MonitorFailure::EngineNotFound(ContainerEnginePreference::Auto),
+            1_000,
+        );
+        assert!(state.polling_stopped);
+        assert!(!state.should_poll());
+
+        state.retry();
+        assert!(state.should_poll());
+        state.apply_failure(
+            MonitorFailure::PermissionDenied {
+                engine: ContainerEngine::Docker,
+                privilege: ContainerPrivilege::CurrentUser,
+                detail: "permission denied".to_owned(),
+            },
+            2_000,
+        );
+        assert!(state.polling_stopped);
+    }
+
+    #[test]
+    fn process_filter_and_sort_work_deterministically() {
+        let mut state = SessionMonitorState::new(MonitorTab::Processes);
+        state.apply_processes(vec![
+            ProcessEntry {
+                pid: 200,
+                ppid: Some(1),
+                user: "www-data".to_owned(),
+                state: "S".to_owned(),
+                cpu_percent: Some(12.5),
+                mem_percent: Some(2.0),
+                rss_kib: Some(1024),
+                elapsed: Some("01:00".to_owned()),
+                command: "nginx".to_owned(),
+                command_line: "nginx: worker process".to_owned(),
+            },
+            ProcessEntry {
+                pid: 100,
+                ppid: Some(1),
+                user: "root".to_owned(),
+                state: "R".to_owned(),
+                cpu_percent: Some(45.0),
+                mem_percent: Some(1.0),
+                rss_kib: Some(2048),
+                elapsed: Some("02:00".to_owned()),
+                command: "postgres".to_owned(),
+                command_line: "/usr/bin/postgres -D /var/lib/pg".to_owned(),
+            },
+        ]);
+
+        // Default sort: CPU descending.
+        let sorted = state.filtered_processes();
+        assert_eq!(sorted[0].pid, 100);
+        assert_eq!(sorted[1].pid, 200);
+
+        // Sort by Mem descending.
+        state.toggle_process_sort(ProcessSortKey::Mem);
+        let sorted = state.filtered_processes();
+        assert_eq!(sorted[0].pid, 200);
+
+        // Filter by full command line argument.
+        state.process_filter = "/var/lib/pg".to_owned();
+        let filtered = state.filtered_processes();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pid, 100);
+    }
+
+    #[test]
+    fn format_helpers_handle_units_and_locales() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_rate(None), "—");
+        assert_eq!(format_rate(Some(2048.0)), "2.0 KiB/s");
+        assert_eq!(format_uptime(90_060, Locale::English), "1d 1h 1m");
+        assert_eq!(format_uptime(90_060, Locale::Chinese), "1 天 1 小时 1 分");
+    }
+}

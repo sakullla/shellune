@@ -24,7 +24,7 @@ use shellune_desktop::PointerShape;
 use crate::app::components::{self, Variant};
 use crate::app::copy::{Locale, Strings};
 use crate::app::desktop::{
-    ALT_LEFT, Availability, Buttons, CONTROL_LEFT, ClipboardEntry, ClipboardKind,
+    ALT_LEFT, AudioState, Availability, Buttons, CONTROL_LEFT, ClipboardEntry, ClipboardKind,
     DESKTOP_POLL_INTERVAL, DESKTOP_TILE, DesktopLink, DesktopSurface, DesktopTarget, DesktopZoom,
     DriveProblem, InputQueue, KeyCodes, LinkEvent, LinkFailure, LinkState, NativeLink, Notice,
     SHIFT_LEFT, SpecialKeyCombo, availability, clamp_pan, content_rect_in, encryption_note,
@@ -95,6 +95,8 @@ pub(crate) enum ToolbarControl {
     SpecialKeys,
     /// Copy a screenshot of the picture.
     Screenshot,
+    /// Mute or unmute remote desktop audio playback (R8).
+    AudioMute,
     /// Dial the session again.
     Reconnect,
     /// Enter or leave full screen.
@@ -105,12 +107,13 @@ pub(crate) enum ToolbarControl {
 
 impl ToolbarControl {
     /// Every control, in the bar's left-to-right order.
-    const ORDER: [Self; 8] = [
+    const ORDER: [Self; 9] = [
         Self::ZoomOut,
         Self::ZoomToggle,
         Self::ZoomIn,
         Self::SpecialKeys,
         Self::Screenshot,
+        Self::AudioMute,
         Self::Reconnect,
         Self::Fullscreen,
         Self::Collapse,
@@ -125,6 +128,7 @@ impl ToolbarControl {
             Self::ZoomIn => "desktop.zoom.in",
             Self::SpecialKeys => "desktop.special_keys",
             Self::Screenshot => "desktop.screenshot",
+            Self::AudioMute => "desktop.audio",
             Self::Reconnect => "desktop.reconnect",
             Self::Fullscreen => "desktop.fullscreen",
             Self::Collapse => "desktop.controls.collapse",
@@ -618,6 +622,10 @@ pub struct DesktopPane {
     notices: Vec<(DesktopNotice, String)>,
     /// Every notice this session has shown, so each is shown once.
     noticed: Vec<DesktopNotice>,
+    /// Current remote desktop audio playback status (R8).
+    audio_state: AudioState,
+    /// Whether the user has muted remote desktop audio playback in this session (R8).
+    audio_muted: bool,
     /// The focus and activation observers, alive as long as the pane.
     subscriptions: Vec<Subscription>,
     /// The first control of the banner the window draws above an ended session, which
@@ -653,6 +661,11 @@ impl DesktopPane {
             }
         })
         .detach();
+        let initial_audio = if target.audio() {
+            AudioState::Pending
+        } else {
+            AudioState::Disabled
+        };
         Self {
             availability: availability(target.protocol()),
             target,
@@ -725,6 +738,8 @@ impl DesktopPane {
             picture_trace: None,
             notices: Vec::new(),
             noticed: Vec::new(),
+            audio_state: initial_audio,
+            audio_muted: false,
             subscriptions: Vec::new(),
             banner_focus: std::cell::RefCell::new(None),
         }
@@ -909,8 +924,52 @@ impl DesktopPane {
         match control {
             ToolbarControl::ZoomOut => self.zoom.zoomed_out() != self.zoom,
             ToolbarControl::ZoomIn => self.zoom.zoomed_in() != self.zoom,
+            ToolbarControl::AudioMute => self.audio_toggle_interactive(),
             _ => true,
         }
+    }
+
+    /// Current remote desktop audio status (R8).
+    #[cfg(test)]
+    #[must_use]
+    pub fn audio_state(&self) -> &AudioState {
+        &self.audio_state
+    }
+
+    /// Whether remote desktop audio playback is currently muted (R8).
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_audio_muted(&self) -> bool {
+        self.audio_muted || matches!(self.audio_state, AudioState::Muted)
+    }
+
+    /// Whether the toolbar audio button can toggle mute right now.
+    fn audio_toggle_interactive(&self) -> bool {
+        self.target.audio()
+            && matches!(
+                self.audio_state,
+                AudioState::Pending | AudioState::Playing | AudioState::Muted
+            )
+    }
+
+    /// Mutes or unmutes remote desktop audio playback for the active session (R8).
+    pub fn toggle_audio_mute(&mut self, cx: &mut Context<Self>) {
+        if !self.audio_toggle_interactive() {
+            return;
+        }
+        let next = !self.audio_muted;
+        if let Some(link) = self.link.as_ref()
+            && link.set_audio_muted(next).is_err()
+        {
+            return;
+        }
+        self.audio_muted = next;
+        self.audio_state = if next {
+            AudioState::Muted
+        } else {
+            AudioState::Playing
+        };
+        cx.notify();
     }
 
     /// The enabled toolbar controls, in their left-to-right order.
@@ -1085,6 +1144,7 @@ impl DesktopPane {
                 cx.notify();
             }
             ToolbarControl::Screenshot => self.capture_screenshot(cx),
+            ToolbarControl::AudioMute => self.toggle_audio_mute(cx),
             ToolbarControl::Reconnect => {
                 self.special_keys_open = false;
                 cx.emit(DesktopPaneRequest::Reconnect);
@@ -1407,6 +1467,12 @@ impl DesktopPane {
         self.initial_clipboard = InitialClipboard::WaitingForPicture;
         self.notices.clear();
         self.noticed.clear();
+        self.audio_muted = false;
+        self.audio_state = if self.target.audio() {
+            AudioState::Pending
+        } else {
+            AudioState::Disabled
+        };
         self.start_polling(cx);
         cx.notify();
     }
@@ -1846,6 +1912,17 @@ impl DesktopPane {
             }
             LinkEvent::Notice(notice) => {
                 self.note(notice);
+                cx.notify();
+                true
+            }
+            LinkEvent::AudioState(state) => {
+                match &state {
+                    AudioState::Muted => self.audio_muted = true,
+                    AudioState::Playing => self.audio_muted = false,
+                    _ => {}
+                }
+                self.audio_state = state;
+                self.repair_toolbar_cursor(cx);
                 cx.notify();
                 true
             }
@@ -3086,6 +3163,65 @@ impl DesktopPane {
                     }))
                     .active(Self::toolbar_press_style),
             ))
+            .when(self.target.audio(), |bar| {
+                let audio_ux = crate::app::copy::monitor_ux::monitor_ux_for(self.locale);
+                let interactive = self.audio_toggle_interactive();
+                let (label, tooltip, muted_or_warn) = match &self.audio_state {
+                    AudioState::Playing => (
+                        audio_ux.desktop_audio_playing,
+                        audio_ux.desktop_audio_tooltip_playing.to_owned(),
+                        false,
+                    ),
+                    AudioState::Muted => (
+                        audio_ux.desktop_audio_muted,
+                        audio_ux.desktop_audio_tooltip_muted.to_owned(),
+                        true,
+                    ),
+                    AudioState::Pending | AudioState::Disabled => (
+                        audio_ux.desktop_audio_pending,
+                        audio_ux.desktop_audio_tooltip_pending.to_owned(),
+                        false,
+                    ),
+                    AudioState::UnsupportedByServer => (
+                        audio_ux.desktop_audio_unsupported,
+                        audio_ux.desktop_audio_tooltip_unsupported.to_owned(),
+                        true,
+                    ),
+                    AudioState::DeviceUnavailable(reason) => (
+                        audio_ux.desktop_audio_no_device,
+                        crate::app::copy::fill(
+                            audio_ux.desktop_audio_tooltip_no_device,
+                            &[("reason", reason.as_str())],
+                        ),
+                        true,
+                    ),
+                };
+                bar.child(ring(
+                    ToolbarControl::AudioMute,
+                    components::compact_button(label, Variant::Ghost, metrics)
+                        .flex_none()
+                        .when(!interactive, |button| button.opacity(0.6).cursor_default())
+                        .when(interactive && muted_or_warn, |button| {
+                            button
+                                .border_b_2()
+                                .border_color(theme::swatch(palette::ACCENT))
+                        })
+                        .id(SharedString::from("desktop.audio"))
+                        .debug_selector(|| "desktop.audio".to_owned())
+                        .tooltip(components::tooltip(tooltip))
+                        .when(interactive, |button| {
+                            button
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.activate_toolbar_control(
+                                        ToolbarControl::AudioMute,
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                                .active(Self::toolbar_press_style)
+                        }),
+                ))
+            })
             .child(ring(
                 ToolbarControl::Reconnect,
                 components::icon_only_button(Icon::Refresh, metrics)
@@ -5049,5 +5185,160 @@ mod tile_tests {
                 down: true,
             })
         );
+    }
+
+    fn audio_rdp_target(enabled: bool) -> DesktopTarget {
+        let mut config =
+            shellune_core::RdpConfig::new("desk-audio", "rdp.example.com", Some("alice")).unwrap();
+        config.set_audio(enabled);
+        DesktopTarget::of_record(&shellune_core::ConnectionRecord::Rdp(config)).unwrap()
+    }
+
+    fn audio_vnc_target(enabled: bool) -> DesktopTarget {
+        let mut config = shellune_core::VncConfig::new("vnc-audio", "vnc.example.com").unwrap();
+        config.set_audio(enabled);
+        DesktopTarget::of_record(&shellune_core::ConnectionRecord::Vnc(config)).unwrap()
+    }
+
+    #[gpui::test]
+    async fn desktop_audio_toolbar_hidden_when_off_and_toggles_mute_when_on(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // Default (audio off): button is not drawn and state stays Disabled.
+        let (off_link, _off_log) = crate::app::desktop::scripted::ScriptedLink::new(
+            live_frame_events([10, 20, 30, 255], (640, 480)),
+        );
+        let (off_pane, vcx) = cx.add_window_view(|_window, cx| {
+            DesktopPane::with_link(
+                audio_rdp_target(false),
+                Box::new(off_link),
+                Locale::English,
+                test_trust_store(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(gpui::size(px(800.0), px(600.0)));
+        vcx.update(|_window, app| {
+            off_pane.update(app, |pane, cx| {
+                assert!(pane.pump_once(cx));
+                pane.reveal_controls(cx);
+                assert_eq!(pane.audio_state(), &AudioState::Disabled);
+            });
+        });
+        vcx.refresh().unwrap();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("desktop.controls").is_some());
+        assert!(
+            vcx.debug_bounds("desktop.audio").is_none(),
+            "audio control must stay hidden when remote audio is disabled"
+        );
+
+        // Audio enabled: Playing -> click Muted -> click Playing, propagating to link.
+        let mut events = live_frame_events([10, 20, 30, 255], (640, 480));
+        events.push(LinkEvent::AudioState(AudioState::Playing));
+        let (on_link, on_log) = crate::app::desktop::scripted::ScriptedLink::new(events);
+        let (on_pane, vcx) = cx.add_window_view(|_window, cx| {
+            DesktopPane::with_link(
+                audio_rdp_target(true),
+                Box::new(on_link),
+                Locale::Chinese,
+                test_trust_store(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(gpui::size(px(800.0), px(600.0)));
+        vcx.update(|_window, app| {
+            on_pane.update(app, |pane, cx| {
+                assert!(pane.pump_once(cx));
+                pane.reveal_controls(cx);
+                assert_eq!(pane.audio_state(), &AudioState::Playing);
+                assert!(!pane.is_audio_muted());
+            });
+        });
+        vcx.refresh().unwrap();
+        vcx.run_until_parked();
+        let audio_btn = vcx
+            .debug_bounds("desktop.audio")
+            .expect("audio toolbar control should render when enabled");
+        vcx.simulate_click(audio_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_window, app| {
+            let pane = on_pane.read(app);
+            assert_eq!(pane.audio_state(), &AudioState::Muted);
+            assert!(pane.is_audio_muted());
+        });
+        assert_eq!(on_log.lock().unwrap().audio_muted, vec![true]);
+
+        // Clicking again unmutes.
+        vcx.simulate_click(audio_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_window, app| {
+            let pane = on_pane.read(app);
+            assert_eq!(pane.audio_state(), &AudioState::Playing);
+            assert!(!pane.is_audio_muted());
+        });
+        assert_eq!(on_log.lock().unwrap().audio_muted, vec![true, false]);
+    }
+
+    #[gpui::test]
+    async fn desktop_audio_degrades_gracefully_for_unsupported_vnc_and_missing_device(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut events = live_frame_events([40, 50, 60, 255], (640, 480));
+        events.push(LinkEvent::AudioState(AudioState::UnsupportedByServer));
+        let (link, log) = crate::app::desktop::scripted::ScriptedLink::new(events);
+        let feed = link.feed();
+        let (pane, vcx) = cx.add_window_view(|_window, cx| {
+            DesktopPane::with_link(
+                audio_vnc_target(true),
+                Box::new(link),
+                Locale::English,
+                test_trust_store(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(gpui::size(px(800.0), px(600.0)));
+        vcx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                assert!(pane.pump_once(cx));
+                pane.reveal_controls(cx);
+                assert!(
+                    pane.is_live(),
+                    "video must remain live without server audio"
+                );
+                assert_eq!(pane.audio_state(), &AudioState::UnsupportedByServer);
+            });
+        });
+        vcx.refresh().unwrap();
+        vcx.run_until_parked();
+        let audio_btn = vcx
+            .debug_bounds("desktop.audio")
+            .expect("status button stays visible to explain server lacks audio");
+        vcx.simulate_click(audio_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            log.lock().unwrap().audio_muted.is_empty(),
+            "clicking unsupported audio indicator must not send mute commands"
+        );
+
+        // DeviceUnavailable degrades cleanly without interrupting live video.
+        feed.feed(vec![LinkEvent::AudioState(AudioState::DeviceUnavailable(
+            "no audio backend".to_owned(),
+        ))]);
+        vcx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                assert!(pane.pump_once(cx));
+                assert!(pane.is_live());
+                assert_eq!(
+                    pane.audio_state(),
+                    &AudioState::DeviceUnavailable("no audio backend".to_owned())
+                );
+            });
+        });
+        vcx.refresh().unwrap();
+        vcx.run_until_parked();
+        vcx.simulate_click(audio_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert!(log.lock().unwrap().audio_muted.is_empty());
     }
 }

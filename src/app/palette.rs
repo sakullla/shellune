@@ -194,6 +194,7 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::OpenNotes => "action:open_notes".to_owned(),
         Command::NewNote => "action:new_note".to_owned(),
         Command::ToggleNotesPanel => "action:toggle_notes_panel".to_owned(),
+        Command::ToggleMonitorPanel => "action:toggle_monitor_panel".to_owned(),
         Command::OpenAiAssistant => "action:open_ai".to_owned(),
         Command::AskAiWithSelection => "action:ask_ai_selection".to_owned(),
         Command::OpenMcpSettings => "action:open_mcp_settings".to_owned(),
@@ -292,6 +293,8 @@ pub enum Command {
     NewNote,
     /// Toggles the Runbook notes session side panel (R1, R2).
     ToggleNotesPanel,
+    /// Toggles the SSH remote monitoring side panel (R1, R2).
+    ToggleMonitorPanel,
     /// Opens or focuses the Built-in AI Assistant panel (R1, R5).
     OpenAiAssistant,
     /// Attaches the active terminal's selected text to the AI assistant (R1, R6).

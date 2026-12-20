@@ -28,7 +28,7 @@ use gpui::{Bounds, ObjectFit, Pixels, px, size};
 use shellune_core::{
     ConnectionRecord, ProtocolKind, RdpCertificatePolicy, SessionFailure, VncSecurity,
 };
-pub use shellune_desktop::{ClipboardEntry, ClipboardKind, DriveProblem, Notice};
+pub use shellune_desktop::{AudioState, ClipboardEntry, ClipboardKind, DriveProblem, Notice};
 
 /// How often a live surface looks for frames and state changes.
 ///
@@ -122,6 +122,8 @@ pub struct DesktopTarget {
     security: VncSecurity,
     /// Whether the clipboard is shared with the remote side (R6).
     clipboard: bool,
+    /// Whether remote desktop audio playback is enabled (R8).
+    audio: bool,
     /// The local folder offered to a RDP server as a drive, when one is chosen.
     drive_folder: Option<String>,
     /// The proxy the connection is carried through, via a loopback bridge (R5).
@@ -144,6 +146,7 @@ impl DesktopTarget {
                 certificate: config.certificate(),
                 security: VncSecurity::Automatic,
                 clipboard: config.clipboard(),
+                audio: config.audio(),
                 drive_folder: config.drive_folder().map(str::to_owned),
                 proxy: config.proxy().cloned(),
             }),
@@ -157,6 +160,7 @@ impl DesktopTarget {
                 certificate: RdpCertificatePolicy::Ask,
                 security: config.security(),
                 clipboard: config.clipboard(),
+                audio: config.audio(),
                 // A VNC server has no drive channel to offer a folder on.
                 drive_folder: None,
                 proxy: config.proxy().cloned(),
@@ -230,6 +234,12 @@ impl DesktopTarget {
     #[must_use]
     pub fn clipboard(&self) -> bool {
         self.clipboard
+    }
+
+    /// Whether this connection enables remote desktop audio playback (R8).
+    #[must_use]
+    pub fn audio(&self) -> bool {
+        self.audio
     }
 
     /// The local folder an RDP connection maps as a remote drive, if any (R5).
@@ -342,6 +352,8 @@ pub enum LinkEvent {
     /// Something the user should know that does not change the session's state: a
     /// clipboard the server refused, text that was cut, a folder that was not mapped.
     Notice(Notice),
+    /// Remote desktop audio playback status changed (R8).
+    AudioState(AudioState),
 }
 
 /// Where a desktop session is.
@@ -1498,6 +1510,10 @@ pub trait DesktopLink: Send + 'static {
     fn answer_certificate(&self, request_id: u32, accept: bool) -> Result<(), LinkError>;
     /// Tells the protocol the window changed size.
     fn resize(&self, width: u32, height: u32, percent: u32) -> Result<(), LinkError>;
+    /// Mutes or unmutes remote desktop audio playback (R8).
+    fn set_audio_muted(&self, _muted: bool) -> Result<(), LinkError> {
+        Err(LinkError::Unavailable("audio unavailable".to_owned()))
+    }
     /// Stops the worker and releases what it owns. Safe to call twice.
     fn shutdown(&mut self);
     /// Why the proxy in front of the server could not carry the connection, when
@@ -1558,6 +1574,8 @@ impl NativeLink {
         client
             .set_clipboard(target.clipboard())
             .map_err(native_error)?;
+        // Remote audio playback is off by default (R8).
+        client.set_audio(target.audio()).map_err(native_error)?;
         if target.protocol() == ProtocolKind::Rdp {
             // The folder is offered as one drive; a folder that cannot be offered
             // is reported as a notice and the session connects without it (R5).
@@ -1682,6 +1700,10 @@ impl DesktopLink for NativeLink {
             .map_err(native_error)
     }
 
+    fn set_audio_muted(&self, muted: bool) -> Result<(), LinkError> {
+        self.client.set_audio_muted(muted).map_err(native_error)
+    }
+
     fn shutdown(&mut self) {
         // Dropping the client cancels, detaches, waits and then frees; the handle is
         // not touched afterwards, so a second call has nothing left to do.
@@ -1787,6 +1809,7 @@ fn native_event(event: shellune_desktop::Event) -> Option<LinkEvent> {
             LinkEvent::Clipboard { entries }
         }
         shellune_desktop::Event::Notice { notice } => LinkEvent::Notice(notice),
+        shellune_desktop::Event::AudioState(state) => LinkEvent::AudioState(state),
     })
 }
 
@@ -1858,6 +1881,8 @@ pub mod scripted {
         pub resizes: Vec<(u32, u32, u32)>,
         /// Every clipboard offer the surface sent to the peer, in order.
         pub clipboard: Vec<Vec<ClipboardEntry>>,
+        /// Every audio mute state change sent by the toolbar, in order (R8).
+        pub audio_muted: Vec<bool>,
     }
 
     /// The queue a scripted link reads, so a test can hand the pane more events
@@ -1990,6 +2015,18 @@ pub mod scripted {
                 Err(poisoned) => poisoned.into_inner(),
             };
             log.resizes.push((width, height, percent));
+            Ok(())
+        }
+
+        fn set_audio_muted(&self, muted: bool) -> Result<(), LinkError> {
+            if let Some(error) = &self.fail {
+                return Err(error.clone());
+            }
+            let mut log = match self.log.lock() {
+                Ok(log) => log,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            log.audio_muted.push(muted);
             Ok(())
         }
 

@@ -72,6 +72,12 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 (Item::Policy, Locale::English) => {
                     "keepalive timeout reconnect ssh security profile"
                 }
+                (Item::Modules, Locale::Chinese) => {
+                    "模块 笔记 ai mcp 监控 远程监控 资源 进程 容器 docker podman 刷新间隔"
+                }
+                (Item::Modules, Locale::English) => {
+                    "modules notes ai mcp monitor remote monitoring resources processes containers docker podman refresh interval"
+                }
                 (Item::AiProviders, Locale::Chinese) => "ai 模型 提供方 api key",
                 (Item::AiRules, Locale::Chinese) => "ai 规则 提示词 快捷指令 斜杠",
                 (Item::AiProviders, Locale::English) => "ai model provider api key",
@@ -654,6 +660,10 @@ mod tests {
         assert!(matches(Locale::English, "cursor").contains(&Item::Cursor));
         assert!(matches(Locale::Chinese, "回滚").contains(&Item::Scrollback));
         assert!(matches(Locale::Chinese, "划词").contains(&Item::Clipboard));
+        assert!(matches(Locale::English, "monitor").contains(&Item::Modules));
+        assert!(matches(Locale::English, "docker").contains(&Item::Modules));
+        assert!(matches(Locale::Chinese, "监控").contains(&Item::Modules));
+        assert!(matches(Locale::Chinese, "容器").contains(&Item::Modules));
     }
 
     #[gpui::test]

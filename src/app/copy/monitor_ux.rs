@@ -1,0 +1,156 @@
+//! Wording for SSH remote monitoring (R1, R2) and remote desktop audio controls (R8).
+
+use super::Locale;
+
+locale_table! {
+    /// Bilingual copy for the SSH remote monitor panel, settings switches, and desktop audio UI.
+    MonitorUxStrings, ENGLISH_MONITOR_UX, CHINESE_MONITOR_UX {
+        // Side panel & navigation
+        side_tab_monitor: "Monitor", "监控";
+        panel_title: "Remote monitor", "远程监控";
+        menu_open_monitor: "Remote monitor", "远程监控";
+        palette_open_monitor: "Toggle remote monitor", "打开/关闭远程监控";
+        palette_open_monitor_detail: "SSH resources, processes and containers", "SSH 资源、进程与容器监控";
+        palette_open_monitor_keywords: "monitor resources cpu memory disk network process kill docker podman container", "监控 资源 进程 容器 负载 内存 磁盘 网卡";
+
+        // Settings → Workspace → Modules
+        settings_module_label: "Remote monitor", "远程监控";
+        settings_module_hint: "On-demand SSH resources, processes, and containers panel.", "按需展开的 SSH 资源、进程与容器监控面板。";
+        settings_resources_label: "Resources", "资源监控";
+        settings_resources_hint: "CPU, memory, swap, disk, network, and trends.", "CPU、内存、Swap、磁盘、网卡与趋势视图。";
+        settings_processes_label: "Processes", "进程管理";
+        settings_processes_hint: "Remote process list, filtering, sorting, and signals.", "远端进程列表、筛选、排序与信号发送。";
+        settings_containers_label: "Containers", "容器管理";
+        settings_containers_hint: "Docker and Podman containers, images, networks, and volumes.", "Docker / Podman 容器、镜像、网络与数据卷。";
+        settings_interval_label: "Refresh interval", "刷新间隔";
+        settings_interval_hint: "Polling interval while the monitor panel is open (1–60 s).", "监控面板展开时的采样间隔（1–60 秒）。";
+        settings_interval_unit: "{secs}s", "{secs} 秒";
+        settings_interval_less: "Decrease refresh interval", "缩短刷新间隔";
+        settings_interval_more: "Increase refresh interval", "延长刷新间隔";
+
+        // Sub-tabs & view modes
+        tab_resources: "Resources", "资源";
+        tab_processes: "Processes", "进程";
+        tab_containers: "Containers", "容器";
+        view_overview: "Overview", "概览";
+        view_trends: "Trends", "趋势";
+
+        // Toolbar controls
+        pause: "Pause", "暂停";
+        resume: "Resume", "继续";
+        paused_badge: "Paused", "已暂停";
+        refresh_now: "Refresh now", "立即刷新";
+        retry: "Retry", "重试";
+        loading: "Sampling…", "采集中…";
+        disconnected_title: "Session disconnected", "会话已断开";
+        disconnected_hint: "Polling is stopped and remote actions are disabled until this SSH session reconnects.", "轮询已停止，操作已禁用；重新连接 SSH 后恢复可用。";
+        ssh_only_hint: "Remote monitoring is available for active SSH sessions.", "远程监控仅适用于已连接的 SSH 会话。";
+        polling_stopped_title: "Polling paused after repeated errors", "连续失败已停止轮询";
+        polling_stopped_hint: "Check the host environment and click Retry when ready.", "请检查远端主机环境后点击重试。";
+        unsupported_title: "Host does not support this probe", "当前主机不支持此探测";
+
+        // Resource overview & trends
+        host_info: "Host", "主机信息";
+        hostname: "Host", "主机名";
+        os_label: "OS", "系统";
+        kernel_label: "Kernel", "内核";
+        arch_label: "Arch", "架构";
+        uptime_label: "Uptime", "运行时长";
+        load_label: "Load", "负载";
+        cpu_label: "CPU", "CPU 占用";
+        cpu_warming: "Sampling…", "计算中…";
+        memory_label: "Memory", "内存";
+        swap_label: "Swap", "交换分区";
+        disk_label: "Disk", "磁盘";
+        network_label: "Network", "网络";
+        net_rx: "RX", "下载";
+        net_tx: "TX", "上传";
+        net_total: "Total", "累计";
+        metric_unavailable: "N/A", "无数据";
+        no_disks: "No mounted disks reported", "未采集到磁盘挂载点";
+        no_interfaces: "No network interfaces reported", "未采集到网卡数据";
+        trend_empty: "Collecting samples… Missing intervals leave a gap.", "正在采集样本… 缺失采样会在曲线中留出断点。";
+        trend_samples: "{count} samples", "{count} 个样本";
+
+        // Processes tab
+        process_filter_placeholder: "Filter PID, user, state, command…", "筛选 PID、用户、状态或命令…";
+        sort_cpu: "CPU%", "CPU 占比";
+        sort_mem: "MEM%", "内存%";
+        sort_pid: "PID", "进程号";
+        sort_name: "Name", "名称";
+        process_empty: "No matching processes", "无匹配进程";
+        process_count: "{shown}/{total} processes", "{shown}/{total} 个进程";
+        process_ppid: "PPID", "父 PID";
+        process_user: "User", "用户";
+        process_state: "State", "状态";
+        process_rss: "RSS", "常驻内存";
+        process_elapsed: "Elapsed", "运行时长";
+        process_cmdline: "Command line", "完整命令行";
+        copy_pid: "Copy PID", "复制 PID";
+        copy_command: "Copy cmd", "复制命令";
+        copied: "Copied", "已复制";
+        signal_sent: "Sent SIG{signal} to PID {pid}", "已向 PID {pid} 发送 SIG{signal}";
+        signal_failed: "Failed to signal PID {pid}: {reason}", "向 PID {pid} 发送信号失败：{reason}";
+        confirm_kill_title: "Send SIGKILL to PID {pid}?", "确认向 PID {pid} 发送 KILL 信号？";
+        confirm_kill_body: "This immediately terminates the process without cleanup: {command}", "此操作将强制立即终止进程且不做清理：{command}";
+        confirm_kill_action: "Send KILL", "确认 KILL";
+
+        // Containers tab
+        engine_auto: "Auto", "自动";
+        engine_docker: "Docker", "Docker 引擎";
+        engine_podman: "Podman", "Podman 引擎";
+        privilege_user: "Current user", "当前用户";
+        privilege_sudo: "sudo", "sudo 授权";
+        privilege_hint: "Privilege applies only to this session and never escalates silently.", "权限选择仅在当前会话生效，不会静默提权。";
+        container_filter_placeholder: "Filter containers, images, networks, volumes…", "搜索容器、镜像、网络或数据卷…";
+        sub_containers: "Containers", "容器";
+        sub_images: "Images", "镜像";
+        sub_networks: "Networks", "网络";
+        sub_volumes: "Volumes", "数据卷";
+        container_empty: "No matching items", "暂无匹配项";
+        container_engine_missing: "No container engine found on this host (Docker / Podman).", "当前主机未检测到 Docker 或 Podman。";
+        container_permission_denied: "Permission denied running {engine} as {privilege}. You may switch to sudo explicitly if allowed.", "以「{privilege}」运行 {engine} 权限不足。如具备权限，可手动切换为 sudo 授权。";
+        container_daemon_unavailable: "{engine} daemon is not reachable: {detail}", "{engine} 服务不可用：{detail}";
+        action_logs: "Logs", "日志";
+        action_shell: "Shell", "进 Shell";
+        action_start: "Start", "启动";
+        action_stop: "Stop", "停止";
+        action_restart: "Restart", "重启";
+        action_force_stop: "Kill", "强停";
+        action_remove: "Remove", "删除";
+        action_done: "{action} succeeded for {target}", "已对 {target} 执行{action}";
+        action_failed: "{action} failed for {target}: {reason}", "对 {target} 执行{action}失败：{reason}";
+        opened_in_terminal: "Sent command to terminal", "已发送命令到当前终端";
+        confirm_force_stop_title: "Force stop container {name}?", "确认强制停止容器 {name}？";
+        confirm_force_stop_body: "Target ID: {id}. Unsaved in-memory state in the container may be lost.", "目标 ID：{id}。强制停止可能导致容器内未落盘数据丢失。";
+        confirm_remove_container_title: "Remove container {name}?", "确认删除容器 {name}？";
+        confirm_remove_container_body: "Target ID: {id}. This forcibly removes the container.", "目标 ID：{id}。将强制删除该容器。";
+        confirm_remove_image_title: "Remove image {name}?", "确认删除镜像 {name}？";
+        confirm_remove_image_body: "Target ID: {id}. Containers depending on this image may fail.", "目标 ID：{id}。请确认无运行中容器依赖此镜像。";
+        confirm_cancel: "Cancel", "取消";
+        confirm_proceed: "Confirm", "确认执行";
+
+        // Desktop audio (R8)
+        desktop_audio_field: "Remote audio", "远程音频";
+        desktop_audio_hint: "Play remote desktop sound locally (off by default; VNC requires QEMU Audio server support).", "将远端桌面声音输出到本机播放（默认关闭；VNC 需服务端支持 QEMU Audio 扩展）。";
+        desktop_audio_playing: "Audio", "播放中";
+        desktop_audio_muted: "Muted", "已静音";
+        desktop_audio_pending: "Audio…", "音频协商中";
+        desktop_audio_unsupported: "No server audio", "服务端不支持";
+        desktop_audio_no_device: "No audio device", "本机无设备";
+        desktop_audio_tooltip_playing: "Remote audio playing — click to mute", "远端音频播放中 — 点击静音";
+        desktop_audio_tooltip_muted: "Remote audio muted — click to unmute", "远端音频已静音 — 点击取消静音";
+        desktop_audio_tooltip_pending: "Waiting for remote audio stream — click to mute", "正在等待远端音频流 — 点击静音";
+        desktop_audio_tooltip_unsupported: "This VNC server does not support QEMU Audio; video and input continue normally.", "当前 VNC 服务端不支持音频，画面与键鼠操作不受影响。";
+        desktop_audio_tooltip_no_device: "Local audio device unavailable ({reason}); degraded to silence.", "本机音频设备不可用（{reason}），已自动静音降级。";
+    }
+}
+
+/// Returns the monitor and desktop audio strings for `locale`.
+#[must_use]
+pub fn monitor_ux_for(locale: Locale) -> &'static MonitorUxStrings {
+    match locale {
+        Locale::English => &ENGLISH_MONITOR_UX,
+        Locale::Chinese => &CHINESE_MONITOR_UX,
+    }
+}

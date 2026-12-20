@@ -533,6 +533,9 @@ impl ShelluneView {
                     items.push(MoreAction::InsertSnippet);
                 }
                 items.extend([MoreAction::Snippets, MoreAction::Batch]);
+                if self.monitor_available_for(id) {
+                    items.push(MoreAction::Monitor);
+                }
                 if (terminal || self.desktop_for(id).is_some())
                     && self.workspace.layout().active_pane().is_some()
                 {
@@ -626,6 +629,12 @@ impl ShelluneView {
                 Icon::TabList,
             ),
             MoreAction::Batch => (ux.hosts_batch_open, "session.more.batch", Icon::Layers),
+            MoreAction::Monitor => (
+                crate::app::copy::monitor_ux::monitor_ux_for(self.workspace.locale())
+                    .menu_open_monitor,
+                "session.more.monitor",
+                Icon::Monitor,
+            ),
             MoreAction::Close => (strings.session_close, "session.more.close", Icon::Close),
             MoreAction::CloseOthers => (
                 strings.tab_menu_close_others,
@@ -700,6 +709,13 @@ impl ShelluneView {
             MoreAction::InsertSnippet => self.open_snippet_picker_for(id, cx),
             MoreAction::Snippets => self.open_snippets(false, cx),
             MoreAction::Batch => self.open_batch_tool(cx),
+            MoreAction::Monitor => {
+                if self.active == Some(id) {
+                    self.toggle_side_panel_tab(super::SessionSidePanel::Monitor, cx);
+                } else {
+                    self.open_monitor_panel(cx);
+                }
+            }
             MoreAction::Close => self.request_close_session(id, cx),
             MoreAction::CloseOthers => self.close_other_tabs(id, cx),
             MoreAction::CloseRight => self.close_tabs_after(id, cx),
@@ -1239,6 +1255,7 @@ enum MoreAction {
     InsertSnippet,
     Snippets,
     Batch,
+    Monitor,
     Close,
     CloseOthers,
     CloseRight,

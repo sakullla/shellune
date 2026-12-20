@@ -49,6 +49,8 @@ pub mod layout;
 pub mod markdown;
 /// Local MCP Server controller and GPUI backend bridge (R1, R7, R8, R10, R11).
 pub mod mcp;
+/// On-demand SSH remote monitoring state (R1, R2).
+pub mod monitor;
 pub mod monogram;
 pub mod nav;
 /// Runbook notes library and panel state (R2, R3, R4).

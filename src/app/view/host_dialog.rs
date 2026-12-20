@@ -3939,6 +3939,47 @@ impl ShelluneView {
                         )),
                     );
                 }
+                ConnectionFormField::Audio => {
+                    let monitor_ux =
+                        crate::app::copy::monitor_ux::monitor_ux_for(self.workspace.locale());
+                    has_options = true;
+                    options = options.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .child(
+                                checkbox(
+                                    "connection.audio",
+                                    monitor_ux.desktop_audio_field,
+                                    draft.audio(),
+                                    metrics,
+                                )
+                                .debug_selector(|| "connection.field.audio".to_owned())
+                                .tooltip(components::tooltip(monitor_ux.desktop_audio_hint))
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        let next = this
+                                            .hosts
+                                            .protocol_draft()
+                                            .is_some_and(|draft| !draft.audio());
+                                        if let Some(draft) = this.hosts.protocol_draft_mut() {
+                                            draft.set_audio(next);
+                                            this.mark_host_draft_dirty();
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(monitor_ux.desktop_audio_hint),
+                            ),
+                    );
+                }
                 ConnectionFormField::DriveFolder => {
                     // A blank folder is the mapping turned off, so the field is the
                     // switch and the choice at once; the note says what the remote

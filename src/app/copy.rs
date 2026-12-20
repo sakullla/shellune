@@ -10351,6 +10351,7 @@ pub mod chrome_redesign_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod mcp_redesign_ux;
 pub mod menus_redesign_ux;
+pub mod monitor_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod redesign_ux;
 pub mod tabs_panes_ux;
@@ -11144,6 +11145,10 @@ pub fn snippet_problem_text(problem: &SnippetProblem, locale: Locale) -> String 
             Locale::English => format!("A shortcut command can carry at most {max} tags."),
             Locale::Chinese => format!("每条快捷命令最多 {max} 个标签。"),
         },
+        SnippetProblem::LineDelayTooLong { max } => match locale {
+            Locale::English => format!("Line delay cannot exceed {max} ms."),
+            Locale::Chinese => format!("行间延迟不能超过 {max} 毫秒。"),
+        },
     }
 }
 
@@ -11363,6 +11368,7 @@ mod ux_tests {
             file_search::for_locale,
             mcp_redesign_ux::mcp_redesign_ux_for,
             menus_redesign_ux::menus_redesign_ux_for,
+            monitor_ux::monitor_ux_for,
             redesign_ux::redesign_ux_for,
             tabs_panes_ux::tabs_panes_ux_for,
             terminal_linkage_ux::terminal_linkage_for,

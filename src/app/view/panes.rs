@@ -1239,6 +1239,9 @@ impl ShelluneView {
                 Some(super::SessionSidePanel::Ai) if self.ai_enabled => {
                     Some(self.ai_side_panel(cx))
                 }
+                Some(super::SessionSidePanel::Monitor) if self.monitor_available_for_active() => {
+                    Some(self.monitor_side_panel(cx))
+                }
                 _ => None,
             };
             if let Some(panel) = side {

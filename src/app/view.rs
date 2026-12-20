@@ -118,6 +118,7 @@ mod host_dialog;
 mod import;
 mod inband;
 mod mcp;
+mod monitor;
 mod notes;
 mod overlays;
 mod panes;
@@ -827,13 +828,15 @@ pub(super) struct PasteEditor {
     _watch: gpui::Subscription,
 }
 
-/// Active right-side session context panel (Runbook notes or Built-in AI assistant).
+/// Active right-side session context panel (Runbook notes, Built-in AI assistant, or SSH remote monitor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SessionSidePanel {
     /// Runbook notes contextualized to the active session (R2, R3).
     Notes,
     /// Built-in AI assistant with explicit context chips (R5, R6).
     Ai,
+    /// On-demand SSH remote monitoring panel: resources, processes, and containers (R1, R2).
+    Monitor,
 }
 
 /// The AI x terminal linkage preferences (R1, R2, R4-R6), held as the file had them.
@@ -1235,6 +1238,14 @@ pub struct ShelluneView {
     notes_enabled: bool,
     /// Independent R1 toggle for Built-in AI Assistant (defaults to `true`, device-local).
     ai_enabled: bool,
+    /// Device-local SSH remote monitoring preferences (R1, R2).
+    monitor_prefs: crate::app::monitor::MonitorPrefs,
+    /// Per-session SSH remote monitoring state and polling coordination (R1, R2).
+    monitor: crate::app::monitor::MonitorCenter,
+    /// Search input for the remote monitor Processes tab (R2).
+    monitor_process_filter_field: Option<Entity<TextField>>,
+    /// Search input for the remote monitor Containers tab (R2).
+    monitor_container_filter_field: Option<Entity<TextField>>,
     /// Saved Runbook notes (`notes.json`, R2-R4).
     notes: NoteLibrary,
     /// UI state for the Runbook notes modal and session side panel.
@@ -2157,6 +2168,7 @@ impl ProtocolFields {
             ConnectionFormField::Certificate
             | ConnectionFormField::Security
             | ConnectionFormField::Clipboard
+            | ConnectionFormField::Audio
             | ConnectionFormField::Parity
             | ConnectionFormField::StopBits
             | ConnectionFormField::Flow
@@ -4197,6 +4209,10 @@ impl ShelluneView {
             snippet_panel: SnippetsPanel::new(),
             notes_enabled: true,
             ai_enabled: true,
+            monitor_prefs: crate::app::monitor::MonitorPrefs::default(),
+            monitor: crate::app::monitor::MonitorCenter::default(),
+            monitor_process_filter_field: None,
+            monitor_container_filter_field: None,
             ai_send_on_enter: false,
             linkage: LinkagePrefs::default(),
             shell_integration: std::sync::Arc::default(),
@@ -4686,6 +4702,21 @@ impl ShelluneView {
         // R1 independent module toggles & device-local UI preferences (absent = default).
         self.notes_enabled = saved.notes_enabled();
         self.ai_enabled = saved.ai_enabled();
+        self.monitor_prefs = crate::app::monitor::MonitorPrefs::from_preferences(&saved);
+        self.monitor.reconcile_all(&self.monitor_prefs);
+        if !self.monitor_prefs.any_enabled() {
+            if self.session_side_panel == Some(SessionSidePanel::Monitor) {
+                self.session_side_panel = None;
+            }
+            if self.last_side_panel == SessionSidePanel::Monitor {
+                self.last_side_panel = if self.ai_enabled {
+                    SessionSidePanel::Ai
+                } else {
+                    SessionSidePanel::Notes
+                };
+            }
+            self.monitor.stop_all_polling();
+        }
         self.ai_send_on_enter = saved.ai_send_on_enter.unwrap_or(false);
         self.notes_panel.sort = saved
             .notes_sort
@@ -4824,6 +4855,14 @@ impl ShelluneView {
             ai_redact_context,
             tool_policy,
             external_editor,
+            monitor_enabled,
+            monitor_resources_enabled,
+            monitor_processes_enabled,
+            monitor_containers_enabled,
+            monitor_interval_secs,
+            history_suggest_min_len,
+            history_suggest_max_len,
+            custom_highlight_rules,
         } = prefs;
         let expected_theme = match self.theme_choice {
             theme::ThemeChoice::System => "system",
@@ -4910,6 +4949,26 @@ impl ShelluneView {
             && *ai_redact_context == self.linkage.ai_redact_context
             && *tool_policy == self.linkage.tool_policy
             && *external_editor == self.linkage.external_editor
+            && *monitor_enabled == self.monitor_prefs.enabled
+            && *monitor_resources_enabled == self.monitor_prefs.resources_enabled
+            && *monitor_processes_enabled == self.monitor_prefs.processes_enabled
+            && *monitor_containers_enabled == self.monitor_prefs.containers_enabled
+            && *monitor_interval_secs == self.monitor_prefs.interval_secs
+            && *history_suggest_min_len
+                == self
+                    .saved_preferences
+                    .as_ref()
+                    .and_then(|saved| saved.history_suggest_min_len)
+            && *history_suggest_max_len
+                == self
+                    .saved_preferences
+                    .as_ref()
+                    .and_then(|saved| saved.history_suggest_max_len)
+            && *custom_highlight_rules
+                == self
+                    .saved_preferences
+                    .as_ref()
+                    .and_then(|saved| saved.custom_highlight_rules.clone())
     }
 
     /// The preferences as they stand now.
@@ -5033,6 +5092,23 @@ impl ShelluneView {
             ai_redact_context: self.linkage.ai_redact_context,
             tool_policy: self.linkage.tool_policy.clone(),
             external_editor: self.linkage.external_editor.clone(),
+            monitor_enabled: self.monitor_prefs.enabled,
+            monitor_resources_enabled: self.monitor_prefs.resources_enabled,
+            monitor_processes_enabled: self.monitor_prefs.processes_enabled,
+            monitor_containers_enabled: self.monitor_prefs.containers_enabled,
+            monitor_interval_secs: self.monitor_prefs.interval_secs,
+            history_suggest_min_len: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.history_suggest_min_len),
+            history_suggest_max_len: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.history_suggest_max_len),
+            custom_highlight_rules: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.custom_highlight_rules.clone()),
         }
     }
 
@@ -9041,6 +9117,7 @@ impl ShelluneView {
         self.focus_pane(id, cx);
         // Choosing a tab is looking at it: whatever it was marked for has been seen.
         self.clear_viewed_attention(cx);
+        self.monitor_sync_polling(true, cx);
         cx.notify();
     }
 
@@ -9151,6 +9228,9 @@ impl ShelluneView {
         if matches!(why, ResourceEnd::Closed | ResourceEnd::Restarted) {
             self.notes_panel.clear_session_state(id);
             self.ai_on_session_closed(id, cx);
+            self.monitor.remove(id);
+        } else if let Some(state) = self.monitor.get_mut(id) {
+            state.cancel_in_flight();
         }
         // Forwards first: a listener that outlived its connection would keep a port
         // bound and a rule "running" with nothing behind it (R17).
@@ -9334,6 +9414,7 @@ impl ShelluneView {
         // too, rather than promising a confirmation nothing can give any more.
         self.settle_snippet_note_if_answered(cx);
         self.sync_layout_focus(cx);
+        self.monitor_sync_polling(false, cx);
         self.checkpoint_layout();
         cx.notify();
     }
@@ -11702,6 +11783,7 @@ impl ShelluneView {
             self.drop_ai_pickers();
         }
         self.workspace.select(destination);
+        self.monitor_sync_polling(false, cx);
         self.workspace.set_context(match destination {
             Destination::Hosts => shellune_core::PanelSection::Hosts,
             Destination::Transfers => shellune_core::PanelSection::Transfers,
@@ -11783,6 +11865,7 @@ impl ShelluneView {
             self.keys_capture_cancel(cx);
         }
         self.workspace.select(destination);
+        self.monitor_sync_polling(false, cx);
         self.workspace
             .set_context(shellune_core::PanelSection::None);
         match destination {
@@ -21678,6 +21761,17 @@ impl ShelluneView {
                     cx.notify();
                     return true;
                 }
+                SessionSidePanel::Monitor if self.monitor_side_panel_drawn() => {
+                    if let Some(id) = self.active
+                        && let Some(state) = self.monitor.get_mut(id)
+                        && state.pending_confirm.take().is_some()
+                    {
+                        cx.notify();
+                        return true;
+                    }
+                    self.close_side_panel(cx);
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -23793,6 +23887,7 @@ impl ShelluneView {
         match tab {
             SessionSidePanel::Ai => self.ai_side_panel_drawn(),
             SessionSidePanel::Notes => self.notes_side_panel_drawn(),
+            SessionSidePanel::Monitor => self.monitor_side_panel_drawn(),
         }
     }
 
@@ -23804,6 +23899,7 @@ impl ShelluneView {
         let enabled = match tab {
             SessionSidePanel::Ai => self.ai_enabled,
             SessionSidePanel::Notes => self.notes_enabled,
+            SessionSidePanel::Monitor => self.monitor_available_for_active(),
         };
         if !enabled {
             return;
@@ -23824,8 +23920,15 @@ impl ShelluneView {
         self.last_side_panel = tab;
         self.session_side_panel = Some(tab);
         match tab {
-            SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
-            SessionSidePanel::Notes => self.ensure_notes_search_field(cx),
+            SessionSidePanel::Ai => {
+                self.monitor.stop_all_polling();
+                self.ai_prepare_for_display(cx);
+            }
+            SessionSidePanel::Notes => {
+                self.monitor.stop_all_polling();
+                self.ensure_notes_search_field(cx);
+            }
+            SessionSidePanel::Monitor => self.monitor_prepare_for_display(cx),
         }
         cx.notify();
     }
@@ -23840,6 +23943,7 @@ impl ShelluneView {
         match tab {
             SessionSidePanel::Ai => self.open_ai_panel(cx),
             SessionSidePanel::Notes => self.open_notes_tool(cx),
+            SessionSidePanel::Monitor => self.open_monitor_panel(cx),
         }
     }
 
@@ -23853,6 +23957,10 @@ impl ShelluneView {
                 self.session_side_panel = None;
                 self.drop_ai_pickers();
                 self.ai_reset_non_draft_transient_ui();
+            }
+            Some(SessionSidePanel::Monitor) => {
+                self.session_side_panel = None;
+                self.monitor.stop_all_polling();
             }
             None => return,
         }
@@ -23882,6 +23990,7 @@ impl ShelluneView {
                 Destination::Ai
             }
             SessionSidePanel::Notes => Destination::Notes,
+            SessionSidePanel::Monitor => return,
         };
         self.select(target, window, cx);
     }
@@ -23900,6 +24009,7 @@ impl ShelluneView {
         let enabled = match tab {
             SessionSidePanel::Ai => self.ai_enabled,
             SessionSidePanel::Notes => self.notes_enabled,
+            SessionSidePanel::Monitor => self.monitor_available_for_active(),
         };
         if !enabled {
             return;
@@ -23920,13 +24030,14 @@ impl ShelluneView {
                     self.notes_panel.list_focus_pending = true;
                 }
             }
+            SessionSidePanel::Monitor => self.monitor_prepare_for_display(cx),
         }
         self.select(Destination::LocalShells, window, cx);
     }
 
-    /// The side panel's header: the AI | Notes tabs (a single title when only one
-    /// module is on), Expand to full screen, then Close. The tab shown does nothing when
-    /// clicked; the other switches to its module as it was left (ADR-1).
+    /// The side panel's header: the AI | Notes | Monitor tabs (a single title when only one
+    /// module is available), Expand to full screen (for AI/Notes), then Close. The tab shown
+    /// does nothing when clicked; another switches to its module as it was left (ADR-1).
     pub(super) fn side_panel_header(
         &self,
         active: SessionSidePanel,
@@ -23936,13 +24047,33 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let ai_strings = copy::ai_for(locale);
         let notes_strings = copy::notes_for(locale);
+        let monitor_strings = copy::monitor_ux::monitor_ux_for(locale);
         let shared = copy::shared_for(locale);
+        let monitor_available = self.monitor_available_for_active();
+        let tab_count = usize::from(self.ai_enabled)
+            + usize::from(self.notes_enabled)
+            + usize::from(monitor_available);
 
-        let leading: gpui::AnyElement = if self.ai_enabled && self.notes_enabled {
+        let leading: gpui::AnyElement = if tab_count >= 2 {
             let ai_active = active == SessionSidePanel::Ai;
             let notes_active = active == SessionSidePanel::Notes;
+            let monitor_active = active == SessionSidePanel::Monitor;
 
-            let ai_segment = {
+            let mut track = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .max_w_full()
+                .overflow_hidden()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .p(metrics.scale(spacing::HAIRLINE))
+                .rounded(px(radius::MEDIUM))
+                .bg(theme::swatch(palette::SEGMENT_TRACK))
+                .border_1()
+                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.8))
+                .debug_selector(|| "side_panel.segmented".to_owned());
+
+            if self.ai_enabled {
                 let mut seg = div()
                     .id(if ai_active {
                         "side.segment.ai"
@@ -24002,10 +24133,10 @@ impl ShelluneView {
                             this.show_side_panel_tab(SessionSidePanel::Ai, cx);
                         }));
                 }
-                seg
-            };
+                track = track.child(seg);
+            }
 
-            let notes_segment = {
+            if self.notes_enabled {
                 let mut seg = div()
                     .id(if notes_active {
                         "side.segment.notes"
@@ -24079,8 +24210,76 @@ impl ShelluneView {
                             this.show_side_panel_tab(SessionSidePanel::Notes, cx);
                         }));
                 }
-                seg
-            };
+                track = track.child(seg);
+            }
+
+            if monitor_available {
+                let mut seg = div()
+                    .id(if monitor_active {
+                        "side.segment.monitor"
+                    } else {
+                        "side.switch_monitor"
+                    })
+                    .debug_selector(move || {
+                        if monitor_active {
+                            "side.segment.monitor".to_owned()
+                        } else {
+                            "side.switch_monitor".to_owned()
+                        }
+                    })
+                    .flex()
+                    .flex_shrink()
+                    .min_w_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .text_size(metrics.caption_size())
+                    .cursor_pointer()
+                    .child(
+                        icons::icon(
+                            Icon::Monitor,
+                            metrics.small_icon_size(),
+                            if monitor_active {
+                                theme::swatch(palette::ACCENT)
+                            } else {
+                                theme::swatch(palette::TEXT_MUTED)
+                            },
+                        )
+                        .flex_none(),
+                    )
+                    .tooltip(components::tooltip(monitor_strings.panel_title))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(monitor_strings.side_tab_monitor),
+                    );
+                if monitor_active {
+                    seg = seg
+                        .bg(theme::swatch(palette::SEGMENT_THUMB))
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER_STRONG))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY));
+                } else {
+                    seg = seg
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .hover(|style| {
+                            style
+                                .bg(theme::swatch(palette::SURFACE_HOVER))
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.show_side_panel_tab(SessionSidePanel::Monitor, cx);
+                        }));
+                }
+                track = track.child(seg);
+            }
 
             div()
                 .flex()
@@ -24088,23 +24287,7 @@ impl ShelluneView {
                 .min_w_0()
                 .overflow_hidden()
                 .items_center()
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .max_w_full()
-                        .overflow_hidden()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .p(metrics.scale(spacing::HAIRLINE))
-                        .rounded(px(radius::MEDIUM))
-                        .bg(theme::swatch(palette::SEGMENT_TRACK))
-                        .border_1()
-                        .border_color(theme::faded(theme::swatch(palette::BORDER), 0.8))
-                        .debug_selector(|| "side_panel.segmented".to_owned())
-                        .child(ai_segment)
-                        .child(notes_segment),
-                )
+                .child(track)
                 .into_any_element()
         } else {
             let (icon, tint, title) = match active {
@@ -24117,6 +24300,11 @@ impl ShelluneView {
                     Icon::File,
                     theme::swatch(palette::TEXT_SECONDARY),
                     notes_strings.title,
+                ),
+                SessionSidePanel::Monitor => (
+                    Icon::Monitor,
+                    theme::swatch(palette::ACCENT),
+                    monitor_strings.panel_title,
                 ),
             };
             div()
@@ -24140,8 +24328,9 @@ impl ShelluneView {
         };
 
         let (expand_id, close_id) = match active {
-            SessionSidePanel::Ai => ("ai.side.expand", "ai.side.close"),
-            SessionSidePanel::Notes => ("notes.side.expand", "notes.side.close"),
+            SessionSidePanel::Ai => (Some("ai.side.expand"), "ai.side.close"),
+            SessionSidePanel::Notes => (Some("notes.side.expand"), "notes.side.close"),
+            SessionSidePanel::Monitor => (None, "monitor.side.close"),
         };
 
         div()
@@ -24155,16 +24344,18 @@ impl ShelluneView {
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "side_panel.header".to_owned())
             .child(leading)
-            .child(
-                components::icon_only_button(Icon::Maximize, metrics)
-                    .flex_none()
-                    .id(expand_id)
-                    .debug_selector(move || expand_id.to_owned())
-                    .tooltip(components::tooltip(shared.expand_fullscreen))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.expand_side_panel_to_fullscreen(active, window, cx);
-                    })),
-            )
+            .when_some(expand_id, |header, expand_id| {
+                header.child(
+                    components::icon_only_button(Icon::Maximize, metrics)
+                        .flex_none()
+                        .id(expand_id)
+                        .debug_selector(move || expand_id.to_owned())
+                        .tooltip(components::tooltip(shared.expand_fullscreen))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.expand_side_panel_to_fullscreen(active, window, cx);
+                        })),
+                )
+            })
             .child(
                 components::icon_only_button(Icon::Close, metrics)
                     .flex_none()
@@ -32202,6 +32393,7 @@ impl ShelluneView {
             return false;
         }
         self.sync_layout_focus(cx);
+        self.monitor_sync_polling(false, cx);
         self.checkpoint_layout();
         cx.notify();
         true
@@ -35214,11 +35406,13 @@ fn quick_host_reason(error: &HostValidationError, strings: &Strings) -> String {
                 strings.quick_port_invalid, value, strings.quick_fix_port
             )
         }
-        // The quick form sets neither a proxy nor a script, so these cannot come from
-        // it; the domain's own sentence is shown if one ever does.
-        HostValidationError::ProxyConflict | HostValidationError::Automation(_) => {
-            error.to_string()
-        }
+        // The quick form sets neither a proxy, tags nor a script, so these cannot come
+        // from it; the domain's own sentence is shown if one ever does.
+        HostValidationError::ProxyConflict
+        | HostValidationError::Automation(_)
+        | HostValidationError::TagTooLong { .. }
+        | HostValidationError::InvalidTag
+        | HostValidationError::TooManyTags { .. } => error.to_string(),
     }
 }
 

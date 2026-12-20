@@ -777,6 +777,7 @@ impl ForwardCenter {
                 }
             }
             ForwardEvent::CarrierLost => self.mark_carrier_lost(session),
+            ForwardEvent::Stats { .. } => {}
         }
     }
 
