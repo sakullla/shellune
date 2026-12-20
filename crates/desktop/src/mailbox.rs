@@ -125,6 +125,11 @@ impl Mailbox {
                         .events
                         .retain(|e| !matches!(e, Some(Event::Certificate { .. })));
                 }
+                if matches!(event, Event::AudioState(_)) {
+                    pending
+                        .events
+                        .retain(|e| !matches!(e, Some(Event::AudioState(_))));
+                }
                 pending.events.push_back(Some(event));
             }
         }
@@ -134,7 +139,12 @@ impl Mailbox {
             && let Some(index) = pending.events.iter().position(|e| {
                 matches!(
                     e,
-                    Some(Event::State { .. } | Event::Clipboard { .. } | Event::Notice { .. })
+                    Some(
+                        Event::State { .. }
+                            | Event::Clipboard { .. }
+                            | Event::Notice { .. }
+                            | Event::AudioState(_)
+                    )
                 )
             })
         {
@@ -518,5 +528,17 @@ mod tests {
             }
         ));
         assert_eq!(queue.pending.lock().unwrap().pixels.capacity(), 0);
+    }
+
+    #[test]
+    fn audio_state_coalesces_to_the_newest_unconsumed_value() {
+        let queue = Mailbox::default();
+        queue.deliver(Event::AudioState(crate::AudioState::Pending));
+        queue.deliver(Event::AudioState(crate::AudioState::Playing));
+        queue.deliver(Event::AudioState(crate::AudioState::Muted));
+        assert_eq!(
+            queue.drain(),
+            vec![Event::AudioState(crate::AudioState::Muted)]
+        );
     }
 }

@@ -53,7 +53,7 @@ pub(crate) enum Message {
     CutText(Vec<u8>),
     /// Extended clipboard payload: the flags word and what the action carries.
     ExtendedCutText(Vec<u8>),
-    /// Server acknowledged QEMU extension pseudo-encoding (-258 or -259).
+    /// Server acknowledged QEMU Audio pseudo-encoding (-259).
     QemuAudioAck,
     /// QEMU Audio server message (RFB type 255, subtype 1).
     QemuAudio(super::audio::QemuAudioEvent),
@@ -517,10 +517,18 @@ impl Incoming {
                         }));
                     }
                     DESKTOP_SIZE => Some(Rect::Resize { width, height }),
-                    super::audio::QEMU_EXT_KEY_EVENT | super::audio::QEMU_AUDIO => {
+                    super::audio::QEMU_AUDIO => {
                         self.remaining = Some(remaining - 1);
                         self.offset += cursor.at;
                         return Ok(Some(Message::QemuAudioAck));
+                    }
+                    // TigerVNC/x11vnc/QEMU-without-audio may send -258 (QEMU Extended
+                    // Key Event, 0-byte payload). Consume it cleanly without treating
+                    // it as QEMU Audio support.
+                    -258 => {
+                        self.remaining = Some(remaining - 1);
+                        self.offset += cursor.at;
+                        return Ok(Some(Message::Ignored));
                     }
                     LAST_RECT => {
                         self.remaining = None;
@@ -665,7 +673,9 @@ fn qemu_message(cursor: &mut Cursor<'_>) -> Result<Parsed, String> {
         return Ok(Parsed::Incomplete);
     };
     if sub_type != super::audio::SUBTYPE_AUDIO {
-        return Ok(Parsed::Complete(Message::Ignored, cursor.at));
+        return Err(format!(
+            "the server sent unsupported QEMU RFB submessage type {sub_type}, whose wire length is unknown"
+        ));
     }
     let Some(operation) = cursor.u16() else {
         return Ok(Parsed::Incomplete);
@@ -695,7 +705,9 @@ fn qemu_message(cursor: &mut Cursor<'_>) -> Result<Parsed, String> {
                 cursor.at,
             ))
         }
-        _ => Ok(Parsed::Complete(Message::Ignored, cursor.at)),
+        other => Err(format!(
+            "the server sent unknown QEMU audio operation {other}, whose wire length is unknown"
+        )),
     }
 }
 
@@ -1038,21 +1050,22 @@ mod tests {
     }
 
     #[test]
-    fn qemu_audio_messages_parse_across_fragmented_reads_and_ignore_unknown_subtypes() {
+    fn qemu_audio_messages_parse_across_fragmented_reads_and_reject_unknown_wire_formats() {
         use super::super::audio::QemuAudioEvent;
 
         let mut stream = Vec::new();
-        // FramebufferUpdate with QEMU_EXT_KEY_EVENT (-258) ack pseudo-rect
+        // FramebufferUpdate with QEMU_EXT_KEY_EVENT (-258) -> Ignored (not audio ack)
         stream.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
         stream.extend_from_slice(&(-258i32).to_be_bytes());
+        // FramebufferUpdate with QEMU_AUDIO (-259) ack pseudo-rect -> QemuAudioAck
+        stream.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        stream.extend_from_slice(&(-259i32).to_be_bytes());
         // QEMU Audio Begin (255, 1, 0, 1)
         stream.extend_from_slice(&[255, 1, 0, 1]);
         // QEMU Audio Data (255, 1, 0, 2, len=4, bytes=[1,2,3,4])
         stream.extend_from_slice(&[255, 1, 0, 2, 0, 0, 0, 4, 1, 2, 3, 4]);
         // QEMU Audio End (255, 1, 0, 0)
         stream.extend_from_slice(&[255, 1, 0, 0]);
-        // Unknown 255 subtype (255, 99) -> gracefully ignored
-        stream.extend_from_slice(&[255, 99]);
 
         let mut incoming = Incoming::default();
         let mut parsed = Vec::new();
@@ -1062,18 +1075,29 @@ mod tests {
                 parsed.push(msg);
             }
         }
-        assert!(matches!(parsed[0], Message::QemuAudioAck));
+        assert!(matches!(parsed[0], Message::Ignored));
         assert!(matches!(parsed[1], Message::UpdateEnd));
+        assert!(matches!(parsed[2], Message::QemuAudioAck));
+        assert!(matches!(parsed[3], Message::UpdateEnd));
         assert!(matches!(
-            parsed[2],
+            parsed[4],
             Message::QemuAudio(QemuAudioEvent::Begin)
         ));
         assert!(matches!(
-            &parsed[3],
+            &parsed[5],
             Message::QemuAudio(QemuAudioEvent::Data(data)) if data == &[1, 2, 3, 4]
         ));
-        assert!(matches!(parsed[4], Message::QemuAudio(QemuAudioEvent::End)));
-        assert!(matches!(parsed[5], Message::Ignored));
-        assert_eq!(parsed.len(), 6);
+        assert!(matches!(parsed[6], Message::QemuAudio(QemuAudioEvent::End)));
+        assert_eq!(parsed.len(), 7);
+
+        // Unknown RFB 255 subtype must return an explicit protocol error to avoid framing desync.
+        let mut bad_sub = Incoming::default();
+        bad_sub.push(&[255, 99]);
+        assert!(bad_sub.take().is_err());
+
+        // Unknown QEMU audio operation must also return an explicit protocol error.
+        let mut bad_op = Incoming::default();
+        bad_op.push(&[255, 1, 0, 9]);
+        assert!(bad_op.take().is_err());
     }
 }

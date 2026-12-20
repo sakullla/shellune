@@ -3,7 +3,7 @@
 //!
 //! Short waits for incoming bytes let the worker service input and cancellation
 //! while the desktop is idle. Incomplete messages stay buffered between reads.
-use super::audio::{QEMU_AUDIO, QEMU_EXT_KEY_EVENT, VncAudio};
+use super::audio::{QEMU_AUDIO, VncAudio};
 use super::clipboard::{self, EXTENDED_CLIPBOARD, Extended};
 use super::handshake::{self, Opened, Transport};
 use super::wire::{Incoming, Message, Rect};
@@ -391,7 +391,6 @@ impl Session {
         }
         if self.audio.is_enabled() {
             encodings.push(QEMU_AUDIO);
-            encodings.push(QEMU_EXT_KEY_EVENT);
         }
         let mut request = vec![2u8, 0];
         request.extend_from_slice(&(encodings.len() as u16).to_be_bytes());

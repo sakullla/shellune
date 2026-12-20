@@ -1,15 +1,15 @@
 //! VNC QEMU Audio extension (RFB pseudo-encoding `-259`, message `255` subtype `1`).
 //!
 //! Standard RFB carries no audio channel. When audio playback is enabled, the
-//! client advertises QEMU Audio (`-259`) alongside QEMU Extended Key Event (`-258`)
-//! in `SetEncodings`:
+//! client advertises QEMU Audio (`-259`) in `SetEncodings`:
 //!
-//! * A QEMU/Proxmox/libvirt server acknowledges `-258` (or `-259`) before the first
-//!   pixel update, proving it understands RFB message `255`. The client then sends
-//!   `SetFormat` (44.1 kHz, 16-bit signed LE stereo PCM) and `Enable`, and plays
-//!   incoming `Begin` / `Data` / `End` messages through the bounded [`AudioPlayer`].
-//! * A standard VNC server (TigerVNC, RealVNC, x11vnc, etc.) ignores `-258` and
-//!   `-259`. The client never sends message `255` to it, so the connection is never
+//! * A server that supports QEMU Audio acknowledges `-259` or initiates server
+//!   message `255` subtype `1`. The client then sends `SetFormat` (44.1 kHz,
+//!   16-bit signed LE stereo PCM) and `Enable`, and plays incoming `Begin` /
+//!   `Data` / `End` messages through the bounded [`AudioPlayer`].
+//! * A standard VNC server (TigerVNC, RealVNC, x11vnc, or QEMU without audio)
+//!   ignores `-259` (even if it supports `-258` extended key events). The client
+//!   never sends message `255` subtype `1` to it, so the connection is never
 //!   dropped, and after the first framebuffer update completes with no QEMU audio
 //!   support the client reports [`AudioState::UnsupportedByServer`].
 
@@ -17,9 +17,6 @@ use crate::Event;
 use crate::audio::{AudioFormat, AudioPlayer, AudioSinkFactory, AudioState};
 use std::sync::Arc;
 
-/// RFB pseudo-encoding for QEMU Extended Key Event (unconditionally acknowledged
-/// by QEMU VNC servers, signalling support for RFB message `255`).
-pub(super) const QEMU_EXT_KEY_EVENT: i32 = -258;
 /// RFB pseudo-encoding for QEMU Audio.
 pub(super) const QEMU_AUDIO: i32 = -259;
 
@@ -134,9 +131,9 @@ impl VncAudio {
         }
     }
 
-    /// Called when the server acknowledges QEMU extensions (`-258` or `-259`
-    /// pseudo-rectangle). Returns client-to-server wire bytes (`SetFormat` and
-    /// `Enable` or `Disable`) to send immediately.
+    /// Called when the server acknowledges QEMU Audio (`-259` pseudo-rectangle).
+    /// Returns client-to-server wire bytes (`SetFormat` and `Enable` or `Disable`)
+    /// to send immediately.
     pub(super) fn on_server_ack(&mut self) -> Vec<u8> {
         if !self.enabled {
             return Vec::new();
@@ -246,12 +243,15 @@ impl VncAudio {
                 self.stream_enabled = true;
             }
         }
-        if self.device_failed.is_none() && (self.saw_audio_stream || self.player.is_some()) {
-            self.set_state(if muted {
+        if self.device_failed.is_none() && self.negotiated {
+            let next = if muted {
                 AudioState::Muted
-            } else {
+            } else if self.saw_audio_stream || self.player.is_some() {
                 AudioState::Playing
-            });
+            } else {
+                AudioState::Pending
+            };
+            self.set_state(next);
         }
         out
     }
@@ -407,6 +407,39 @@ mod tests {
             seen.contains(&Event::AudioState(AudioState::DeviceUnavailable(
                 "ALSA unavailable".to_owned()
             )))
+        );
+    }
+
+    #[test]
+    fn vnc_audio_mute_and_unmute_before_begin_updates_state_and_wire() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let emit: crate::control::Emit = Arc::new(move |e| sink_events.lock().unwrap().push(e));
+        let (factory, _state) = MemoryAudioSinkFactory::new();
+
+        let mut audio = VncAudio::new(true, false, emit, Arc::new(factory));
+        audio.on_connected();
+        let ack_wire = audio.on_server_ack();
+        assert_eq!(
+            ack_wire,
+            [255, 1, 0, 2, 3, 2, 0, 0, 0xAC, 0x44, 255, 1, 0, 0]
+        );
+
+        // Mute before the server sends Begin: must emit Muted and send Disable.
+        assert_eq!(audio.set_muted(true), encode_disable());
+        // Unmute still before Begin: must emit Pending and send Enable.
+        assert_eq!(audio.set_muted(false), encode_enable());
+        // Once Begin arrives, state transitions to Playing.
+        assert!(audio.on_event(QemuAudioEvent::Begin).is_empty());
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                Event::AudioState(AudioState::Pending),
+                Event::AudioState(AudioState::Muted),
+                Event::AudioState(AudioState::Pending),
+                Event::AudioState(AudioState::Playing),
+            ]
         );
     }
 }

@@ -3515,9 +3515,9 @@ fn spawn_qemu_audio_vnc_peer(
                     if let ClientMessage::Encodings(list) = message {
                         *enc_out.lock().unwrap() = list.clone();
                         if list.contains(&-259) {
-                            // Acknowledge QEMU extensions before the first pixel frame, as real QEMU does.
+                            // Acknowledge QEMU Audio (-259) before the first pixel frame.
                             let mut ack = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-                            ack.extend_from_slice(&(-258i32).to_be_bytes());
+                            ack.extend_from_slice(&(-259i32).to_be_bytes());
                             if stream.write_all(&ack).is_err() {
                                 return;
                             }
@@ -3577,6 +3577,10 @@ fn vnc_qemu_audio_tcp_session_plays_pcm_handles_mute_and_cleans_up_on_cancel() {
     assert!(
         encodings.lock().unwrap().contains(&-259),
         "VNC SetEncodings must advertise QEMU Audio -259"
+    );
+    assert!(
+        !encodings.lock().unwrap().contains(&-258),
+        "VNC SetEncodings must not advertise -258 as an audio probe"
     );
 
     let deadline = Instant::now() + PATIENCE;
@@ -3743,6 +3747,144 @@ fn vnc_standard_server_without_qemu_audio_stays_connected_and_reports_unsupporte
     // Input keeps working on the live session.
     client.key(0, 0x61, true, false).expect("key down");
     client.key(0, 0x61, false, false).expect("key up");
+    let deadline = Instant::now() + PATIENCE;
+    while !saw_key.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "keyboard input did not arrive");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    client.cancel().expect("cancel");
+    client.wait_for_worker(PATIENCE).expect("worker exits");
+    assert_eq!(leaked_handles(), 0);
+}
+
+#[test]
+fn vnc_server_acking_ext_key_event_258_without_audio_stays_connected_and_reports_unsupported() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tigervnc-style peer");
+    let port = listener.local_addr().expect("addr").port();
+    let saw_255_audio = Arc::new(AtomicBool::new(false));
+    let saw_key = Arc::new(AtomicBool::new(false));
+    let encodings_seen = Arc::new(Mutex::new(Vec::new()));
+    let saw_255_peer = Arc::clone(&saw_255_audio);
+    let saw_key_peer = Arc::clone(&saw_key);
+    let enc_peer = Arc::clone(&encodings_seen);
+
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+        if start_vnc_session(&mut stream, 2, 2).is_err() {
+            return;
+        }
+        let mut frame_sent = false;
+        loop {
+            let mut kind = [0u8; 1];
+            if stream.read_exact(&mut kind).is_err() {
+                return;
+            }
+            if kind[0] == 255 {
+                let mut sub = [0u8; 1];
+                let _ = stream.read_exact(&mut sub);
+                if sub[0] == 1 {
+                    // TigerVNC / x11vnc / QEMU-without-audio disconnect on RFB msg 255 subtype 1.
+                    saw_255_peer.store(true, Ordering::SeqCst);
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+            }
+            let Some(msg) = read_message(&mut stream, kind[0]) else {
+                return;
+            };
+            match msg {
+                ClientMessage::Encodings(list) => {
+                    *enc_peer.lock().unwrap() = list;
+                    // Simulate a TigerVNC/x11vnc-style server acknowledging -258
+                    // (QEMU Extended Key Event) while not supporting -259 audio.
+                    let mut ack_258 = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                    ack_258.extend_from_slice(&(-258i32).to_be_bytes());
+                    if stream.write_all(&ack_258).is_err() {
+                        return;
+                    }
+                }
+                ClientMessage::UpdateRequest { .. } if !frame_sent => {
+                    frame_sent = true;
+                    let mut update = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+                    update.extend_from_slice(&0i32.to_be_bytes());
+                    for _ in 0..4 {
+                        update.extend_from_slice(&[12, 34, 56, 0]);
+                    }
+                    if stream.write_all(&update).is_err() {
+                        return;
+                    }
+                }
+                ClientMessage::Key { .. } => {
+                    saw_key_peer.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (factory, _sink_state) = MemoryAudioSinkFactory::new();
+    let mut client = DesktopClient::new(Protocol::Vnc).expect("vnc client");
+    client.set_server("127.0.0.1", port).expect("server");
+    client.set_audio(true).expect("enable audio");
+    client
+        .set_audio_sink_factory(Arc::new(factory))
+        .expect("inject sink");
+    client.connect().expect("connect");
+
+    let mut saw_frame = false;
+    let mut saw_unsupported = false;
+    let events = pump(&client, PATIENCE, |e| {
+        if matches!(
+            e,
+            Event::Frame {
+                width: 2,
+                height: 2,
+                ..
+            }
+        ) {
+            saw_frame = true;
+        }
+        if matches!(e, Event::AudioState(AudioState::UnsupportedByServer)) {
+            saw_unsupported = true;
+        }
+        saw_frame && saw_unsupported
+    });
+    assert!(states(&events).contains(&State::Connected), "{events:?}");
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::State {
+                state: State::Failed(_) | State::Closed,
+                ..
+            }
+        )),
+        "session must stay connected when server only acknowledges -258: {events:?}"
+    );
+    assert!(saw_frame, "video frame must arrive: {events:?}");
+    assert!(
+        saw_unsupported,
+        "must report UnsupportedByServer for -258-only server: {events:?}"
+    );
+    assert!(
+        !saw_255_audio.load(Ordering::SeqCst),
+        "must never send RFB msg 255 subtype 1 to a -258-only server"
+    );
+    {
+        let encs = encodings_seen.lock().unwrap();
+        assert!(encs.contains(&-259), "must still advertise -259: {encs:?}");
+        assert!(
+            !encs.contains(&-258),
+            "must not advertise -258 as an audio probe: {encs:?}"
+        );
+    }
+
+    // Keyboard input still flows over the live connection.
+    client.key(0, 0x62, true, false).expect("key down");
+    client.key(0, 0x62, false, false).expect("key up");
     let deadline = Instant::now() + PATIENCE;
     while !saw_key.load(Ordering::SeqCst) {
         assert!(Instant::now() < deadline, "keyboard input did not arrive");
