@@ -3,6 +3,7 @@
 //! The socket is read with a short timeout so cancellation is observed without a
 //! second reader. Every protocol failure becomes a `Failure` plus the text that
 //! explains it; no failure is reported as a successful session.
+use super::audio::RdpAudio;
 use super::clipboard::Clipboard;
 use super::drive::Drive;
 use super::mcs::{self, Channels};
@@ -361,6 +362,7 @@ impl StartupPicture {
 struct Active {
     transport: Transport,
     channels: Channels,
+    audio_channel: Option<u16>,
     share: Share,
     logon_confirmed: bool,
     /// Bytes of a PDU that has not fully arrived yet.
@@ -375,6 +377,7 @@ struct Active {
     deactivated: bool,
     clipboard: Clipboard,
     drive: Drive,
+    audio: RdpAudio,
     /// The button state the host last reported, so each edge carries its button.
     buttons: u32,
     pointer_position: Option<(u16, u16)>,
@@ -475,7 +478,7 @@ fn connect(
     if control.cancelled() {
         return Err(Ended::new(Failure::Cancelled, "cancelled"));
     }
-    let channels = mcs::connect(
+    let (channels, audio_channel) = mcs::connect(
         &mut transport,
         config.width,
         config.height,
@@ -483,6 +486,7 @@ fn connect(
         selected,
         config.clipboard,
         config.drive.is_some(),
+        config.audio,
     )
     .map_err(|error| Ended::io(error, Failure::ProtocolFailure))?;
     super::trace("mcs connected");
@@ -494,16 +498,27 @@ fn connect(
         &config.domain,
         &config.password,
         selected,
+        config.audio,
     )
     .map_err(|error| Ended::io(error, Failure::Authentication))?;
     super::trace("login pdu sent");
 
+    let mut audio = RdpAudio::new(
+        config.audio,
+        config.audio_muted,
+        Arc::clone(emit),
+        Arc::clone(&config.audio_sink_factory),
+    );
+    audio.on_connected(audio_channel.is_some());
+
     let mut active = Active {
         transport,
         channels,
+        audio_channel,
         share: Share::pending(config.width, config.height),
         clipboard: Clipboard::new(config.clipboard, Arc::clone(emit)),
         drive: Drive::new(config.drive.clone(), Arc::clone(emit)),
+        audio,
         buttons: 0,
         pointer_position: None,
         pointers: Default::default(),
@@ -652,6 +667,7 @@ impl Active {
     ) -> Result<(), Ended> {
         loop {
             if control.cancelled() {
+                self.audio.close();
                 let _ = self.drive.close(&self.channels, &mut self.transport);
                 return Err(Ended::new(Failure::Cancelled, "cancelled"));
             }
@@ -779,6 +795,7 @@ impl Active {
                         .offer(&self.channels, &mut self.transport, entries)
                         .map_err(|error| Ended::io(error, Failure::ProtocolFailure))?;
                 }
+                Command::SetAudioMuted(muted) => self.audio.set_muted(muted),
             }
         }
         self.share
@@ -866,6 +883,12 @@ impl Active {
         if Some(id) == self.channels.drive {
             self.drive
                 .on_data(&self.channels, &mut self.transport, payload)
+                .map_err(|error| Ended::io(error, Failure::ProtocolFailure))?;
+            return Ok(());
+        }
+        if Some(id) == self.audio_channel {
+            self.audio
+                .receive(&self.channels, id, &mut self.transport, payload)
                 .map_err(|error| Ended::io(error, Failure::ProtocolFailure))?;
             return Ok(());
         }
@@ -1040,10 +1063,17 @@ mod tests {
                 clipboard: None,
                 drive: None,
             },
+            audio_channel: None,
             share: Share::pending(1280, 720),
             frames: Frames::default(),
             clipboard: Clipboard::new(false, Arc::clone(emit)),
             drive: Drive::new(None, Arc::clone(emit)),
+            audio: RdpAudio::new(
+                false,
+                false,
+                Arc::clone(emit),
+                crate::audio::default_sink_factory(),
+            ),
             first_picture_deadline: Some(now + FIRST_PICTURE_WAIT),
             startup_picture: StartupPicture::default(),
             redraw_delay: Duration::from_millis(200),

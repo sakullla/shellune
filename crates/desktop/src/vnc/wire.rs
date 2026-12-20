@@ -53,6 +53,10 @@ pub(crate) enum Message {
     CutText(Vec<u8>),
     /// Extended clipboard payload: the flags word and what the action carries.
     ExtendedCutText(Vec<u8>),
+    /// Server acknowledged QEMU extension pseudo-encoding (-258 or -259).
+    QemuAudioAck,
+    /// QEMU Audio server message (RFB type 255, subtype 1).
+    QemuAudio(super::audio::QemuAudioEvent),
     /// A valid message this client has no use for (a colour map under true colour).
     Ignored,
 }
@@ -100,6 +104,10 @@ impl<'a> Cursor<'a> {
 
     fn i32(&mut self) -> Option<i32> {
         Some(i32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
     }
 }
 
@@ -509,6 +517,11 @@ impl Incoming {
                         }));
                     }
                     DESKTOP_SIZE => Some(Rect::Resize { width, height }),
+                    super::audio::QEMU_EXT_KEY_EVENT | super::audio::QEMU_AUDIO => {
+                        self.remaining = Some(remaining - 1);
+                        self.offset += cursor.at;
+                        return Ok(Some(Message::QemuAudioAck));
+                    }
                     LAST_RECT => {
                         self.remaining = None;
                         self.offset += cursor.at;
@@ -546,6 +559,7 @@ impl Incoming {
                 3 => cut_text(&mut cursor)?,
                 150 => Parsed::Complete(Message::EndContinuous, 1),
                 248 => fence(&mut cursor)?,
+                super::audio::MSG_QEMU => qemu_message(&mut cursor)?,
                 other => {
                     return Err(format!(
                         "the server sent RFB message type {other}, which this client does not read"
@@ -641,6 +655,48 @@ fn cut_text(cursor: &mut Cursor<'_>) -> Result<Parsed, String> {
         },
         cursor.at,
     ))
+}
+
+/// Upper bound on one QEMU Audio data payload (2 MiB).
+const MAX_QEMU_AUDIO_BYTES: usize = 2 * 1024 * 1024;
+
+fn qemu_message(cursor: &mut Cursor<'_>) -> Result<Parsed, String> {
+    let Some(sub_type) = cursor.take(1).map(|b| b[0]) else {
+        return Ok(Parsed::Incomplete);
+    };
+    if sub_type != super::audio::SUBTYPE_AUDIO {
+        return Ok(Parsed::Complete(Message::Ignored, cursor.at));
+    }
+    let Some(operation) = cursor.u16() else {
+        return Ok(Parsed::Incomplete);
+    };
+    match operation {
+        super::audio::SERVER_OP_END => Ok(Parsed::Complete(
+            Message::QemuAudio(super::audio::QemuAudioEvent::End),
+            cursor.at,
+        )),
+        super::audio::SERVER_OP_BEGIN => Ok(Parsed::Complete(
+            Message::QemuAudio(super::audio::QemuAudioEvent::Begin),
+            cursor.at,
+        )),
+        super::audio::SERVER_OP_DATA => {
+            let Some(length) = cursor.u32() else {
+                return Ok(Parsed::Incomplete);
+            };
+            let size = length as usize;
+            if size > MAX_QEMU_AUDIO_BYTES {
+                return Err("a QEMU audio payload exceeds the 2 MiB bound".to_owned());
+            }
+            let Some(pcm) = cursor.take(size) else {
+                return Ok(Parsed::Incomplete);
+            };
+            Ok(Parsed::Complete(
+                Message::QemuAudio(super::audio::QemuAudioEvent::Data(pcm.to_vec())),
+                cursor.at,
+            ))
+        }
+        _ => Ok(Parsed::Complete(Message::Ignored, cursor.at)),
+    }
 }
 
 #[cfg(test)]
@@ -979,5 +1035,45 @@ mod tests {
             panic!("an update");
         };
         assert!(matches!(rect, Message::UpdateEnd));
+    }
+
+    #[test]
+    fn qemu_audio_messages_parse_across_fragmented_reads_and_ignore_unknown_subtypes() {
+        use super::super::audio::QemuAudioEvent;
+
+        let mut stream = Vec::new();
+        // FramebufferUpdate with QEMU_EXT_KEY_EVENT (-258) ack pseudo-rect
+        stream.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        stream.extend_from_slice(&(-258i32).to_be_bytes());
+        // QEMU Audio Begin (255, 1, 0, 1)
+        stream.extend_from_slice(&[255, 1, 0, 1]);
+        // QEMU Audio Data (255, 1, 0, 2, len=4, bytes=[1,2,3,4])
+        stream.extend_from_slice(&[255, 1, 0, 2, 0, 0, 0, 4, 1, 2, 3, 4]);
+        // QEMU Audio End (255, 1, 0, 0)
+        stream.extend_from_slice(&[255, 1, 0, 0]);
+        // Unknown 255 subtype (255, 99) -> gracefully ignored
+        stream.extend_from_slice(&[255, 99]);
+
+        let mut incoming = Incoming::default();
+        let mut parsed = Vec::new();
+        for &byte in &stream {
+            incoming.push(&[byte]);
+            while let Some(msg) = incoming.take().expect("parse") {
+                parsed.push(msg);
+            }
+        }
+        assert!(matches!(parsed[0], Message::QemuAudioAck));
+        assert!(matches!(parsed[1], Message::UpdateEnd));
+        assert!(matches!(
+            parsed[2],
+            Message::QemuAudio(QemuAudioEvent::Begin)
+        ));
+        assert!(matches!(
+            &parsed[3],
+            Message::QemuAudio(QemuAudioEvent::Data(data)) if data == &[1, 2, 3, 4]
+        ));
+        assert!(matches!(parsed[4], Message::QemuAudio(QemuAudioEvent::End)));
+        assert!(matches!(parsed[5], Message::Ignored));
+        assert_eq!(parsed.len(), 6);
     }
 }

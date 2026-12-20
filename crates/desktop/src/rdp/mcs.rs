@@ -223,6 +223,7 @@ fn server_channels(bytes: &[u8], count: usize) -> io::Result<ServerChannels> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn connect(
     io: &mut (impl Read + Write),
     width: u16,
@@ -231,13 +232,17 @@ pub(super) fn connect(
     security: Security,
     clipboard: bool,
     drive: bool,
-) -> io::Result<Channels> {
+    audio: bool,
+) -> io::Result<(Channels, Option<u16>)> {
     let mut names = Vec::new();
     if clipboard {
         names.push(b"cliprdr\0");
     }
     if drive {
         names.push(b"rdpdr\0\0\0");
+    }
+    if audio {
+        names.push(b"rdpsnd\0\0");
     }
     names.push(b"drdynvc\0");
     write_data(
@@ -289,13 +294,20 @@ pub(super) fn connect(
         }
     }
     let mut ids = ids.into_iter();
-    Ok(Channels {
-        user,
-        global,
-        clipboard: if clipboard { ids.next() } else { None },
-        drive: if drive { ids.next() } else { None },
-        dynamic: ids.next(),
-    })
+    let clipboard_id = if clipboard { ids.next() } else { None };
+    let drive_id = if drive { ids.next() } else { None };
+    let audio_id = if audio { ids.next() } else { None };
+    let dynamic_id = ids.next();
+    Ok((
+        Channels {
+            user,
+            global,
+            clipboard: clipboard_id,
+            drive: drive_id,
+            dynamic: dynamic_id,
+        },
+        audio_id,
+    ))
 }
 
 impl Channels {
@@ -457,10 +469,10 @@ mod join_tests {
                 replies: io::Cursor::new(replies),
                 sent: Vec::new(),
             };
-            let ch = connect(&mut peer, 800, 600, 100, Security::Tls, true, false)?;
+            let (ch, audio) = connect(&mut peer, 800, 600, 100, Security::Tls, true, false, false)?;
             assert_eq!(
-                (ch.user, ch.global, ch.clipboard, ch.dynamic),
-                (1006, 1003, Some(1004), Some(1005))
+                (ch.user, ch.global, ch.clipboard, ch.dynamic, audio),
+                (1006, 1003, Some(1004), Some(1005), None)
             );
             let mut wire = peer.sent.as_slice();
             read_data(&mut wire)?; // Connect Initial
@@ -474,6 +486,50 @@ mod join_tests {
             }
             assert!(wire.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rdpsnd_static_channel_is_requested_only_when_audio_is_enabled() -> io::Result<()> {
+        let mut fields = Vec::new();
+        let mut core_block = 0x0008_0004u32.to_le_bytes().to_vec();
+        core_block.extend_from_slice(&1u32.to_le_bytes());
+        core_block.extend_from_slice(&SKIP_CHANNEL_JOIN_SUPPORTED.to_le_bytes());
+        block(&mut fields, 0x0c01, &core_block);
+        block(&mut fields, 0x0c02, &[0; 8]);
+        // Two channels: rdpsnd (1004) and drdynvc (1005).
+        let network: Vec<_> = [1003u16, 2, 1004, 1005]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        block(&mut fields, 0x0c03, &network);
+        let mut gcc = T124_OID.to_vec();
+        gcc.extend_from_slice(&[42, 0x14, 0x76, 0x0a, 1, 1, 0, 1, 0xc0, 0]);
+        gcc.extend_from_slice(b"McDn");
+        per_length(&mut gcc, fields.len())?;
+        gcc.extend_from_slice(&fields);
+        let mut content = Vec::new();
+        ber(&mut content, &[10], &[0]);
+        ber(&mut content, &[2], &[0]);
+        ber(&mut content, &[0x30], &[]);
+        ber(&mut content, &[4], &gcc);
+        let mut response = Vec::new();
+        ber(&mut response, &[0x7f, 0x66], &content);
+
+        let mut replies = Vec::new();
+        write_data(&mut replies, &response)?;
+        write_data(&mut replies, &[0x2e, 0, 0, 5])?;
+        let mut peer = Peer {
+            replies: io::Cursor::new(replies),
+            sent: Vec::new(),
+        };
+        let (ch, audio) = connect(&mut peer, 800, 600, 100, Security::Tls, false, false, true)?;
+        assert_eq!(audio, Some(1004));
+        assert_eq!(ch.dynamic, Some(1005));
+        assert!(
+            peer.sent.windows(8).any(|w| w == b"rdpsnd\0\0"),
+            "Connect-Initial must request rdpsnd when audio is enabled"
+        );
         Ok(())
     }
 }

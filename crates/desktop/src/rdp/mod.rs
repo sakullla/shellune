@@ -3,6 +3,7 @@
 //! This module is the whole RDP backend. It shares the crate's `DesktopClient` API,
 //! event stream, cancellation and clipboard rules with the VNC engine, but it never
 //! calls FreeRDP and owns its socket and protocol state.
+mod audio;
 mod clipboard;
 mod display;
 mod drive;
@@ -14,12 +15,15 @@ mod share;
 mod update;
 mod wire;
 
+pub use audio::RdpAudioProbe;
 pub(crate) use clipboard::{
     cf_unicode_text, probe_offer, probe_offer_events, probe_receive, text_from_cf_unicode,
 };
 pub(crate) use drive::{ProbeRequest, probe_drive_reply, probe_replies, probe_requests};
 pub(crate) use session::probe_unicode_input;
+pub(crate) use share::probe_login_flags;
 
+use crate::audio::{AudioSinkFactory, default_sink_factory};
 use crate::input::{self, Sender};
 use crate::{
     ClipboardEntry, Failure, SD_BUTTON_LEFT, SD_BUTTON_MIDDLE, SD_BUTTON_RIGHT,
@@ -48,6 +52,9 @@ pub(super) struct Config {
     pub(super) width: u16,
     pub(super) height: u16,
     pub(super) clipboard: bool,
+    pub(super) audio: bool,
+    pub(super) audio_muted: bool,
+    pub(super) audio_sink_factory: Arc<dyn AudioSinkFactory>,
     pub(super) drive: Option<PathBuf>,
 }
 
@@ -65,6 +72,9 @@ impl Default for Config {
             width: 1024,
             height: 768,
             clipboard: true,
+            audio: false,
+            audio_muted: false,
+            audio_sink_factory: default_sink_factory(),
             drive: None,
         }
     }
@@ -85,6 +95,7 @@ pub(super) enum Command {
     },
     Resize(u16, u16, u32),
     Clipboard(Vec<ClipboardEntry>),
+    SetAudioMuted(bool),
 }
 
 /// Diagnostic trace, off unless `SHELLUNE_RDP_TRACE` is set. It goes to stderr so
@@ -154,6 +165,14 @@ impl Client {
         self.config.clipboard = enabled;
     }
 
+    pub(super) fn set_audio(&mut self, enabled: bool) {
+        self.config.audio = enabled;
+    }
+
+    pub(super) fn set_audio_sink_factory(&mut self, factory: Arc<dyn AudioSinkFactory>) {
+        self.config.audio_sink_factory = factory;
+    }
+
     pub(super) fn set_drive(&mut self, folder: Option<PathBuf>) {
         self.config.drive = folder;
     }
@@ -184,6 +203,9 @@ impl Client {
             width: self.config.width,
             height: self.config.height,
             clipboard: self.config.clipboard,
+            audio: self.config.audio,
+            audio_muted: self.config.audio_muted,
+            audio_sink_factory: Arc::clone(&self.config.audio_sink_factory),
             drive: self.config.drive.clone(),
         };
         publish(&emit, &control, &State::Connecting, Failure::None, "");
@@ -281,12 +303,22 @@ impl Client {
     /// reached this engine without a server.
     pub(super) fn describe(&self) -> String {
         format!(
-            "protocol=rdp implementation=shellune clipboard={} drive={} size={}x{}",
+            "protocol=rdp implementation=shellune clipboard={} audio={} drive={} size={}x{}",
             u8::from(self.config.clipboard),
+            u8::from(self.config.audio),
             if self.config.drive.is_some() { 1 } else { 0 },
             self.config.width,
             self.config.height
         )
+    }
+
+    pub(super) fn set_audio_muted(&self, muted: bool) -> Result<(), crate::Error> {
+        if !self.config.audio {
+            return Err(crate::Error::Unavailable(
+                "audio playback is off".to_owned(),
+            ));
+        }
+        self.command(Command::SetAudioMuted(muted))
     }
 
     pub(super) fn push_clipboard(&self, entries: &[ClipboardEntry]) -> Result<(), crate::Error> {

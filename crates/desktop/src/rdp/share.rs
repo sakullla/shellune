@@ -24,6 +24,11 @@ fn utf16(value: &str) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(value.encode_utf16().flat_map(|v| v.to_le_bytes()).collect())
 }
 
+/// `TS_INFO_PACKET` flag that disables server audio playback when audio is off
+/// ([MS-RDPBCGR] 2.2.1.11.1.1).
+pub(super) const INFO_NOAUDIOPLAYBACK: u32 = 0x0008_0000;
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn login(
     ch: &Channels,
     out: &mut impl Write,
@@ -31,13 +36,18 @@ pub(super) fn login(
     domain: &str,
     password: &str,
     security: Security,
+    audio: bool,
 ) -> io::Result<()> {
     let auto = !user.is_empty() && !password.is_empty() && security == Security::Tls;
     // INFO_MOUSE, INFO_UNICODE, INFO_LOGONNOTIFY, INFO_ENABLEWINDOWSKEY,
     // INFO_LOGONERRORS and INFO_MOUSE_HAS_WHEEL; INFO_AUTOLOGON is what makes the
     // credentials count. INFO_COMPRESSION stays off: the client renders raw
-    // rectangles and would have to refuse compressed output.
-    let flags = 0x0003_0173u32 | if auto { 8 } else { 0 };
+    // rectangles and would have to refuse compressed output. INFO_NOAUDIOPLAYBACK
+    // is set when audio playback is disabled and cleared when rdpsnd is requested.
+    let mut flags = 0x0003_0173u32 | if auto { 8 } else { 0 };
+    if !audio {
+        flags |= INFO_NOAUDIOPLAYBACK;
+    }
     let mut pdu = Zeroizing::new(vec![0x40, 0, 0, 0]); // SEC_INFO_PKT
     pdu.extend_from_slice(&0x409u32.to_le_bytes());
     pdu.extend_from_slice(&flags.to_le_bytes());
@@ -423,6 +433,39 @@ pub(super) fn probe_negotiate_input(server_input_flags: u16) -> io::Result<(Shar
     Ok((share, client_input_flags))
 }
 
+/// Test hook: runs `share::login` with `audio` enabled or disabled and returns the
+/// `TS_INFO_PACKET` flags field written onto the wire.
+pub(crate) fn probe_login_flags(audio: bool) -> u32 {
+    let channels = Channels {
+        dynamic: None,
+        user: 1004,
+        global: 1003,
+        clipboard: None,
+        drive: None,
+    };
+    let mut sent = Vec::new();
+    login(
+        &channels,
+        &mut sent,
+        "user",
+        "",
+        "secret",
+        Security::Tls,
+        audio,
+    )
+    .expect("login pdu");
+    let data = super::wire::read_data(&mut sent.as_slice()).expect("x224 data");
+    let mut mcs = Packet(&data);
+    mcs.expect(&[0x64]).expect("mcs send-data");
+    mcs.take(5).expect("initiator/channel/priority");
+    let len = mcs.per_length().expect("per length");
+    let body = mcs.take(len).expect("sec info body");
+    let mut info = Packet(body);
+    info.take(4).expect("SEC_INFO_PKT header");
+    info.le32().expect("codePage");
+    info.le32().expect("flags")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +594,21 @@ mod tests {
             "Confirm Active must not advertise INPUT_FLAG_UNICODE when the server omits it"
         );
         Ok(())
+    }
+
+    #[test]
+    fn login_clears_info_noaudioplayback_only_when_audio_is_enabled() {
+        let disabled_flags = probe_login_flags(false);
+        let enabled_flags = probe_login_flags(true);
+        assert_ne!(
+            disabled_flags & INFO_NOAUDIOPLAYBACK,
+            0,
+            "INFO_NOAUDIOPLAYBACK must be set when audio is off"
+        );
+        assert_eq!(
+            enabled_flags & INFO_NOAUDIOPLAYBACK,
+            0,
+            "INFO_NOAUDIOPLAYBACK must be cleared when audio is enabled"
+        );
     }
 }

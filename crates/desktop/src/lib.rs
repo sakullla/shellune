@@ -18,6 +18,7 @@
 //! [`backend_info`] reports which engine answers a protocol; a session never
 //! claims a capability the binary does not have.
 
+mod audio;
 mod control;
 mod framebuffer;
 mod input;
@@ -26,6 +27,11 @@ mod rdp;
 mod socket;
 mod tls;
 mod vnc;
+
+pub use audio::{
+    AudioFormat, AudioSink, AudioSinkFactory, AudioState, FailingAudioSinkFactory,
+    MemoryAudioSinkFactory, MemoryAudioSinkState, PlatformAudioSinkFactory,
+};
 
 use framebuffer::resize_bgra;
 use mailbox::Mailbox;
@@ -400,6 +406,8 @@ pub enum Event {
     Notice {
         notice: Notice,
     },
+    /// Remote desktop audio playback status changed.
+    AudioState(AudioState),
 }
 
 #[derive(Debug)]
@@ -740,6 +748,55 @@ impl DesktopClient {
         }
         if let Some(client) = self.vnc_mut() {
             client.set_clipboard(enabled);
+            return Ok(());
+        }
+        Err(Error::State)
+    }
+
+    /// Remote audio playback for the next attempt; off by default.
+    ///
+    /// RDP negotiates the `rdpsnd` static virtual channel and clears
+    /// `INFO_NOAUDIOPLAYBACK`; VNC advertises QEMU Audio (`-259`) and degrades
+    /// gracefully with [`AudioState::UnsupportedByServer`] on servers that do not
+    /// implement the extension.
+    pub fn set_audio(&mut self, enabled: bool) -> Result<(), Error> {
+        if let Some(client) = self.rdp_mut() {
+            client.set_audio(enabled);
+            return Ok(());
+        }
+        if let Some(client) = self.vnc_mut() {
+            client.set_audio(enabled);
+            return Ok(());
+        }
+        Err(Error::State)
+    }
+
+    /// Mutes or unmutes remote desktop audio playback for the live session.
+    /// Returns [`Error::Unavailable`] when audio playback is turned off.
+    pub fn set_audio_muted(&self, muted: bool) -> Result<(), Error> {
+        if let Some(client) = self.rdp() {
+            return client.set_audio_muted(muted);
+        }
+        if let Some(client) = self.vnc() {
+            return client.set_audio_muted(muted);
+        }
+        Err(Error::State)
+    }
+
+    /// Injects a custom [`AudioSinkFactory`] for the next attempt (used by
+    /// headless tests to verify PCM playback, mute and device failure without
+    /// touching host audio hardware).
+    #[doc(hidden)]
+    pub fn set_audio_sink_factory(
+        &mut self,
+        factory: Arc<dyn AudioSinkFactory>,
+    ) -> Result<(), Error> {
+        if let Some(client) = self.rdp_mut() {
+            client.set_audio_sink_factory(factory);
+            return Ok(());
+        }
+        if let Some(client) = self.vnc_mut() {
+            client.set_audio_sink_factory(factory);
             return Ok(());
         }
         Err(Error::State)
@@ -1115,6 +1172,17 @@ pub mod probe {
     /// `(client_input_flags, wire_pdu_bytes)`.
     pub fn rdp_unicode_input(server_input_flags: u16, text: &str) -> (u16, Vec<u8>) {
         super::rdp::probe_unicode_input(server_input_flags, text)
+    }
+
+    /// Interactive RDPSND channel probe driving the shipped `RdpAudio` engine.
+    pub use super::rdp::RdpAudioProbe;
+
+    /// `TS_INFO_PACKET` flag disabling server audio playback (`INFO_NOAUDIOPLAYBACK`).
+    pub const RDP_INFO_NOAUDIOPLAYBACK: u32 = 0x0008_0000;
+
+    /// Returns the `TS_INFO_PACKET` flags written by `share::login` for `audio`.
+    pub fn rdp_login_flags(audio: bool) -> u32 {
+        super::rdp::probe_login_flags(audio)
     }
 }
 

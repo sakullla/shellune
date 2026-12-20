@@ -3,6 +3,7 @@
 //!
 //! Short waits for incoming bytes let the worker service input and cancellation
 //! while the desktop is idle. Incomplete messages stay buffered between reads.
+use super::audio::{QEMU_AUDIO, QEMU_EXT_KEY_EVENT, VncAudio};
 use super::clipboard::{self, EXTENDED_CLIPBOARD, Extended};
 use super::handshake::{self, Opened, Transport};
 use super::wire::{Incoming, Message, Rect};
@@ -256,6 +257,7 @@ struct Session {
     legacy_refresh: bool,
     /// The Latin-1 notice is said once per session.
     latin1_reported: bool,
+    audio: VncAudio,
     stats: Stats,
 }
 
@@ -280,6 +282,12 @@ impl Session {
             resizing: false,
             legacy_refresh: false,
             latin1_reported: false,
+            audio: VncAudio::new(
+                config.audio,
+                config.audio_muted,
+                Arc::clone(emit),
+                Arc::clone(&config.audio_sink_factory),
+            ),
             stats: Stats::default(),
         }
     }
@@ -305,9 +313,12 @@ impl Session {
         control.wake_on_cancel(poller);
         self.configure()?;
         publish(&self.emit, control, &State::Connected, Failure::None, "");
+        self.audio.on_connected();
         let mut chunk = vec![0u8; CHUNK];
         loop {
             if control.cancelled() {
+                let wire = self.audio.shutdown();
+                let _ = self.send(&wire);
                 return Err(Ended::new(Failure::Cancelled, "cancelled"));
             }
             self.drain(commands)?;
@@ -378,6 +389,10 @@ impl Session {
         if self.clipboard {
             encodings.push(EXTENDED_CLIPBOARD);
         }
+        if self.audio.is_enabled() {
+            encodings.push(QEMU_AUDIO);
+            encodings.push(QEMU_EXT_KEY_EVENT);
+        }
         let mut request = vec![2u8, 0];
         request.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
         for encoding in encodings {
@@ -425,6 +440,12 @@ impl Session {
                     self.send(&input)?;
                     input.clear();
                     self.offer(&entries)?;
+                }
+                Some(Command::SetAudioMuted(muted)) => {
+                    self.send(&input)?;
+                    input.clear();
+                    let wire = self.audio.set_muted(muted);
+                    self.send(&wire)?;
                 }
                 None => return self.send(&input),
             }
@@ -517,6 +538,7 @@ impl Session {
                 }
                 Message::Pointer(shape) => (self.emit)(Event::Pointer(shape)),
                 Message::UpdateEnd => {
+                    self.audio.on_first_update_end();
                     self.resize_if_ready()?;
                     let size = (self.desktop.width, self.desktop.height);
                     // A full request can elicit another ExtendedDesktopSize
@@ -611,6 +633,14 @@ impl Session {
                         Some(Extended::Other | Extended::Peek) => {}
                         None => super::trace("an extended cut text did not decode"),
                     }
+                }
+                Message::QemuAudioAck => {
+                    let wire = self.audio.on_server_ack();
+                    self.send(&wire)?;
+                }
+                Message::QemuAudio(event) => {
+                    let wire = self.audio.on_event(event);
+                    self.send(&wire)?;
                 }
                 Message::Bell | Message::Ignored => {}
             }

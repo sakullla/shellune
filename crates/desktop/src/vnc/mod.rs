@@ -4,6 +4,7 @@
 //! The handle keeps the crate's shape: configuration is copied into a worker that
 //! owns the session, input and clipboard commands travel to it over a channel, and a
 //! cancel shuts the socket down so the worker leaves its read promptly.
+mod audio;
 mod clipboard;
 mod handshake;
 mod session;
@@ -12,6 +13,7 @@ mod zrle;
 
 pub(crate) use clipboard::{latin1_to_utf8, utf8_to_latin1};
 
+use crate::audio::{AudioSinkFactory, default_sink_factory};
 use crate::control::{Control, Emit, publish};
 use crate::input::{self, Sender};
 use crate::{
@@ -49,6 +51,9 @@ pub(super) struct Config {
     pub(super) width: u16,
     pub(super) height: u16,
     pub(super) clipboard: bool,
+    pub(super) audio: bool,
+    pub(super) audio_muted: bool,
+    pub(super) audio_sink_factory: Arc<dyn AudioSinkFactory>,
 }
 
 impl Default for Config {
@@ -65,6 +70,9 @@ impl Default for Config {
             width: 1024,
             height: 768,
             clipboard: true,
+            audio: false,
+            audio_muted: false,
+            audio_sink_factory: default_sink_factory(),
         }
     }
 }
@@ -82,6 +90,9 @@ impl Config {
             width: self.width,
             height: self.height,
             clipboard: self.clipboard,
+            audio: self.audio,
+            audio_muted: self.audio_muted,
+            audio_sink_factory: Arc::clone(&self.audio_sink_factory),
         }
     }
 }
@@ -92,6 +103,7 @@ pub(super) enum Command {
     Pointer { x: u16, y: u16, buttons: u32 },
     Resize(u16, u16),
     Clipboard(Vec<ClipboardEntry>),
+    SetAudioMuted(bool),
 }
 
 /// Diagnostic trace, off unless `SHELLUNE_VNC_TRACE` is set. It goes to stderr so a
@@ -222,6 +234,14 @@ impl Client {
         self.config.clipboard = enabled;
     }
 
+    pub(super) fn set_audio(&mut self, enabled: bool) {
+        self.config.audio = enabled;
+    }
+
+    pub(super) fn set_audio_sink_factory(&mut self, factory: Arc<dyn AudioSinkFactory>) {
+        self.config.audio_sink_factory = factory;
+    }
+
     pub(super) fn state(&self) -> State {
         self.control.state()
     }
@@ -347,11 +367,21 @@ impl Client {
         Ok(())
     }
 
+    pub(super) fn set_audio_muted(&self, muted: bool) -> Result<(), Error> {
+        if !self.config.audio {
+            return Err(Error::Unavailable(
+                "audio playback is turned off for this connection".to_owned(),
+            ));
+        }
+        self.command(Command::SetAudioMuted(muted))
+    }
+
     /// The settings an attempt would use, for diagnostics without a server.
     pub(super) fn describe(&self) -> String {
         format!(
-            "protocol=vnc implementation=shellune clipboard={} security={:#x} size={}x{}",
+            "protocol=vnc implementation=shellune clipboard={} audio={} security={:#x} size={}x{}",
             u8::from(self.config.clipboard),
+            u8::from(self.config.audio),
             self.config.security,
             self.config.width,
             self.config.height

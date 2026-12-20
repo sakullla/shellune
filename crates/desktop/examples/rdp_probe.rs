@@ -179,6 +179,7 @@ fn main() {
                 println!("clipboard entries={}", entries.len());
             }
             Ok(Event::Notice { notice }) => println!("notice {notice:?}"),
+            Ok(Event::AudioState(state)) => println!("audio {state:?}"),
             Ok(Event::Pointer(_) | Event::FrameResize { .. }) | Err(_) => {}
         }
     }

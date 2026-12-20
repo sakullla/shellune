@@ -20,11 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shellune_desktop::probe::{self, DriveRequest};
+use shellune_desktop::probe::{self, DriveRequest, RdpAudioProbe};
 use shellune_desktop::{
-    ClipboardEntry, ClipboardKind, DesktopClient, DriveProblem, DriveRefusal, Error, Event,
-    Failure, Notice, PointerButtons, Protocol, State, VncSecurity, backend_info, callback_panics,
-    leaked_handles,
+    AudioFormat, AudioState, ClipboardEntry, ClipboardKind, DesktopClient, DriveProblem,
+    DriveRefusal, Error, Event, FailingAudioSinkFactory, Failure, MemoryAudioSinkFactory, Notice,
+    PointerButtons, Protocol, State, VncSecurity, backend_info, callback_panics, leaked_handles,
 };
 
 /// How long a scripted peer or a worker may take before the test calls it a hang.
@@ -3186,4 +3186,620 @@ fn rdp_drive_blocks_root_deletion_and_filters_escaping_symlinks_from_listings() 
     unlink_folder(&base.join("escape_dir"));
     assert!(outside.join("secret.txt").exists());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// -------------------------------------------------- RDP & VNC remote audio (R8)
+
+fn rdpsnd_server_formats_pdu(version: u16, formats: &[(u16, u16, u32, u16)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
+    body.extend_from_slice(&0u32.to_le_bytes()); // dwVolume
+    body.extend_from_slice(&0u32.to_le_bytes()); // dwPitch
+    body.extend_from_slice(&0u16.to_le_bytes()); // wDGramPort
+    body.extend_from_slice(&(formats.len() as u16).to_le_bytes());
+    body.push(0); // cLastBlockConfirmed
+    body.extend_from_slice(&version.to_le_bytes());
+    body.push(0); // bPad
+    for &(tag, channels, rate, bits) in formats {
+        let block_align = channels * (bits / 8);
+        let avg = rate * u32::from(block_align);
+        body.extend_from_slice(&tag.to_le_bytes());
+        body.extend_from_slice(&channels.to_le_bytes());
+        body.extend_from_slice(&rate.to_le_bytes());
+        body.extend_from_slice(&avg.to_le_bytes());
+        body.extend_from_slice(&block_align.to_le_bytes());
+        body.extend_from_slice(&bits.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes()); // cbSize
+    }
+    let mut pdu = vec![0x07u8, 0];
+    pdu.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    pdu.extend_from_slice(&body);
+    pdu
+}
+
+#[test]
+fn rdp_audio_option_toggles_info_noaudioplayback_and_mute_boundary() {
+    let mut client = DesktopClient::new(Protocol::Rdp).expect("rdp client");
+    assert!(
+        client
+            .describe_rdp_settings()
+            .expect("settings")
+            .contains("audio=0"),
+        "audio must default to off"
+    );
+    assert!(matches!(
+        client.set_audio_muted(true),
+        Err(Error::Unavailable(_))
+    ));
+    client.set_audio(true).expect("enable audio");
+    assert!(
+        client
+            .describe_rdp_settings()
+            .expect("settings")
+            .contains("audio=1")
+    );
+    assert!(matches!(client.set_audio_muted(true), Err(Error::State)));
+
+    assert_ne!(
+        probe::rdp_login_flags(false) & probe::RDP_INFO_NOAUDIOPLAYBACK,
+        0,
+        "INFO_NOAUDIOPLAYBACK must be set when audio is off"
+    );
+    assert_eq!(
+        probe::rdp_login_flags(true) & probe::RDP_INFO_NOAUDIOPLAYBACK,
+        0,
+        "INFO_NOAUDIOPLAYBACK must be cleared when audio is enabled"
+    );
+}
+
+#[test]
+fn rdp_rdpsnd_probe_negotiates_pcm_plays_wave_and_wave2_handles_mute_and_close() {
+    const SNDC_CLOSE: u8 = 0x01;
+    const SNDC_WAVE: u8 = 0x02;
+    const SNDC_WAVECONFIRM: u8 = 0x05;
+    const SNDC_TRAINING: u8 = 0x06;
+    const SNDC_FORMATS: u8 = 0x07;
+    const SNDC_QUALITYMODE: u8 = 0x0C;
+    const SNDC_WAVE2: u8 = 0x0D;
+
+    let (factory, state) = MemoryAudioSinkFactory::new();
+    let mut probe = RdpAudioProbe::new(Arc::new(factory));
+
+    // Server offers ADPCM (ignored), 44.1 kHz stereo PCM, and 48 kHz stereo PCM.
+    let formats = rdpsnd_server_formats_pdu(
+        6,
+        &[
+            (0x0002, 2, 44_100, 16),
+            (0x0001, 2, 44_100, 16),
+            (0x0001, 2, 48_000, 16),
+        ],
+    );
+    probe.feed_server_pdu(&formats);
+    let replies = probe.drain_replies();
+    assert_eq!(replies.len(), 2, "client Formats + QualityMode");
+    assert_eq!(replies[0][0], SNDC_FORMATS);
+    assert_eq!(replies[1][0], SNDC_QUALITYMODE);
+    assert_eq!(
+        state.lock().unwrap().opened_formats,
+        vec![AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+        }]
+    );
+
+    // Training echo.
+    let mut training = vec![SNDC_TRAINING, 0, 8, 0];
+    training.extend_from_slice(&0x2233u16.to_le_bytes());
+    training.extend_from_slice(&4u16.to_le_bytes());
+    training.extend_from_slice(&[0u8; 4]);
+    probe.feed_server_pdu(&training);
+    assert_eq!(
+        probe.drain_replies(),
+        vec![vec![SNDC_TRAINING, 0, 4, 0, 0x33, 0x22, 4, 0]]
+    );
+
+    // WaveInfo + fragmented Wave continuation PDU.
+    let pcm1 = [11u8, 22, 33, 44, 55, 66, 77, 88];
+    let mut wave_info = vec![SNDC_WAVE, 0];
+    wave_info.extend_from_slice(&((8 + pcm1.len()) as u16).to_le_bytes());
+    wave_info.extend_from_slice(&0x0102u16.to_le_bytes());
+    wave_info.extend_from_slice(&0u16.to_le_bytes());
+    wave_info.push(1);
+    wave_info.extend_from_slice(&[0; 3]);
+    wave_info.extend_from_slice(&pcm1[..4]);
+    let mut wave_cont = vec![0u8; 4];
+    wave_cont.extend_from_slice(&pcm1[4..]);
+
+    probe.feed_server_pdu(&wave_info);
+    probe.feed_server_pdu_chunked(&wave_cont, 3);
+    assert_eq!(
+        probe.drain_replies(),
+        vec![vec![SNDC_WAVECONFIRM, 0, 4, 0, 0x02, 0x01, 1, 0]]
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().written_bytes.len() < pcm1.len() {
+        assert!(Instant::now() < deadline, "pcm1 was not delivered to sink");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state.lock().unwrap().written_bytes, pcm1);
+
+    // Mute: incoming SNDC_WAVE2 is discarded locally, but SNDC_WAVECONFIRM is still sent.
+    probe.set_muted(true);
+    let make_wave2 = |ts: u16, block: u8, pcm: &[u8]| {
+        let mut pdu = vec![SNDC_WAVE2, 0];
+        pdu.extend_from_slice(&((12 + pcm.len()) as u16).to_le_bytes());
+        pdu.extend_from_slice(&ts.to_le_bytes());
+        pdu.extend_from_slice(&0u16.to_le_bytes());
+        pdu.push(block);
+        pdu.extend_from_slice(&[0; 3]);
+        pdu.extend_from_slice(&500u32.to_le_bytes());
+        pdu.extend_from_slice(pcm);
+        pdu
+    };
+    probe.feed_server_pdu(&make_wave2(0x0203, 2, &[0xFF; 16]));
+    assert_eq!(
+        probe.drain_replies(),
+        vec![vec![SNDC_WAVECONFIRM, 0, 4, 0, 0x03, 0x02, 2, 0]]
+    );
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(
+        state.lock().unwrap().written_bytes,
+        pcm1,
+        "muted PCM must not reach the audio sink"
+    );
+
+    // Unmute and play SNDC_WAVE2.
+    probe.set_muted(false);
+    let pcm2 = [99u8, 100, 101, 102, 103, 104, 105, 106];
+    probe.feed_server_pdu(&make_wave2(0x0304, 3, &pcm2));
+    assert_eq!(
+        probe.drain_replies(),
+        vec![vec![SNDC_WAVECONFIRM, 0, 4, 0, 0x04, 0x03, 3, 0]]
+    );
+
+    let expected = [pcm1.as_slice(), pcm2.as_slice()].concat();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().written_bytes.len() < expected.len() {
+        assert!(Instant::now() < deadline, "pcm2 was not delivered to sink");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state.lock().unwrap().written_bytes, expected);
+
+    // SNDC_CLOSE stops and drops the playback thread cleanly.
+    probe.feed_server_pdu(&[SNDC_CLOSE, 0, 0, 0]);
+    assert_eq!(state.lock().unwrap().dropped_sinks, 1);
+
+    let events = probe.drain_events();
+    assert_eq!(
+        events,
+        vec![
+            Event::AudioState(AudioState::Pending),
+            Event::AudioState(AudioState::Playing),
+            Event::AudioState(AudioState::Muted),
+            Event::AudioState(AudioState::Playing),
+        ]
+    );
+    probe.finish();
+}
+
+#[test]
+fn rdp_rdpsnd_probe_degrades_on_unavailable_device_and_no_pcm_formats() {
+    let failing = Arc::new(FailingAudioSinkFactory::new("audio hardware missing"));
+    let mut probe = RdpAudioProbe::new(failing);
+    probe.feed_server_pdu(&rdpsnd_server_formats_pdu(6, &[(0x0001, 2, 44_100, 16)]));
+    let events = probe.drain_events();
+    assert!(
+        events.contains(&Event::AudioState(AudioState::DeviceUnavailable(
+            "audio hardware missing".to_owned()
+        )))
+    );
+    probe.finish();
+
+    let (factory, _state) = MemoryAudioSinkFactory::new();
+    let mut unsupported_probe = RdpAudioProbe::new(Arc::new(factory));
+    unsupported_probe.feed_server_pdu(&rdpsnd_server_formats_pdu(6, &[(0x0002, 2, 44_100, 16)]));
+    let events = unsupported_probe.drain_events();
+    assert!(events.contains(&Event::AudioState(AudioState::UnsupportedByServer)));
+    unsupported_probe.finish();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VncAudioClientMsg {
+    SetFormat {
+        sample_format: u8,
+        channels: u8,
+        rate: u32,
+    },
+    Enable,
+    Disable,
+}
+
+struct QemuAudioPeer {
+    port: u16,
+    encodings: Arc<Mutex<Vec<i32>>>,
+    audio_msgs: Arc<Mutex<Vec<VncAudioClientMsg>>>,
+}
+
+fn spawn_qemu_audio_vnc_peer(
+    pcm_first: Vec<u8>,
+    pcm_while_muted: Vec<u8>,
+    pcm_after_unmute: Vec<u8>,
+) -> QemuAudioPeer {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind qemu vnc peer");
+    let port = listener.local_addr().expect("peer addr").port();
+    let encodings_log = Arc::new(Mutex::new(Vec::new()));
+    let audio_log = Arc::new(Mutex::new(Vec::new()));
+    let enc_out = Arc::clone(&encodings_log);
+    let audio_out = Arc::clone(&audio_log);
+
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+        if start_vnc_session(&mut stream, 2, 2).is_err() {
+            return;
+        }
+        let mut enables_seen = 0usize;
+        let mut frame_sent = false;
+        loop {
+            let mut kind = [0u8; 1];
+            if stream.read_exact(&mut kind).is_err() {
+                return;
+            }
+            match kind[0] {
+                255 => {
+                    let mut hdr = [0u8; 3];
+                    if stream.read_exact(&mut hdr).is_err() {
+                        return;
+                    }
+                    if hdr[0] != 1 {
+                        return;
+                    }
+                    let op = u16::from_be_bytes([hdr[1], hdr[2]]);
+                    match op {
+                        2 => {
+                            let mut fmt = [0u8; 6];
+                            if stream.read_exact(&mut fmt).is_err() {
+                                return;
+                            }
+                            audio_out
+                                .lock()
+                                .unwrap()
+                                .push(VncAudioClientMsg::SetFormat {
+                                    sample_format: fmt[0],
+                                    channels: fmt[1],
+                                    rate: u32::from_be_bytes([fmt[2], fmt[3], fmt[4], fmt[5]]),
+                                });
+                        }
+                        0 => {
+                            enables_seen += 1;
+                            audio_out.lock().unwrap().push(VncAudioClientMsg::Enable);
+                            let payload = if enables_seen == 1 {
+                                &pcm_first
+                            } else {
+                                &pcm_after_unmute
+                            };
+                            let mut msg = vec![255, 1, 0, 1]; // Begin
+                            msg.extend_from_slice(&[255, 1, 0, 2]); // Data
+                            msg.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                            msg.extend_from_slice(payload);
+                            if enables_seen > 1 {
+                                msg.extend_from_slice(&[255, 1, 0, 0]); // End
+                            }
+                            if stream.write_all(&msg).is_err() {
+                                return;
+                            }
+                        }
+                        1 => {
+                            audio_out.lock().unwrap().push(VncAudioClientMsg::Disable);
+                            if !pcm_while_muted.is_empty() {
+                                // Simulate an in-flight Data packet arriving right as mute takes effect.
+                                let mut msg = vec![255, 1, 0, 2];
+                                msg.extend_from_slice(
+                                    &(pcm_while_muted.len() as u32).to_be_bytes(),
+                                );
+                                msg.extend_from_slice(&pcm_while_muted);
+                                let _ = stream.write_all(&msg);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                other => {
+                    let Some(message) = read_message(&mut stream, other) else {
+                        return;
+                    };
+                    if let ClientMessage::Encodings(list) = message {
+                        *enc_out.lock().unwrap() = list.clone();
+                        if list.contains(&-259) {
+                            // Acknowledge QEMU extensions before the first pixel frame, as real QEMU does.
+                            let mut ack = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                            ack.extend_from_slice(&(-258i32).to_be_bytes());
+                            if stream.write_all(&ack).is_err() {
+                                return;
+                            }
+                        }
+                    } else if matches!(message, ClientMessage::UpdateRequest { .. }) && !frame_sent
+                    {
+                        frame_sent = true;
+                        let mut update = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+                        update.extend_from_slice(&0i32.to_be_bytes());
+                        for _ in 0..4 {
+                            update.extend_from_slice(&[10, 20, 30, 0]);
+                        }
+                        if stream.write_all(&update).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    QemuAudioPeer {
+        port,
+        encodings: encodings_log,
+        audio_msgs: audio_log,
+    }
+}
+
+#[test]
+fn vnc_qemu_audio_tcp_session_plays_pcm_handles_mute_and_cleans_up_on_cancel() {
+    let pcm1 = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+    let pcm_muted = vec![0xEEu8; 16];
+    let pcm2 = vec![9u8, 10, 11, 12, 13, 14, 15, 16];
+    let QemuAudioPeer {
+        port,
+        encodings,
+        audio_msgs,
+    } = spawn_qemu_audio_vnc_peer(pcm1.clone(), pcm_muted, pcm2.clone());
+
+    let (factory, sink_state) = MemoryAudioSinkFactory::new();
+    let mut client = DesktopClient::new(Protocol::Vnc).expect("vnc client");
+    client.set_server("127.0.0.1", port).expect("server");
+    client.set_audio(true).expect("enable audio");
+    client
+        .set_audio_sink_factory(Arc::new(factory))
+        .expect("inject sink");
+    client.connect().expect("connect");
+
+    let events = pump(&client, PATIENCE, |e| {
+        matches!(e, Event::AudioState(AudioState::Playing))
+    });
+    assert!(states(&events).contains(&State::Connected), "{events:?}");
+    assert!(
+        events.contains(&Event::AudioState(AudioState::Playing)),
+        "{events:?}"
+    );
+    assert!(
+        encodings.lock().unwrap().contains(&-259),
+        "VNC SetEncodings must advertise QEMU Audio -259"
+    );
+
+    let deadline = Instant::now() + PATIENCE;
+    while sink_state.lock().unwrap().written_bytes.len() < pcm1.len() {
+        assert!(Instant::now() < deadline, "initial VNC PCM did not arrive");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sink_state.lock().unwrap().written_bytes, pcm1);
+
+    // Mute: sends Disable and drops in-flight muted PCM.
+    client.set_audio_muted(true).expect("mute");
+    let muted_events = pump(&client, PATIENCE, |e| {
+        matches!(e, Event::AudioState(AudioState::Muted))
+    });
+    assert!(
+        muted_events.contains(&Event::AudioState(AudioState::Muted)),
+        "{muted_events:?}"
+    );
+    let deadline = Instant::now() + PATIENCE;
+    while !audio_msgs
+        .lock()
+        .unwrap()
+        .contains(&VncAudioClientMsg::Disable)
+    {
+        assert!(Instant::now() < deadline, "server never saw Disable");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        sink_state.lock().unwrap().written_bytes,
+        pcm1,
+        "muted audio data must not be played"
+    );
+
+    // Unmute: sends Enable again and plays the second PCM chunk.
+    client.set_audio_muted(false).expect("unmute");
+    let unmuted_events = pump(&client, PATIENCE, |e| {
+        matches!(e, Event::AudioState(AudioState::Playing))
+    });
+    assert!(
+        unmuted_events.contains(&Event::AudioState(AudioState::Playing)),
+        "{unmuted_events:?}"
+    );
+
+    let expected = [pcm1.as_slice(), pcm2.as_slice()].concat();
+    let deadline = Instant::now() + PATIENCE;
+    while sink_state.lock().unwrap().written_bytes.len() < expected.len() {
+        assert!(Instant::now() < deadline, "post-unmute PCM did not play");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sink_state.lock().unwrap().written_bytes, expected);
+
+    // Verify exact SetFormat/Enable/Disable wire sequence.
+    {
+        let msgs = audio_msgs.lock().unwrap();
+        assert_eq!(
+            msgs[0],
+            VncAudioClientMsg::SetFormat {
+                sample_format: 3, // S16
+                channels: 2,
+                rate: 44_100,
+            }
+        );
+        assert_eq!(msgs[1], VncAudioClientMsg::Enable);
+        assert_eq!(msgs[2], VncAudioClientMsg::Disable);
+        assert_eq!(msgs[3], VncAudioClientMsg::Enable);
+    }
+
+    client.cancel().expect("cancel");
+    client.wait_for_worker(PATIENCE).expect("worker exits");
+    assert_eq!(
+        sink_state.lock().unwrap().dropped_sinks,
+        1,
+        "audio sink and thread must be cleaned up on disconnect"
+    );
+    assert_eq!(leaked_handles(), 0);
+}
+
+#[test]
+fn vnc_standard_server_without_qemu_audio_stays_connected_and_reports_unsupported() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind standard vnc peer");
+    let port = listener.local_addr().expect("addr").port();
+    let saw_255 = Arc::new(AtomicBool::new(false));
+    let saw_key = Arc::new(AtomicBool::new(false));
+    let saw_255_peer = Arc::clone(&saw_255);
+    let saw_key_peer = Arc::clone(&saw_key);
+
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+        if start_vnc_session(&mut stream, 2, 2).is_err() {
+            return;
+        }
+        let mut frame_sent = false;
+        loop {
+            let mut kind = [0u8; 1];
+            if stream.read_exact(&mut kind).is_err() {
+                return;
+            }
+            if kind[0] == 255 {
+                // Like real TigerVNC/x11vnc, a standard server disconnects on unknown message 255.
+                saw_255_peer.store(true, Ordering::SeqCst);
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            let Some(msg) = read_message(&mut stream, kind[0]) else {
+                return;
+            };
+            match msg {
+                ClientMessage::UpdateRequest { .. } if !frame_sent => {
+                    frame_sent = true;
+                    let mut update = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+                    update.extend_from_slice(&0i32.to_be_bytes());
+                    for _ in 0..4 {
+                        update.extend_from_slice(&[5, 6, 7, 0]);
+                    }
+                    if stream.write_all(&update).is_err() {
+                        return;
+                    }
+                }
+                ClientMessage::Key { .. } => {
+                    saw_key_peer.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (factory, _sink_state) = MemoryAudioSinkFactory::new();
+    let mut client = DesktopClient::new(Protocol::Vnc).expect("vnc client");
+    client.set_server("127.0.0.1", port).expect("server");
+    client.set_audio(true).expect("enable audio");
+    client
+        .set_audio_sink_factory(Arc::new(factory))
+        .expect("inject sink");
+    client.connect().expect("connect");
+
+    let events = pump(&client, PATIENCE, |e| {
+        matches!(e, Event::AudioState(AudioState::UnsupportedByServer))
+    });
+    assert!(states(&events).contains(&State::Connected), "{events:?}");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::Frame {
+                width: 2,
+                height: 2,
+                ..
+            }
+        )),
+        "video frame must arrive normally on non-audio VNC server: {events:?}"
+    );
+    assert!(
+        events.contains(&Event::AudioState(AudioState::UnsupportedByServer)),
+        "must report UnsupportedByServer: {events:?}"
+    );
+    assert!(
+        !saw_255.load(Ordering::SeqCst),
+        "must not send RFB message 255 to a standard VNC server"
+    );
+
+    // Input keeps working on the live session.
+    client.key(0, 0x61, true, false).expect("key down");
+    client.key(0, 0x61, false, false).expect("key up");
+    let deadline = Instant::now() + PATIENCE;
+    while !saw_key.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "keyboard input did not arrive");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    client.cancel().expect("cancel");
+    client.wait_for_worker(PATIENCE).expect("worker exits");
+    assert_eq!(leaked_handles(), 0);
+}
+
+#[test]
+fn vnc_qemu_audio_device_unavailable_degrades_without_interrupting_video() {
+    let QemuAudioPeer { port, .. } =
+        spawn_qemu_audio_vnc_peer(vec![1, 2, 3, 4], Vec::new(), Vec::new());
+
+    let mut client = DesktopClient::new(Protocol::Vnc).expect("vnc client");
+    client.set_server("127.0.0.1", port).expect("server");
+    client.set_audio(true).expect("enable audio");
+    client
+        .set_audio_sink_factory(Arc::new(FailingAudioSinkFactory::new(
+            "no local audio device",
+        )))
+        .expect("inject failing sink");
+    client.connect().expect("connect");
+
+    let mut saw_frame = false;
+    let mut saw_unavailable = false;
+    let events = pump(&client, PATIENCE, |e| {
+        if matches!(e, Event::Frame { .. }) {
+            saw_frame = true;
+        }
+        if matches!(e, Event::AudioState(AudioState::DeviceUnavailable(_))) {
+            saw_unavailable = true;
+        }
+        saw_frame && saw_unavailable
+    });
+    assert!(
+        saw_frame,
+        "video must continue when audio fails: {events:?}"
+    );
+    assert!(
+        saw_unavailable,
+        "must report DeviceUnavailable when local sink fails: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::State {
+                state: State::Failed(_),
+                ..
+            }
+        )),
+        "audio failure must never fail the session: {events:?}"
+    );
+
+    client.cancel().expect("cancel");
+    client.wait_for_worker(PATIENCE).expect("worker exits");
+    assert_eq!(leaked_handles(), 0);
 }
