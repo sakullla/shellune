@@ -2816,6 +2816,7 @@ impl ShelluneView {
             this.snippet_panel.keep();
             this.snippet_panel.end_edit();
             this.restore_focus_pending = true;
+            this.monitor_sync_polling(true, cx);
             cx.notify();
         };
         match tool {
@@ -2988,6 +2989,7 @@ impl ShelluneView {
         self.remember_tool_focus_pending = true;
         self.tool = Some(tool);
         self.dismiss_open_launcher();
+        self.monitor_sync_polling(false, cx);
         cx.notify();
     }
 
@@ -3444,6 +3446,7 @@ impl ShelluneView {
                     self.snippet_panel.end_edit();
                     self.focus_return = None;
                     self.pane_focus_pending = self.active;
+                    self.monitor_sync_polling(true, cx);
                 }
                 self.settle_snippet_note(cx);
                 let title = if execute {
@@ -3460,6 +3463,7 @@ impl ShelluneView {
                     self.remember_tool_focus_pending = false;
                     self.snippet_panel.keep();
                     self.snippet_panel.end_edit();
+                    self.monitor_sync_polling(true, cx);
                 }
                 // Nothing has been written: the corner points at the prompt instead of
                 // reporting a command that did not go anywhere yet, and the note leaves

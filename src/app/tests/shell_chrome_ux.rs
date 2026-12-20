@@ -2045,3 +2045,178 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     redraw(vcx);
     assert!(!vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
 }
+
+/// Verifies Monitor polling lifecycle across Files/Tool overlays and session switches,
+/// per-session filter TextField synchronization, stale confirmation cleanup on disconnect,
+/// and interactive sampling interval cycling in the Monitor toolbar (R1, R2, R9).
+#[gpui::test]
+async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestAppContext) {
+    let (view, vcx) = chrome_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let id_a = live_remote(vcx, &view);
+    let id_b = live_remote_second(vcx, &view, id_a);
+    show_remote_terminal(vcx, &view, id_a);
+    redraw(vcx);
+
+    // Attach SFTP browsing to id_a so Files can be toggled while Monitor is open.
+    let _files = open_files(vcx, &view, id_a);
+    // Close Files first so Monitor can be opened cleanly.
+    click(vcx, "files.close");
+    redraw(vcx);
+
+    // Open Monitor on id_a.
+    click(vcx, "session.more");
+    click(vcx, "session.more.tools");
+    click(vcx, "session.more.monitor");
+    redraw(vcx);
+    assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+
+    // Clicking the interval badge cycles the sampling interval (default 3s -> 5s).
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_prefs_for_test().interval_secs()),
+        3
+    );
+    click(vcx, "monitor.interval");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_prefs_for_test().interval_secs()),
+        5
+    );
+
+    // Filter TextFields stay synchronized across SSH session switches.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.monitor_set_filter_texts_for_test("nginx", "api-server", cx);
+        });
+    });
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_filter_texts_for_test(app)),
+        ("nginx".to_owned(), "api-server".to_owned())
+    );
+
+    show_remote_terminal(vcx, &view, id_b);
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_filter_texts_for_test(app)),
+        (String::new(), String::new()),
+        "switching to SSH tab B must clear tab A's filter text from the shared inputs"
+    );
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.monitor_set_filter_texts_for_test("sshd", "redis", cx);
+        });
+    });
+    redraw(vcx);
+
+    show_remote_terminal(vcx, &view, id_a);
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_filter_texts_for_test(app)),
+        ("nginx".to_owned(), "api-server".to_owned()),
+        "switching back to SSH tab A must restore tab A's filter text"
+    );
+
+    // Close Monitor, stay on id_a, and trigger MoreAction::Monitor targeting non-active id_b:
+    // it must activate id_b, open Monitor, and sync id_b's filter text.
+    click(vcx, "monitor.side.close");
+    redraw(vcx);
+    assert!(!vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+    vcx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.run_session_more_monitor_for_test(id_b, window, cx);
+        });
+    });
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).active_session()),
+        Some(id_b),
+        "MoreAction::Monitor on a non-active SSH session must activate that session"
+    );
+    assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_filter_texts_for_test(app)),
+        ("sshd".to_owned(), "redis".to_owned())
+    );
+    show_remote_terminal(vcx, &view, id_a);
+    redraw(vcx);
+
+    // Opening SFTP Files hides Monitor and blocks background probe dispatches; closing restores it.
+    let probes_before = vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test());
+    click(vcx, "session.files");
+    redraw(vcx);
+    assert!(!vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test()),
+        None,
+        "opening SFTP Files must immediately stop the Monitor poll timer"
+    );
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| v.monitor_dispatch_probe_for_test(id_a, cx));
+    });
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test()),
+        probes_before,
+        "monitor_dispatch_probe must not dispatch while Monitor is hidden by Files"
+    );
+    click(vcx, "files.close");
+    redraw(vcx);
+    assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+
+    // Opening a Tool overlay (Transfers) hides Monitor and stops polling; Escape restores Monitor.
+    click(vcx, "session.more");
+    click(vcx, "session.more.tools");
+    click(vcx, "session.more.transfers");
+    redraw(vcx);
+    assert!(!vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test()),
+        None,
+        "opening a Tool overlay must stop Monitor polling"
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+
+    // Pending destructive confirmation is cleared on SSH disconnect and cannot execute while offline.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id_a);
+            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::ProcessKill {
+                pid: 4242,
+                command: "/usr/sbin/nginx".to_owned(),
+            });
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.end_session_connection_lost_for_test(id_a, cx);
+        });
+    });
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id_a)),
+        "ConnectionLost must clear pending destructive monitor confirmations"
+    );
+
+    // Even if a stale confirmation existed while disconnected, confirm_proceed refuses and clears it.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id_a);
+            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::ProcessKill {
+                pid: 4242,
+                command: "/usr/sbin/nginx".to_owned(),
+            });
+            v.monitor_confirm_proceed_for_test(id_a, cx);
+            assert!(
+                !v.monitor_state_mut_for_test(id_a).process_action_busy,
+                "disconnected confirm_proceed must not execute remote actions"
+            );
+        });
+    });
+    assert!(!vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id_a)));
+}

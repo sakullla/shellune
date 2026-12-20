@@ -77,6 +77,16 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+const MONITOR_INTERVAL_PRESETS: &[u16] = &[1, 2, 3, 5, 10, 15, 30];
+
+fn next_monitor_interval_secs(current: u16) -> u16 {
+    MONITOR_INTERVAL_PRESETS
+        .iter()
+        .copied()
+        .find(|&secs| secs > current)
+        .unwrap_or(MONITOR_INTERVAL_PRESETS[0])
+}
+
 impl ShelluneView {
     /// Whether `id` is an SSH remote session (eligible for remote monitoring).
     pub(super) fn is_ssh_session(&self, id: SessionId) -> bool {
@@ -128,26 +138,86 @@ impl ShelluneView {
     /// Prepares monitor UI fields and triggers an initial probe + polling loop when active.
     pub(super) fn monitor_prepare_for_display(&mut self, cx: &mut Context<Self>) {
         self.ensure_monitor_filter_fields(cx);
-        if let Some(session_id) = self.active {
-            let state = self.monitor.ensure(session_id, &self.monitor_prefs);
-            let proc_filter = state.process_filter.clone();
-            let ctr_filter = state.container_filter.clone();
-            if let Some(field) = self.monitor_process_filter_field.as_ref() {
-                field.update(cx, |field, cx| {
-                    if field.text() != proc_filter {
-                        field.set_text(proc_filter, cx);
-                    }
-                });
-            }
-            if let Some(field) = self.monitor_container_filter_field.as_ref() {
-                field.update(cx, |field, cx| {
-                    if field.text() != ctr_filter {
-                        field.set_text(ctr_filter, cx);
-                    }
-                });
-            }
+        if let Some(session_id) = self.active
+            && self.is_ssh_session(session_id)
+        {
+            self.monitor.ensure(session_id, &self.monitor_prefs);
+        }
+        self.monitor_sync_filter_fields(cx);
+        self.monitor_sync_polling(true, cx);
+    }
+
+    /// Synchronizes the window-scoped Process and Container filter TextFields with `self.active` (R2).
+    pub(super) fn monitor_sync_filter_fields(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active else {
+            return;
+        };
+        if !self.is_ssh_session(session_id) {
+            return;
+        }
+        let (proc_filter, ctr_filter) = self
+            .monitor
+            .get(session_id)
+            .map(|state| (state.process_filter.clone(), state.container_filter.clone()))
+            .unwrap_or_default();
+        if let Some(field) = self.monitor_process_filter_field.as_ref() {
+            field.update(cx, |field, cx| {
+                if field.text() != proc_filter {
+                    field.set_text(proc_filter, cx);
+                }
+            });
+        }
+        if let Some(field) = self.monitor_container_filter_field.as_ref() {
+            field.update(cx, |field, cx| {
+                if field.text() != ctr_filter {
+                    field.set_text(ctr_filter, cx);
+                }
+            });
+        }
+    }
+
+    /// Updates Monitor filter fields and polling whenever the active session changes (R1, R2).
+    pub(super) fn monitor_on_active_session_changed(&mut self, cx: &mut Context<Self>) {
+        if self.session_side_panel == Some(SessionSidePanel::Monitor) {
+            self.monitor_sync_filter_fields(cx);
         }
         self.monitor_sync_polling(true, cx);
+    }
+
+    /// Safety net called during render so polling always tracks Monitor visibility even when
+    /// an external overlay (e.g. Notes, AI, Snippets, or MCP) closes `self.tool`.
+    pub(super) fn monitor_reconcile_on_render(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.monitor_side_panel_drawn() {
+            if self.monitor.poll_timer_session.is_some() {
+                self.monitor.stop_all_polling();
+            }
+            return;
+        }
+        let Some(session_id) = self.active else {
+            self.monitor.stop_all_polling();
+            return;
+        };
+        if self.monitor.poll_timer_session == Some(session_id) {
+            return;
+        }
+        let should_poll = self
+            .monitor
+            .get(session_id)
+            .is_none_or(SessionMonitorState::should_poll);
+        if should_poll
+            && !self.monitor.poll_reconcile_pending
+            && self.monitor_session_connected(session_id, cx)
+        {
+            self.monitor.poll_reconcile_pending = true;
+            cx.defer_in(window, |view, _window, cx| {
+                view.monitor.poll_reconcile_pending = false;
+                view.monitor_sync_polling(true, cx);
+            });
+        }
     }
 
     fn ensure_monitor_filter_fields(&mut self, cx: &mut Context<Self>) {
@@ -211,6 +281,7 @@ impl ShelluneView {
 
         if !self.monitor_session_connected(session_id, cx) {
             self.monitor.poll_timer_generation = self.monitor.poll_timer_generation.wrapping_add(1);
+            self.monitor.poll_timer_session = None;
             if let Some(state) = self.monitor.get_mut(session_id) {
                 state.cancel_in_flight();
             }
@@ -220,6 +291,7 @@ impl ShelluneView {
         let state = self.monitor.ensure(session_id, &self.monitor_prefs);
         if !state.should_poll() {
             self.monitor.poll_timer_generation = self.monitor.poll_timer_generation.wrapping_add(1);
+            self.monitor.poll_timer_session = None;
             return;
         }
 
@@ -232,6 +304,7 @@ impl ShelluneView {
 
     fn monitor_schedule_next_tick(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         self.monitor.poll_timer_generation = self.monitor.poll_timer_generation.wrapping_add(1);
+        self.monitor.poll_timer_session = Some(session_id);
         let timer_gen = self.monitor.poll_timer_generation;
         let interval = Duration::from_secs(u64::from(self.monitor_prefs.interval_secs()));
         cx.spawn(async move |this, cx| {
@@ -245,6 +318,7 @@ impl ShelluneView {
                     return;
                 }
                 if !view.monitor_session_connected(session_id, cx) {
+                    view.monitor.poll_timer_session = None;
                     if let Some(state) = view.monitor.get_mut(session_id) {
                         state.cancel_in_flight();
                     }
@@ -263,6 +337,8 @@ impl ShelluneView {
                     .is_some_and(SessionMonitorState::should_poll)
                 {
                     view.monitor_schedule_next_tick(session_id, cx);
+                } else {
+                    view.monitor.poll_timer_session = None;
                 }
             });
         })
@@ -270,7 +346,7 @@ impl ShelluneView {
     }
 
     fn monitor_dispatch_probe(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
-        if !self.monitor_prefs.any_enabled() {
+        if !self.monitor_side_panel_drawn() || self.active != Some(session_id) {
             return;
         }
         let Some(transport) = self
@@ -512,7 +588,7 @@ impl ShelluneView {
         let Some(session_id) = self.active else {
             return;
         };
-        if !self.monitor_session_connected(session_id, cx) {
+        if !self.monitor_side_panel_drawn() || !self.monitor_session_connected(session_id, cx) {
             return;
         }
         let should_poll = {
@@ -586,7 +662,10 @@ impl ShelluneView {
                                 &[("signal", signal.name()), ("pid", &pid.to_string())],
                             ),
                         ));
-                        view.monitor_dispatch_probe(session_id, cx);
+                        let refresh = state.active_tab == MonitorTab::Processes;
+                        if refresh {
+                            view.monitor_dispatch_probe(session_id, cx);
+                        }
                     }
                     Ok(Err(error)) => {
                         state.process_notice = Some((
@@ -706,7 +785,10 @@ impl ShelluneView {
                                 &[("action", action_label), ("target", target)],
                             ),
                         ));
-                        view.monitor_dispatch_probe(session_id, cx);
+                        let refresh = state.active_tab == MonitorTab::Containers;
+                        if refresh {
+                            view.monitor_dispatch_probe(session_id, cx);
+                        }
                     }
                     Ok(Err(error)) => {
                         state.container_notice = Some((
@@ -790,7 +872,10 @@ impl ShelluneView {
                                 &[("action", ux.action_remove), ("target", &reference)],
                             ),
                         ));
-                        view.monitor_dispatch_probe(session_id, cx);
+                        let refresh = state.active_tab == MonitorTab::Containers;
+                        if refresh {
+                            view.monitor_dispatch_probe(session_id, cx);
+                        }
                     }
                     Ok(Err(error)) => {
                         state.container_notice = Some((
@@ -846,6 +931,13 @@ impl ShelluneView {
     }
 
     fn monitor_confirm_proceed(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        if !self.monitor_session_connected(session_id, cx) {
+            if let Some(state) = self.monitor.get_mut(session_id) {
+                state.pending_confirm = None;
+            }
+            cx.notify();
+            return;
+        }
         let confirm = self
             .monitor
             .get_mut(session_id)
@@ -968,7 +1060,8 @@ impl ShelluneView {
             .child(sub_bar);
 
         if let Some(confirm) = pending_confirm {
-            panel = panel.child(self.monitor_confirm_bar(session_id, &confirm, metrics, cx));
+            panel =
+                panel.child(self.monitor_confirm_bar(session_id, &confirm, connected, metrics, cx));
         }
 
         panel.child(body)
@@ -1063,6 +1156,36 @@ impl ShelluneView {
                 b.on_click(cx.listener(|view, _, _, cx| view.monitor_refresh_now(cx)))
             });
 
+        let interval_badge: gpui::AnyElement = if paused {
+            div()
+                .px(metrics.scale(spacing::HAIRLINE))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(SharedString::from(ux.paused_badge))
+                .into_any_element()
+        } else {
+            let next_secs = next_monitor_interval_secs(interval_secs);
+            div()
+                .id("monitor.interval")
+                .debug_selector(|| "monitor.interval".to_owned())
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .rounded(px(radius::SMALL))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .cursor_pointer()
+                .tooltip(components::tooltip(ux.settings_interval_label))
+                .hover(|s| {
+                    s.bg(theme::swatch(palette::SURFACE_HOVER))
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.set_monitor_interval_secs(next_secs, cx);
+                }))
+                .child(SharedString::from(interval_text))
+                .into_any_element()
+        };
+
         div()
             .flex()
             .flex_none()
@@ -1080,17 +1203,7 @@ impl ShelluneView {
                     .flex_none()
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
-                    .child(
-                        div()
-                            .px(metrics.scale(spacing::HAIRLINE))
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(if paused {
-                                SharedString::from(ux.paused_badge)
-                            } else {
-                                SharedString::from(interval_text)
-                            }),
-                    )
+                    .child(interval_badge)
                     .child(pause_btn)
                     .child(refresh_btn),
             )
@@ -1100,6 +1213,7 @@ impl ShelluneView {
         &self,
         session_id: SessionId,
         confirm: &MonitorConfirm,
+        connected: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1203,9 +1317,12 @@ impl ShelluneView {
                         components::compact_button(action_label, Variant::Danger, metrics)
                             .id("monitor.confirm.proceed")
                             .debug_selector(|| "monitor.confirm.proceed".to_owned())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.monitor_confirm_proceed(session_id, cx);
-                            })),
+                            .when(!connected, |b| b.opacity(0.45).cursor_default())
+                            .when(connected, |b| {
+                                b.on_click(cx.listener(move |view, _, _, cx| {
+                                    view.monitor_confirm_proceed(session_id, cx);
+                                }))
+                            }),
                     ),
             )
     }
@@ -2802,6 +2919,62 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn monitor_available_for_active_for_test(&self) -> bool {
         self.monitor_available_for_active()
+    }
+
+    #[cfg(test)]
+    pub fn monitor_poll_timer_session_for_test(&self) -> Option<SessionId> {
+        self.monitor.poll_timer_session
+    }
+
+    #[cfg(test)]
+    pub fn monitor_filter_texts_for_test(&self, cx: &gpui::App) -> (String, String) {
+        let proc_text = self
+            .monitor_process_filter_field
+            .as_ref()
+            .map(|f| f.read(cx).text().to_owned())
+            .unwrap_or_default();
+        let ctr_text = self
+            .monitor_container_filter_field
+            .as_ref()
+            .map(|f| f.read(cx).text().to_owned())
+            .unwrap_or_default();
+        (proc_text, ctr_text)
+    }
+
+    #[cfg(test)]
+    pub fn monitor_set_filter_texts_for_test(
+        &mut self,
+        process_filter: &str,
+        container_filter: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_monitor_filter_fields(cx);
+        if let Some(field) = self.monitor_process_filter_field.as_ref() {
+            let text = process_filter.to_owned();
+            field.update(cx, |field, cx| field.set_text(text, cx));
+        }
+        if let Some(field) = self.monitor_container_filter_field.as_ref() {
+            let text = container_filter.to_owned();
+            field.update(cx, |field, cx| field.set_text(text, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn monitor_dispatch_probe_for_test(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.monitor_dispatch_probe(session_id, cx);
+    }
+
+    #[cfg(test)]
+    pub fn monitor_confirm_proceed_for_test(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.monitor_confirm_proceed(session_id, cx);
     }
 }
 

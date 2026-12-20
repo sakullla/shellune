@@ -713,13 +713,27 @@ impl ShelluneView {
                 if self.active == Some(id) {
                     self.toggle_side_panel_tab(super::SessionSidePanel::Monitor, cx);
                 } else {
-                    self.open_monitor_panel(cx);
+                    let _ = self.workspace.layout_mut().focus_session(id);
+                    self.activate_in(id, window, cx);
+                    if self.active == Some(id) {
+                        self.open_monitor_panel(cx);
+                    }
                 }
             }
             MoreAction::Close => self.request_close_session(id, cx),
             MoreAction::CloseOthers => self.close_other_tabs(id, cx),
             MoreAction::CloseRight => self.close_tabs_after(id, cx),
         }
+    }
+
+    #[cfg(test)]
+    pub fn run_session_more_monitor_for_test(
+        &mut self,
+        id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_session_more(id, MoreAction::Monitor, window, cx);
     }
 
     /// What closes the head's "more" menu, for a tool of the pane that runs in it.

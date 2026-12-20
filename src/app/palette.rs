@@ -555,10 +555,23 @@ fn balanced_unfiltered(sorted: &[Entry]) -> Vec<Entry> {
     out
 }
 
+fn extra_keywords(command: Command) -> [&'static str; 2] {
+    match command {
+        Command::ToggleMonitorPanel => [
+            crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::English)
+                .palette_open_monitor_keywords,
+            crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::Chinese)
+                .palette_open_monitor_keywords,
+        ],
+        _ => ["", ""],
+    }
+}
+
 /// How well an entry matches every word, or `None` when one word is missing.
 fn score(entry: &Entry, words: &[String]) -> Option<u32> {
     let title = entry.title.to_lowercase();
     let detail = entry.detail.to_lowercase();
+    let extra = extra_keywords(entry.command);
     let mut total = 0;
     for word in words {
         let word_len = word.chars().count();
@@ -573,6 +586,11 @@ fn score(entry: &Entry, words: &[String]) -> Option<u32> {
             6
         } else if detail.contains(word.as_str()) {
             4
+        } else if extra
+            .iter()
+            .any(|kw| !kw.is_empty() && kw.to_lowercase().contains(word.as_str()))
+        {
+            3
         } else if word_len >= 2 && is_subsequence(word, &title) {
             2
         } else if word_len >= 2 && is_subsequence(word, &detail) {
@@ -852,5 +870,28 @@ mod tests {
         assert_eq!(empty_ranked[0].command, Command::Connect(h2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_monitor_palette_entry_matches_secondary_bilingual_keywords() {
+        let ux = crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::English);
+        let entries = [Entry {
+            command: Command::ToggleMonitorPanel,
+            group: Group::Actions,
+            title: ux.palette_open_monitor.to_owned(),
+            detail: ux.palette_open_monitor_detail.to_owned(),
+            shortcut: None,
+            icon: Icon::Monitor,
+            current: false,
+        }];
+        for query in ["docker", "podman", "cpu", "kill", "负载", "网卡"] {
+            let hits = rank(&entries, query);
+            assert_eq!(
+                hits.len(),
+                1,
+                "query `{query}` should match ToggleMonitorPanel via secondary keywords"
+            );
+            assert_eq!(hits[0].command, Command::ToggleMonitorPanel);
+        }
     }
 }

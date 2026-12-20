@@ -626,6 +626,8 @@ pub struct DesktopPane {
     audio_state: AudioState,
     /// Whether the user has muted remote desktop audio playback in this session (R8).
     audio_muted: bool,
+    /// Whether the backend has confirmed an active audio stream (`AudioState::Playing`) in this session (R8).
+    audio_playing: bool,
     /// The focus and activation observers, alive as long as the pane.
     subscriptions: Vec<Subscription>,
     /// The first control of the banner the window draws above an ended session, which
@@ -740,6 +742,7 @@ impl DesktopPane {
             noticed: Vec::new(),
             audio_state: initial_audio,
             audio_muted: false,
+            audio_playing: false,
             subscriptions: Vec::new(),
             banner_focus: std::cell::RefCell::new(None),
         }
@@ -966,8 +969,10 @@ impl DesktopPane {
         self.audio_muted = next;
         self.audio_state = if next {
             AudioState::Muted
-        } else {
+        } else if self.audio_playing {
             AudioState::Playing
+        } else {
+            AudioState::Pending
         };
         cx.notify();
     }
@@ -1468,6 +1473,7 @@ impl DesktopPane {
         self.notices.clear();
         self.noticed.clear();
         self.audio_muted = false;
+        self.audio_playing = false;
         self.audio_state = if self.target.audio() {
             AudioState::Pending
         } else {
@@ -1917,11 +1923,29 @@ impl DesktopPane {
             }
             LinkEvent::AudioState(state) => {
                 match &state {
-                    AudioState::Muted => self.audio_muted = true,
-                    AudioState::Playing => self.audio_muted = false,
-                    _ => {}
+                    AudioState::Playing => {
+                        self.audio_playing = true;
+                        self.audio_muted = false;
+                        self.audio_state = state;
+                    }
+                    AudioState::Muted => {
+                        self.audio_muted = true;
+                        self.audio_state = state;
+                    }
+                    AudioState::Pending => {
+                        self.audio_playing = false;
+                        if !self.audio_muted {
+                            self.audio_state = state;
+                        }
+                    }
+                    AudioState::Disabled
+                    | AudioState::UnsupportedByServer
+                    | AudioState::DeviceUnavailable(_) => {
+                        self.audio_playing = false;
+                        self.audio_muted = false;
+                        self.audio_state = state;
+                    }
                 }
-                self.audio_state = state;
                 self.repair_toolbar_cursor(cx);
                 cx.notify();
                 true
@@ -5340,5 +5364,98 @@ mod tile_tests {
         vcx.simulate_click(audio_btn.center(), Modifiers::default());
         vcx.run_until_parked();
         assert!(log.lock().unwrap().audio_muted.is_empty());
+    }
+
+    #[gpui::test]
+    async fn desktop_audio_pending_mute_roundtrip_and_late_pending_event(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let events = live_frame_events([15, 25, 35, 255], (640, 480));
+        let (link, log) = crate::app::desktop::scripted::ScriptedLink::new(events);
+        let feed = link.feed();
+        let (pane, vcx) = cx.add_window_view(|_window, cx| {
+            DesktopPane::with_link(
+                audio_rdp_target(true),
+                Box::new(link),
+                Locale::English,
+                test_trust_store(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(gpui::size(px(800.0), px(600.0)));
+        vcx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                assert!(pane.pump_once(cx));
+                pane.reveal_controls(cx);
+                assert_eq!(pane.audio_state(), &AudioState::Pending);
+                assert!(!pane.is_audio_muted());
+            });
+        });
+        vcx.refresh().unwrap();
+        vcx.run_until_parked();
+
+        // Mute while still Pending.
+        let audio_btn = vcx
+            .debug_bounds("desktop.audio")
+            .expect("audio control should render while Pending");
+        vcx.simulate_click(audio_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_window, app| {
+            let pane = pane.read(app);
+            assert_eq!(pane.audio_state(), &AudioState::Muted);
+            assert!(pane.is_audio_muted());
+        });
+        assert_eq!(log.lock().unwrap().audio_muted, vec![true]);
+
+        // A late LinkEvent::AudioState(Pending) (e.g. RDP on_connected) must not
+        // overwrite Muted or invert the next mute toggle.
+        feed.feed(vec![LinkEvent::AudioState(AudioState::Pending)]);
+        vcx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                assert!(pane.pump_once(cx));
+                assert_eq!(pane.audio_state(), &AudioState::Muted);
+                assert!(pane.is_audio_muted());
+            });
+        });
+        vcx.refresh().unwrap();
+        vcx.run_until_parked();
+
+        // Unmuting while still Pending must restore Pending (never fabricate Playing).
+        vcx.simulate_click(audio_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_window, app| {
+            let pane = pane.read(app);
+            assert_eq!(pane.audio_state(), &AudioState::Pending);
+            assert!(!pane.is_audio_muted());
+        });
+        assert_eq!(log.lock().unwrap().audio_muted, vec![true, false]);
+
+        // Once backend confirms Playing, mute -> unmute restores Playing.
+        feed.feed(vec![LinkEvent::AudioState(AudioState::Playing)]);
+        vcx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                assert!(pane.pump_once(cx));
+                assert_eq!(pane.audio_state(), &AudioState::Playing);
+                assert!(!pane.is_audio_muted());
+            });
+        });
+        vcx.refresh().unwrap();
+        vcx.run_until_parked();
+
+        vcx.simulate_click(audio_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_window, app| {
+            assert_eq!(pane.read(app).audio_state(), &AudioState::Muted);
+        });
+        vcx.simulate_click(audio_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_window, app| {
+            assert_eq!(pane.read(app).audio_state(), &AudioState::Playing);
+            assert!(!pane.read(app).is_audio_muted());
+        });
+        assert_eq!(
+            log.lock().unwrap().audio_muted,
+            vec![true, false, true, false]
+        );
     }
 }

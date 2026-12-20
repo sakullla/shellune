@@ -235,6 +235,7 @@ impl ShelluneView {
             self.focus_return = None;
             self.restore_focus_pending = true;
         }
+        self.monitor_on_active_session_changed(cx);
         cx.notify();
     }
 
@@ -253,6 +254,7 @@ impl ShelluneView {
                 }
                 self.focus_attempt(id, cx);
                 self.focus_remote_form_in(window, cx);
+                self.monitor_on_active_session_changed(cx);
                 return;
             }
             if self.form_session.is_some() && self.form_session != Some(id) {
@@ -263,6 +265,7 @@ impl ShelluneView {
             self.session_terminal = true;
             self.showing_connection_form = false;
             self.focus_return = None;
+            self.monitor_on_active_session_changed(cx);
             let handle = self.destination_focus(self.workspace.destination()).clone();
             window.focus(&handle);
             cx.notify();
@@ -279,6 +282,7 @@ impl ShelluneView {
         if self.workspace.destination() != Destination::LocalShells {
             self.workspace.select(Destination::LocalShells);
         }
+        self.monitor_on_active_session_changed(cx);
         let handle = self.destination_focus(self.workspace.destination()).clone();
         window.focus(&handle);
         cx.notify();
@@ -876,6 +880,7 @@ impl ShelluneView {
             } else {
                 self.focus_return = None;
             }
+            self.monitor_on_active_session_changed(cx);
             cx.notify();
             return;
         }
@@ -884,6 +889,7 @@ impl ShelluneView {
         {
             self.focus_attempt(id, cx);
             self.focus_remote_form_in(window, cx);
+            self.monitor_on_active_session_changed(cx);
             return;
         }
         if self.form_session.is_some() {
@@ -893,6 +899,7 @@ impl ShelluneView {
         self.showing_connection_form = false;
         self.clear_viewed_attention(cx);
         self.focus_return = None;
+        self.monitor_on_active_session_changed(cx);
         let handle = self.destination_focus(self.workspace.destination()).clone();
         window.focus(&handle);
         cx.notify();

@@ -711,6 +711,10 @@ pub struct MonitorCenter {
     sessions: HashMap<SessionId, SessionMonitorState>,
     /// Monotonic token driving the single active window-level polling timer.
     pub poll_timer_generation: u64,
+    /// Session whose periodic poll timer is currently armed, if any.
+    pub poll_timer_session: Option<SessionId>,
+    /// Prevents queueing duplicate render-time poll sync callbacks in one frame.
+    pub poll_reconcile_pending: bool,
     /// Number of probe dispatches started by the view (verified by tests to assert zero probing).
     #[cfg(test)]
     pub probe_dispatch_count: usize,
@@ -742,6 +746,7 @@ impl MonitorCenter {
     /// Cancels every in-flight probe across all sessions and invalidates the poll timer.
     pub fn stop_all_polling(&mut self) {
         self.poll_timer_generation = self.poll_timer_generation.wrapping_add(1);
+        self.poll_timer_session = None;
         for state in self.sessions.values_mut() {
             state.cancel_in_flight();
         }

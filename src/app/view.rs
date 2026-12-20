@@ -9117,7 +9117,7 @@ impl ShelluneView {
         self.focus_pane(id, cx);
         // Choosing a tab is looking at it: whatever it was marked for has been seen.
         self.clear_viewed_attention(cx);
-        self.monitor_sync_polling(true, cx);
+        self.monitor_on_active_session_changed(cx);
         cx.notify();
     }
 
@@ -9231,6 +9231,11 @@ impl ShelluneView {
             self.monitor.remove(id);
         } else if let Some(state) = self.monitor.get_mut(id) {
             state.cancel_in_flight();
+            state.pending_confirm = None;
+        }
+        if self.monitor.poll_timer_session == Some(id) {
+            self.monitor.poll_timer_generation = self.monitor.poll_timer_generation.wrapping_add(1);
+            self.monitor.poll_timer_session = None;
         }
         // Forwards first: a listener that outlived its connection would keep a port
         // bound and a rule "running" with nothing behind it (R17).
@@ -9414,7 +9419,6 @@ impl ShelluneView {
         // too, rather than promising a confirmation nothing can give any more.
         self.settle_snippet_note_if_answered(cx);
         self.sync_layout_focus(cx);
-        self.monitor_sync_polling(false, cx);
         self.checkpoint_layout();
         cx.notify();
     }
@@ -11411,6 +11415,16 @@ impl ShelluneView {
         self.manual_disconnects.insert(id);
     }
 
+    /// Simulates a connection drop through `end_session_resources(ConnectionLost)` in tests.
+    #[cfg(test)]
+    pub fn end_session_connection_lost_for_test(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        let _ = self
+            .workspace
+            .session_failed(id, SessionFailure::ConnectionLost);
+        self.end_session_resources(id, ResourceEnd::ConnectionLost, cx);
+        cx.notify();
+    }
+
     /// Updates global auto-reconnect preference in tests.
     #[cfg(test)]
     pub fn set_auto_reconnect_for_test(
@@ -11783,7 +11797,7 @@ impl ShelluneView {
             self.drop_ai_pickers();
         }
         self.workspace.select(destination);
-        self.monitor_sync_polling(false, cx);
+        self.monitor_sync_polling(true, cx);
         self.workspace.set_context(match destination {
             Destination::Hosts => shellune_core::PanelSection::Hosts,
             Destination::Transfers => shellune_core::PanelSection::Transfers,
@@ -11865,7 +11879,7 @@ impl ShelluneView {
             self.keys_capture_cancel(cx);
         }
         self.workspace.select(destination);
-        self.monitor_sync_polling(false, cx);
+        self.monitor_sync_polling(true, cx);
         self.workspace
             .set_context(shellune_core::PanelSection::None);
         match destination {
@@ -16423,6 +16437,8 @@ impl ShelluneView {
         // form or session the user is looking at.
         if show {
             self.activate(id, cx);
+        } else if self.active == Some(id) {
+            self.monitor_sync_polling(true, cx);
         }
         if self.pending_open_files.remove(&id) == Some(tag.generation) {
             if self
@@ -21683,6 +21699,7 @@ impl ShelluneView {
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
             self.restore_focus_pending = true;
+            self.monitor_sync_polling(true, cx);
             cx.notify();
             return true;
         }
@@ -24852,6 +24869,7 @@ impl ShelluneView {
             }
             self.watch_files(cx);
         }
+        self.monitor_sync_polling(true, cx);
         cx.notify();
     }
 
@@ -33537,6 +33555,7 @@ impl Render for ShelluneView {
         // this frame is laid out, so no key is spent on a control nobody sees.
         self.mcp_settle_banner_focus(window, cx);
         self.sync_preferences_on_render(cx);
+        self.monitor_reconcile_on_render(window, cx);
         // Lazily register this window in `AppHub` (covers both production launch and
         // `TestAppContext::add_window_view` windows) so cross-window sync, transfer
         // aggregation, and MCP routing always see every open window (R5).
@@ -34335,6 +34354,7 @@ impl Render for ShelluneView {
                     this.drop_ai_pickers();
                     this.markdown_selection.clear();
                     this.restore_focus_pending = true;
+                    this.monitor_sync_polling(true, cx);
                     cx.notify();
                 } else if this.workspace.destination() == Destination::Ai {
                     let back = if this.can_dock_to_side_panel() {
@@ -34369,6 +34389,7 @@ impl Render for ShelluneView {
                         this.notes_panel.reset_transient();
                         this.markdown_selection.clear();
                         this.restore_focus_pending = true;
+                        this.monitor_sync_polling(true, cx);
                         cx.notify();
                     }
                 } else if this.workspace.destination() == Destination::Notes {
