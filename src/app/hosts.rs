@@ -134,6 +134,8 @@ pub enum HostField {
     User,
     /// The optional group label.
     Group,
+    /// Optional comma-separated host tags (R6).
+    Tags,
     /// The optional private key path a connection may use.
     ///
     /// The editor only ever holds a path: Shellune never reads the key file, so there
@@ -158,12 +160,13 @@ pub enum HostField {
 
 impl HostField {
     /// Every field, in form order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Name,
         Self::Address,
         Self::Port,
         Self::User,
         Self::Group,
+        Self::Tags,
         Self::IdentityFile,
         Self::Secret,
         Self::StartupCommand,
@@ -181,6 +184,12 @@ impl HostField {
             Self::Port => strings.host_field_port,
             Self::User => strings.host_field_user,
             Self::Group => strings.host_field_group,
+            Self::Tags => {
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(
+                    crate::app::copy::Locale::current(),
+                )
+                .host_tags_label
+            }
             Self::IdentityFile => strings.host_field_identity,
             Self::Secret => strings.auth_password,
             Self::StartupCommand => strings.host_startup_label,
@@ -199,6 +208,7 @@ impl HostField {
             Self::Port => "hosts.field.port",
             Self::User => "hosts.field.user",
             Self::Group => "hosts.field.group",
+            Self::Tags => "hosts.field.tags",
             Self::IdentityFile => "hosts.field.identity",
             Self::Secret => "hosts.field.secret",
             Self::StartupCommand => "hosts.field.startup",
@@ -979,6 +989,7 @@ pub struct HostDraft {
     port: String,
     user: String,
     group: String,
+    tags: String,
     identity: String,
     /// How the host signs in.
     auth: AuthMethodKind,
@@ -1053,6 +1064,7 @@ impl HostDraft {
             port: Port::DEFAULT.to_string(),
             user: String::new(),
             group: String::new(),
+            tags: String::new(),
             identity: String::new(),
             // A new host signs in the way most servers expect without being told: the
             // agent, the usual keys, then a password if one is typed.
@@ -1096,6 +1108,7 @@ impl HostDraft {
                 .map(|path| path.to_string())
                 .or_else(|| host.group().map(str::to_owned))
                 .unwrap_or_default(),
+            tags: host.tags().join(", "),
             identity: host.identity_file().unwrap_or_default().to_owned(),
             // A host saved before the choice existed signs in with its key when it has
             // one, and with a password otherwise, which is what its form offered.
@@ -1455,6 +1468,7 @@ impl HostDraft {
             HostField::Port => &self.port,
             HostField::User => &self.user,
             HostField::Group => &self.group,
+            HostField::Tags => &self.tags,
             HostField::IdentityFile => &self.identity,
             HostField::Secret => &self.secret,
             HostField::StartupCommand => &self.startup,
@@ -1493,6 +1507,7 @@ impl HostDraft {
             HostField::Port => &mut self.port,
             HostField::User => &mut self.user,
             HostField::Group => &mut self.group,
+            HostField::Tags => &mut self.tags,
             HostField::IdentityFile => &mut self.identity,
             HostField::Secret => &mut self.secret,
             HostField::StartupCommand => &mut self.startup,
@@ -1562,6 +1577,9 @@ impl HostDraft {
         {
             return Some((Ok(HostField::Group), localized_group_error(&err)));
         }
+        if let Err(err) = shellune_core::normalize_host_tags(parse_host_tags_input(&self.tags)) {
+            return Some((Ok(HostField::Tags), localized_host_error(&err)));
+        }
         // A proxy and a ProxyCommand are two ways out of this machine; the form keeps
         // only one (R5).
         if self.proxy_command_conflicts() {
@@ -1597,6 +1615,7 @@ impl HostDraft {
                 host.set_user(self.user.clone())
                     .map_err(|error| localized_host_error(&error))?;
                 self.apply_group(&mut host)?;
+                self.apply_tags(&mut host)?;
                 // A blank field clears the path instead of storing an empty string, and
                 // the value is only ever the path to the key.
                 host.set_identity_file(self.identity_for_method());
@@ -1615,6 +1634,7 @@ impl HostDraft {
                 )
                 .map_err(|error| localized_host_error(&error))?;
                 self.apply_group(&mut host)?;
+                self.apply_tags(&mut host)?;
                 host.set_identity_file(self.identity_for_method());
                 self.apply_sign_in(&mut host);
                 self.apply_route(&mut host)?;
@@ -1652,6 +1672,11 @@ impl HostDraft {
         let path = GroupPath::parse(text).map_err(|error| localized_group_error(&error))?;
         host.set_group_path(Some(path));
         Ok(())
+    }
+
+    fn apply_tags(&self, host: &mut HostConfig) -> Result<(), String> {
+        host.set_tags(parse_host_tags_input(&self.tags))
+            .map_err(|error| localized_host_error(&error))
     }
 
     /// The jump hosts, in dial order.
@@ -2296,6 +2321,15 @@ impl HostsPanel {
         }
     }
 
+    /// Narrows the list to hosts carrying one tag (case-insensitive), or clears it (R6).
+    pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        let normalized = tag.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+        if self.filter.tag != normalized {
+            self.filter.tag = normalized;
+            self.pending_delete = None;
+        }
+    }
+
     /// Narrows the list to the records marked as favourites, or drops that narrowing.
     ///
     /// It sits beside the group and the status rather than replacing either: "my
@@ -2863,13 +2897,17 @@ impl HostsPanel {
     /// name, the address, the user and the group, or what the host would dial, so a
     /// typed `user@host` finds the host saved at that address (ADR-3).
     fn search_hits(&self, host: &HostConfig) -> bool {
+        let needle = self.search.trim().to_lowercase();
         host_matches(host, &self.search)
-            || ssh_address(host)
-                .to_lowercase()
-                .contains(&self.search.trim().to_lowercase())
+            || ssh_address(host).to_lowercase().contains(&needle)
+            || (!needle.is_empty()
+                && host
+                    .tags()
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(&needle)))
     }
 
-    /// Whether one host survives the search phrase, the group and the status.
+    /// Whether one host survives the search phrase, the group, tag and status.
     fn matches(&self, book: &HostBook, host: &HostConfig, open: &dyn Fn(HostId) -> bool) -> bool {
         if !self.search_hits(host) {
             return false;
@@ -2882,7 +2920,18 @@ impl HostsPanel {
         }
         self.matches_favorite(book, host.id())
             && self.matches_protocol(ProtocolKind::Ssh)
+            && self.matches_tag(host)
             && self.matches_status(book, host, open)
+    }
+
+    /// Whether one host carries the active tag filter (R6).
+    fn matches_tag(&self, host: &HostConfig) -> bool {
+        let Some(wanted) = self.filter.tag.as_deref() else {
+            return true;
+        };
+        host.tags()
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case(wanted))
     }
 
     /// Whether one record survives the favourites filter: every record does while it
@@ -2906,6 +2955,7 @@ impl HostsPanel {
         self.search_hits(host)
             && self.matches_favorite(book, host.id())
             && self.matches_protocol(ProtocolKind::Ssh)
+            && self.matches_tag(host)
             && self.matches_status(book, host, open)
     }
 
@@ -2945,6 +2995,7 @@ impl HostsPanel {
         if !searched.contains(&record.id())
             || !self.matches_favorite(book, record.id())
             || !self.matches_protocol(record.protocol())
+            || self.filter.tag.is_some()
         {
             return false;
         }
@@ -3996,6 +4047,8 @@ pub struct HostFilter {
     group: Option<GroupPath>,
     status: HostStatusFilter,
     protocol: HostProtocolFilter,
+    /// Active tag filter (case-insensitive match against `HostConfig::tags`, R6).
+    tag: Option<String>,
     /// Whether only the records marked as favourites are kept.
     favorites: bool,
 }
@@ -4019,6 +4072,12 @@ impl HostFilter {
         self.protocol
     }
 
+    /// The tag the list is narrowed to, when one is chosen (R6).
+    #[must_use]
+    pub fn tag(&self) -> Option<&str> {
+        self.tag.as_deref()
+    }
+
     /// Whether only the favourite records are kept.
     #[cfg(test)]
     #[must_use]
@@ -4033,8 +4092,32 @@ impl HostFilter {
         self.group.is_some()
             || self.status != HostStatusFilter::Any
             || self.protocol != HostProtocolFilter::All
+            || self.tag.is_some()
             || self.favorites
     }
+}
+
+/// Splits a comma/semicolon-separated tag field into trimmed non-empty strings (R6).
+#[must_use]
+pub fn parse_host_tags_input(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';', '；'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Collects every unique tag across saved SSH hosts, sorted alphabetically (R6).
+#[must_use]
+pub fn all_host_tags(book: &HostBook) -> Vec<String> {
+    let mut tags = std::collections::BTreeMap::<String, String>::new();
+    for host in book.hosts() {
+        for tag in host.tags() {
+            tags.entry(tag.to_lowercase())
+                .or_insert_with(|| tag.clone());
+        }
+    }
+    tags.into_values().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -4080,38 +4163,96 @@ impl QuickTarget {
     }
 }
 
-/// Reads `user@host[:port]`, `ssh://user@host[:port]`, or `user@[ipv6][:port]` out of
-/// what was typed into the quick-connect bar or command palette.
-///
-/// The user and the host are both required, as the quick-connection form's own split
-/// requires them: a bare word is a search, not an address. A port has to be a number
-/// from 1 to 65535; anything else after a colon makes the text no address at all, so a
-/// typo is never dialled as some other port. Bracketed IPv6 literals support an optional
-/// `:port` suffix; unbracketed IPv6 literals keep their colons with no port.
-#[must_use]
-pub fn parse_quick_target(text: &str) -> Option<QuickTarget> {
-    let text = text.trim();
-    if text.is_empty() || text.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let text = if text
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssh://"))
-    {
-        &text[6..]
-    } else {
-        text
-    };
-    let (user, rest) = text.split_once('@')?;
-    if user.is_empty() || rest.is_empty() || rest.contains('@') {
-        return None;
-    }
-    let parse_port = |port: &str| -> Option<u16> {
-        if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
-            return None;
+/// Why an explicit `ssh://` or `ssh ...` quick-connect string was rejected (R6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickTargetRejectReason {
+    /// Contains shell metacharacters or command-injection tokens (`;`, `|`, `&&`, `` ` ``, `$(`, etc.).
+    ShellInjection,
+    /// Uses an SSH option outside the safe whitelist (`-p`, `-l`).
+    UnsupportedOption(String),
+    /// Appends extra remote command tokens after the target host.
+    RemoteCommandNotAllowed,
+    /// Specifies a missing, duplicate, or out-of-range port number.
+    InvalidPort,
+    /// Missing a valid user or host target.
+    MissingUserOrHost,
+    /// Specifies conflicting users via both `-l` and `user@host`.
+    ConflictingUser,
+}
+
+impl QuickTargetRejectReason {
+    /// Human-readable bilingual explanation of why the quick-connect string was blocked.
+    #[must_use]
+    pub fn message(&self, locale: crate::app::copy::Locale) -> String {
+        let zh = locale == crate::app::copy::Locale::Chinese;
+        match self {
+            Self::ShellInjection => if zh {
+                "检测到 Shell 控制符或命令注入片段（如 ; | && ` $()），已拒绝连接。"
+            } else {
+                "Blocked shell metacharacters or command-injection syntax (e.g. ; | && ` $())."
+            }
+            .to_owned(),
+            Self::UnsupportedOption(flag) => if zh {
+                format!("仅允许安全的连接参数（-p、-l），已拒绝未知或高危选项：{flag}")
+            } else {
+                format!("Only safe target options (-p, -l) are accepted; refused option: {flag}")
+            },
+            Self::RemoteCommandNotAllowed => if zh {
+                "临时直连仅接受目标地址，已拒绝附带的远端执行命令片段。"
+            } else {
+                "Quick connect only accepts a connection target; trailing remote commands are blocked."
+            }
+            .to_owned(),
+            Self::InvalidPort => if zh {
+                "端口号无效或重复，请提供 1–65535 之间的端口。"
+            } else {
+                "Port is missing, duplicated, or outside 1–65535."
+            }
+            .to_owned(),
+            Self::MissingUserOrHost => if zh {
+                "请提供完整的用户名和主机名（例如 ssh://user@host:2222 或 ssh -p 2200 user@host）。"
+            } else {
+                "Provide both user and host (for example ssh://user@host:2222 or ssh -p 2200 user@host)."
+            }
+            .to_owned(),
+            Self::ConflictingUser => if zh {
+                "-l 指定的用户名与 user@host 不一致，请只保留一个用户名。"
+            } else {
+                "Conflicting usernames given via -l and user@host."
+            }
+            .to_owned(),
         }
-        port.parse::<u16>().ok().filter(|port| *port != 0)
-    };
+    }
+}
+
+/// Detailed result of parsing a quick-connect bar / command string (R6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickTargetParse {
+    /// Ordinary search text, not an SSH quick-connect string.
+    NotQuickTarget,
+    /// Parsed safely into a temporary SSH target.
+    Valid(QuickTarget),
+    /// Looks like an explicit `ssh` / `ssh://` command but failed safety or syntax checks.
+    Rejected(QuickTargetRejectReason),
+}
+
+fn contains_shell_injection(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() || matches!(ch, ';' | '|' | '&' | '`' | '>' | '<' | '"' | '\''))
+        || text.contains("$(")
+}
+
+fn parse_port_strict(port: &str) -> Option<u16> {
+    if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
+fn parse_host_and_optional_port(rest: &str) -> Option<(String, Option<u16>)> {
+    if rest.is_empty() || rest.contains('@') {
+        return None;
+    }
     let (host, port) = if let Some(after_open) = rest.strip_prefix('[') {
         let (host, after_close) = after_open.split_once(']')?;
         if host.is_empty() || !host.contains(':') {
@@ -4121,7 +4262,7 @@ pub fn parse_quick_target(text: &str) -> Option<QuickTarget> {
             (host, None)
         } else {
             let port_str = after_close.strip_prefix(':')?;
-            (host, Some(parse_port(port_str)?))
+            (host, Some(parse_port_strict(port_str)?))
         }
     } else {
         match rest.rsplit_once(':') {
@@ -4129,19 +4270,207 @@ pub fn parse_quick_target(text: &str) -> Option<QuickTarget> {
                 if host.is_empty() {
                     return None;
                 }
-                (host, Some(parse_port(port)?))
+                (host, Some(parse_port_strict(port)?))
             }
             _ => (rest, None),
         }
     };
-    if host.contains('/') || host.contains('[') || host.contains(']') {
+    if host.is_empty()
+        || host.contains('/')
+        || host.contains('[')
+        || host.contains(']')
+        || host.starts_with('-')
+    {
         return None;
     }
-    Some(QuickTarget {
+    Some((host.to_owned(), port))
+}
+
+fn parse_ssh_command_tokens(rest: &str) -> QuickTargetParse {
+    if contains_shell_injection(rest) {
+        return QuickTargetParse::Rejected(QuickTargetRejectReason::ShellInjection);
+    }
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.is_empty() {
+        return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+    }
+    let mut port: Option<u16> = None;
+    let mut flag_user: Option<String> = None;
+    let mut target_token: Option<&str> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if token == "-p" {
+            if port.is_some() || i + 1 >= tokens.len() {
+                return QuickTargetParse::Rejected(QuickTargetRejectReason::InvalidPort);
+            }
+            let Some(parsed) = parse_port_strict(tokens[i + 1]) else {
+                return QuickTargetParse::Rejected(QuickTargetRejectReason::InvalidPort);
+            };
+            port = Some(parsed);
+            i += 2;
+        } else if let Some(inline_port) = token.strip_prefix("-p") {
+            if port.is_some() {
+                return QuickTargetParse::Rejected(QuickTargetRejectReason::InvalidPort);
+            }
+            let Some(parsed) = parse_port_strict(inline_port) else {
+                return QuickTargetParse::Rejected(QuickTargetRejectReason::InvalidPort);
+            };
+            port = Some(parsed);
+            i += 1;
+        } else if token == "-l" {
+            if flag_user.is_some() || i + 1 >= tokens.len() {
+                return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+            }
+            let user = tokens[i + 1];
+            if user.is_empty() || user.starts_with('-') || user.contains('@') {
+                return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+            }
+            flag_user = Some(user.to_owned());
+            i += 2;
+        } else if let Some(inline_user) = token.strip_prefix("-l") {
+            if flag_user.is_some() || inline_user.is_empty() || inline_user.contains('@') {
+                return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+            }
+            flag_user = Some(inline_user.to_owned());
+            i += 1;
+        } else if token.starts_with('-') {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::UnsupportedOption(
+                token.to_owned(),
+            ));
+        } else if target_token.is_none() {
+            target_token = Some(token);
+            i += 1;
+        } else {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::RemoteCommandNotAllowed);
+        }
+    }
+
+    let Some(raw_target) = target_token else {
+        return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+    };
+    let raw_target = if raw_target
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssh://"))
+    {
+        &raw_target[6..]
+    } else {
+        raw_target
+    };
+    let (inline_user, host_part) = match raw_target.split_once('@') {
+        Some((user, rest)) => {
+            if user.is_empty() || rest.is_empty() || rest.contains('@') {
+                return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+            }
+            (Some(user.to_owned()), rest)
+        }
+        None => (None, raw_target),
+    };
+    let user = match (flag_user, inline_user) {
+        (Some(a), Some(b)) if a != b => {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::ConflictingUser);
+        }
+        (Some(u), _) | (None, Some(u)) => u,
+        (None, None) => {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+        }
+    };
+    let Some((host, inline_port)) = parse_host_and_optional_port(host_part) else {
+        return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+    };
+    let final_port = match (port, inline_port) {
+        (Some(_), Some(_)) => {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::InvalidPort);
+        }
+        (Some(p), None) | (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+    QuickTargetParse::Valid(QuickTarget {
+        user,
+        host,
+        port: final_port,
+    })
+}
+
+/// Parses a quick-connect string with strict whitelist validation and explicit
+/// security rejection reasons for malformed or injected `ssh` / `ssh://` strings (R6).
+#[must_use]
+pub fn parse_quick_target_detailed(text: &str) -> QuickTargetParse {
+    let text = text.trim();
+    if text.is_empty() {
+        return QuickTargetParse::NotQuickTarget;
+    }
+    // `ssh ...` command string (requires whitespace immediately after `ssh` so
+    // ordinary search phrases like "ssh测试" stay normal searches).
+    if text
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssh"))
+        && text
+            .as_bytes()
+            .get(3)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        return parse_ssh_command_tokens(&text[3..]);
+    }
+    // Explicit `ssh://...` URI.
+    if text
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssh://"))
+    {
+        if contains_shell_injection(text) {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::ShellInjection);
+        }
+        if text.chars().any(char::is_whitespace) {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::RemoteCommandNotAllowed);
+        }
+        let body = &text[6..];
+        let Some((user, rest)) = body.split_once('@') else {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+        };
+        if user.is_empty() || rest.is_empty() || rest.contains('@') {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::MissingUserOrHost);
+        }
+        if rest.contains('/') {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::RemoteCommandNotAllowed);
+        }
+        let Some((host, port)) = parse_host_and_optional_port(rest) else {
+            return QuickTargetParse::Rejected(QuickTargetRejectReason::InvalidPort);
+        };
+        return QuickTargetParse::Valid(QuickTarget {
+            user: user.to_owned(),
+            host,
+            port,
+        });
+    }
+    // Plain `user@host[:port]` or `user@[ipv6][:port]`.
+    if text.chars().any(char::is_whitespace) || contains_shell_injection(text) {
+        return QuickTargetParse::NotQuickTarget;
+    }
+    let Some((user, rest)) = text.split_once('@') else {
+        return QuickTargetParse::NotQuickTarget;
+    };
+    if user.is_empty() || rest.is_empty() || rest.contains('@') {
+        return QuickTargetParse::NotQuickTarget;
+    }
+    let Some((host, port)) = parse_host_and_optional_port(rest) else {
+        return QuickTargetParse::NotQuickTarget;
+    };
+    QuickTargetParse::Valid(QuickTarget {
         user: user.to_owned(),
-        host: host.to_owned(),
+        host,
         port,
     })
+}
+
+/// Reads `user@host[:port]`, `ssh://user@host[:port]`, `user@[ipv6][:port]`, or a
+/// whitelisted `ssh [-p port] [-l user] [user@]host` string out of what was typed
+/// into the quick-connect bar or command palette (R6).
+#[must_use]
+pub fn parse_quick_target(text: &str) -> Option<QuickTarget> {
+    match parse_quick_target_detailed(text) {
+        QuickTargetParse::Valid(target) => Some(target),
+        QuickTargetParse::NotQuickTarget | QuickTargetParse::Rejected(_) => None,
+    }
 }
 
 /// One group header of the flattened list.

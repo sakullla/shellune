@@ -36,8 +36,9 @@ use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy::{self, Strings, UxStrings};
 use crate::app::hosts::{
     GroupAction, HomeSection, HostList, HostListRow, HostProtocolFilter, HostSessionChoice,
-    HostSort, HostStatusFilter, HostView, QuickTarget, SidebarGroupRow, format_unix,
-    parse_quick_target, ssh_address,
+    HostSort, HostStatusFilter, HostView, QuickTarget, QuickTargetParse, QuickTargetRejectReason,
+    SidebarGroupRow, all_host_tags, format_unix, parse_quick_target, parse_quick_target_detailed,
+    ssh_address,
 };
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Destination;
@@ -301,6 +302,8 @@ struct HostRowView {
     target: SharedString,
     /// The group the host is in, when it is in one and the row has room for it.
     group: Option<SharedString>,
+    /// Multi-tags attached to this SSH host (R6).
+    tags: Vec<SharedString>,
     /// Whether this window already has a session to it.
     open: bool,
     /// When the book last recorded a connection to it, said relatively ("3 hours ago"),
@@ -1126,6 +1129,7 @@ impl ShelluneView {
         !self.hosts.search().trim().is_empty()
             || self.hosts.filter().protocol() != HostProtocolFilter::All
             || self.hosts.filter().status() != HostStatusFilter::Any
+            || self.hosts.filter().tag().is_some()
     }
 
     /// The funnel keeps the keyboard while its menu is open. Tab moves between
@@ -1632,7 +1636,8 @@ impl ShelluneView {
         let group_query_active = !self.hosts.group_query().trim().is_empty();
         let host_narrowing = !self.hosts.search().trim().is_empty()
             || self.hosts.filter().status() != HostStatusFilter::Any
-            || self.hosts.filter().protocol() != HostProtocolFilter::All;
+            || self.hosts.filter().protocol() != HostProtocolFilter::All
+            || self.hosts.filter().tag().is_some();
 
         let list_area = if rows.is_empty() {
             let mut empty_box = div()
@@ -2267,11 +2272,16 @@ impl ShelluneView {
         // empty for no reason (R4, R11).
         let status = self.hosts.filter().status();
         let protocol = self.hosts.filter().protocol();
+        let active_tag = self.hosts.filter().tag().map(str::to_owned);
         let sort_applies = self.hosts.section() != HomeSection::Recent;
         let sort = self.hosts.sort();
         let sort_active = sort_applies && sort != HostSort::Saved;
         let filtered = self.host_filters_active();
-        if status != HostStatusFilter::Any || protocol != HostProtocolFilter::All || sort_active {
+        if status != HostStatusFilter::Any
+            || protocol != HostProtocolFilter::All
+            || active_tag.is_some()
+            || sort_active
+        {
             let mut chips = div()
                 .flex()
                 .flex_none()
@@ -2305,6 +2315,25 @@ impl ShelluneView {
                             this.hosts_cursor = None;
                             this.focus_hosts_search(window, cx);
                         })),
+                );
+            }
+            if let Some(tag) = active_tag {
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                chips = chips.child(
+                    components::chip(
+                        format!("{}: #{tag} ×", ops.host_filter_tag_prefix),
+                        Tone::Accent,
+                        metrics,
+                    )
+                    .id("hosts.filter.tag")
+                    .debug_selector(|| "hosts.filter.tag".to_owned())
+                    .cursor_pointer()
+                    .tooltip(components::tooltip(ops.host_filter_all_tags))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.hosts.set_tag_filter(None);
+                        this.hosts_cursor = None;
+                        this.focus_hosts_search(window, cx);
+                    })),
                 );
             }
             if sort_active {
@@ -2552,6 +2581,7 @@ impl ShelluneView {
 
         let narrowing = self.hosts.filter().status() != HostStatusFilter::Any
             || self.hosts.filter().protocol() != HostProtocolFilter::All
+            || self.hosts.filter().tag().is_some()
             || (self.hosts.section() != HomeSection::Recent
                 && self.hosts.sort() != HostSort::Saved);
         let filter_open = self.home_menu == Some(HomeMenu::Filter);
@@ -2758,6 +2788,47 @@ impl ShelluneView {
                     .p(metrics.scale(spacing::SNUG))
                     .child(row(ux.hosts_protocol_label, protocols))
                     .child(row(ux.hosts_status_label, statuses));
+                let saved_tags = all_host_tags(&self.book);
+                if !saved_tags.is_empty() {
+                    let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                    let active_tag = self.hosts.filter().tag().map(str::to_lowercase);
+                    let mut tags_row = components::segmented(metrics)
+                        .flex_wrap()
+                        .debug_selector(|| "hosts.filter.tags".to_owned());
+                    tags_row = tags_row.child(
+                        components::segment(
+                            ops.host_filter_all_tags,
+                            active_tag.is_none(),
+                            metrics,
+                        )
+                        .id("hosts.filter.tag.all")
+                        .debug_selector(|| "hosts.filter.tag.all".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                window.focus(&this.home_filter_focus);
+                                this.hosts.set_tag_filter(None);
+                                this.hosts_cursor = None;
+                                cx.notify();
+                            },
+                        )),
+                    );
+                    for (t_idx, tag) in saved_tags.into_iter().enumerate() {
+                        let chosen = active_tag.as_deref() == Some(tag.to_lowercase().as_str());
+                        let tag_value = tag.clone();
+                        tags_row = tags_row.child(
+                            components::segment(format!("#{tag}"), chosen, metrics)
+                                .id(SharedString::from(format!("hosts.filter.tag.{t_idx}")))
+                                .debug_selector(move || format!("hosts.filter.tag.{t_idx}"))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    window.focus(&this.home_filter_focus);
+                                    this.hosts.set_tag_filter(Some(tag_value.clone()));
+                                    this.hosts_cursor = None;
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    card = card.child(row(ops.host_tags_label, tags_row));
+                }
                 // The recent view is ordered by when, so it offers no other order.
                 if self.hosts.section() != HomeSection::Recent {
                     let mut sorts = components::segmented(metrics);
@@ -3292,6 +3363,7 @@ impl ShelluneView {
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let ux = copy::ux();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let enter = self.active_hosts_cursor().is_none();
         let action = if empty {
             "hosts.nomatch.connect"
@@ -3299,6 +3371,17 @@ impl ShelluneView {
             "hosts.direct.connect"
         };
         let label = target.label();
+        let effective_port = target.port.unwrap_or(shellune_core::DEFAULT_SSH_PORT);
+        let parsed_fields = format!(
+            "{}: {} · {}: {} · {}: {} — {}",
+            ops.quick_ssh_field_host,
+            target.host,
+            ops.quick_ssh_field_port,
+            effective_port,
+            ops.quick_ssh_field_user,
+            target.user,
+            ops.quick_ssh_preview_hint,
+        );
         components::list_row_frame(
             if enter {
                 ControlState::Selected
@@ -3307,6 +3390,7 @@ impl ShelluneView {
             },
             metrics,
         )
+        .flex_none()
         .id("hosts.direct")
         .debug_selector(|| "hosts.direct".to_owned())
         .cursor_pointer()
@@ -3337,19 +3421,48 @@ impl ShelluneView {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(ux.home_quick_temporary_hint),
+                        .debug_selector(|| "hosts.direct.parsed".to_owned())
+                        .child(SharedString::from(parsed_fields)),
                 ),
         )
         .when(enter, |row| {
             row.child(components::kbd(ux.home_quick_enter, metrics))
         })
         .child(
-            components::compact_button(self.strings().remote_connect, Variant::Primary, metrics)
+            components::compact_button(ops.quick_ssh_confirm, Variant::Primary, metrics)
                 .id(action)
                 .debug_selector(move || action.to_owned()),
         )
+    }
+
+    /// Warning banner shown when an explicit `ssh` / `ssh://` direct string is rejected for safety (R6).
+    fn direct_rejected(&self, reason: &QuickTargetRejectReason) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
+        components::banner(Tone::Warning, metrics)
+            .debug_selector(|| "hosts.direct.rejected".to_owned())
+            .flex_col()
+            .items_start()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(ops.quick_ssh_rejected_title),
+            )
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(SharedString::from(reason.message(locale))),
+            )
     }
 
     /// The list, or what an empty one says.
@@ -3370,9 +3483,13 @@ impl ShelluneView {
                 let shown = list.matched_len();
                 move || format!("hosts.list.{shown}")
             });
-        let body = body.when_some(self.home_direct_target(), |body, target| {
-            body.child(self.direct_preview(target, rows.is_empty(), cx))
-        });
+        let body = match parse_quick_target_detailed(self.hosts.search()) {
+            QuickTargetParse::Valid(target) => {
+                body.child(self.direct_preview(target, rows.is_empty(), cx))
+            }
+            QuickTargetParse::Rejected(reason) => body.child(self.direct_rejected(&reason)),
+            QuickTargetParse::NotQuickTarget => body,
+        };
         let body = body.when(!self.home_welcome_shown(), |body| {
             body.child(self.home_heading(list, &rows))
         });
@@ -3438,6 +3555,7 @@ impl ShelluneView {
             && self.hosts.search().trim().is_empty()
             && self.hosts.filter().status() == HostStatusFilter::Any
             && self.hosts.filter().protocol() == HostProtocolFilter::All
+            && self.hosts.filter().tag().is_none()
             && self.hosts.selected().is_empty()
             && list.total() > 0
             && list.total() < MORE_WAYS_BELOW
@@ -4112,6 +4230,11 @@ impl ShelluneView {
                         group: show_meta
                             .then(|| saved.group_text().map(SharedString::from))
                             .flatten(),
+                        tags: saved
+                            .tags()
+                            .iter()
+                            .map(|tag| SharedString::from(tag.clone()))
+                            .collect(),
                         open: self.host_is_open(host.id),
                         last: recent.as_ref().filter(|_| show_meta).map(|recent| {
                             SharedString::from(copy::relative_time(
@@ -5500,6 +5623,7 @@ fn host_row_element(
                     number,
                     "hosts",
                     host.group.clone(),
+                    &host.tags,
                     last,
                     warnings,
                     query,
@@ -5781,6 +5905,7 @@ fn connection_row_element(
                     number,
                     "hosts.connection",
                     connection.group.clone(),
+                    &[],
                     last,
                     warnings,
                     query,
@@ -6074,16 +6199,18 @@ fn card_warning_badge(
 /// The quiet facts at a card's foot: the group tag and when it was last reached.
 /// Keeping the live-session pill in the card header leaves the footer plenty of room so
 /// neither the group tag nor the relative timestamp is ever clipped by the action bar.
+#[allow(clippy::too_many_arguments)]
 fn card_facts(
     number: usize,
     prefix: &'static str,
     group: Option<SharedString>,
+    tags: &[SharedString],
     last: Option<(SharedString, SharedString)>,
     warnings: Option<AnyElement>,
     query: &str,
     metrics: Metrics,
 ) -> Div {
-    div()
+    let mut facts = div()
         .flex()
         .flex_1()
         .items_center()
@@ -6105,7 +6232,21 @@ fn card_facts(
                 .min_w(metrics.scale(CARD_TAG_MIN_WIDTH))
                 .max_w(metrics.scale(CARD_TAG_MAX_WIDTH))
                 .debug_selector(move || format!("{prefix}.tag.{number}"))
-        }))
+        }));
+    for (tag_idx, tag) in tags.iter().take(2).enumerate() {
+        facts = facts.child(
+            components::tag(SharedString::from(format!("#{tag}")), metrics)
+                .flex_shrink()
+                .max_w(metrics.scale(84.0))
+                .debug_selector(move || format!("{prefix}.host_tag.{number}.{tag_idx}")),
+        );
+    }
+    if tags.len() > 2 {
+        let extra = tags.len() - 2;
+        facts = facts
+            .child(components::tag(SharedString::from(format!("+{extra}")), metrics).flex_none());
+    }
+    facts
         .children(last.map(|(last, exact)| {
             div()
                 .id(SharedString::from(format!("{prefix}.last.{number}")))

@@ -753,6 +753,40 @@ impl ShelluneView {
             });
         }
 
+        // R5, R6: Cross-session command history, custom keyword highlights, and on-demand favorite snippets bar.
+        {
+            let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
+            entries.push(Entry {
+                command: Command::OpenCommandHistory,
+                group: Group::Actions,
+                title: ops.history_title.to_owned(),
+                detail: ops.history_subtitle.to_owned(),
+                shortcut: None,
+                icon: Icon::Clock,
+                current: self.command_history_modal.is_some(),
+            });
+            entries.push(Entry {
+                command: Command::CustomHighlights,
+                group: Group::Actions,
+                title: ops.highlights_title.to_owned(),
+                detail: ops.highlights_desc.to_owned(),
+                shortcut: None,
+                icon: Icon::Sparkle,
+                current: self.custom_highlights_modal.is_some(),
+            });
+            if self.active_pane().is_some() {
+                entries.push(Entry {
+                    command: Command::ToggleSnippetQuickBar,
+                    group: Group::Actions,
+                    title: ops.snippet_quick_bar_toggle.to_owned(),
+                    detail: ops.snippet_quick_bar_title.to_owned(),
+                    shortcut: None,
+                    icon: Icon::Star,
+                    current: self.snippet_quick_bar_open,
+                });
+            }
+        }
+
         // R1: Built-in AI assistant palette entries exist ONLY while ai_enabled is true.
         if self.ai_enabled {
             let ai = copy::ai_for(locale);
@@ -1623,6 +1657,11 @@ impl ShelluneView {
             Command::ToggleMonitorPanel => {
                 self.toggle_side_panel_tab(super::SessionSidePanel::Monitor, cx)
             }
+            Command::OpenCommandHistory => self.open_command_history_modal(cx),
+            Command::CustomHighlights => {
+                self.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx)
+            }
+            Command::ToggleSnippetQuickBar => self.toggle_snippet_quick_bar(cx),
             Command::OpenAiAssistant => self.open_ai_panel(cx),
             Command::AskAiWithSelection => self.ai_attach_active_selection(cx),
             Command::OpenMcpSettings => self.open_mcp_settings(window, cx),
@@ -4476,5 +4515,1441 @@ fn accent_selector(accent: TabAccent) -> &'static str {
         TabAccent::Lime => "lime",
         TabAccent::Orchid => "orchid",
         TabAccent::Clay => "clay",
+    }
+}
+
+// ===========================================================================
+// R5: Device-local Cross-Session Command History Overlay & History Bounds
+// ===========================================================================
+
+/// Host scope filter inside the cross-session command history overlay (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CommandHistoryHostFilter {
+    #[default]
+    All,
+    CurrentHost,
+}
+
+/// Source filter inside the cross-session command history overlay (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CommandHistorySourceFilter {
+    #[default]
+    All,
+    Manual,
+    Automated,
+}
+
+/// Active state of the cross-session command history fuzzy search overlay (R5).
+pub(super) struct CommandHistoryModal {
+    pub(super) search: gpui::Entity<TextField>,
+    pub(super) host_filter: CommandHistoryHostFilter,
+    pub(super) source_filter: CommandHistorySourceFilter,
+    pub(super) selected: usize,
+    pub(super) focus_pending: bool,
+}
+
+// ===========================================================================
+// R5: Custom Keyword Highlight Rules Manager Modal
+// ===========================================================================
+
+/// Active state of the custom keyword highlight rules manager modal (R5).
+pub(super) struct CustomHighlightsModal {
+    pub(super) scope: shellune_core::HighlightScope,
+    pub(super) editing_id: Option<shellune_core::HighlightRuleId>,
+    pub(super) name_field: gpui::Entity<TextField>,
+    pub(super) pattern_field: gpui::Entity<TextField>,
+    pub(super) is_regex: bool,
+    pub(super) case_sensitive: bool,
+    pub(super) color_slot: shellune_core::HighlightColorSlot,
+    pub(super) import_open: bool,
+    pub(super) import_field: gpui::Entity<crate::app::text_area::TextArea>,
+    pub(super) error: Option<String>,
+    pub(super) focus: gpui::FocusHandle,
+}
+
+impl ShelluneView {
+    /// Effective `(min_len, max_len)` character bounds for inline history suggestions (R5).
+    pub(super) fn effective_history_suggest_bounds(&self) -> (usize, usize) {
+        let min_len = self
+            .history_suggest_min_len
+            .unwrap_or(shellune_storage::DEFAULT_HISTORY_SUGGEST_MIN_LEN)
+            .clamp(
+                shellune_storage::MIN_HISTORY_SUGGEST_MIN_LEN,
+                shellune_storage::MAX_HISTORY_SUGGEST_MIN_LEN,
+            ) as usize;
+        let max_len = self
+            .history_suggest_max_len
+            .unwrap_or(shellune_storage::DEFAULT_HISTORY_SUGGEST_MAX_LEN)
+            .clamp(
+                shellune_storage::MIN_HISTORY_SUGGEST_MAX_LEN,
+                shellune_storage::MAX_HISTORY_SUGGEST_MAX_LEN,
+            ) as usize;
+        (min_len.min(max_len), max_len)
+    }
+
+    /// Parses, validates, persists, and broadcasts the inline history suggestion
+    /// length bounds edited on the Terminal settings page (R5).
+    pub(super) fn commit_history_bounds_fields(&mut self, cx: &mut Context<Self>) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let min_raw = self
+            .history_bounds_min_field
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        let max_raw = self
+            .history_bounds_max_field
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        let (Ok(min_val), Ok(max_val)) = (min_raw.parse::<u16>(), max_raw.parse::<u16>()) else {
+            self.history_bounds_error = Some(ops.settings_history_bounds_invalid.to_owned());
+            cx.notify();
+            return;
+        };
+        if !(shellune_storage::MIN_HISTORY_SUGGEST_MIN_LEN
+            ..=shellune_storage::MAX_HISTORY_SUGGEST_MIN_LEN)
+            .contains(&min_val)
+            || !(shellune_storage::MIN_HISTORY_SUGGEST_MAX_LEN
+                ..=shellune_storage::MAX_HISTORY_SUGGEST_MAX_LEN)
+                .contains(&max_val)
+            || min_val > max_val
+        {
+            self.history_bounds_error = Some(ops.settings_history_bounds_invalid.to_owned());
+            cx.notify();
+            return;
+        }
+        self.history_bounds_error = None;
+        self.history_suggest_min_len = Some(min_val);
+        self.history_suggest_max_len = Some(max_val);
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            pane.update(cx, |pane, cx| {
+                pane.set_history_completion_bounds(min_val as usize, max_val as usize, cx);
+            });
+        }
+        self.persist_preferences();
+        self.toast(Tone::Positive, ops.settings_history_bounds_saved, None, cx);
+        cx.notify();
+    }
+
+    /// Resolves `(host_id, host_label)` for a session, used when recording or filtering
+    /// device-local cross-session command history (R5).
+    fn history_identity_for_session(
+        &self,
+        id: SessionId,
+    ) -> (Option<shellune_core::HostId>, String) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        match self.workspace.session(id).map(|s| s.kind()) {
+            Some(SessionKind::Remote { host }) => {
+                let label = self
+                    .book
+                    .host(*host)
+                    .map(|h| h.name().to_owned())
+                    .or_else(|| {
+                        self.unsaved
+                            .iter()
+                            .find(|(sid, _)| *sid == id)
+                            .map(|(_, h)| h.target())
+                    })
+                    .unwrap_or_else(|| host.to_string());
+                let saved_id = self.book.host(*host).map(|_| *host);
+                (saved_id, label)
+            }
+            Some(SessionKind::Local { .. }) => (None, ops.history_local_shell.to_owned()),
+            _ => {
+                let label = self
+                    .workspace
+                    .session(id)
+                    .map(|s| s.title().to_owned())
+                    .unwrap_or_else(|| ops.history_local_shell.to_owned());
+                (None, label)
+            }
+        }
+    }
+
+    /// Records one completed command from a terminal pane into local `command-history.json` (R5).
+    pub(super) fn record_pane_command_history(
+        &mut self,
+        session_id: SessionId,
+        command: String,
+        automated: bool,
+        cwd: Option<String>,
+        exit_code: Option<i32>,
+        _cx: &mut Context<Self>,
+    ) {
+        let (host_id, host_label) = self.history_identity_for_session(session_id);
+        let source = if !automated {
+            shellune_storage::CommandHistorySource::Manual
+        } else if self.ai_panel.is_streaming() {
+            shellune_storage::CommandHistorySource::Ai
+        } else {
+            shellune_storage::CommandHistorySource::Mcp
+        };
+        let now = crate::app::remote::now_unix();
+        let entry = shellune_storage::CommandHistoryEntry::new(
+            command,
+            host_id,
+            Some(host_label),
+            source,
+            now,
+        )
+        .with_cwd(cwd)
+        .with_exit_code(exit_code);
+        if self.command_history.record(entry) {
+            let _ = self.command_history_store.save(&self.command_history);
+        }
+    }
+
+    /// Opens the device-local cross-session command history fuzzy search overlay (R5).
+    pub(super) fn open_command_history_modal(&mut self, cx: &mut Context<Self>) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let search = cx.new(|cx| {
+            let mut field = TextField::new(ops.history_search_placeholder, cx);
+            field.set_leading_icon(Icon::Search, cx);
+            field.set_clearable(true, cx);
+            field.set_bubbles_vertical_arrows(true);
+            field
+        });
+        cx.observe(&search, |view, _field, cx| {
+            if let Some(modal) = view.command_history_modal.as_mut() {
+                modal.selected = 0;
+            }
+            cx.notify();
+        })
+        .detach();
+        self.command_history_modal = Some(CommandHistoryModal {
+            search,
+            host_filter: CommandHistoryHostFilter::All,
+            source_filter: CommandHistorySourceFilter::All,
+            selected: 0,
+            focus_pending: true,
+        });
+        cx.notify();
+    }
+
+    /// Closes the command history overlay and returns focus to the active terminal (R5).
+    pub(super) fn close_command_history_modal(&mut self, cx: &mut Context<Self>) {
+        if self.command_history_modal.take().is_some() {
+            if self.shows_terminal(self.workspace.destination()) {
+                self.pane_focus_pending = self.active;
+            }
+            cx.notify();
+        }
+    }
+
+    fn command_history_matches(&self, cx: &App) -> Vec<shellune_storage::CommandHistoryEntry> {
+        let Some(modal) = self.command_history_modal.as_ref() else {
+            return Vec::new();
+        };
+        let phrase = modal.search.read(cx).text().to_owned();
+        let host_filter = match modal.host_filter {
+            CommandHistoryHostFilter::All => None,
+            CommandHistoryHostFilter::CurrentHost => {
+                let current_host = self
+                    .active
+                    .map(|id| self.history_identity_for_session(id).0)
+                    .unwrap_or(None);
+                Some(current_host)
+            }
+        };
+        let sources: Option<&[shellune_storage::CommandHistorySource]> = match modal.source_filter {
+            CommandHistorySourceFilter::All => None,
+            CommandHistorySourceFilter::Manual => {
+                Some(&[shellune_storage::CommandHistorySource::Manual])
+            }
+            CommandHistorySourceFilter::Automated => Some(&[
+                shellune_storage::CommandHistorySource::Ai,
+                shellune_storage::CommandHistorySource::Mcp,
+            ]),
+        };
+        self.command_history
+            .query(&phrase, host_filter, sources)
+            .into_iter()
+            .take(100)
+            .cloned()
+            .collect()
+    }
+
+    /// Inserts (or explicitly executes) one selected history command into the active terminal (R5).
+    ///
+    /// Default Enter passes `execute = false`, filling the input line without executing.
+    fn apply_command_history_entry(
+        &mut self,
+        command: String,
+        execute: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        self.command_history_modal = None;
+        let pane = self
+            .shows_terminal(self.workspace.destination())
+            .then(|| self.active_pane().cloned())
+            .flatten();
+        let Some(pane) = pane else {
+            self.toast(Tone::Warning, ops.history_no_terminal, None, cx);
+            cx.notify();
+            return;
+        };
+        self.pane_focus_pending = self.active;
+        let _ = pane.update(cx, |pane, cx| pane.stage_snippet(&command, execute, cx));
+        cx.notify();
+    }
+
+    fn command_history_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        match key {
+            "escape" => {
+                self.close_command_history_modal(cx);
+                cx.stop_propagation();
+            }
+            "up" if !mods.modified() => {
+                let len = self.command_history_matches(cx).len();
+                if let Some(modal) = self.command_history_modal.as_mut()
+                    && len > 0
+                {
+                    modal.selected = if modal.selected == 0 {
+                        len - 1
+                    } else {
+                        modal.selected - 1
+                    };
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "down" if !mods.modified() => {
+                let len = self.command_history_matches(cx).len();
+                if let Some(modal) = self.command_history_modal.as_mut()
+                    && len > 0
+                {
+                    modal.selected = (modal.selected + 1) % len;
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" => {
+                let matches = self.command_history_matches(cx);
+                let selected = self
+                    .command_history_modal
+                    .as_ref()
+                    .map(|m| m.selected)
+                    .unwrap_or(0);
+                if let Some(entry) = matches.get(selected) {
+                    // Enter fills without executing; Shift+Enter / Cmd/Ctrl+Enter executes explicitly.
+                    let execute = mods.shift || mods.platform || mods.control;
+                    self.apply_command_history_entry(entry.command.clone(), execute, cx);
+                    cx.stop_propagation();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Renders the device-local cross-session command history search modal (R5).
+    pub(super) fn command_history_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let (search_field, host_filter, source_filter, selected, focus_pending) = {
+            let modal = self.command_history_modal.as_mut()?;
+            let focus_pending = std::mem::take(&mut modal.focus_pending);
+            (
+                modal.search.clone(),
+                modal.host_filter,
+                modal.source_filter,
+                modal.selected,
+                focus_pending,
+            )
+        };
+        if focus_pending {
+            let handle = search_field.read(cx).focus_handle().clone();
+            window.focus(&handle);
+        }
+        let metrics = self.metrics();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let matches = self.command_history_matches(cx);
+        let clamped_selected = if matches.is_empty() {
+            0
+        } else {
+            selected.min(matches.len() - 1)
+        };
+
+        let host_filters = components::segmented(metrics)
+            .child(
+                components::segment(
+                    ops.history_scope_all,
+                    host_filter == CommandHistoryHostFilter::All,
+                    metrics,
+                )
+                .id("history.scope.all")
+                .debug_selector(|| "history.scope.all".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(modal) = this.command_history_modal.as_mut() {
+                        modal.host_filter = CommandHistoryHostFilter::All;
+                        modal.selected = 0;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                components::segment(
+                    ops.history_scope_current,
+                    host_filter == CommandHistoryHostFilter::CurrentHost,
+                    metrics,
+                )
+                .id("history.scope.current")
+                .debug_selector(|| "history.scope.current".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(modal) = this.command_history_modal.as_mut() {
+                        modal.host_filter = CommandHistoryHostFilter::CurrentHost;
+                        modal.selected = 0;
+                    }
+                    cx.notify();
+                })),
+            );
+
+        let source_filters = components::segmented(metrics)
+            .child(
+                components::segment(
+                    ops.history_source_all,
+                    source_filter == CommandHistorySourceFilter::All,
+                    metrics,
+                )
+                .id("history.source.all")
+                .debug_selector(|| "history.source.all".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(modal) = this.command_history_modal.as_mut() {
+                        modal.source_filter = CommandHistorySourceFilter::All;
+                        modal.selected = 0;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                components::segment(
+                    ops.history_source_manual,
+                    source_filter == CommandHistorySourceFilter::Manual,
+                    metrics,
+                )
+                .id("history.source.manual")
+                .debug_selector(|| "history.source.manual".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(modal) = this.command_history_modal.as_mut() {
+                        modal.source_filter = CommandHistorySourceFilter::Manual;
+                        modal.selected = 0;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                components::segment(
+                    ops.history_source_automated,
+                    source_filter == CommandHistorySourceFilter::Automated,
+                    metrics,
+                )
+                .id("history.source.automated")
+                .debug_selector(|| "history.source.automated".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(modal) = this.command_history_modal.as_mut() {
+                        modal.source_filter = CommandHistorySourceFilter::Automated;
+                        modal.selected = 0;
+                    }
+                    cx.notify();
+                })),
+            );
+
+        let mut list = div()
+            .id("history.list")
+            .debug_selector(|| "history.list".to_owned())
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .max_h(metrics.scale(320.0))
+            .overflow_y_scroll();
+
+        if matches.is_empty() {
+            list = list.child(
+                div()
+                    .p(metrics.scale(spacing::BASE))
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(colors::TEXT_MUTED))
+                    .debug_selector(|| "history.empty".to_owned())
+                    .child(if self.command_history.is_empty() {
+                        ops.history_empty
+                    } else {
+                        ops.history_no_match
+                    }),
+            );
+        } else {
+            for (idx, entry) in matches.into_iter().enumerate() {
+                let is_selected = idx == clamped_selected;
+                let source_label = match entry.source {
+                    shellune_storage::CommandHistorySource::Manual => ops.history_source_manual,
+                    shellune_storage::CommandHistorySource::Ai => ops.history_source_ai,
+                    shellune_storage::CommandHistorySource::Mcp => ops.history_source_mcp,
+                };
+                let host_label = entry
+                    .host_label
+                    .clone()
+                    .unwrap_or_else(|| ops.history_local_shell.to_owned());
+                let cmd_insert = entry.command.clone();
+                let cmd_run = entry.command.clone();
+                let preview = body_preview(&entry.command, 96);
+                list = list.child(
+                    components::list_row_frame(
+                        if is_selected {
+                            components::ControlState::Selected
+                        } else {
+                            components::ControlState::Resting
+                        },
+                        metrics,
+                    )
+                    .id(SharedString::from(format!("history.row.{idx}")))
+                    .debug_selector(move || format!("history.row.{idx}"))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.apply_command_history_entry(cmd_insert.clone(), false, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(crate::app::terminal::monospace_family())
+                                    .text_size(metrics.label_size())
+                                    .text_color(theme::swatch(colors::TEXT_PRIMARY))
+                                    .child(SharedString::from(preview)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(colors::TEXT_MUTED))
+                                    .child(SharedString::from(host_label))
+                                    .child(components::chip(
+                                        source_label,
+                                        if entry.source.is_automated() {
+                                            Tone::Accent
+                                        } else {
+                                            Tone::Neutral
+                                        },
+                                        metrics,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        components::compact_button(ops.history_run, Variant::Ghost, metrics)
+                            .id(SharedString::from(format!("history.run.{idx}")))
+                            .debug_selector(move || format!("history.run.{idx}"))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.apply_command_history_entry(cmd_run.clone(), true, cx);
+                            })),
+                    ),
+                );
+            }
+        }
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::TIGHT))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.command_history_key(event, cx);
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "history.search".to_owned())
+                    .child(search_field),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(host_filters)
+                    .child(source_filters),
+            )
+            .child(list);
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(colors::TEXT_MUTED))
+                    .child(ops.history_hints),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .when(!self.command_history.is_empty(), |row| {
+                        row.child(
+                            components::compact_button(ops.history_clear, Variant::Ghost, metrics)
+                                .id("history.clear")
+                                .debug_selector(|| "history.clear".to_owned())
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.command_history.clear();
+                                    let _ = this.command_history_store.save(&this.command_history);
+                                    let ops = copy::terminal_ops_ux::terminal_ops_ux_for(
+                                        this.workspace.locale(),
+                                    );
+                                    this.toast(Tone::Neutral, ops.history_cleared, None, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        components::compact_button(
+                            self.strings().files_cancel,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("history.close")
+                        .debug_selector(|| "history.close".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.close_command_history_modal(cx);
+                            },
+                        )),
+                    ),
+            );
+
+        let (header, subtitle) = self.modal_header(
+            Some(Icon::Clock),
+            ops.history_title.to_owned(),
+            Some(ops.history_subtitle.to_owned()),
+            "history.close_x",
+            cx,
+            |view, cx| view.close_command_history_modal(cx),
+        );
+        Some(self.modal(
+            window,
+            "command.history",
+            660.0,
+            ModalContent {
+                header,
+                subtitle,
+                body: body.into_any_element(),
+                footer: Some(footer),
+            },
+        ))
+    }
+
+    /// Opens the custom keyword highlight rules manager modal (R5).
+    pub(super) fn open_custom_highlights_modal(
+        &mut self,
+        scope: shellune_core::HighlightScope,
+        cx: &mut Context<Self>,
+    ) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let name_field = cx.new(|cx| TextField::new(ops.highlights_name_placeholder, cx));
+        let pattern_field = cx.new(|cx| TextField::new(ops.highlights_pattern_placeholder, cx));
+        let import_field = cx.new(|cx| {
+            let mut area = crate::app::text_area::TextArea::new("", px(120.0), cx);
+            area.set_placeholder(ops.highlights_import_placeholder, cx);
+            area.set_monospace(true, cx);
+            area
+        });
+        cx.observe(&name_field, |_v, _f, cx| cx.notify()).detach();
+        cx.observe(&pattern_field, |_v, _f, cx| cx.notify())
+            .detach();
+        cx.observe(&import_field, |_v, _f, cx| cx.notify()).detach();
+        self.custom_highlights_modal = Some(CustomHighlightsModal {
+            scope,
+            editing_id: None,
+            name_field,
+            pattern_field,
+            is_regex: false,
+            case_sensitive: false,
+            color_slot: shellune_core::HighlightColorSlot::Yellow,
+            import_open: false,
+            import_field,
+            error: None,
+            focus: cx.focus_handle(),
+        });
+        cx.notify();
+    }
+
+    /// Closes the custom keyword highlight rules manager modal (R5).
+    pub(super) fn close_custom_highlights_modal(&mut self, cx: &mut Context<Self>) {
+        if self.custom_highlights_modal.take().is_some() {
+            if self.shows_terminal(self.workspace.destination()) {
+                self.pane_focus_pending = self.active;
+            }
+            cx.notify();
+        }
+    }
+
+    fn custom_rules_for_scope(
+        &self,
+        scope: shellune_core::HighlightScope,
+        cx: &App,
+    ) -> Vec<shellune_core::CustomHighlightRule> {
+        match scope {
+            shellune_core::HighlightScope::Global => self.custom_highlight_rules.clone(),
+            shellune_core::HighlightScope::Session => self
+                .active_pane()
+                .map(|pane| pane.read(cx).session_custom_highlight_rules().to_vec())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn commit_custom_rules_for_scope(
+        &mut self,
+        scope: shellune_core::HighlightScope,
+        next: Vec<shellune_core::CustomHighlightRule>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let compiled = shellune_terminal::CompiledCustomRules::compile(&next)
+            .map_err(|err| err.to_string())?;
+        let compiled = std::sync::Arc::new(compiled);
+        match scope {
+            shellune_core::HighlightScope::Global => {
+                self.custom_highlight_rules = next;
+                self.compiled_global_highlights = std::sync::Arc::clone(&compiled);
+                for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+                    let shared = std::sync::Arc::clone(&compiled);
+                    pane.update(cx, |pane, cx| {
+                        pane.set_global_custom_highlights(shared, cx);
+                    });
+                }
+                self.persist_preferences();
+            }
+            shellune_core::HighlightScope::Session => {
+                let Some(pane) = self.active_pane().cloned() else {
+                    let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                    return Err(ops.highlights_no_session.to_owned());
+                };
+                pane.update(cx, |pane, cx| {
+                    pane.set_session_custom_highlights(next, compiled, cx);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn save_custom_highlight_form(&mut self, cx: &mut Context<Self>) {
+        let Some((scope, editing_id, name, pattern, is_regex, case_sensitive, color_slot)) =
+            self.custom_highlights_modal.as_ref().map(|modal| {
+                (
+                    modal.scope,
+                    modal.editing_id,
+                    modal.name_field.read(cx).text().to_owned(),
+                    modal.pattern_field.read(cx).text().to_owned(),
+                    modal.is_regex,
+                    modal.case_sensitive,
+                    modal.color_slot,
+                )
+            })
+        else {
+            return;
+        };
+        let mut next = self.custom_rules_for_scope(scope, cx);
+        let mut rule = match shellune_core::CustomHighlightRule::new(
+            name, pattern, is_regex, color_slot, scope,
+        ) {
+            Ok(rule) => rule,
+            Err(err) => {
+                if let Some(modal) = self.custom_highlights_modal.as_mut() {
+                    modal.error = Some(err.to_string());
+                }
+                cx.notify();
+                return;
+            }
+        };
+        rule.case_sensitive = case_sensitive;
+        if let Err(err) = shellune_terminal::validate_custom_highlight_rule(&rule) {
+            if let Some(modal) = self.custom_highlights_modal.as_mut() {
+                modal.error = Some(err.to_string());
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(edit_id) = editing_id {
+            rule.id = edit_id;
+            if let Some(existing) = next.iter_mut().find(|r| r.id == edit_id) {
+                rule.enabled = existing.enabled;
+                *existing = rule;
+            } else {
+                next.push(rule);
+            }
+        } else {
+            next.push(rule);
+        }
+        match self.commit_custom_rules_for_scope(scope, next, cx) {
+            Ok(()) => {
+                if let Some(modal) = self.custom_highlights_modal.as_mut() {
+                    modal.editing_id = None;
+                    modal.error = None;
+                    modal.name_field.update(cx, |f, cx| f.set_text("", cx));
+                    modal.pattern_field.update(cx, |f, cx| f.set_text("", cx));
+                }
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                self.toast(Tone::Positive, ops.highlights_saved_toast, None, cx);
+            }
+            Err(reason) => {
+                if let Some(modal) = self.custom_highlights_modal.as_mut() {
+                    modal.error = Some(reason);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_custom_highlight_rule(
+        &mut self,
+        scope: shellune_core::HighlightScope,
+        id: shellune_core::HighlightRuleId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.custom_rules_for_scope(scope, cx);
+        if let Some(rule) = next.iter_mut().find(|r| r.id == id) {
+            rule.enabled = !rule.enabled;
+        }
+        if let Err(reason) = self.commit_custom_rules_for_scope(scope, next, cx)
+            && let Some(modal) = self.custom_highlights_modal.as_mut()
+        {
+            modal.error = Some(reason);
+        }
+        cx.notify();
+    }
+
+    fn delete_custom_highlight_rule(
+        &mut self,
+        scope: shellune_core::HighlightScope,
+        id: shellune_core::HighlightRuleId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.custom_rules_for_scope(scope, cx);
+        next.retain(|r| r.id != id);
+        if let Err(reason) = self.commit_custom_rules_for_scope(scope, next, cx)
+            && let Some(modal) = self.custom_highlights_modal.as_mut()
+        {
+            modal.error = Some(reason);
+        }
+        cx.notify();
+    }
+
+    fn export_custom_highlight_rules(
+        &mut self,
+        scope: shellune_core::HighlightScope,
+        cx: &mut Context<Self>,
+    ) {
+        let rules = self.custom_rules_for_scope(scope, cx);
+        match shellune_core::export_custom_highlight_rules_json(&rules) {
+            Ok(json) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(json));
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                self.toast(Tone::Positive, ops.highlights_exported_toast, None, cx);
+            }
+            Err(err) => {
+                if let Some(modal) = self.custom_highlights_modal.as_mut() {
+                    modal.error = Some(err.to_string());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn import_custom_highlight_rules(&mut self, cx: &mut Context<Self>) {
+        let Some((scope, raw)) = self
+            .custom_highlights_modal
+            .as_ref()
+            .map(|modal| (modal.scope, modal.import_field.read(cx).text().to_owned()))
+        else {
+            return;
+        };
+        let mut imported = match shellune_core::import_custom_highlight_rules_json(&raw) {
+            Ok(rules) => rules,
+            Err(err) => {
+                if let Some(modal) = self.custom_highlights_modal.as_mut() {
+                    modal.error = Some(err.to_string());
+                }
+                cx.notify();
+                return;
+            }
+        };
+        for rule in &mut imported {
+            rule.scope = scope;
+        }
+        let count = imported.len();
+        match self.commit_custom_rules_for_scope(scope, imported, cx) {
+            Ok(()) => {
+                if let Some(modal) = self.custom_highlights_modal.as_mut() {
+                    modal.import_open = false;
+                    modal.error = None;
+                    modal
+                        .import_field
+                        .update(cx, |area, cx| area.replace_all("", cx));
+                }
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                self.toast(
+                    Tone::Positive,
+                    copy::fill(
+                        ops.highlights_imported_toast,
+                        &[("count", &count.to_string())],
+                    ),
+                    None,
+                    cx,
+                );
+            }
+            Err(reason) => {
+                if let Some(modal) = self.custom_highlights_modal.as_mut() {
+                    modal.error = Some(reason);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Renders the custom keyword highlight rules manager modal (R5).
+    pub(super) fn custom_highlights_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let modal = self.custom_highlights_modal.as_ref()?;
+        let metrics = self.metrics();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let scope = modal.scope;
+        let has_session = self.active_pane().is_some();
+        let rules = self.custom_rules_for_scope(scope, cx);
+
+        let scope_tabs = components::segmented(metrics)
+            .child(
+                components::segment(
+                    ops.highlights_scope_global,
+                    scope == shellune_core::HighlightScope::Global,
+                    metrics,
+                )
+                .id("highlights.scope.global")
+                .debug_selector(|| "highlights.scope.global".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                        modal.scope = shellune_core::HighlightScope::Global;
+                        modal.editing_id = None;
+                        modal.error = None;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                components::segment(
+                    ops.highlights_scope_session,
+                    scope == shellune_core::HighlightScope::Session,
+                    metrics,
+                )
+                .id("highlights.scope.session")
+                .debug_selector(|| "highlights.scope.session".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                        modal.scope = shellune_core::HighlightScope::Session;
+                        modal.editing_id = None;
+                        modal.error = None;
+                    }
+                    cx.notify();
+                })),
+            );
+
+        let mut list = div()
+            .id("highlights.list")
+            .debug_selector(|| "highlights.list".to_owned())
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .max_h(metrics.scale(200.0))
+            .overflow_y_scroll();
+
+        if scope == shellune_core::HighlightScope::Session && !has_session {
+            list = list.child(
+                div()
+                    .p(metrics.scale(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(colors::TEXT_MUTED))
+                    .child(ops.highlights_no_session),
+            );
+        } else if rules.is_empty() {
+            list = list.child(
+                div()
+                    .p(metrics.scale(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(colors::TEXT_MUTED))
+                    .debug_selector(|| "highlights.empty".to_owned())
+                    .child(match scope {
+                        shellune_core::HighlightScope::Global => ops.highlights_empty_global,
+                        shellune_core::HighlightScope::Session => ops.highlights_empty_session,
+                    }),
+            );
+        } else {
+            for (idx, rule) in rules.into_iter().enumerate() {
+                let rule_id = rule.id;
+                let rule_clone = rule.clone();
+                let mode_badge = if rule.is_regex {
+                    ops.highlights_mode_regex
+                } else {
+                    ops.highlights_mode_literal
+                };
+                let color_label = match rule.color_slot {
+                    shellune_core::HighlightColorSlot::Red => ops.highlights_color_red,
+                    shellune_core::HighlightColorSlot::Yellow => ops.highlights_color_yellow,
+                    shellune_core::HighlightColorSlot::Green => ops.highlights_color_green,
+                    shellune_core::HighlightColorSlot::Blue => ops.highlights_color_blue,
+                    shellune_core::HighlightColorSlot::Magenta => ops.highlights_color_magenta,
+                    shellune_core::HighlightColorSlot::Cyan => ops.highlights_color_cyan,
+                };
+                list = list.child(
+                    components::list_row_frame(components::ControlState::Resting, metrics)
+                        .debug_selector(move || format!("highlights.row.{idx}"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(metrics.scale(spacing::HALF))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(metrics.label_size())
+                                                .text_color(theme::swatch(colors::TEXT_PRIMARY))
+                                                .child(SharedString::from(rule.name)),
+                                        )
+                                        .child(components::chip(mode_badge, Tone::Neutral, metrics))
+                                        .child(components::chip(
+                                            color_label,
+                                            Tone::Accent,
+                                            metrics,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(crate::app::terminal::monospace_family())
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(colors::TEXT_SECONDARY))
+                                        .child(SharedString::from(rule.pattern)),
+                                ),
+                        )
+                        .child(
+                            components::switch(rule.enabled, metrics)
+                                .id(SharedString::from(format!("highlights.toggle.{idx}")))
+                                .debug_selector(move || format!("highlights.toggle.{idx}"))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |view, _event, _window, cx| {
+                                    view.toggle_custom_highlight_rule(scope, rule_id, cx);
+                                })),
+                        )
+                        .child(
+                            components::compact_button(
+                                ops.highlights_edit,
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id(SharedString::from(format!("highlights.edit.{idx}")))
+                            .debug_selector(move || format!("highlights.edit.{idx}"))
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                                        modal.editing_id = Some(rule_clone.id);
+                                        modal.is_regex = rule_clone.is_regex;
+                                        modal.case_sensitive = rule_clone.case_sensitive;
+                                        modal.color_slot = rule_clone.color_slot;
+                                        modal.error = None;
+                                        modal
+                                            .name_field
+                                            .update(cx, |f, cx| f.set_text(&rule_clone.name, cx));
+                                        modal.pattern_field.update(cx, |f, cx| {
+                                            f.set_text(&rule_clone.pattern, cx)
+                                        });
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            components::compact_button(
+                                ops.highlights_delete,
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id(SharedString::from(format!("highlights.delete.{idx}")))
+                            .debug_selector(move || format!("highlights.delete.{idx}"))
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    this.delete_custom_highlight_rule(scope, rule_id, cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+        }
+
+        let mode_picker = components::segmented(metrics)
+            .child(
+                components::segment(ops.highlights_mode_literal, !modal.is_regex, metrics)
+                    .id("highlights.mode.literal")
+                    .debug_selector(|| "highlights.mode.literal".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                            modal.is_regex = false;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                components::segment(ops.highlights_mode_regex, modal.is_regex, metrics)
+                    .id("highlights.mode.regex")
+                    .debug_selector(|| "highlights.mode.regex".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                            modal.is_regex = true;
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        let mut color_picker = components::segmented(metrics).flex_wrap();
+        for slot in shellune_core::HighlightColorSlot::ALL {
+            let label = match slot {
+                shellune_core::HighlightColorSlot::Red => ops.highlights_color_red,
+                shellune_core::HighlightColorSlot::Yellow => ops.highlights_color_yellow,
+                shellune_core::HighlightColorSlot::Green => ops.highlights_color_green,
+                shellune_core::HighlightColorSlot::Blue => ops.highlights_color_blue,
+                shellune_core::HighlightColorSlot::Magenta => ops.highlights_color_magenta,
+                shellune_core::HighlightColorSlot::Cyan => ops.highlights_color_cyan,
+            };
+            color_picker = color_picker.child(
+                components::segment(label, modal.color_slot == slot, metrics)
+                    .id(SharedString::from(format!(
+                        "highlights.color.{}",
+                        slot.as_str()
+                    )))
+                    .debug_selector(move || format!("highlights.color.{}", slot.as_str()))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                            modal.color_slot = slot;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::TIGHT))
+            .track_focus(&modal.focus)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(scope_tabs)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.scale(spacing::HALF))
+                            .child(
+                                components::compact_button(
+                                    ops.highlights_export_json,
+                                    Variant::Secondary,
+                                    metrics,
+                                )
+                                .id("highlights.export")
+                                .debug_selector(|| "highlights.export".to_owned())
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        this.export_custom_highlight_rules(scope, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                components::compact_button(
+                                    ops.highlights_import_json,
+                                    Variant::Secondary,
+                                    metrics,
+                                )
+                                .id("highlights.import.toggle")
+                                .debug_selector(|| "highlights.import.toggle".to_owned())
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                                            modal.import_open = !modal.import_open;
+                                            modal.error = None;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(list);
+
+        if modal.import_open {
+            body = body.child(
+                components::inline_form(Tone::Accent, metrics)
+                    .debug_selector(|| "highlights.import.form".to_owned())
+                    .child(modal.import_field.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(
+                                components::compact_button(
+                                    ops.highlights_cancel,
+                                    Variant::Ghost,
+                                    metrics,
+                                )
+                                .id("highlights.import.cancel")
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                                            modal.import_open = false;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                components::compact_button(
+                                    ops.highlights_import_apply,
+                                    Variant::Primary,
+                                    metrics,
+                                )
+                                .id("highlights.import.apply")
+                                .debug_selector(|| "highlights.import.apply".to_owned())
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.import_custom_highlight_rules(cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        } else if scope == shellune_core::HighlightScope::Global || has_session {
+            body = body.child(
+                components::inline_form(Tone::Neutral, metrics)
+                    .debug_selector(|| "highlights.form".to_owned())
+                    .child(
+                        components::form_row(metrics)
+                            .child(components::form_field(
+                                ops.highlights_name_label,
+                                div()
+                                    .debug_selector(|| "highlights.field.name".to_owned())
+                                    .child(modal.name_field.clone()),
+                                1.0,
+                                components::FORM_FIELD_MIN_WIDTH,
+                                metrics,
+                            ))
+                            .child(components::form_field(
+                                ops.highlights_pattern_label,
+                                div()
+                                    .debug_selector(|| "highlights.field.pattern".to_owned())
+                                    .child(modal.pattern_field.clone()),
+                                1.4,
+                                components::FORM_FIELD_MIN_WIDTH,
+                                metrics,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(mode_picker)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(metrics.scale(spacing::HALF))
+                                    .child(
+                                        div()
+                                            .text_size(metrics.caption_size())
+                                            .text_color(theme::swatch(colors::TEXT_SECONDARY))
+                                            .child(ops.highlights_case_sensitive),
+                                    )
+                                    .child(self.switch_control(
+                                        "highlights.case_sensitive",
+                                        modal.case_sensitive,
+                                        cx,
+                                        |view, on, cx| {
+                                            if let Some(modal) =
+                                                view.custom_highlights_modal.as_mut()
+                                            {
+                                                modal.case_sensitive = on;
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .child(components::form_label(ops.highlights_color_label, metrics))
+                            .child(color_picker),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(
+                                components::compact_button(
+                                    if modal.editing_id.is_some() {
+                                        ops.highlights_save
+                                    } else {
+                                        ops.highlights_add
+                                    },
+                                    Variant::Primary,
+                                    metrics,
+                                )
+                                .id("highlights.save")
+                                .debug_selector(|| "highlights.save".to_owned())
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.save_custom_highlight_form(cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(error) = modal.error.as_ref() {
+            body = body.child(
+                components::banner(Tone::Danger, metrics)
+                    .debug_selector(|| "highlights.error".to_owned())
+                    .child(SharedString::from(error.clone())),
+            );
+        }
+
+        let footer = div().flex().justify_end().w_full().child(
+            components::compact_button(self.strings().files_cancel, Variant::Secondary, metrics)
+                .id("highlights.close")
+                .debug_selector(|| "highlights.close".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.close_custom_highlights_modal(cx);
+                })),
+        );
+
+        let (header, subtitle) = self.modal_header(
+            Some(Icon::Sparkle),
+            ops.highlights_title.to_owned(),
+            Some(ops.highlights_desc.to_owned()),
+            "highlights.close_x",
+            cx,
+            |view, cx| view.close_custom_highlights_modal(cx),
+        );
+        Some(self.modal(
+            window,
+            "custom.highlights",
+            660.0,
+            ModalContent {
+                header,
+                subtitle,
+                body: body.into_any_element(),
+                footer: Some(footer),
+            },
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Test helpers for T8 features
+    // -----------------------------------------------------------------------
+
+    #[cfg(test)]
+    pub fn open_command_history_for_test(&mut self, cx: &mut Context<Self>) {
+        self.open_command_history_modal(cx);
+    }
+
+    #[cfg(test)]
+    pub fn command_history_entries_for_test(&self) -> Vec<shellune_storage::CommandHistoryEntry> {
+        self.command_history.entries().to_vec()
+    }
+
+    #[cfg(test)]
+    pub fn record_command_history_for_test(
+        &mut self,
+        entry: shellune_storage::CommandHistoryEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.command_history.record(entry) {
+            let _ = self.command_history_store.save(&self.command_history);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn open_custom_highlights_for_test(
+        &mut self,
+        scope: shellune_core::HighlightScope,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_custom_highlights_modal(scope, cx);
+    }
+
+    #[cfg(test)]
+    pub fn custom_highlight_rules_for_test(&self) -> Vec<shellune_core::CustomHighlightRule> {
+        self.custom_highlight_rules.clone()
+    }
+
+    #[cfg(test)]
+    pub fn toggle_snippet_quick_bar_for_test(&mut self, cx: &mut Context<Self>) {
+        self.toggle_snippet_quick_bar(cx);
+    }
+
+    #[cfg(test)]
+    pub fn snippet_quick_bar_open_for_test(&self) -> bool {
+        self.snippet_quick_bar_open
+    }
+
+    #[cfg(test)]
+    pub fn command_history_visible_count_for_test(&self, cx: &App) -> usize {
+        self.command_history_matches(cx).len()
+    }
+
+    #[cfg(test)]
+    pub fn custom_highlights_error_for_test(&self) -> Option<String> {
+        self.custom_highlights_modal
+            .as_ref()
+            .and_then(|modal| modal.error.clone())
+    }
+
+    #[cfg(test)]
+    pub fn history_bounds_error_for_test(&self) -> Option<String> {
+        self.history_bounds_error.clone()
     }
 }

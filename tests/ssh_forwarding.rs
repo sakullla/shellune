@@ -107,7 +107,7 @@ fn wait_settled(link: &mut ForwardLink) -> ForwardEvent {
     loop {
         for event in link.drain() {
             match event {
-                ForwardEvent::AttemptFailed { .. } => {}
+                ForwardEvent::AttemptFailed { .. } | ForwardEvent::Stats { .. } => {}
                 other => return other,
             }
         }

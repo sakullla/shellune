@@ -49500,13 +49500,14 @@ fn t4_side_panel_tabs_keep_the_ai_draft_and_the_note_editor_and_close_to_the_ter
     assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
     assert!(terminal_focused(cx));
 
-    // Disabling Notes in a fresh window omits the tabs completely.
+    // Disabling Notes and Monitor in a fresh window omits the tabs completely.
     drop(view);
     let (view2, cx2) = remote_view(app_cx);
     let _session2 = live_remote(cx2, &view2);
     cx2.update(|_window, app| {
         view2.update(app, |view, cx| {
             view.set_notes_enabled(false, cx);
+            view.set_monitor_enabled_for_test(false, cx);
             view.open_ai_panel(cx);
         });
     });
@@ -68122,6 +68123,7 @@ mod sftp_ux;
 mod shell_chrome_ux;
 mod tabs_panes_ux;
 mod terminal_linkage_ux;
+mod terminal_ops_ux;
 mod terminal_pane_ux;
 mod tool_policy_ux;
 

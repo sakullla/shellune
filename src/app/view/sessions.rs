@@ -531,6 +531,9 @@ impl ShelluneView {
                 let terminal = self.pane_for(id).is_some();
                 if terminal {
                     items.push(MoreAction::InsertSnippet);
+                    items.push(MoreAction::ToggleSnippetQuickBar);
+                    items.push(MoreAction::CommandHistory);
+                    items.push(MoreAction::CustomHighlights);
                 }
                 items.extend([MoreAction::Snippets, MoreAction::Batch]);
                 if self.monitor_available_for(id) {
@@ -623,6 +626,24 @@ impl ShelluneView {
                 "session.more.bar_snippets",
                 Icon::Play,
             ),
+            MoreAction::ToggleSnippetQuickBar => (
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale())
+                    .snippet_quick_bar_toggle,
+                "session.more.snippet_quick_bar",
+                Icon::Star,
+            ),
+            MoreAction::CommandHistory => (
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale())
+                    .history_open_menu,
+                "session.more.command_history",
+                Icon::Clock,
+            ),
+            MoreAction::CustomHighlights => (
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale())
+                    .highlights_menu_entry,
+                "session.more.custom_highlights",
+                Icon::Sparkle,
+            ),
             MoreAction::Snippets => (
                 redesign.manage_snippets,
                 "session.more.snippets",
@@ -707,6 +728,11 @@ impl ShelluneView {
             MoreAction::GlobalForwards => self.open_global_forwards(window, cx),
             MoreAction::Transfers => self.open_tool(super::shell::Tool::Transfers, cx),
             MoreAction::InsertSnippet => self.open_snippet_picker_for(id, cx),
+            MoreAction::ToggleSnippetQuickBar => self.toggle_snippet_quick_bar(cx),
+            MoreAction::CommandHistory => self.open_command_history_modal(cx),
+            MoreAction::CustomHighlights => {
+                self.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx)
+            }
             MoreAction::Snippets => self.open_snippets(false, cx),
             MoreAction::Batch => self.open_batch_tool(cx),
             MoreAction::Monitor => {
@@ -1267,6 +1293,9 @@ enum MoreAction {
     GlobalForwards,
     Transfers,
     InsertSnippet,
+    ToggleSnippetQuickBar,
+    CommandHistory,
+    CustomHighlights,
     Snippets,
     Batch,
     Monitor,

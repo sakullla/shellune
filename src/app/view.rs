@@ -37,6 +37,7 @@ use shellune_storage::{
 };
 use shellune_terminal::GridSize;
 
+use self::overlays::{CommandHistoryModal, CustomHighlightsModal};
 use crate::app::actions::{
     CloseActiveTab, CycleTextSize, DismissNotice, FilesDownload, FilesUpload, FocusPaneDown,
     FocusPaneLeft, FocusPaneRight, FocusPaneUp, GoToForwards, GoToHosts, GoToLocalShells,
@@ -1327,6 +1328,8 @@ pub struct ShelluneView {
     snippets: SnippetLibrary,
     /// The manager of those commands: its editor, its deletion question and its row.
     snippet_panel: SnippetsPanel,
+    /// On-demand collapsible "Favorite Snippets" quick bar in terminal view (default closed, R6).
+    snippet_quick_bar_open: bool,
     /// Independent R1 toggle for Runbook Notes (defaults to `true`, device-local).
     notes_enabled: bool,
     /// Independent R1 toggle for Built-in AI Assistant (defaults to `true`, device-local).
@@ -1355,6 +1358,28 @@ pub struct ShelluneView {
         std::sync::Arc<std::sync::Mutex<Option<shellune_terminal::ShellIntegration>>>,
     /// The external editor field on the terminal settings page (R6).
     external_editor_field: Entity<TextField>,
+    /// Device-local cross-session command history store (`command-history.json`, R5).
+    command_history_store: shellune_storage::CommandHistoryStore,
+    /// In-memory device-local cross-session command history book (R5).
+    command_history: shellune_storage::CommandHistoryBook,
+    /// Active cross-session command history fuzzy search overlay (R5).
+    command_history_modal: Option<CommandHistoryModal>,
+    /// Configured minimum command length for inline history suggestions (R5, device-local).
+    history_suggest_min_len: Option<u16>,
+    /// Configured maximum command length for inline history suggestions (R5, device-local).
+    history_suggest_max_len: Option<u16>,
+    /// Settings input for inline history suggestion minimum length (R5).
+    history_bounds_min_field: Entity<TextField>,
+    /// Settings input for inline history suggestion maximum length (R5).
+    history_bounds_max_field: Entity<TextField>,
+    /// Inline validation error for history suggestion bounds in Terminal settings (R5).
+    history_bounds_error: Option<String>,
+    /// Device-local global custom terminal keyword highlight rules (R5).
+    custom_highlight_rules: Vec<shellune_core::CustomHighlightRule>,
+    /// Precompiled global custom highlight rules shared across all open terminal panes (R5).
+    compiled_global_highlights: std::sync::Arc<shellune_terminal::CompiledCustomRules>,
+    /// Active custom keyword highlight rules manager modal (R5).
+    custom_highlights_modal: Option<CustomHighlightsModal>,
     /// The allow and deny list fields of the AI action permissions page (R4).
     tool_policy_fields: tool_policy::ToolPolicyFields,
     /// What clicked local paths would have opened, instead of opening them (R6).
@@ -2214,6 +2239,7 @@ struct HostFields {
     port: Entity<TextField>,
     user: Entity<TextField>,
     group: Entity<TextField>,
+    tags: Entity<TextField>,
     identity: Entity<TextField>,
     secret: Entity<TextField>,
     startup: Entity<TextField>,
@@ -2307,6 +2333,7 @@ impl HostFields {
             HostField::Port => &self.port,
             HostField::User => &self.user,
             HostField::Group => &self.group,
+            HostField::Tags => &self.tags,
             HostField::IdentityFile => &self.identity,
             HostField::Secret => &self.secret,
             HostField::StartupCommand => &self.startup,
@@ -2324,6 +2351,7 @@ impl HostFields {
             &self.port,
             &self.user,
             &self.group,
+            &self.tags,
             &self.identity,
             &self.secret,
             &self.startup,
@@ -3933,6 +3961,22 @@ impl ShelluneView {
                 cx,
             )
         });
+        let history_bounds_min_field = cx.new(|cx| {
+            TextField::with_text(
+                "",
+                shellune_storage::DEFAULT_HISTORY_SUGGEST_MIN_LEN.to_string(),
+                cx,
+            )
+        });
+        let history_bounds_max_field = cx.new(|cx| {
+            TextField::with_text(
+                "",
+                shellune_storage::DEFAULT_HISTORY_SUGGEST_MAX_LEN.to_string(),
+                cx,
+            )
+        });
+        let command_history_store = shellune_storage::CommandHistoryStore::at(store.root());
+        let command_history = command_history_store.load().unwrap_or_default();
         let tool_policy_fields = tool_policy::ToolPolicyFields::new(workspace.locale(), cx);
         let terminal_scrollback_field = cx.new(|cx| {
             TextField::with_text(
@@ -4310,6 +4354,7 @@ impl ShelluneView {
             forwards: ForwardCenter::new(),
             snippets: SnippetLibrary::load(snippet_store),
             snippet_panel: SnippetsPanel::new(),
+            snippet_quick_bar_open: false,
             notes_enabled: true,
             ai_enabled: true,
             monitor_prefs: crate::app::monitor::MonitorPrefs::default(),
@@ -4320,6 +4365,19 @@ impl ShelluneView {
             linkage: LinkagePrefs::default(),
             shell_integration: std::sync::Arc::default(),
             external_editor_field,
+            command_history_store,
+            command_history,
+            command_history_modal: None,
+            history_suggest_min_len: None,
+            history_suggest_max_len: None,
+            history_bounds_min_field,
+            history_bounds_max_field,
+            history_bounds_error: None,
+            custom_highlight_rules: Vec::new(),
+            compiled_global_highlights: std::sync::Arc::new(
+                shellune_terminal::CompiledCustomRules::empty(),
+            ),
+            custom_highlights_modal: None,
             tool_policy_fields,
             #[cfg(test)]
             opened_paths: Vec::new(),
@@ -4780,6 +4838,29 @@ impl ShelluneView {
         if let Some(on) = saved.highlight_output {
             self.highlight_output = on;
         }
+        self.history_suggest_min_len = saved.history_suggest_min_len;
+        self.history_suggest_max_len = saved.history_suggest_max_len;
+        let (min_len, max_len) = self.effective_history_suggest_bounds();
+        self.history_bounds_min_field.update(cx, |field, cx| {
+            field.set_text(min_len.to_string(), cx);
+        });
+        self.history_bounds_max_field.update(cx, |field, cx| {
+            field.set_text(max_len.to_string(), cx);
+        });
+        self.history_bounds_error = None;
+        self.custom_highlight_rules = saved.custom_highlight_rules.clone().unwrap_or_default();
+        self.compiled_global_highlights = std::sync::Arc::new(
+            shellune_terminal::CompiledCustomRules::compile(&self.custom_highlight_rules)
+                .unwrap_or_default(),
+        );
+        let compiled_highlights = std::sync::Arc::clone(&self.compiled_global_highlights);
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            let compiled = std::sync::Arc::clone(&compiled_highlights);
+            pane.update(cx, |pane, cx| {
+                pane.set_global_custom_highlights(compiled, cx);
+                pane.set_history_completion_bounds(min_len, max_len, cx);
+            });
+        }
         if let Some(on) = saved.os_icons {
             self.os_icons = on;
         }
@@ -5061,21 +5142,11 @@ impl ShelluneView {
             && *monitor_processes_enabled == self.monitor_prefs.processes_enabled
             && *monitor_containers_enabled == self.monitor_prefs.containers_enabled
             && *monitor_interval_secs == self.monitor_prefs.interval_secs
-            && *history_suggest_min_len
-                == self
-                    .saved_preferences
-                    .as_ref()
-                    .and_then(|saved| saved.history_suggest_min_len)
-            && *history_suggest_max_len
-                == self
-                    .saved_preferences
-                    .as_ref()
-                    .and_then(|saved| saved.history_suggest_max_len)
+            && *history_suggest_min_len == self.history_suggest_min_len
+            && *history_suggest_max_len == self.history_suggest_max_len
             && *custom_highlight_rules
-                == self
-                    .saved_preferences
-                    .as_ref()
-                    .and_then(|saved| saved.custom_highlight_rules.clone())
+                == (!self.custom_highlight_rules.is_empty())
+                    .then(|| self.custom_highlight_rules.clone())
     }
 
     /// The preferences as they stand now.
@@ -5204,18 +5275,10 @@ impl ShelluneView {
             monitor_processes_enabled: self.monitor_prefs.processes_enabled,
             monitor_containers_enabled: self.monitor_prefs.containers_enabled,
             monitor_interval_secs: self.monitor_prefs.interval_secs,
-            history_suggest_min_len: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.history_suggest_min_len),
-            history_suggest_max_len: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.history_suggest_max_len),
-            custom_highlight_rules: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.custom_highlight_rules.clone()),
+            history_suggest_min_len: self.history_suggest_min_len,
+            history_suggest_max_len: self.history_suggest_max_len,
+            custom_highlight_rules: (!self.custom_highlight_rules.is_empty())
+                .then(|| self.custom_highlight_rules.clone()),
         }
     }
 
@@ -5741,6 +5804,7 @@ impl ShelluneView {
         self.hosts.set_search("");
         self.hosts.set_status_filter(HostStatusFilter::Any);
         self.hosts.set_protocol_filter(HostProtocolFilter::All);
+        self.hosts.set_tag_filter(None);
         self.hosts_cursor = None;
         self.close_home_menu(cx);
         self.focus_hosts_search(window, cx);
@@ -5958,6 +6022,8 @@ impl ShelluneView {
             || self.tool.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
+            || self.command_history_modal.is_some()
+            || self.custom_highlights_modal.is_some()
             || self.batch.view().is_open()
             || self.custom_shell_open
             || self.tab_rename.is_some()
@@ -7827,9 +7893,13 @@ impl ShelluneView {
         let notes_enabled = self.notes_enabled;
         let style_config = self.terminal_style_config();
         let window_appearance = self.window_appearance_now(cx);
+        let compiled_highlights = std::sync::Arc::clone(&self.compiled_global_highlights);
+        let (history_min, history_max) = self.effective_history_suggest_bounds();
         pane.update(cx, |pane, cx| {
             pane.set_shortcuts(shortcuts, cx);
             pane.set_highlight(highlight, cx);
+            pane.set_global_custom_highlights(compiled_highlights, cx);
+            pane.set_history_completion_bounds(history_min, history_max, cx);
             pane.set_focus_mode(focus_mode);
             pane.set_ai_enabled(ai_enabled, cx);
             pane.set_failure_hint_enabled(failure_hint, cx);
@@ -9030,6 +9100,41 @@ impl ShelluneView {
                 {
                     self.record_platform(host, platform, cx);
                 }
+                return;
+            }
+            terminal::PaneRequest::OpenCustomHighlights => {
+                self.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx);
+                return;
+            }
+            terminal::PaneRequest::OpenCommandHistory => {
+                self.open_command_history_modal(cx);
+                return;
+            }
+            terminal::PaneRequest::RecordCommandHistory {
+                command,
+                automated,
+                cwd,
+                exit_code,
+            } => {
+                self.record_pane_command_history(id, command, automated, cwd, exit_code, cx);
+                return;
+            }
+            terminal::PaneRequest::UnreadableDroppedPaths(paths) => {
+                let strings = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                let sample = paths
+                    .first()
+                    .and_then(|p| p.file_name())
+                    .map(|name| name.to_string_lossy().into_owned());
+                let detail = match sample {
+                    Some(name) => format!("{name} — {}", strings.drop_permission_denied_detail),
+                    None => strings.drop_permission_denied_detail.to_owned(),
+                };
+                self.toast(
+                    Tone::Warning,
+                    strings.drop_permission_denied_title,
+                    Some(detail),
+                    cx,
+                );
                 return;
             }
             terminal::PaneRequest::UploadFiles(paths) => {
@@ -12897,6 +13002,10 @@ impl ShelluneView {
                 cx,
             )
         });
+        let tags_placeholder = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale())
+            .host_tags_placeholder;
+        let tags =
+            cx.new(|cx| TextField::with_text(tags_placeholder, draft.text(HostField::Tags), cx));
         let identity = cx.new(|cx| {
             let mut field = TextField::with_text(
                 strings.host_field_identity,
@@ -12959,6 +13068,7 @@ impl ShelluneView {
             port,
             user,
             group,
+            tags,
             identity,
             secret,
             startup,
@@ -13007,6 +13117,7 @@ impl ShelluneView {
             fields.user.clone(),
             fields.name.clone(),
             fields.group.clone(),
+            fields.tags.clone(),
             fields.identity.clone(),
             fields.secret.clone(),
             fields.proxy_host.clone(),
@@ -16742,6 +16853,9 @@ impl ShelluneView {
             self.unsaved.push((id, host.clone()));
         } else if self.book.host(host.id()).is_some() {
             self.record_host_connection(host.id(), remote::now_unix(), cx);
+            if self.forwards.has_carrier(id) {
+                self.auto_start_forwards_for_session(id, host.id(), cx);
+            }
         }
         if let Some(link) = file_link {
             self.files.attach(
@@ -16772,7 +16886,9 @@ impl ShelluneView {
         // quiet prompt, after the startup command and the login script; a host with
         // it off is sent nothing at all (R1, ADR-2).
         let remote_integration = host.shell_integration();
+        let sftp_enabled = host.transfer_protocol() == shellune_core::TransferProtocol::Sftp;
         pane.update(cx, |pane, cx| {
+            pane.set_sftp_path_completion_enabled(sftp_enabled);
             if remote_integration {
                 pane.set_integration_status(terminal::IntegrationStatus::Loaded, cx);
                 pane.arm_remote_bootstrap(cx);
@@ -16840,6 +16956,12 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn proxy_ignored_told_for_test(&self, target: HostId) -> bool {
         self.proxy_ignored_told.contains(&target)
+    }
+
+    /// Toggles the remote monitor master switch, for integration tests.
+    #[cfg(test)]
+    pub(crate) fn set_monitor_enabled_for_test(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.set_monitor_enabled(enabled, cx);
     }
 
     /// The host one session's attempt was dialled for: the attempt's target, the
@@ -21198,6 +21320,8 @@ impl ShelluneView {
             || self.notes_panel.template_manager.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
+            || self.command_history_modal.is_some()
+            || self.custom_highlights_modal.is_some()
             || self.batch.view().is_open()
             || self.import.is_open()
             || self.quick_open
@@ -21234,6 +21358,12 @@ impl ShelluneView {
         }
         if self.key_capture.is_some() {
             return self.root_focus.clone();
+        }
+        if let Some(modal) = self.command_history_modal.as_ref() {
+            return modal.search.read(cx).focus_handle().clone();
+        }
+        if let Some(modal) = self.custom_highlights_modal.as_ref() {
+            return modal.focus.clone();
         }
         if let Some(field) = self.palette.as_ref() {
             return field.read(cx).focus_handle().clone();
@@ -21766,6 +21896,14 @@ impl ShelluneView {
     fn dismiss_window_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
+        if self.command_history_modal.is_some() {
+            self.close_command_history_modal(cx);
+            return true;
+        }
+        if self.custom_highlights_modal.is_some() {
+            self.close_custom_highlights_modal(cx);
+            return true;
+        }
         if self.app_close_question_active() {
             self.cancel_close_app(cx);
             return true;
@@ -23584,9 +23722,118 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
-                .child(self.terminal_panel(window, cx));
+                .child(self.terminal_panel(window, cx))
+                .children(self.snippet_quick_bar(cx));
         }
         self.home_page(window, cx)
+    }
+
+    /// Toggles the on-demand collapsible "Favorite Snippets" quick bar inside terminals (R6).
+    pub(super) fn toggle_snippet_quick_bar(&mut self, cx: &mut Context<Self>) {
+        self.snippet_quick_bar_open = !self.snippet_quick_bar_open;
+        cx.notify();
+    }
+
+    /// Compact single-line on-demand Favorite Snippets bar below the active terminal (R6).
+    ///
+    /// Collapsed by default (`snippet_quick_bar_open == false`) so it never occupies
+    /// permanent height or disturbs terminal chrome.
+    fn snippet_quick_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.snippet_quick_bar_open || self.active_pane().is_none() {
+            return None;
+        }
+        let metrics = self.metrics();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let favorites = self.snippets.favorite_snippets();
+        let items: Vec<(shellune_core::SnippetId, String, String)> = if !favorites.is_empty() {
+            favorites
+                .into_iter()
+                .take(12)
+                .map(|s| (s.id(), s.name().to_owned(), s.body().to_owned()))
+                .collect()
+        } else {
+            self.snippets
+                .snippets()
+                .iter()
+                .take(8)
+                .map(|s| (s.id(), s.name().to_owned(), s.body().to_owned()))
+                .collect()
+        };
+        let mut chips = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.scale(spacing::HALF))
+            .overflow_hidden();
+        if items.is_empty() {
+            chips = chips.child(
+                div()
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "terminal.snippet_quick_bar.empty".to_owned())
+                    .child(ops.snippet_quick_bar_empty),
+            );
+        } else {
+            for (idx, (id, name, body)) in items.into_iter().enumerate() {
+                let preview = crate::app::snippets::body_preview(&body, 72);
+                chips = chips.child(
+                    components::compact_button(name, Variant::Secondary, metrics)
+                        .id(SharedString::from(format!(
+                            "terminal.snippet_quick_bar.item.{idx}"
+                        )))
+                        .debug_selector(move || format!("terminal.snippet_quick_bar.item.{idx}"))
+                        .tooltip(components::tooltip(preview))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.use_snippet(id, true, cx);
+                        })),
+                );
+            }
+        }
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .px(metrics.scale(spacing::SNUG))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .bg(theme::swatch(palette::CHROME))
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
+                .debug_selector(|| "terminal.snippet_quick_bar".to_owned())
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .text_size(metrics.caption_size())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(icons::icon(
+                            Icon::Star,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        ))
+                        .child(ops.snippet_quick_bar_title),
+                )
+                .child(chips)
+                .child(
+                    components::compact_button(
+                        ops.snippet_quick_bar_close,
+                        Variant::Ghost,
+                        metrics,
+                    )
+                    .id("terminal.snippet_quick_bar.close")
+                    .debug_selector(|| "terminal.snippet_quick_bar.close".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.snippet_quick_bar_open = false;
+                        cx.notify();
+                    })),
+                ),
+        )
     }
 
     /// The selected terminal, the session it belongs to and the shell it runs.
@@ -24858,6 +25105,8 @@ impl ShelluneView {
             || self.notes_panel.template_manager.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
+            || self.command_history_modal.is_some()
+            || self.custom_highlights_modal.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -36695,6 +36944,8 @@ impl Render for ShelluneView {
         push_layer(self.batch_overlay(window, cx));
         push_layer(self.snippet_picker_overlay(window, cx));
         push_layer(self.snippet_fill_overlay(window, cx));
+        push_layer(self.command_history_overlay(window, cx));
+        push_layer(self.custom_highlights_overlay(window, cx));
         push_layer(host_dialog);
         push_layer(connection_dialog);
         push_layer(self.group_dialog_overlay(window, cx));

@@ -3015,7 +3015,26 @@ impl ShelluneView {
                             0.5,
                             self.group_dropdown("hosts", true, window, cx),
                         ),
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .child(
+                                self.dialog_field(
+                                    fields,
+                                    HostField::Tags,
+                                    Some(
+                                        copy::terminal_ops_ux::terminal_ops_ux_for(
+                                            self.workspace.locale(),
+                                        )
+                                        .host_tags_hint,
+                                    ),
+                                    1.0,
+                                ),
+                            ),
+                    ),
             )
             .child(
                 group(Icon::Key, strings.host_auth_title)

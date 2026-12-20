@@ -54,14 +54,24 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 (Item::Scrollback, Locale::English) => "scrollback history buffer lines",
                 (Item::Clipboard, Locale::Chinese) => "划词 复制 剪贴板 右键 粘贴",
                 (Item::Clipboard, Locale::English) => "copy on select clipboard right click paste",
+                (Item::Highlight, Locale::Chinese) => {
+                    "高亮 自定义 关键词 正则 规则 颜色 导入 导出 语义色"
+                }
+                (Item::Highlight, Locale::English) => {
+                    "highlight custom keyword regex rules color import export"
+                }
                 (Item::ShellIntegration, Locale::Chinese) => {
                     "集成 命令块 钩子 zsh bash fish powershell"
                 }
                 (Item::ShellIntegration, Locale::English) => {
                     "integration command blocks hooks osc 133 zsh bash fish powershell"
                 }
-                (Item::ExternalEditor, Locale::Chinese) => "编辑器 打开 路径 文件 vscode code",
-                (Item::ExternalEditor, Locale::English) => "editor open path file link vscode code",
+                (Item::ExternalEditor, Locale::Chinese) => {
+                    "编辑器 打开 路径 文件 vscode code 历史补全 建议 长度 范围"
+                }
+                (Item::ExternalEditor, Locale::English) => {
+                    "editor open path file link vscode code history suggestion completion length min max"
+                }
                 (Item::Scheme, Locale::Chinese) => {
                     "主题 配色 catppuccin tokyo night dracula nord solarized gruvbox"
                 }

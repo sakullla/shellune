@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use gpui::{Entity, ScrollStrategy, UniformListScrollHandle};
 
 use shellune_core::{
-    GroupPath, GroupPathError, Snippet, SnippetBook, SnippetId, SnippetProblem, Template,
-    TemplateError, TemplatePart, TemplateVariable,
+    GroupPath, GroupPathError, Snippet, SnippetBook, SnippetId, SnippetProblem, SnippetSendMode,
+    Template, TemplateError, TemplatePart, TemplateVariable,
 };
 use shellune_storage::SnippetStore;
 
@@ -201,6 +201,15 @@ impl SnippetLibrary {
         self.favorites.as_ref().is_ok_and(|ids| ids.contains(&id))
     }
 
+    /// Favorite snippets in saved order, for the on-demand terminal quick bar (R6).
+    #[must_use]
+    pub fn favorite_snippets(&self) -> Vec<&Snippet> {
+        self.snippets()
+            .iter()
+            .filter(|snippet| self.favorite(snippet.id()))
+            .collect()
+    }
+
     pub fn toggle_favorite(&mut self, id: SnippetId) -> Result<(), String> {
         if self.get(id).is_none() {
             return Err(copy::ux().snippet_problem_unknown.to_owned());
@@ -317,6 +326,7 @@ impl SnippetLibrary {
     ///
     /// Returns [`SnippetSaveError`] when the name, the body or a tag is unusable, or
     /// when the file could not be written. Nothing changes in either case.
+    #[cfg(test)]
     pub fn create_labelled(
         &mut self,
         name: &str,
@@ -324,9 +334,28 @@ impl SnippetLibrary {
         tags: &[String],
         folder: Option<GroupPath>,
     ) -> Result<SnippetId, SnippetSaveError> {
+        self.create_with_options(name, body, tags, folder, SnippetSendMode::AllAtOnce, None)
+    }
+
+    /// Adds a command with tags, folder, and segmented send options in one write (R2, R6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnippetSaveError`] when any field is invalid or the file could not be written.
+    pub fn create_with_options(
+        &mut self,
+        name: &str,
+        body: &str,
+        tags: &[String],
+        folder: Option<GroupPath>,
+        send_mode: SnippetSendMode,
+        line_delay_ms: Option<u32>,
+    ) -> Result<SnippetId, SnippetSaveError> {
         let mut next = self.book.clone();
         let id = next.create(name, body).map_err(SnippetSaveError::Problem)?;
         next.set_labels(id, tags.iter().cloned(), folder)
+            .map_err(SnippetSaveError::Problem)?;
+        next.set_send_options(id, send_mode, line_delay_ms)
             .map_err(SnippetSaveError::Problem)?;
         self.commit(next)?;
         Ok(id)
@@ -338,6 +367,7 @@ impl SnippetLibrary {
     ///
     /// Returns [`SnippetSaveError`] when the record is gone, a field is unusable, or the
     /// file could not be written. Nothing changes in those cases.
+    #[cfg(test)]
     pub fn replace_labelled(
         &mut self,
         id: SnippetId,
@@ -346,10 +376,36 @@ impl SnippetLibrary {
         tags: &[String],
         folder: Option<GroupPath>,
     ) -> Result<(), SnippetSaveError> {
+        let (send_mode, line_delay_ms) = self
+            .get(id)
+            .map(|snippet| (snippet.send_mode(), snippet.line_delay_ms_option()))
+            .unwrap_or((SnippetSendMode::AllAtOnce, None));
+        self.replace_with_options(id, name, body, tags, folder, send_mode, line_delay_ms)
+    }
+
+    /// Changes one command's name, body, tags, folder, and segmented send options in one write (R2, R6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnippetSaveError`] when the record is gone, a field is unusable, or the
+    /// file could not be written. Nothing changes in those cases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_with_options(
+        &mut self,
+        id: SnippetId,
+        name: &str,
+        body: &str,
+        tags: &[String],
+        folder: Option<GroupPath>,
+        send_mode: SnippetSendMode,
+        line_delay_ms: Option<u32>,
+    ) -> Result<(), SnippetSaveError> {
         let mut next = self.book.clone();
         next.replace(id, name, body)
             .map_err(SnippetSaveError::Problem)?;
         next.set_labels(id, tags.iter().cloned(), folder)
+            .map_err(SnippetSaveError::Problem)?;
+        next.set_send_options(id, send_mode, line_delay_ms)
             .map_err(SnippetSaveError::Problem)?;
         self.commit(next)
     }
@@ -413,6 +469,10 @@ pub struct SnippetEditor {
     pub tags: Entity<TextField>,
     /// The folder, levels separated by `/` (R2).
     pub folder: Entity<TextField>,
+    /// Whether multi-line bodies send all at once or line by line (R6).
+    pub send_mode: SnippetSendMode,
+    /// Delay in milliseconds between lines when `send_mode == LineByLine` (R6).
+    pub line_delay: Entity<TextField>,
     /// Why the last save was refused, in the interface language.
     pub problem: Option<String>,
 }

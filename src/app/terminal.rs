@@ -1801,6 +1801,9 @@ pub enum PaneRequest {
     /// Files were dropped on a remote terminal: upload them, then type where
     /// they went.
     UploadFiles(Vec<std::path::PathBuf>),
+    /// One or more files dropped on a local terminal could not be read due to
+    /// OS / sandbox permissions (`PermissionDenied`).
+    UnreadableDroppedPaths(Vec<std::path::PathBuf>),
     /// An image was pasted into a remote terminal: the server cannot read this
     /// computer's clipboard, so save it, upload it, then type where it went.
     PasteImage(gpui::Image),
@@ -1808,6 +1811,17 @@ pub enum PaneRequest {
     Platform(String),
     /// Open the snippets / shortcut commands manager for this terminal.
     OpenSnippets,
+    /// Open custom keyword highlight rules management (R5).
+    OpenCustomHighlights,
+    /// Open the device-local cross-session command history search overlay (R5).
+    OpenCommandHistory,
+    /// Record an executed command into device-local cross-session history (R5).
+    RecordCommandHistory {
+        command: String,
+        automated: bool,
+        cwd: Option<String>,
+        exit_code: Option<i32>,
+    },
     /// Reuse the completed command in a local draft without sending input.
     EditCommand(String),
     /// Send the current terminal selection to the built-in AI assistant (R1, R6).
@@ -2290,6 +2304,20 @@ pub struct TerminalPane {
     /// Cancel drops it. Program keys are not answers to this prompt.
     pending_paste: Option<PendingPaste>,
     paste_waiting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Active segmented line-by-line snippet sender (R6).
+    line_sender: Option<LineSender>,
+    next_line_sender_id: u64,
+    /// Session-scoped custom highlight rules held in memory for this pane (R5).
+    session_custom_rules: Vec<shellune_core::CustomHighlightRule>,
+    /// Last command block recorded into local cross-session command history (R5).
+    last_recorded_history_block: Option<CommandBlockId>,
+    /// Reserved command block id for the most recent AI/MCP reviewed command so it
+    /// is not duplicated as Manual when its OSC 133 block finishes (R5).
+    last_reviewed_history_block: Option<CommandBlockId>,
+    /// Whether this SSH pane has SFTP available for async path completion (R5).
+    sftp_path_completion_enabled: bool,
+    /// Debounced async path completion state (R5).
+    path_completion: PathCompletionState,
     /// Whether this pane belongs to its tab's broadcast group (R1).
     ///
     /// The window sets it; the pane only uses it to hand what the user typed, pasted
@@ -2448,12 +2476,34 @@ pub enum ReviewedInputError {
     Refused,
 }
 
-/// For shells without prompt markers, only a plain command line can
-/// release the next automatic Enter. Editing keys, shell syntax and compound
-/// statements require a fresh OSC input marker or an explicit user interrupt.
+/// Quote state tracked by [`ShellInputLine`] without storing typed characters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ShellQuoteState {
+    #[default]
+    None,
+    Single,
+    Double,
+    Backtick,
+}
+
+/// For shells without prompt markers, complete single-line commands can release
+/// the next automatic Enter. Editing keys, unclosed quotes/grouping, trailing
+/// continuation operators, heredocs, and compound statements require a fresh
+/// OSC input marker or an explicit user interrupt.
 /// The prefix refers only to static keywords, never a buffer of typed bytes.
 struct ShellInputLine {
     keyword_prefix: Option<&'static str>,
+    at_command_pos: bool,
+    quote: ShellQuoteState,
+    escape_next: bool,
+    in_comment: bool,
+    paren_depth: u16,
+    brace_depth: u16,
+    trailing_continuation: bool,
+    pending_amp: bool,
+    pending_lt: bool,
+    has_heredoc: bool,
+    saw_token_char: bool,
     requires_prompt: bool,
 }
 
@@ -2461,19 +2511,50 @@ impl Default for ShellInputLine {
     fn default() -> Self {
         Self {
             keyword_prefix: Some(""),
+            at_command_pos: true,
+            quote: ShellQuoteState::None,
+            escape_next: false,
+            in_comment: false,
+            paren_depth: 0,
+            brace_depth: 0,
+            trailing_continuation: false,
+            pending_amp: false,
+            pending_lt: false,
+            has_heredoc: false,
+            saw_token_char: false,
             requires_prompt: false,
         }
     }
 }
 
 impl ShellInputLine {
+    const OPENERS: &'static [&'static str] = &[
+        "if", "then", "else", "elif", "for", "foreach", "select", "do", "case", "while", "until",
+        "function", "coproc", "repeat", "switch", "begin", "try", "time",
+    ];
+
+    fn flush_command_word(&mut self) {
+        if self.at_command_pos {
+            if let Some(word) = self.keyword_prefix
+                && !word.is_empty()
+                && Self::OPENERS.contains(&word)
+            {
+                self.requires_prompt = true;
+            }
+            if self.saw_token_char {
+                self.at_command_pos = false;
+                self.keyword_prefix = None;
+            }
+        }
+    }
+
+    fn start_command_position(&mut self) {
+        self.at_command_pos = true;
+        self.keyword_prefix = Some("");
+        self.saw_token_char = false;
+    }
+
     fn observe(&mut self, bytes: &[u8]) {
-        // Even plain words can begin a compound statement. All other syntax
-        // is already excluded by the shared plain-character allowlist.
-        const OPENERS: &[&str] = &[
-            "if", "then", "else", "elif", "for", "foreach", "select", "do", "case", "while",
-            "until", "function", "coproc", "repeat", "switch", "begin", "try", "time",
-        ];
         if bytes == b"\x03" {
             *self = Self::default();
             return;
@@ -2493,27 +2574,209 @@ impl ShellInputLine {
             if self.requires_prompt {
                 return;
             }
-            if matches!(byte, b' ' | b'\r' | b'\n') {
-                if let Some(word) = self.keyword_prefix
-                    && !word.is_empty()
-                {
-                    self.requires_prompt = OPENERS.contains(&word);
+            // Control / editing / escape bytes (except TAB, CR, LF) make the
+            // edited command line ambiguous without an OSC prompt marker.
+            if (byte < 0x20 && !matches!(byte, b'\t' | b'\r' | b'\n')) || byte == 0x7f {
+                self.requires_prompt = true;
+                return;
+            }
+
+            if matches!(byte, b'\r' | b'\n') {
+                self.flush_command_word();
+                let incomplete = self.escape_next
+                    || self.quote != ShellQuoteState::None
+                    || self.paren_depth > 0
+                    || self.brace_depth > 0
+                    || self.trailing_continuation
+                    || self.has_heredoc;
+                if self.requires_prompt || incomplete {
+                    self.requires_prompt = true;
+                } else {
+                    *self = Self::default();
+                }
+                continue;
+            }
+
+            if self.in_comment {
+                continue;
+            }
+
+            // Inside single quotes, everything is literal until the closing `'`.
+            if self.quote == ShellQuoteState::Single {
+                if byte == b'\'' {
+                    self.quote = ShellQuoteState::None;
+                }
+                continue;
+            }
+
+            // Inside double quotes, backslash escapes the next character.
+            if self.quote == ShellQuoteState::Double {
+                if self.escape_next {
+                    self.escape_next = false;
+                } else if byte == b'\\' {
+                    self.escape_next = true;
+                } else if byte == b'"' {
+                    self.quote = ShellQuoteState::None;
+                }
+                continue;
+            }
+
+            // Inside backticks, backslash escapes the next character.
+            if self.quote == ShellQuoteState::Backtick {
+                if self.escape_next {
+                    self.escape_next = false;
+                } else if byte == b'\\' {
+                    self.escape_next = true;
+                } else if byte == b'`' {
+                    self.quote = ShellQuoteState::None;
+                }
+                continue;
+            }
+
+            // Outside quotes: handle an active backslash escape first.
+            if self.escape_next {
+                self.escape_next = false;
+                self.pending_amp = false;
+                self.pending_lt = false;
+                self.trailing_continuation = false;
+                self.saw_token_char = true;
+                self.keyword_prefix = None;
+                continue;
+            }
+
+            // Detect `<<` heredoc vs `<<<` here-string: a second `<` marks a
+            // heredoc; a third `<` immediately after turns it into a single-line
+            // here-string unless another heredoc already appeared earlier.
+            if self.pending_lt {
+                self.pending_lt = false;
+                if byte == b'<' {
+                    self.has_heredoc = true;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    self.keyword_prefix = None;
+                    continue;
+                }
+            }
+
+            if self.pending_amp {
+                self.pending_amp = false;
+                if byte == b'&' {
+                    // `&&` is a trailing continuation operator until another token appears.
+                    self.trailing_continuation = true;
+                    self.start_command_position();
+                    continue;
+                }
+                // Single `&` starts a new command position without forcing continuation.
+                self.start_command_position();
+            }
+
+            match byte {
+                b' ' | b'\t' => {
+                    self.flush_command_word();
+                }
+                b'#' if !self.saw_token_char => {
+                    self.in_comment = true;
+                }
+                b'\\' => {
+                    self.escape_next = true;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
                     self.keyword_prefix = None;
                 }
-                if byte != b' ' {
-                    self.keyword_prefix = Some("");
+                b'\'' => {
+                    self.quote = ShellQuoteState::Single;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    self.keyword_prefix = None;
                 }
-            } else if shellune_core::tool_policy::is_plain_char(char::from(byte)) {
-                if let Some(prefix) = self.keyword_prefix {
-                    self.keyword_prefix = OPENERS.iter().find_map(|word| {
-                        (word.starts_with(prefix)
-                            && word.as_bytes().get(prefix.len())
-                                == Some(&byte.to_ascii_lowercase()))
-                        .then(|| &word[..prefix.len() + 1])
-                    });
+                b'"' => {
+                    self.quote = ShellQuoteState::Double;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    self.keyword_prefix = None;
                 }
-            } else {
-                self.requires_prompt = true;
+                b'`' => {
+                    self.quote = ShellQuoteState::Backtick;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    self.keyword_prefix = None;
+                }
+                b'|' => {
+                    self.flush_command_word();
+                    self.trailing_continuation = true;
+                    self.start_command_position();
+                }
+                b'&' => {
+                    self.flush_command_word();
+                    self.pending_amp = true;
+                }
+                b';' => {
+                    self.flush_command_word();
+                    self.trailing_continuation = false;
+                    self.start_command_position();
+                }
+                b'(' => {
+                    self.flush_command_word();
+                    self.paren_depth = self.paren_depth.saturating_add(1);
+                    self.trailing_continuation = false;
+                    self.start_command_position();
+                }
+                b')' => {
+                    self.flush_command_word();
+                    if self.paren_depth == 0 {
+                        self.requires_prompt = true;
+                        return;
+                    }
+                    self.paren_depth -= 1;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    self.keyword_prefix = None;
+                }
+                b'{' => {
+                    self.brace_depth = self.brace_depth.saturating_add(1);
+                    self.trailing_continuation = false;
+                    if self.at_command_pos && !self.saw_token_char {
+                        self.start_command_position();
+                    } else {
+                        self.saw_token_char = true;
+                        self.keyword_prefix = None;
+                    }
+                }
+                b'}' => {
+                    self.flush_command_word();
+                    if self.brace_depth == 0 {
+                        self.requires_prompt = true;
+                        return;
+                    }
+                    self.brace_depth -= 1;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    self.keyword_prefix = None;
+                }
+                b'<' => {
+                    self.pending_lt = true;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    self.keyword_prefix = None;
+                }
+                _ => {
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    if self.at_command_pos
+                        && let Some(prefix) = self.keyword_prefix
+                    {
+                        if byte.is_ascii_alphabetic() {
+                            self.keyword_prefix = Self::OPENERS.iter().find_map(|word| {
+                                (word.starts_with(prefix)
+                                    && word.as_bytes().get(prefix.len())
+                                        == Some(&byte.to_ascii_lowercase()))
+                                .then(|| &word[..prefix.len() + 1])
+                            });
+                        } else {
+                            self.keyword_prefix = None;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2620,6 +2883,292 @@ fn single_line_query(text: &str) -> String {
     text.lines().collect::<Vec<_>>().join(" ")
 }
 
+/// Decodes a `file://` URL or single-line local absolute path, if `text` looks like one.
+fn parse_single_local_file_path(text: &str) -> Option<std::path::PathBuf> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("file://localhost/")
+        .map(|p| format!("/{p}"))
+        .or_else(|| trimmed.strip_prefix("file:///").map(|p| format!("/{p}")))
+    {
+        let decoded = decode_percent_utf8(&rest);
+        return Some(std::path::PathBuf::from(decoded));
+    }
+    let path = std::path::Path::new(trimmed);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn decode_percent_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Whether `path` fails an open/read check specifically with `PermissionDenied`.
+pub(crate) fn path_is_permission_denied(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
+            .err()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied),
+        Ok(_) => std::fs::File::open(path)
+            .err()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied),
+        Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Whether clipboard `text` is a single unreadable local file path (for instance a
+/// macOS sandboxed `Library/Containers/...` file URL placed alongside raw image bytes
+/// by apps such as Telegram).
+pub(crate) fn clipboard_text_is_unreadable_sandbox_path(text: &str) -> bool {
+    let Some(path) = parse_single_local_file_path(text) else {
+        return false;
+    };
+    if path_is_permission_denied(&path) {
+        return true;
+    }
+    let normalized = path.to_string_lossy();
+    let in_macos_container = normalized.contains("/Library/Containers/")
+        || normalized.contains("/Library/Group Containers/");
+    in_macos_container && std::fs::File::open(&path).is_err()
+}
+
+/// Conservative filter excluding obvious password/token-bearing commands from
+/// device-local cross-session command history (R5).
+pub(crate) fn looks_like_secret_command(command: &str) -> bool {
+    let lower = command.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const FORBIDDEN_PATTERNS: &[&str] = &[
+        "password=",
+        "passwd=",
+        "secret=",
+        "api_key=",
+        "apikey=",
+        "access_token=",
+        "auth_token=",
+        "bearer ",
+        "--password",
+        "--passwd",
+        "--secret",
+        "--token",
+        "sshpass ",
+        "chpasswd",
+    ];
+    FORBIDDEN_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+fn resolve_completion_dir(cwd: &str, dir_prefix: &str, is_local: bool) -> String {
+    if dir_prefix.is_empty() {
+        return cwd.to_owned();
+    }
+    if dir_prefix.starts_with('/') {
+        return dir_prefix.to_owned();
+    }
+    if let Some(rest) = dir_prefix.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        if is_local && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let mut joined = home.to_string_lossy().trim_end_matches('/').to_owned();
+            joined.push_str(rest);
+            return if joined.is_empty() {
+                "/".to_owned()
+            } else {
+                joined
+            };
+        }
+        return dir_prefix.to_owned();
+    }
+    let base = cwd.trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{dir_prefix}")
+    } else {
+        format!("{base}/{dir_prefix}")
+    }
+}
+
+/// Bounded local POSIX directory scan without following symbolic links (R5).
+fn list_local_path_entries(dir: &str, max_scan: usize) -> Option<(Vec<(String, bool)>, bool)> {
+    let reader = std::fs::read_dir(dir).ok()?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for item in reader {
+        let Ok(entry) = item else {
+            continue;
+        };
+        if entries.len() >= max_scan {
+            truncated = true;
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        // `file_type()` never follows symbolic links (lstat), matching R5's rule
+        // against probing symlink targets during completion.
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        entries.push((name, is_dir));
+    }
+    Some((entries, truncated))
+}
+
+fn path_completion_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RT: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("shellune-path-complete")
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Bounded remote SFTP directory listing for SSH sessions (R5).
+async fn list_remote_sftp_path_entries(
+    transport: SharedSshTransport,
+    dir: String,
+    max_scan: usize,
+) -> Option<(Vec<(String, bool)>, bool)> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let fut = async move {
+        let result = async {
+            let client = transport.open_sftp().await.ok()?;
+            let listing = client.list_dir(&dir, max_scan).await.ok()?;
+            let entries = listing
+                .entries
+                .into_iter()
+                .filter(|entry| entry.name() != "." && entry.name() != "..")
+                .map(|entry| {
+                    let is_dir = matches!(entry.kind(), shellune_core::FileKind::Directory);
+                    (entry.name().to_owned(), is_dir)
+                })
+                .collect();
+            Some((entries, listing.truncated))
+        }
+        .await;
+        let _ = tx.send(result);
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        let rt = path_completion_runtime()?;
+        rt.spawn(fut);
+    }
+    rx.await.ok().flatten()
+}
+
+fn escape_unquoted_posix_suffix(suffix: &str) -> String {
+    let mut out = String::with_capacity(suffix.len());
+    for ch in suffix.chars() {
+        if matches!(
+            ch,
+            ' ' | '\t'
+                | '\\'
+                | '\''
+                | '"'
+                | '$'
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ';'
+                | '&'
+                | '|'
+                | '<'
+                | '>'
+                | '*'
+                | '?'
+                | '#'
+                | '!'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn build_path_candidates(
+    entries: Vec<(String, bool)>,
+    entry_prefix: &str,
+    quote: shellune_terminal::PathTokenQuote,
+    directories_only: bool,
+    max_candidates: usize,
+) -> Vec<PathCandidate> {
+    let show_hidden = entry_prefix.starts_with('.');
+    let mut matched: Vec<(String, bool)> = entries
+        .into_iter()
+        .filter(|(name, is_dir)| {
+            if directories_only && !*is_dir {
+                return false;
+            }
+            if !show_hidden && name.starts_with('.') {
+                return false;
+            }
+            name.starts_with(entry_prefix)
+        })
+        .collect();
+    matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    matched
+        .into_iter()
+        .take(max_candidates)
+        .filter_map(|(name, is_dir)| {
+            let remainder = name.strip_prefix(entry_prefix)?;
+            let mut insert_suffix = match quote {
+                shellune_terminal::PathTokenQuote::None => escape_unquoted_posix_suffix(remainder),
+                shellune_terminal::PathTokenQuote::Single
+                | shellune_terminal::PathTokenQuote::Double => remainder.to_owned(),
+            };
+            if is_dir {
+                insert_suffix.push('/');
+            }
+            if insert_suffix.is_empty() {
+                return None;
+            }
+            Some(PathCandidate {
+                name,
+                is_dir,
+                insert_suffix,
+            })
+        })
+        .collect()
+}
+
 /// What a pane's reader waits on between drains.
 enum Ready {
     Ssh(shellune_ssh::OutputReady),
@@ -2655,6 +3204,35 @@ struct PendingPaste {
     /// broadcasting, so one dialog answers for all of them: confirming hands the text
     /// to the window for the other members, cancelling writes nothing anywhere.
     broadcast: bool,
+    /// Optional inter-line delay in ms when sending a multi-line snippet line by line (R6).
+    line_delay_ms: Option<u32>,
+}
+
+/// Active segmented line-by-line snippet sending queue on one terminal pane (R6).
+struct LineSender {
+    id: u64,
+    lines: Vec<String>,
+    sent: usize,
+    broadcast: bool,
+}
+
+/// One resolved directory/file candidate for async path completion (R5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathCandidate {
+    name: String,
+    is_dir: bool,
+    insert_suffix: String,
+}
+
+/// Bounded debounced async path completion state on one terminal pane (R5).
+#[derive(Default)]
+struct PathCompletionState {
+    generation: u64,
+    token_key: String,
+    candidates: Vec<PathCandidate>,
+    selected: usize,
+    truncated: bool,
+    dismissed_key: Option<String>,
 }
 
 /// One stop of the find bar's keyboard order (ADR-6).
@@ -2859,6 +3437,10 @@ enum ContextCommand {
     LogStop,
     LogStart,
     LogHistory,
+    /// Open custom keyword highlight rules management (R5).
+    CustomHighlights,
+    /// Open device-local cross-session command history overlay (R5).
+    CommandHistory,
     /// Choose files and send them with trzsz (R8).
     TrzszUpload,
 }
@@ -3074,6 +3656,13 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            line_sender: None,
+            next_line_sender_id: 0,
+            session_custom_rules: Vec::new(),
+            last_recorded_history_block: None,
+            last_reviewed_history_block: None,
+            sftp_path_completion_enabled: true,
+            path_completion: PathCompletionState::default(),
             broadcasting: false,
             ai_enabled: true,
             failure_hint_enabled: true,
@@ -3241,6 +3830,13 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            line_sender: None,
+            next_line_sender_id: 0,
+            session_custom_rules: Vec::new(),
+            last_recorded_history_block: None,
+            last_reviewed_history_block: None,
+            sftp_path_completion_enabled: true,
+            path_completion: PathCompletionState::default(),
             broadcasting: false,
             ai_enabled: true,
             failure_hint_enabled: true,
@@ -3408,6 +4004,13 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            line_sender: None,
+            next_line_sender_id: 0,
+            session_custom_rules: Vec::new(),
+            last_recorded_history_block: None,
+            last_reviewed_history_block: None,
+            sftp_path_completion_enabled: true,
+            path_completion: PathCompletionState::default(),
             broadcasting: false,
             ai_enabled: true,
             failure_hint_enabled: true,
@@ -3572,6 +4175,13 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            line_sender: None,
+            next_line_sender_id: 0,
+            session_custom_rules: Vec::new(),
+            last_recorded_history_block: None,
+            last_reviewed_history_block: None,
+            sftp_path_completion_enabled: true,
+            path_completion: PathCompletionState::default(),
             broadcasting: false,
             ai_enabled: true,
             failure_hint_enabled: true,
@@ -3771,6 +4381,13 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            line_sender: None,
+            next_line_sender_id: 0,
+            session_custom_rules: Vec::new(),
+            last_recorded_history_block: None,
+            last_reviewed_history_block: None,
+            sftp_path_completion_enabled: true,
+            path_completion: PathCompletionState::default(),
             broadcasting: false,
             ai_enabled: true,
             failure_hint_enabled: true,
@@ -4030,6 +4647,13 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            line_sender: None,
+            next_line_sender_id: 0,
+            session_custom_rules: Vec::new(),
+            last_recorded_history_block: None,
+            last_reviewed_history_block: None,
+            sftp_path_completion_enabled: true,
+            path_completion: PathCompletionState::default(),
             broadcasting: false,
             ai_enabled: true,
             failure_hint_enabled: true,
@@ -4604,6 +5228,13 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            line_sender: None,
+            next_line_sender_id: 0,
+            session_custom_rules: Vec::new(),
+            last_recorded_history_block: None,
+            last_reviewed_history_block: None,
+            sftp_path_completion_enabled: true,
+            path_completion: PathCompletionState::default(),
             broadcasting: false,
             ai_enabled: true,
             failure_hint_enabled: true,
@@ -5706,6 +6337,10 @@ impl TerminalPane {
         if self.failure_hint != had_hint {
             cx.notify();
         }
+        if effects.commands_finished > 0 {
+            self.record_finished_blocks_to_history(cx);
+        }
+        self.refresh_path_completion(cx);
         if let Some(directory) = effects.directory {
             // The shell stated where it is. The report is kept until the window reads
             // it, so one that arrived between two frames is not lost; keeping only the
@@ -6993,6 +7628,59 @@ impl TerminalPane {
 
         if plain
             && !modifiers.shift
+            && !self.path_completion.candidates.is_empty()
+            && matches!(
+                keystroke.key.as_str(),
+                "tab" | "right" | "up" | "down" | "escape"
+            )
+        {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.dismiss_path_completion();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    let len = self.path_completion.candidates.len();
+                    self.path_completion.selected = if self.path_completion.selected == 0 {
+                        len.saturating_sub(1)
+                    } else {
+                        self.path_completion.selected - 1
+                    };
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    let len = self.path_completion.candidates.len();
+                    self.path_completion.selected =
+                        (self.path_completion.selected + 1) % len.max(1);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "tab" => {
+                    if self.accept_selected_path_completion(cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
+                "right"
+                    if self.history_completion().is_none()
+                        && self.accept_selected_path_completion(cx) =>
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if plain
+            && !modifiers.shift
             && matches!(keystroke.key.as_str(), "right" | "escape")
             && let Some(suffix) = self.history_completion()
         {
@@ -7180,22 +7868,34 @@ impl TerminalPane {
             // shell behind the bar (R3).
             return;
         }
-        if let Some(text) = item.text().filter(|text| !text.is_empty()) {
+        let text = item.text().filter(|text| !text.is_empty());
+        let image = item.into_entries().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        });
+        let prefer_image = image.is_some()
+            && text
+                .as_deref()
+                .is_none_or(clipboard_text_is_unreadable_sandbox_path);
+        if !prefer_image && let Some(text) = text {
             self.stage_paste(&text, cx);
             return;
         }
         // An image. A program here (an AI command line, an editor) reads the
         // clipboard itself when it sees Ctrl+V, as in other terminals; a server
         // cannot, so the window uploads the image and types its path.
-        let image = item.into_entries().find_map(|entry| match entry {
-            gpui::ClipboardEntry::Image(image) => Some(image),
-            _ => None,
-        });
         let Some(image) = image else {
             return;
         };
         match self.origin {
             PaneOrigin::Local(_) => {
+                // Sandboxed macOS apps (such as Telegram) place both an unreadable
+                // `public.file-url` under `Library/Containers/` and raw image bytes on
+                // NSPasteboard. Rewriting the clipboard with only the image entry strips
+                // the unreadable file URL so CLI tools reading the pasteboard on Ctrl+V
+                // do not hit `operation not permitted`.
+                #[cfg(target_os = "macos")]
+                cx.write_to_clipboard(ClipboardItem::new_image(&image));
                 self.write_input(&[0x16], cx);
             }
             PaneOrigin::Remote { .. } => cx.emit(PaneRequest::PasteImage(image)),
@@ -7226,8 +7926,22 @@ impl TerminalPane {
             // the cursor as the shell quotes them, with no line break, through the
             // paste path so bracketed paste and broadcast apply (R5).
             PaneOrigin::Local(shell) => {
-                let quoting = ShellQuoting::for_shell(shell, cfg!(windows));
-                self.insert_dropped_paths(paths, quoting, cx);
+                let mut readable = Vec::with_capacity(paths.len());
+                let mut blocked = Vec::new();
+                for path in paths {
+                    if path_is_permission_denied(path) {
+                        blocked.push(path.clone());
+                    } else {
+                        readable.push(path.clone());
+                    }
+                }
+                if !blocked.is_empty() {
+                    cx.emit(PaneRequest::UnreadableDroppedPaths(blocked));
+                }
+                if !readable.is_empty() {
+                    let quoting = ShellQuoting::for_shell(shell, cfg!(windows));
+                    self.insert_dropped_paths(&readable, quoting, cx);
+                }
             }
             // A Telnet device and a serial line have no file channel of their own: the
             // files go inside the terminal stream, with `trz` typed for them (R8).
@@ -7299,6 +8013,7 @@ impl TerminalPane {
                 target: self.origin.label().to_owned(),
                 execute: false,
                 broadcast: self.broadcasting,
+                line_delay_ms: None,
             }));
             cx.notify();
             return;
@@ -7331,10 +8046,29 @@ impl TerminalPane {
         execute: bool,
         cx: &mut Context<Self>,
     ) -> SnippetOffer {
-        // A saved command the user inserts is input like a paste: while this pane
-        // broadcasts it goes to the whole group, behind one confirmation (R1).
+        self.stage_snippet_with_options(
+            body,
+            execute,
+            shellune_core::SnippetSendMode::AllAtOnce,
+            0,
+            cx,
+        )
+    }
+
+    /// Offers a saved command with explicit send mode and inter-line delay (R6).
+    #[must_use]
+    pub fn stage_snippet_with_options(
+        &mut self,
+        body: &str,
+        execute: bool,
+        send_mode: shellune_core::SnippetSendMode,
+        line_delay_ms: u32,
+        cx: &mut Context<Self>,
+    ) -> SnippetOffer {
         let broadcast = self.broadcasting;
-        self.stage_command(body, execute, execute, broadcast, cx)
+        let line_delay = (execute && send_mode == shellune_core::SnippetSendMode::LineByLine)
+            .then_some(line_delay_ms);
+        self.stage_command_with_delay(body, execute, execute, broadcast, line_delay, cx)
     }
 
     /// Stages a command into this terminal with optional mandatory confirmation (R3, R6).
@@ -7353,16 +8087,17 @@ impl TerminalPane {
         always_confirm: bool,
         cx: &mut Context<Self>,
     ) -> SnippetOffer {
-        self.stage_command(body, execute, always_confirm, false, cx)
+        self.stage_command_with_delay(body, execute, always_confirm, false, None, cx)
     }
 
-    /// Stages a command, for this pane alone or, with `broadcast`, for its group (R1).
-    fn stage_command(
+    /// Stages a command, for this pane alone or, with `broadcast`, for its group (R1, R6).
+    fn stage_command_with_delay(
         &mut self,
         body: &str,
         execute: bool,
         always_confirm: bool,
         broadcast: bool,
+        line_delay_ms: Option<u32>,
         cx: &mut Context<Self>,
     ) -> SnippetOffer {
         // The body arrives as it is saved; the rule about its trailing line breaks lives in
@@ -7378,6 +8113,7 @@ impl TerminalPane {
                 target: self.origin.label().to_owned(),
                 execute,
                 broadcast,
+                line_delay_ms,
             }));
             cx.notify();
             return SnippetOffer::Waiting;
@@ -7464,7 +8200,17 @@ impl TerminalPane {
             self.progress.input.last_unreviewed = previous_input;
         }
         self.progress.input.uncertain = !certain;
-        Ok(self.progress.input.reserved.filter(|_| certain))
+        let reserved = self.progress.input.reserved.filter(|_| certain);
+        if !looks_like_secret_command(trimmed) {
+            self.last_reviewed_history_block = reserved;
+            cx.emit(PaneRequest::RecordCommandHistory {
+                command: trimmed.to_owned(),
+                automated: true,
+                cwd: self.core.directory().map(str::to_owned),
+                exit_code: None,
+            });
+        }
+        Ok(reserved)
     }
 
     /// Writes the held paste into this pane only.
@@ -7483,6 +8229,21 @@ impl TerminalPane {
     /// Writes a paste the user confirmed, and hands it to the window for the other
     /// members when it was offered while broadcasting (R1).
     fn write_confirmed(&mut self, pending: PendingPaste, cx: &mut Context<Self>) {
+        if pending.execute
+            && let Some(delay_ms) = pending.line_delay_ms
+        {
+            let lines: Vec<String> = pending
+                .text
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .split('\n')
+                .map(str::to_owned)
+                .collect();
+            if lines.len() > 1 {
+                self.start_line_sender(lines, delay_ms, pending.broadcast, cx);
+                return;
+            }
+        }
         if pending.execute {
             self.write_snippet(&pending.text, true, cx);
         } else {
@@ -7499,6 +8260,540 @@ impl TerminalPane {
             };
             cx.emit(PaneRequest::Broadcast(input));
         }
+    }
+
+    /// Starts sending `lines` one line at a time separated by `delay_ms` (R6).
+    ///
+    /// Line 1 is sent immediately; remaining lines wait `delay_ms` each and abort
+    /// immediately if the user clicks Stop or the terminal disconnects.
+    fn start_line_sender(
+        &mut self,
+        lines: Vec<String>,
+        delay_ms: u32,
+        broadcast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if lines.is_empty() || !self.state.accepts_input() {
+            self.line_sender = None;
+            return;
+        }
+        self.next_line_sender_id = self.next_line_sender_id.wrapping_add(1);
+        let sender_id = self.next_line_sender_id;
+        let first = lines[0].clone();
+        self.write_snippet(&first, true, cx);
+        if broadcast {
+            cx.emit(PaneRequest::Broadcast(BroadcastInput::Command {
+                text: first,
+                execute: true,
+            }));
+        }
+        if lines.len() <= 1 {
+            self.line_sender = None;
+            cx.notify();
+            return;
+        }
+        self.line_sender = Some(LineSender {
+            id: sender_id,
+            lines,
+            sent: 1,
+            broadcast,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(u64::from(delay_ms.max(1))))
+                    .await;
+                let keep_going = this
+                    .update(cx, |pane, cx| pane.step_line_sender(sender_id, cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn step_line_sender(&mut self, sender_id: u64, cx: &mut Context<Self>) -> bool {
+        if !self.state.accepts_input() {
+            if self.line_sender.is_some() {
+                self.line_sender = None;
+                cx.notify();
+            }
+            return false;
+        }
+        let Some(sender) = self.line_sender.as_mut() else {
+            return false;
+        };
+        if sender.id != sender_id {
+            return false;
+        }
+        let Some(next_line) = sender.lines.get(sender.sent).cloned() else {
+            self.line_sender = None;
+            cx.notify();
+            return false;
+        };
+        let broadcast = sender.broadcast;
+        sender.sent += 1;
+        let finished = sender.sent >= sender.lines.len();
+        if finished {
+            self.line_sender = None;
+        }
+        self.write_snippet(&next_line, true, cx);
+        if broadcast {
+            cx.emit(PaneRequest::Broadcast(BroadcastInput::Command {
+                text: next_line,
+                execute: true,
+            }));
+        }
+        cx.notify();
+        !finished
+    }
+
+    /// Cancels an active segmented line-by-line snippet send immediately (R6).
+    pub fn stop_line_sender(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.line_sender.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Progress `(sent, total)` of an active segmented line-by-line snippet send (R6).
+    #[must_use]
+    pub fn line_sender_progress(&self) -> Option<(usize, usize)> {
+        self.line_sender
+            .as_ref()
+            .filter(|_| self.state.accepts_input())
+            .map(|sender| (sender.sent, sender.lines.len()))
+    }
+
+    /// Applies precompiled global custom keyword highlight rules to this pane (R5).
+    pub fn set_global_custom_highlights(
+        &mut self,
+        rules: std::sync::Arc<shellune_terminal::CompiledCustomRules>,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.set_global_custom_highlights(rules);
+        cx.notify();
+    }
+
+    /// Returns the raw session-scoped custom highlight rules for this pane (R5).
+    #[must_use]
+    pub fn session_custom_highlight_rules(&self) -> &[shellune_core::CustomHighlightRule] {
+        &self.session_custom_rules
+    }
+
+    /// Replaces the session-scoped custom highlight rules on this pane (R5).
+    pub fn set_session_custom_highlights(
+        &mut self,
+        raw: Vec<shellune_core::CustomHighlightRule>,
+        compiled: std::sync::Arc<shellune_terminal::CompiledCustomRules>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_custom_rules = raw;
+        self.core.set_session_custom_highlights(compiled);
+        cx.notify();
+    }
+
+    /// Updates the minimum and maximum command length bounds for inline history suggestions (R5).
+    pub fn set_history_completion_bounds(
+        &mut self,
+        min_len: usize,
+        max_len: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.set_history_completion_bounds(min_len, max_len);
+        cx.notify();
+    }
+
+    /// Progress banner above the terminal grid while sending a multi-line snippet line by line (R6).
+    fn line_sender_strip(&self, metrics: Metrics, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let (sent, total) = self.line_sender_progress()?;
+        let ops = crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale);
+        let text = crate::app::copy::fill(
+            ops.snippet_sending_progress,
+            &[
+                ("current", &sent.to_string()),
+                ("total", &total.to_string()),
+            ],
+        );
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .px(metrics.scale(spacing::BASE))
+                .py(metrics.scale(spacing::HALF))
+                .bg(theme::swatch(shell_palette::CHROME))
+                .border_b_1()
+                .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
+                .text_size(metrics.caption_size())
+                .debug_selector(|| "terminal.line_sender".to_owned())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .flex_1()
+                        .min_w_0()
+                        .child(components::loading_indicator(metrics))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
+                                .debug_selector(|| "terminal.line_sender.text".to_owned())
+                                .child(SharedString::from(text)),
+                        ),
+                )
+                .child(
+                    components::compact_button(
+                        ops.snippet_stop_sending,
+                        components::Variant::Danger,
+                        metrics,
+                    )
+                    .id("terminal.line_sender.stop")
+                    .debug_selector(|| "terminal.line_sender.stop".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.stop_line_sender(cx);
+                    })),
+                ),
+        )
+    }
+
+    /// Enables or disables SFTP-backed async path completion on SSH sessions (R5).
+    pub fn set_sftp_path_completion_enabled(&mut self, enabled: bool) {
+        self.sftp_path_completion_enabled = enabled;
+        if !enabled {
+            self.clear_path_completion();
+        }
+    }
+
+    fn login_script_running(&self) -> bool {
+        use crate::app::automation::ScriptStatus;
+        matches!(
+            self.automation.model.script_status(),
+            Some(ScriptStatus::Running { .. } | ScriptStatus::WaitingForVault { .. })
+        )
+    }
+
+    /// Emits `PaneRequest::RecordCommandHistory` for newly completed OSC 133/633
+    /// command blocks, excluding alternate screens, hidden-flag password inputs,
+    /// login scripts, and obvious secret-bearing commands (R5).
+    fn record_finished_blocks_to_history(&mut self, cx: &mut Context<Self>) {
+        if self.alternate_screen() || self.login_script_running() {
+            return;
+        }
+        let (_, blocks) = self.core.recent_command_blocks(4);
+        let newest_finished = blocks
+            .rev()
+            .find(|block| !matches!(block.status, shellune_terminal::BlockStatus::Running));
+        let Some(block) = newest_finished else {
+            return;
+        };
+        if self.last_recorded_history_block == Some(block.id) {
+            return;
+        }
+        self.last_recorded_history_block = Some(block.id);
+        if self.last_reviewed_history_block == Some(block.id) {
+            return;
+        }
+        let cmd = block.command.trim();
+        if cmd.is_empty() || looks_like_secret_command(cmd) {
+            return;
+        }
+        let exit_code = match block.status {
+            shellune_terminal::BlockStatus::Exited(code) => Some(code),
+            _ => None,
+        };
+        let cwd = block
+            .cwd
+            .clone()
+            .or_else(|| self.core.directory().map(str::to_owned));
+        cx.emit(PaneRequest::RecordCommandHistory {
+            command: cmd.to_owned(),
+            automated: false,
+            cwd,
+            exit_code,
+        });
+    }
+
+    fn eligible_path_completion_token(&self) -> Option<shellune_terminal::PathCompletionToken> {
+        if !self.state.accepts_input()
+            || self.alternate_screen()
+            || self.search_open
+            || self.pending_paste.is_some()
+            || self.menu.is_some()
+            || self.more_menu.is_some()
+            || self.login_script_running()
+        {
+            return None;
+        }
+        match &self.origin {
+            PaneOrigin::Local(_) => {
+                if cfg!(windows) {
+                    return None;
+                }
+            }
+            PaneOrigin::Remote { .. } => {
+                if !self.sftp_path_completion_enabled || self.shared_ssh_transport().is_none() {
+                    return None;
+                }
+            }
+            PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. } => return None,
+        }
+        self.core.path_completion_token(self.marked.is_some())
+    }
+
+    fn clear_path_completion(&mut self) {
+        self.path_completion.generation = self.path_completion.generation.wrapping_add(1);
+        self.path_completion.token_key.clear();
+        self.path_completion.candidates.clear();
+        self.path_completion.selected = 0;
+        self.path_completion.truncated = false;
+    }
+
+    fn dismiss_path_completion(&mut self) {
+        self.path_completion.dismissed_key = Some(self.path_completion.token_key.clone());
+        self.path_completion.candidates.clear();
+        self.path_completion.selected = 0;
+        self.path_completion.truncated = false;
+    }
+
+    fn accept_selected_path_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(candidate) = self
+            .path_completion
+            .candidates
+            .get(self.path_completion.selected)
+            .cloned()
+        else {
+            return false;
+        };
+        self.clear_path_completion();
+        if candidate.insert_suffix.is_empty() {
+            return false;
+        }
+        self.write_input(candidate.insert_suffix.as_bytes(), cx);
+        self.offer_broadcast(BroadcastInput::Text(candidate.insert_suffix), cx);
+        true
+    }
+
+    /// Debounces (120 ms) and dispatches bounded asynchronous directory listing
+    /// for local POSIX shells and SFTP-enabled SSH sessions (R5).
+    fn refresh_path_completion(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self.eligible_path_completion_token() else {
+            if !self.path_completion.candidates.is_empty()
+                || !self.path_completion.token_key.is_empty()
+            {
+                self.clear_path_completion();
+                cx.notify();
+            }
+            return;
+        };
+        let key = format!("{}\0{}", token.directory.path(), token.raw_prefix);
+        if self.path_completion.dismissed_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        if self.path_completion.token_key == key {
+            return;
+        }
+        self.path_completion.dismissed_key = None;
+        self.path_completion.token_key = key.clone();
+        self.path_completion.generation = self.path_completion.generation.wrapping_add(1);
+        self.path_completion.candidates.clear();
+        self.path_completion.selected = 0;
+        self.path_completion.truncated = false;
+        let generation = self.path_completion.generation;
+        let is_local = matches!(self.origin, PaneOrigin::Local(_));
+        let transport = (!is_local).then(|| self.shared_ssh_transport()).flatten();
+        let target_dir =
+            resolve_completion_dir(token.directory.path(), &token.dir_prefix, is_local);
+        let entry_prefix = token.entry_prefix.clone();
+        let quote = token.quote;
+        let directories_only = token.directories_only;
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let still_current = this
+                .read_with(cx, |pane, _| pane.path_completion.generation == generation)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let listing = if is_local {
+                cx.background_executor()
+                    .spawn(async move { list_local_path_entries(&target_dir, 2_000) })
+                    .await
+            } else if let Some(transport) = transport {
+                list_remote_sftp_path_entries(transport, target_dir, 2_000).await
+            } else {
+                return;
+            };
+            let Some((raw_entries, truncated)) = listing else {
+                return;
+            };
+            let candidates =
+                build_path_candidates(raw_entries, &entry_prefix, quote, directories_only, 8);
+            let _ = this.update(cx, |pane, cx| {
+                if pane.path_completion.generation != generation
+                    || pane.path_completion.token_key != key
+                    || pane.eligible_path_completion_token().is_none()
+                {
+                    return;
+                }
+                pane.path_completion.candidates = candidates;
+                pane.path_completion.selected = 0;
+                pane.path_completion.truncated = truncated;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn path_completion_overlay(
+        &self,
+        snapshot: &Snapshot,
+        cursor: shellune_terminal::RenderedCursor,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if self.path_completion.candidates.is_empty() {
+            return None;
+        }
+        let metrics = theme::metrics();
+        let cell = self.cell.sanitized();
+        let ops = crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale);
+        let max_rows = snapshot.rows.len();
+        let show_above = cursor.row + 7 >= max_rows && cursor.row > 4;
+        let top = if show_above {
+            px((cursor.row.saturating_sub(6)) as f32 * cell.height)
+        } else {
+            px((cursor.row + 1) as f32 * cell.height)
+        };
+        let left = px((cursor.column as f32 * cell.width).min(280.0));
+        let mut card = div()
+            .absolute()
+            .left(left)
+            .top(top)
+            .min_w(metrics.scale(220.0))
+            .max_w(metrics.scale(340.0))
+            .p(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(shell_palette::SURFACE))
+            .border_1()
+            .border_color(theme::swatch(shell_palette::BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .debug_selector(|| "terminal.path-completion".to_owned())
+            .child(
+                div()
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                    .child(ops.path_complete_heading),
+            );
+        for (idx, item) in self.path_completion.candidates.iter().enumerate() {
+            let selected = idx == self.path_completion.selected;
+            let suffix = item.insert_suffix.clone();
+            let display = if item.is_dir {
+                format!("{}/", item.name)
+            } else {
+                item.name.clone()
+            };
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("terminal.path_cand.{idx}")))
+                    .debug_selector(move || format!("terminal.path_cand.{idx}"))
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .cursor_pointer()
+                    .when(selected, |row| {
+                        row.bg(theme::swatch_over(
+                            shell_palette::SURFACE_SELECTED,
+                            shell_palette::SURFACE,
+                        ))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.clear_path_completion();
+                            if !suffix.is_empty() {
+                                this.write_input(suffix.as_bytes(), cx);
+                                this.offer_broadcast(BroadcastInput::Text(suffix.clone()), cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(crate::app::icons::icon(
+                        if item.is_dir {
+                            Icon::Folder
+                        } else {
+                            Icon::File
+                        },
+                        metrics.small_icon_size(),
+                        theme::swatch(if item.is_dir {
+                            shell_palette::ACCENT
+                        } else {
+                            shell_palette::TEXT_MUTED
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(monospace_family())
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                            .child(SharedString::from(display)),
+                    ),
+            );
+        }
+        if self.path_completion.truncated {
+            card = card.child(
+                div()
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                    .child(ops.path_complete_truncated),
+            );
+        }
+        card = card.child(
+            div()
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .border_t_1()
+                .border_color(theme::swatch(shell_palette::BORDER_SUBTLE))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                .child(ops.path_complete_hint),
+        );
+        Some(card)
+    }
+
+    /// Current async path completion candidate names, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn path_completion_candidates_for_test(&self) -> Vec<String> {
+        self.path_completion
+            .candidates
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
     }
 
     /// Writes `text` in place of the held paste: the user changed it in the dialog.
@@ -7974,6 +9269,8 @@ impl TerminalPane {
             rows.push((ContextCommand::LogStart, self.can_start_log()));
         }
         rows.push((ContextCommand::LogHistory, true));
+        rows.push((ContextCommand::CommandHistory, true));
+        rows.push((ContextCommand::CustomHighlights, true));
         rows
     }
 
@@ -8291,6 +9588,14 @@ impl TerminalPane {
             ContextCommand::LogHistory => {
                 self.close_menus(cx);
                 cx.emit(PaneRequest::LogHistory);
+            }
+            ContextCommand::CommandHistory => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::OpenCommandHistory);
+            }
+            ContextCommand::CustomHighlights => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::OpenCustomHighlights);
             }
             ContextCommand::TrzszUpload => {
                 self.close_menus(cx);
@@ -10866,6 +12171,20 @@ impl TerminalPane {
                 Icon::Clock,
                 None,
                 "terminal.menu.log_history",
+            ),
+            ContextCommand::CommandHistory => (
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale)
+                    .history_open_menu,
+                Icon::Clock,
+                None,
+                "terminal.menu.command_history",
+            ),
+            ContextCommand::CustomHighlights => (
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale)
+                    .highlights_menu_entry,
+                Icon::Sparkle,
+                None,
+                "terminal.menu.custom_highlights",
             ),
             ContextCommand::TrzszUpload => (
                 crate::app::copy::inband_for(self.locale).menu_upload,
@@ -15467,25 +16786,47 @@ impl TerminalPane {
         }
         if let Some(overlay) = self.composition_overlay(&snapshot) {
             rows = rows.child(overlay);
-        } else if focused
-            && let Some(cursor) = snapshot.cursor
-            && let Some(suffix) = self.history_completion()
-        {
+        } else if focused && let Some(cursor) = snapshot.cursor {
             let cell = self.cell.sanitized();
-            rows = rows.child(
-                div()
-                    .absolute()
-                    .left(px(cursor.column as f32 * cell.width))
-                    .top(px(cursor.row as f32 * cell.height))
-                    .right_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .line_height(px(cell.height))
-                    .text_size(px(self.font_size))
-                    .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                    .debug_selector(|| "terminal.history-completion".to_owned())
-                    .child(SharedString::from(suffix.to_owned())),
-            );
+            if let Some(suffix) = self.history_completion() {
+                rows = rows.child(
+                    div()
+                        .absolute()
+                        .left(px(cursor.column as f32 * cell.width))
+                        .top(px(cursor.row as f32 * cell.height))
+                        .right_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .line_height(px(cell.height))
+                        .text_size(px(self.font_size))
+                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                        .debug_selector(|| "terminal.history-completion".to_owned())
+                        .child(SharedString::from(suffix.to_owned())),
+                );
+            } else if let Some(candidate) = self
+                .path_completion
+                .candidates
+                .get(self.path_completion.selected)
+                && !candidate.insert_suffix.is_empty()
+            {
+                rows = rows.child(
+                    div()
+                        .absolute()
+                        .left(px(cursor.column as f32 * cell.width))
+                        .top(px(cursor.row as f32 * cell.height))
+                        .right_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .line_height(px(cell.height))
+                        .text_size(px(self.font_size))
+                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                        .debug_selector(|| "terminal.path-completion.ghost".to_owned())
+                        .child(SharedString::from(candidate.insert_suffix.clone())),
+                );
+            }
+            if let Some(popup) = self.path_completion_overlay(&snapshot, cursor, cx) {
+                rows = rows.child(popup);
+            }
         }
 
         let link_hovered = self.hovered_link.is_some() && self.link_armed;
@@ -16863,6 +18204,8 @@ impl Render for TerminalPane {
             .children(self.login_strip(tools, cx))
             // A transfer inside the stream says what it does and how to stop it (R8).
             .children(self.inband_strip(tools, cx))
+            // Segmented line-by-line snippet sending progress and Stop button (R6).
+            .children(self.line_sender_strip(tools, cx))
             .child(
                 // A margin inside the frame keeps the first column off the border; the
                 // grid itself is measured inside it, so no cell is lost to the margin.

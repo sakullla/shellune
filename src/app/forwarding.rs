@@ -108,6 +108,17 @@ impl ForwardPhase {
     }
 }
 
+/// Live active connection count and cumulative traffic bytes for a listening rule (R6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardTrafficStats {
+    /// Currently active relayed connections through this forward.
+    pub active_connections: usize,
+    /// Cumulative bytes sent from the local side into the SSH tunnel.
+    pub tx_bytes: u64,
+    /// Cumulative bytes received from the SSH tunnel to the local side.
+    pub rx_bytes: u64,
+}
+
 /// One rule as the page draws it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardRow {
@@ -117,6 +128,8 @@ pub struct ForwardRow {
     pub phase: ForwardPhase,
     /// A later connection that failed while the listener stayed up.
     pub attempt: Option<ForwardFailure>,
+    /// Live active connection count and traffic counters while listening (R6).
+    pub stats: Option<ForwardTrafficStats>,
 }
 
 /// The editor's choices. The text fields live on the view.
@@ -128,6 +141,8 @@ pub struct ForwardEditor {
     pub host: Option<HostId>,
     /// Local, remote or dynamic.
     pub kind: ForwardKind,
+    /// Whether this rule starts automatically once its SSH host connects (R6).
+    pub auto_start: bool,
     /// Why the last save was refused. The form stays open.
     pub error: Option<String>,
 }
@@ -176,6 +191,7 @@ pub struct ForwardCenter {
     book: ForwardBook,
     phase: HashMap<ForwardId, ForwardPhase>,
     attempt: HashMap<ForwardId, ForwardFailure>,
+    stats: HashMap<ForwardId, ForwardTrafficStats>,
     generation: HashMap<ForwardId, u64>,
     carriers: HashMap<SessionId, ForwardLink>,
     scope: ForwardScope,
@@ -197,6 +213,7 @@ impl ForwardCenter {
             book: ForwardBook::new(),
             phase: HashMap::new(),
             attempt: HashMap::new(),
+            stats: HashMap::new(),
             generation: HashMap::new(),
             carriers: HashMap::new(),
             scope: ForwardScope::All,
@@ -258,6 +275,7 @@ impl ForwardCenter {
             if book.rule(id).is_none() {
                 self.phase.remove(&id);
                 self.attempt.remove(&id);
+                self.stats.remove(&id);
                 self.generation.remove(&id);
             }
         }
@@ -306,6 +324,7 @@ impl ForwardCenter {
                     .cloned()
                     .unwrap_or(ForwardPhase::Saved),
                 attempt: self.attempt.get(&rule.id()).cloned(),
+                stats: self.stats.get(&rule.id()).copied(),
             })
             .collect()
     }
@@ -323,6 +342,7 @@ impl ForwardCenter {
             id: None,
             host,
             kind: ForwardKind::Local,
+            auto_start: false,
             error: None,
         });
     }
@@ -336,6 +356,7 @@ impl ForwardCenter {
             id: Some(id),
             host: Some(rule.host()),
             kind: rule.kind(),
+            auto_start: rule.auto_start(),
             error: None,
         });
     }
@@ -402,7 +423,8 @@ impl ForwardCenter {
             }
             None => new_rule(host, editor.kind, listen, target)?,
         }
-        .with_label(Some(label));
+        .with_label(Some(label))
+        .with_auto_start(editor.auto_start);
         let id = rule.id();
         let mut book = self.book.clone();
         if editor.id.is_some() {
@@ -520,6 +542,24 @@ impl ForwardCenter {
             .collect()
     }
 
+    /// Inactive rule ids for `host` that have `auto_start` enabled (R6).
+    #[must_use]
+    pub fn auto_start_ids_for_host(&self, host: HostId) -> Vec<ForwardId> {
+        self.book
+            .rules()
+            .iter()
+            .filter(|rule| {
+                rule.host() == host
+                    && rule.auto_start()
+                    && !self
+                        .phase
+                        .get(&rule.id())
+                        .is_some_and(ForwardPhase::is_active)
+            })
+            .map(ForwardRule::id)
+            .collect()
+    }
+
     /// A copy of a rule, not listening, ready to insert.
     #[must_use]
     pub fn copy_of(&self, id: ForwardId) -> Option<ForwardRule> {
@@ -628,6 +668,7 @@ impl ForwardCenter {
             },
         );
         self.attempt.remove(&id);
+        self.stats.remove(&id);
         Ok(ForwardStart::Ready {
             session,
             spec: spec_of(&rule, generation),
@@ -663,6 +704,7 @@ impl ForwardCenter {
         let session = self.phase.get(&id).and_then(ForwardPhase::session);
         let active = self.phase.get(&id).is_some_and(ForwardPhase::is_active);
         self.phase.insert(id, ForwardPhase::Stopped);
+        self.stats.remove(&id);
         if active && let Some(session) = session {
             return self.send(session, ForwardCommand::Stop { id });
         }
@@ -681,6 +723,7 @@ impl ForwardCenter {
         for id in &ids {
             let generation = self.phase.get(id).and_then(ForwardPhase::generation);
             self.phase.insert(*id, ForwardPhase::Stopped);
+            self.stats.remove(id);
             if let Some(generation) = generation {
                 let _ = self.send(session, ForwardCommand::Stop { id: *id });
                 let _ = generation;
@@ -761,6 +804,7 @@ impl ForwardCenter {
                         failure,
                     },
                 );
+                self.stats.remove(&id);
             }
             ForwardEvent::AttemptFailed {
                 id,
@@ -774,10 +818,30 @@ impl ForwardCenter {
             ForwardEvent::Stopped { id, generation } => {
                 if self.current(id, generation) {
                     self.phase.insert(id, ForwardPhase::Stopped);
+                    self.stats.remove(&id);
                 }
             }
             ForwardEvent::CarrierLost => self.mark_carrier_lost(session),
-            ForwardEvent::Stats { .. } => {}
+            ForwardEvent::Stats {
+                id,
+                generation,
+                active_connections,
+                tx_bytes,
+                rx_bytes,
+            } => {
+                if self.current(id, generation)
+                    && matches!(self.phase.get(&id), Some(ForwardPhase::Listening { .. }))
+                {
+                    self.stats.insert(
+                        id,
+                        ForwardTrafficStats {
+                            active_connections,
+                            tx_bytes,
+                            rx_bytes,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -826,6 +890,25 @@ impl ForwardCenter {
         matches!(self.phase.get(&id), Some(ForwardPhase::Listening { .. }))
     }
 
+    /// Records live traffic stats for one listening rule, for tests.
+    #[cfg(test)]
+    pub fn note_stats_for_test(
+        &mut self,
+        id: ForwardId,
+        active_connections: usize,
+        tx_bytes: u64,
+        rx_bytes: u64,
+    ) {
+        self.stats.insert(
+            id,
+            ForwardTrafficStats {
+                active_connections,
+                tx_bytes,
+                rx_bytes,
+            },
+        );
+    }
+
     /// Marks one rule as failed due to carrier loss, for tests.
     #[cfg(test)]
     pub fn note_carrier_lost_for_test(&mut self, id: ForwardId) {
@@ -860,6 +943,7 @@ impl ForwardCenter {
                     failure: ForwardFailure::CarrierLost,
                 },
             );
+            self.stats.remove(&id);
         }
     }
 }

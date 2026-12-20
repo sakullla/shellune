@@ -658,19 +658,6 @@ impl ShelluneView {
                         })),
                 )
             })
-            .when(!shows_rail && self.security_topbar_lock_shown(), |row| {
-                let (icon, tip, locked) = self.vault_control_parts();
-                row.child(
-                    self.bar_icon("topbar.vault", icon, tip, locked)
-                        .relative()
-                        .when(locked, |btn| {
-                            btn.child(notice_badge(Tone::Warning, "topbar.vault.locked", metrics))
-                        })
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.toggle_vault_lock_control(cx);
-                        })),
-                )
-            })
             .child(self.palette_control(cx))
             .when(!shows_rail, |row| row.child(self.settings_button(cx)));
 
@@ -1238,9 +1225,7 @@ impl ShelluneView {
         // Each notice the full row would draw takes at least an icon's room beside the
         // parts above; without that room the row folds them into its controls instead
         // of letting the current tab give way (R2).
-        let notices = (self.topbar_notice_count()
-            + usize::from(!self.shows_activity_rail() && self.security_topbar_lock_shown())
-            + usize::from(self.mcp_topbar_visible())) as f32;
+        let notices = (self.topbar_notice_count() + usize::from(self.mcp_topbar_visible())) as f32;
         self.viewport_width
             < metrics.scale(HEADER_FULL_ROW + NOTICE_ICON_ROOM * notices)
                 + platform_header_room(Platform::current(), metrics)
@@ -3114,7 +3099,7 @@ impl ShelluneView {
         let ux = copy::ux();
         let labels = copy::snippet_vars_for(self.workspace.locale());
         let metrics = self.metrics();
-        let (name_text, body_text, tags_text, folder_text) =
+        let (name_text, body_text, tags_text, folder_text, send_mode, delay_text) =
             match id.and_then(|id| self.snippets.get(id).cloned()) {
                 Some(snippet) => (
                     snippet.name().to_owned(),
@@ -3124,12 +3109,27 @@ impl ShelluneView {
                         .folder()
                         .map(shellune_core::GroupPath::to_canonical)
                         .unwrap_or_default(),
+                    snippet.send_mode(),
+                    snippet
+                        .line_delay_ms_option()
+                        .map(|ms| ms.to_string())
+                        .unwrap_or_default(),
                 ),
-                None => (String::new(), String::new(), String::new(), String::new()),
+                None => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    shellune_core::SnippetSendMode::AllAtOnce,
+                    String::new(),
+                ),
             };
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let name = cx.new(|cx| TextField::with_text(ux.snippet_name_placeholder, &name_text, cx));
         let tags = cx.new(|cx| TextField::with_text(labels.tags_placeholder, &tags_text, cx));
         let folder = cx.new(|cx| TextField::with_text(labels.folder_placeholder, &folder_text, cx));
+        let line_delay =
+            cx.new(|cx| TextField::with_text(ops.snippet_line_delay_placeholder, &delay_text, cx));
         let body = cx.new(|cx| {
             let mut area = TextArea::new(&body_text, metrics.scale(SNIPPET_BODY_MAX_HEIGHT), cx);
             area.set_placeholder(ux.snippet_body_placeholder, cx);
@@ -3141,7 +3141,7 @@ impl ShelluneView {
         // Enter in the tags or the folder saves too: they are one-line fields like the
         // name.
         let view = cx.entity().downgrade();
-        for field in [&name, &tags, &folder] {
+        for field in [&name, &tags, &folder, &line_delay] {
             field.update(cx, |field, _cx| {
                 let view = view.clone();
                 field.on_submit(move |_text, _window, app| {
@@ -3196,12 +3196,16 @@ impl ShelluneView {
         cx.observe(&tags, |_view, _field, cx| cx.notify()).detach();
         cx.observe(&folder, |_view, _field, cx| cx.notify())
             .detach();
+        cx.observe(&line_delay, |_view, _field, cx| cx.notify())
+            .detach();
         self.snippet_panel.begin_edit(SnippetEditor {
             id,
             name,
             body,
             tags,
             folder,
+            send_mode,
+            line_delay,
             problem: None,
         });
         // The keyboard goes to the first field on the next draw, which is the only place
@@ -3267,10 +3271,34 @@ impl ShelluneView {
         let body_field = editor.body.clone();
         let tags_field = editor.tags.clone();
         let folder_field = editor.folder.clone();
+        let send_mode = editor.send_mode;
+        let delay_field = editor.line_delay.clone();
         let name = name_field.read(cx).text().to_owned();
         let body = body_field.read(cx).text().to_owned();
         let tags = crate::app::snippets::parse_tags(tags_field.read(cx).text());
         let locale = self.workspace.locale();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
+        let line_delay_ms = if send_mode == shellune_core::SnippetSendMode::LineByLine {
+            let raw = delay_field.read(cx).text().trim().to_owned();
+            if raw.is_empty() {
+                None
+            } else {
+                match raw.parse::<u32>() {
+                    Ok(ms) if ms <= shellune_core::MAX_SNIPPET_LINE_DELAY_MS => Some(ms),
+                    _ => {
+                        delay_field.update(cx, |field, cx| field.set_invalid(true, cx));
+                        if let Some(editor) = self.snippet_panel.editor_mut() {
+                            editor.problem = Some(ops.snippet_line_delay_invalid.to_owned());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        delay_field.update(cx, |field, cx| field.set_invalid(false, cx));
         let folder = match crate::app::snippets::parse_folder(folder_field.read(cx).text()) {
             Ok(folder) => folder,
             Err(error) => {
@@ -3292,9 +3320,16 @@ impl ShelluneView {
         let outcome = match id {
             Some(id) => self
                 .snippets
-                .replace_labelled(id, &name, &body, &tags, folder)
+                .replace_with_options(id, &name, &body, &tags, folder, send_mode, line_delay_ms)
                 .map(|()| id),
-            None => self.snippets.create_labelled(&name, &body, &tags, folder),
+            None => self.snippets.create_with_options(
+                &name,
+                &body,
+                &tags,
+                folder,
+                send_mode,
+                line_delay_ms,
+            ),
         };
         match outcome {
             Ok(saved) => {
@@ -3398,10 +3433,12 @@ impl ShelluneView {
     ///
     /// `body` is the text to offer: a saved body, or one whose variables were filled in
     /// (R2).
-    pub(super) fn offer_snippet_text(
+    pub(super) fn offer_snippet_text_with_options(
         &mut self,
         body: String,
         execute: bool,
+        send_mode: shellune_core::SnippetSendMode,
+        line_delay_ms: u32,
         cx: &mut Context<Self>,
     ) {
         let ux = copy::ux();
@@ -3436,7 +3473,9 @@ impl ShelluneView {
             );
             return;
         }
-        let offer = pane.update(cx, |pane, cx| pane.stage_snippet(&body, execute, cx));
+        let offer = pane.update(cx, |pane, cx| {
+            pane.stage_snippet_with_options(&body, execute, send_mode, line_delay_ms, cx)
+        });
         match offer {
             SnippetOffer::Written => {
                 if self.tool == Some(Tool::Snippets) {
@@ -3995,6 +4034,54 @@ impl ShelluneView {
                     )),
             )
             .child(components::form_hint(labels.labels_hint, metrics))
+            .child({
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                let modes = shellune_core::SnippetSendMode::ALL;
+                let mode_control = self.segments(
+                    "snippet.editor.send_mode",
+                    modes
+                        .iter()
+                        .map(|mode| {
+                            let label = match mode {
+                                shellune_core::SnippetSendMode::AllAtOnce => {
+                                    ops.snippet_mode_all_at_once
+                                }
+                                shellune_core::SnippetSendMode::LineByLine => {
+                                    ops.snippet_mode_line_by_line
+                                }
+                            };
+                            (label.to_owned(), *mode == editor.send_mode)
+                        })
+                        .collect(),
+                    cx,
+                    move |view, index, cx| {
+                        if let Some(editor) = view.snippet_panel.editor_mut() {
+                            editor.send_mode = modes[index];
+                        }
+                        cx.notify();
+                    },
+                );
+                let mut row = components::form_row(metrics).child(components::form_field(
+                    ops.snippet_send_mode_label,
+                    div().flex().child(mode_control),
+                    1.0,
+                    components::FORM_FIELD_MIN_WIDTH,
+                    metrics,
+                ));
+                if editor.send_mode == shellune_core::SnippetSendMode::LineByLine {
+                    row = row.child(components::form_field(
+                        ops.snippet_line_delay_label,
+                        div()
+                            .h(metrics.control_height())
+                            .debug_selector(|| "snippet.editor.line_delay".to_owned())
+                            .child(editor.line_delay.clone()),
+                        1.0,
+                        components::FORM_FIELD_MIN_WIDTH,
+                        metrics,
+                    ));
+                }
+                row
+            })
             .child(components::form_hint(
                 {
                     let platform = Platform::current();
@@ -5078,6 +5165,9 @@ impl ShelluneView {
         .with_priority(2);
         let floating = gpui::deferred(
             gpui::anchored()
+                .when(is_model, |anchored| {
+                    anchored.anchor(gpui::Corner::BottomLeft)
+                })
                 .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
                 .child(components::menu_enter(card, "picker.enter")),
         )
@@ -5085,9 +5175,13 @@ impl ShelluneView {
         Some(
             div()
                 .absolute()
-                .top_full()
+                .when(is_model, |anchor| {
+                    anchor.bottom_full().mb(metrics.scale(spacing::HALF))
+                })
+                .when(!is_model, |anchor| {
+                    anchor.top_full().mt(metrics.scale(spacing::HALF))
+                })
                 .left_0()
-                .mt(metrics.scale(spacing::HALF))
                 .child(backdrop)
                 .child(floating)
                 .into_any_element(),

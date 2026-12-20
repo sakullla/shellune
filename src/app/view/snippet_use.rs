@@ -15,7 +15,7 @@ use gpui::{
     Context, Div, Entity, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use shellune_core::{SnippetId, TemplateVariable};
+use shellune_core::{SnippetId, SnippetSendMode, TemplateVariable};
 
 use super::ShelluneView;
 use super::proxy_form::StopKey;
@@ -85,6 +85,10 @@ pub(crate) struct SnippetFill {
     name: String,
     /// Its body as it was when the form opened.
     body: String,
+    /// Segmented send mode carried from the saved snippet (R6).
+    send_mode: SnippetSendMode,
+    /// Inter-line delay in ms carried from the saved snippet (R6).
+    line_delay_ms: u32,
     /// Where the filled-in command goes.
     target: FillTarget,
     session: Option<shellune_core::SessionId>,
@@ -174,13 +178,21 @@ impl ShelluneView {
         };
         let variables = template_variables(snippet.body());
         if variables.is_empty() {
-            self.offer_snippet_text(snippet.body().to_owned(), execute, cx);
+            self.offer_snippet_text_with_options(
+                snippet.body().to_owned(),
+                execute,
+                snippet.send_mode(),
+                snippet.line_delay_ms(),
+                cx,
+            );
             return;
         }
         self.open_snippet_fill(
             id,
             snippet.name().to_owned(),
             snippet.body().to_owned(),
+            snippet.send_mode(),
+            snippet.line_delay_ms(),
             variables,
             FillTarget::Terminal { execute },
             cx,
@@ -204,6 +216,8 @@ impl ShelluneView {
                 id,
                 command.name().to_owned(),
                 command.body().to_owned(),
+                command.send_mode(),
+                command.line_delay_ms(),
                 variables,
                 FillTarget::BatchDraft,
                 cx,
@@ -243,6 +257,8 @@ impl ShelluneView {
             id,
             snippet.name().to_owned(),
             snippet.body().to_owned(),
+            snippet.send_mode(),
+            snippet.line_delay_ms(),
             variables,
             FillTarget::BatchStep(step_index),
             cx,
@@ -250,11 +266,14 @@ impl ShelluneView {
     }
 
     /// Opens the fill-in form for a command with variables (R2).
+    #[allow(clippy::too_many_arguments)]
     fn open_snippet_fill(
         &mut self,
         id: SnippetId,
         name: String,
         body: String,
+        send_mode: SnippetSendMode,
+        line_delay_ms: u32,
         variables: Vec<TemplateVariable>,
         target: FillTarget,
         cx: &mut Context<Self>,
@@ -338,6 +357,8 @@ impl ShelluneView {
             id,
             name,
             body,
+            send_mode,
+            line_delay_ms,
             target,
             session: self.active,
             step: match target {
@@ -399,7 +420,13 @@ impl ShelluneView {
                 if self.shows_terminal(self.workspace.destination()) {
                     self.pane_focus_pending = self.active;
                 }
-                self.offer_snippet_text(text, execute, cx);
+                self.offer_snippet_text_with_options(
+                    text,
+                    execute,
+                    fill.send_mode,
+                    fill.line_delay_ms,
+                    cx,
+                );
             }
             FillTarget::BatchDraft => self.open_snippet_text_as_batch(&text, cx),
             FillTarget::BatchStep(step_index) => {

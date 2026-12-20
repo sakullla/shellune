@@ -1037,6 +1037,60 @@ impl ShelluneView {
         self.sync_forward_section();
     }
 
+    /// Starts every saved rule for `host_id` that opted into auto-start once an
+    /// SSH connection has verified the host key and authenticated (R6).
+    ///
+    /// Non-loopback bindings still require explicit exposure confirmation and
+    /// are never bound silently; individual start failures remain isolated to
+    /// their rule and never disrupt the main SSH terminal.
+    pub(super) fn auto_start_forwards_for_session(
+        &mut self,
+        session: SessionId,
+        host_id: HostId,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.forwards.auto_start_ids_for_host(host_id);
+        if ids.is_empty() || !self.forwards.has_carrier(session) {
+            return;
+        }
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let mut skipped_exposed = false;
+        let mut started_any = false;
+        for id in ids {
+            let Some(rule) = self.forwards.book().rule(id).cloned() else {
+                continue;
+            };
+            if rule.needs_exposure_confirmation() {
+                skipped_exposed = true;
+                continue;
+            }
+            match self.forwards.prepare_start(id, Some(session)) {
+                Ok(ForwardStart::Ready { session, spec }) => {
+                    if self.forwards.send(session, ForwardCommand::Start(spec)) {
+                        started_any = true;
+                    }
+                }
+                Ok(ForwardStart::Exposure { .. }) => {
+                    skipped_exposed = true;
+                }
+                Ok(ForwardStart::Connection { .. }) | Err(_) => {}
+            }
+        }
+        if skipped_exposed {
+            self.toast(
+                Tone::Warning,
+                ops.forward_auto_start_exposed_notice,
+                None,
+                cx,
+            );
+        }
+        if started_any {
+            self.watch_forwards(cx);
+        }
+        self.sync_forward_section();
+        cx.notify();
+    }
+
     /// The port-forwarding dialog's content: the form when one is open, the
     /// search/filter bar, batch controls, and one card per saved tunnel (with
     /// stop/delete/exposure confirmation rendered directly beneath its target row).
@@ -1425,6 +1479,19 @@ impl ShelluneView {
                 ),
                 ForwardKind::Dynamic => format!("{} {listen} · SOCKS", ux.fwd_here),
             };
+            let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+            let auto_start = row.rule.auto_start();
+            let stats_text = listening.then(|| {
+                let stats = row.stats.unwrap_or_default();
+                let conns = copy::fill(
+                    ops.forward_stats_conns,
+                    &[("count", &stats.active_connections.to_string())],
+                );
+                let tx = format_forward_bytes(stats.tx_bytes);
+                let rx = format_forward_bytes(stats.rx_bytes);
+                let traffic = copy::fill(ops.forward_stats_traffic, &[("tx", &tx), ("rx", &rx)]);
+                format!("{conns} · {traffic}")
+            });
             let title_row = if let Some(label) = row.rule.label() {
                 div()
                     .flex()
@@ -1450,6 +1517,14 @@ impl ShelluneView {
                             chip.debug_selector(move || format!("forwards.listening.{index}"))
                         }),
                     )
+                    .when(auto_start, |row| {
+                        row.child(
+                            components::chip(ops.forward_auto_start_badge, Tone::Accent, metrics)
+                                .debug_selector(move || {
+                                    format!("forwards.auto_start_badge.{index}")
+                                }),
+                        )
+                    })
             } else {
                 div()
                     .flex()
@@ -1468,6 +1543,14 @@ impl ShelluneView {
                             chip.debug_selector(move || format!("forwards.listening.{index}"))
                         }),
                     )
+                    .when(auto_start, |row| {
+                        row.child(
+                            components::chip(ops.forward_auto_start_badge, Tone::Accent, metrics)
+                                .debug_selector(move || {
+                                    format!("forwards.auto_start_badge.{index}")
+                                }),
+                        )
+                    })
             };
             list = list.child(
                 // A tunnel is one row of the shared list kind, so the list reads like
@@ -1498,6 +1581,14 @@ impl ShelluneView {
                                 )
                                 .child(SharedString::from(mapping)),
                             )
+                            .children(stats_text.map(|stats| {
+                                div()
+                                    .font_family(crate::app::terminal::monospace_family())
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .debug_selector(move || format!("forwards.stats.{index}"))
+                                    .child(SharedString::from(stats))
+                            }))
                             .children(detail.map(|detail| {
                                 div()
                                     .text_size(metrics.caption_size())
@@ -1706,6 +1797,41 @@ impl ShelluneView {
     pub fn note_forward_carrier_lost_for_test(&mut self, id: ForwardId, cx: &mut Context<Self>) {
         self.forwards.note_carrier_lost_for_test(id);
         cx.notify();
+    }
+
+    /// Sets the `auto_start` toggle on the open forward form, for tests.
+    #[cfg(test)]
+    pub fn set_forward_auto_start_for_test(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = self.forwards.editor_mut() {
+            editor.auto_start = enabled;
+            cx.notify();
+        }
+    }
+
+    /// Records live traffic stats on one listening forward rule, for tests.
+    #[cfg(test)]
+    pub fn note_forward_stats_for_test(
+        &mut self,
+        id: ForwardId,
+        active_connections: usize,
+        tx_bytes: u64,
+        rx_bytes: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.forwards
+            .note_stats_for_test(id, active_connections, tx_bytes, rx_bytes);
+        cx.notify();
+    }
+
+    /// Triggers auto-start forwarding rules on a connected session, for tests.
+    #[cfg(test)]
+    pub fn auto_start_forwards_for_session_for_test(
+        &mut self,
+        session: SessionId,
+        host_id: HostId,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_start_forwards_for_session(session, host_id, cx);
     }
 
     /// Which hosts the forward dialog is listing, for a test.
@@ -2100,6 +2226,40 @@ impl ShelluneView {
                 "forwards.target",
             ));
         }
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        form = form.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .child(field_label(ops.forward_auto_start_label))
+                        .child(
+                            div()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(ops.forward_auto_start_hint),
+                        ),
+                )
+                .child(self.switch_control(
+                    "forwards.auto_start",
+                    editor.auto_start,
+                    cx,
+                    |view, on, cx| {
+                        if let Some(editor) = view.forwards.editor_mut() {
+                            editor.auto_start = on;
+                        }
+                        cx.notify();
+                    },
+                )),
+        );
         form = form.child(
             components::banner(Tone::Accent, metrics)
                 .debug_selector(|| "forwards.preview".to_owned())
@@ -2187,6 +2347,22 @@ fn displayed_listen(rule: &ForwardRule, phase: &ForwardPhase) -> String {
             }
         }
         _ => rule.listen().to_string(),
+    }
+}
+
+fn format_forward_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 

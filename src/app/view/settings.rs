@@ -2246,17 +2246,48 @@ impl ShelluneView {
                     |view, on, cx| view.set_os_icons(on, cx),
                 )),
             ),
-            Item::Highlight => self.settings_row(
-                "highlight",
-                label,
-                ux.settings_highlight_hint,
-                div().child(self.switch_control(
-                    "settings.highlight",
-                    self.highlight_output(),
-                    cx,
-                    |view, on, cx| view.set_highlight_output(on, cx),
-                )),
-            ),
+            Item::Highlight => {
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                let count = self.custom_highlight_rules.len();
+                let manage_label = if count > 0 {
+                    format!("{} ({count})", ops.highlights_menu_entry)
+                } else {
+                    ops.highlights_menu_entry.to_owned()
+                };
+                self.settings_row(
+                    "highlight",
+                    label,
+                    ux.settings_highlight_hint,
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(self.metrics().scale(spacing::TIGHT))
+                        .child(
+                            components::compact_button(
+                                manage_label,
+                                components::Variant::Secondary,
+                                self.metrics(),
+                            )
+                            .id("settings.highlight.manage")
+                            .debug_selector(|| "settings.highlight.manage".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.open_custom_highlights_modal(
+                                        shellune_core::HighlightScope::Global,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(self.switch_control(
+                            "settings.highlight",
+                            self.highlight_output(),
+                            cx,
+                            |view, on, cx| view.set_highlight_output(on, cx),
+                        )),
+                )
+            }
             Item::ShellIntegration => self.settings_row(
                 "shell-integration",
                 label,
@@ -2269,17 +2300,116 @@ impl ShelluneView {
                     |view, on, cx| view.set_shell_integration(on, cx),
                 )),
             ),
-            Item::ExternalEditor => self.settings_stacked_row(
-                "external-editor",
-                label,
-                copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale())
-                    .settings_external_editor_hint,
+            Item::ExternalEditor => {
+                let metrics = self.metrics();
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
                 div()
+                    .flex()
+                    .flex_col()
                     .w_full()
                     .min_w_0()
-                    .debug_selector(|| "settings.external_editor.input".to_owned())
-                    .child(self.external_editor_field.clone()),
-            ),
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        self.settings_stacked_row(
+                            "external-editor",
+                            label,
+                            copy::terminal_linkage_ux::terminal_linkage_for(
+                                self.workspace.locale(),
+                            )
+                            .settings_external_editor_hint,
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .debug_selector(|| "settings.external_editor.input".to_owned())
+                                .child(self.external_editor_field.clone()),
+                        ),
+                    )
+                    .child(
+                        self.settings_stacked_row(
+                            "history-bounds",
+                            ops.settings_history_bounds_title,
+                            ops.settings_history_bounds_desc,
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap(metrics.scale(spacing::HALF))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_end()
+                                        .flex_wrap()
+                                        .gap(metrics.scale(spacing::TIGHT))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .w(metrics.scale(132.0))
+                                                .gap(metrics.scale(spacing::HAIRLINE))
+                                                .child(components::form_label(
+                                                    ops.settings_history_min_label,
+                                                    metrics,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .debug_selector(|| {
+                                                            "settings.history_bounds.min".to_owned()
+                                                        })
+                                                        .child(
+                                                            self.history_bounds_min_field.clone(),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .w(metrics.scale(132.0))
+                                                .gap(metrics.scale(spacing::HAIRLINE))
+                                                .child(components::form_label(
+                                                    ops.settings_history_max_label,
+                                                    metrics,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .debug_selector(|| {
+                                                            "settings.history_bounds.max".to_owned()
+                                                        })
+                                                        .child(
+                                                            self.history_bounds_max_field.clone(),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            components::compact_button(
+                                                self.strings().forward_save,
+                                                components::Variant::Secondary,
+                                                metrics,
+                                            )
+                                            .id("settings.history_bounds.save")
+                                            .debug_selector(|| {
+                                                "settings.history_bounds.save".to_owned()
+                                            })
+                                            .h(metrics.control_height())
+                                            .on_click(
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    this.commit_history_bounds_fields(cx);
+                                                }),
+                                            ),
+                                        ),
+                                )
+                                .children(self.history_bounds_error.as_ref().map(|err| {
+                                    div()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(Tone::Danger.text())
+                                        .debug_selector(|| {
+                                            "settings.history_bounds.error".to_owned()
+                                        })
+                                        .child(SharedString::from(err.clone()))
+                                })),
+                        ),
+                    )
+            }
             Item::BellNotice => self.settings_row(
                 "bell-notice",
                 label,

@@ -195,6 +195,9 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::NewNote => "action:new_note".to_owned(),
         Command::ToggleNotesPanel => "action:toggle_notes_panel".to_owned(),
         Command::ToggleMonitorPanel => "action:toggle_monitor_panel".to_owned(),
+        Command::OpenCommandHistory => "action:command_history".to_owned(),
+        Command::CustomHighlights => "action:custom_highlights".to_owned(),
+        Command::ToggleSnippetQuickBar => "action:toggle_snippet_quick_bar".to_owned(),
         Command::OpenAiAssistant => "action:open_ai".to_owned(),
         Command::AskAiWithSelection => "action:ask_ai_selection".to_owned(),
         Command::OpenMcpSettings => "action:open_mcp_settings".to_owned(),
@@ -295,6 +298,12 @@ pub enum Command {
     ToggleNotesPanel,
     /// Toggles the SSH remote monitoring side panel (R1, R2).
     ToggleMonitorPanel,
+    /// Opens the device-local cross-session command history overlay (R5).
+    OpenCommandHistory,
+    /// Opens the custom keyword highlight rules manager (R5).
+    CustomHighlights,
+    /// Toggles the on-demand Favorite Snippets quick bar inside terminals (R6).
+    ToggleSnippetQuickBar,
     /// Opens or focuses the Built-in AI Assistant panel (R1, R5).
     OpenAiAssistant,
     /// Attaches the active terminal's selected text to the AI assistant (R1, R6).
@@ -562,6 +571,18 @@ fn extra_keywords(command: Command) -> [&'static str; 2] {
                 .palette_open_monitor_keywords,
             crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::Chinese)
                 .palette_open_monitor_keywords,
+        ],
+        Command::OpenCommandHistory => [
+            "command history search recall cross session local",
+            "命令历史 跨会话 检索 记录",
+        ],
+        Command::CustomHighlights => [
+            "custom keyword highlight regex colour rules",
+            "自定义 关键词 高亮 正则 规则 颜色",
+        ],
+        Command::ToggleSnippetQuickBar => [
+            "favorite snippets quick bar toolbar commands",
+            "收藏 快捷命令 快捷条 工具条",
         ],
         _ => ["", ""],
     }

@@ -10357,6 +10357,7 @@ pub mod redesign_ux;
 pub mod sftp_ux;
 pub mod tabs_panes_ux;
 pub mod terminal_linkage_ux;
+pub mod terminal_ops_ux;
 pub mod terminal_pane_ux;
 pub mod tool_policy_ux;
 
