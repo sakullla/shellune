@@ -59,6 +59,12 @@ const STEPPER_VALUE_WIDTH: f32 = 60.0;
 /// Width of one stepper +/- button so Font Size and Line Height match pixel-for-pixel.
 const STEPPER_BUTTON_WIDTH: f32 = 34.0;
 
+/// Width of each numeric input in the terminal history suggestion length bounds row.
+const HISTORY_BOUNDS_FIELD_WIDTH: f32 = 132.0;
+
+/// Minimum width of the monitor polling interval stepper value cell ("3s", "30s").
+const MONITOR_INTERVAL_VALUE_MIN_WIDTH: f32 = 34.0;
+
 /// What the terminal preview shows of a face's ligatures (R9, R12).
 const LIGATURE_SAMPLE: &str = "-> != => ===";
 
@@ -1492,6 +1498,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let hint = item.hint(locale);
+        const SETTINGS_INTRO_MIN_WIDTH: f32 = 220.0;
         div()
             .flex()
             .flex_wrap()
@@ -1505,7 +1512,7 @@ impl ShelluneView {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_w(px(220.0))
+                    .min_w(px(SETTINGS_INTRO_MIN_WIDTH))
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .child(
                         div()
@@ -2344,7 +2351,7 @@ impl ShelluneView {
                                             div()
                                                 .flex()
                                                 .flex_col()
-                                                .w(metrics.scale(132.0))
+                                                .w(metrics.scale(HISTORY_BOUNDS_FIELD_WIDTH))
                                                 .gap(metrics.scale(spacing::HAIRLINE))
                                                 .child(components::form_label(
                                                     ops.settings_history_min_label,
@@ -2364,7 +2371,7 @@ impl ShelluneView {
                                             div()
                                                 .flex()
                                                 .flex_col()
-                                                .w(metrics.scale(132.0))
+                                                .w(metrics.scale(HISTORY_BOUNDS_FIELD_WIDTH))
                                                 .gap(metrics.scale(spacing::HAIRLINE))
                                                 .child(components::form_label(
                                                     ops.settings_history_max_label,
@@ -2678,7 +2685,7 @@ impl ShelluneView {
                 )
                 .child(
                     div()
-                        .min_w(metrics.scale(34.0))
+                        .min_w(metrics.scale(MONITOR_INTERVAL_VALUE_MIN_WIDTH))
                         .flex()
                         .justify_center()
                         .text_size(metrics.caption_size())

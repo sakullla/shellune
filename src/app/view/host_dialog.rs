@@ -57,6 +57,9 @@ const JUMP_NAME_MAX_WIDTH: f32 = 200.0;
 /// The least width of one override number of the host form.
 const CONNECTION_FIELD_MIN_WIDTH: f32 = 120.0;
 
+/// Minimum width of each field when Name, Group, and Tags share one three-column row.
+const TRIPLE_FIELD_MIN_WIDTH: f32 = 140.0;
+
 /// One row of the group dropdown.
 enum GroupChoice {
     /// A group that is saved or that a saved record names.
@@ -1111,10 +1114,13 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let label = label.unwrap_or_else(|| field.label(self.strings()));
-        // The port, a short field beside wide ones, keeps a short floor; the others
-        // keep the form's floor, so a narrow dialog stacks them instead of squeezing.
+        // The port, a short field beside wide ones, keeps a short floor; Name/Group/Tags
+        // share a three-column row without overflowing the 640px modal; the others keep
+        // the form's floor, so a narrow dialog stacks them instead of squeezing.
         let floor = if matches!(field, HostField::Port) {
             components::FORM_SHORT_FIELD_MIN_WIDTH
+        } else if matches!(field, HostField::Name | HostField::Group | HostField::Tags) {
+            TRIPLE_FIELD_MIN_WIDTH
         } else {
             components::FORM_FIELD_MIN_WIDTH
         };
@@ -2953,8 +2959,6 @@ impl ShelluneView {
         let strings = self.strings();
         let editing = draft.editing().is_some();
 
-        // Two fields side by side that stack when the dialog is too narrow (ADR-7).
-        let line = |left: Div, right: Div| components::form_row(metrics).child(left).child(right);
         let ux = copy::ux();
         let group = |icon: Icon, title: &'static str| components::form_group(icon, title, metrics);
 
@@ -3001,38 +3005,30 @@ impl ShelluneView {
                             .child(self.dialog_field(fields, HostField::Port, None, 0.18))
                             .child(self.dialog_field(fields, HostField::User, None, 0.32)),
                     )
-                    .child(line(
-                        self.dialog_field(
-                            fields,
-                            HostField::Name,
-                            Some(ux.host_name_optional),
-                            0.5,
-                        ),
-                        self.dialog_field_with(
-                            fields,
-                            HostField::Group,
-                            Some(ux.host_group_optional),
-                            0.5,
-                            self.group_dropdown("hosts", true, window, cx),
-                        ),
-                    ))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(metrics.scale(spacing::HAIRLINE))
+                        components::form_row(metrics)
+                            .child(self.dialog_field(
+                                fields,
+                                HostField::Name,
+                                Some(ux.host_name_optional),
+                                0.34,
+                            ))
+                            .child(self.dialog_field_with(
+                                fields,
+                                HostField::Group,
+                                Some(ux.host_group_optional),
+                                0.33,
+                                self.group_dropdown("hosts", true, window, cx),
+                            ))
                             .child(
-                                self.dialog_field(
-                                    fields,
-                                    HostField::Tags,
-                                    Some(
+                                self.dialog_field(fields, HostField::Tags, None, 0.33)
+                                    .id("hosts.field.tags.cell")
+                                    .tooltip(components::tooltip(
                                         copy::terminal_ops_ux::terminal_ops_ux_for(
                                             self.workspace.locale(),
                                         )
                                         .host_tags_hint,
-                                    ),
-                                    1.0,
-                                ),
+                                    )),
                             ),
                     ),
             )
@@ -3963,40 +3959,27 @@ impl ShelluneView {
                         crate::app::copy::monitor_ux::monitor_ux_for(self.workspace.locale());
                     has_options = true;
                     options = options.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .child(
-                                checkbox(
-                                    "connection.audio",
-                                    monitor_ux.desktop_audio_field,
-                                    draft.audio(),
-                                    metrics,
-                                )
-                                .debug_selector(|| "connection.field.audio".to_owned())
-                                .tooltip(components::tooltip(monitor_ux.desktop_audio_hint))
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        let next = this
-                                            .hosts
-                                            .protocol_draft()
-                                            .is_some_and(|draft| !draft.audio());
-                                        if let Some(draft) = this.hosts.protocol_draft_mut() {
-                                            draft.set_audio(next);
-                                            this.mark_host_draft_dirty();
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(monitor_ux.desktop_audio_hint),
-                            ),
+                        checkbox(
+                            "connection.audio",
+                            monitor_ux.desktop_audio_field,
+                            draft.audio(),
+                            metrics,
+                        )
+                        .debug_selector(|| "connection.field.audio".to_owned())
+                        .tooltip(components::tooltip(monitor_ux.desktop_audio_hint))
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                let next = this
+                                    .hosts
+                                    .protocol_draft()
+                                    .is_some_and(|draft| !draft.audio());
+                                if let Some(draft) = this.hosts.protocol_draft_mut() {
+                                    draft.set_audio(next);
+                                    this.mark_host_draft_dirty();
+                                }
+                                cx.notify();
+                            },
+                        )),
                     );
                 }
                 ConnectionFormField::DriveFolder => {

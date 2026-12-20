@@ -3016,11 +3016,13 @@ fn monitor_card_header(label: &str, value: String, metrics: Metrics) -> Div {
         )
 }
 
+const MONITOR_PROGRESS_BAR_HEIGHT: f32 = 6.0;
+
 fn monitor_progress_bar(percent: f32, fill: gpui::Rgba, metrics: Metrics) -> Div {
     let clamped = percent.clamp(0.0, 100.0);
     div()
         .w_full()
-        .h(metrics.scale(6.0))
+        .h(metrics.scale(MONITOR_PROGRESS_BAR_HEIGHT))
         .rounded(px(radius::SMALL))
         .bg(theme::swatch(palette::SURFACE_HOVER))
         .overflow_hidden()
@@ -3289,12 +3291,18 @@ fn monitor_net_trend_card(
         ))
 }
 
+const MONITOR_SPARKLINE_HEIGHT: f32 = 64.0;
+const MONITOR_SPARKLINE_GRID_STROKE: f32 = 1.0;
+const MONITOR_SPARKLINE_LINE_STROKE: f32 = 1.75;
+const MONITOR_SPARKLINE_DOT_STROKE: f32 = 2.5;
+const MONITOR_SPARKLINE_DOT_HALF: f32 = 1.0;
+
 /// Renders one or more `0.0..=1.0` trend series on a canvas, breaking polylines at `None` gaps.
 fn monitor_sparkline(series: Vec<(Vec<Option<f32>>, gpui::Rgba)>, metrics: Metrics) -> Div {
     let grid_color = theme::faded(theme::swatch(palette::BORDER), 0.7);
     div()
         .w_full()
-        .h(metrics.scale(64.0))
+        .h(metrics.scale(MONITOR_SPARKLINE_HEIGHT))
         .rounded(px(radius::SMALL))
         .bg(theme::swatch(palette::SURFACE))
         .child(
@@ -3312,7 +3320,7 @@ fn monitor_sparkline(series: Vec<(Vec<Option<f32>>, gpui::Rgba)>, metrics: Metri
 
                     // Subtle midpoint reference rule.
                     let mid_y = bounds.origin.y + px(pad + inner_h * 0.5);
-                    let mut grid = PathBuilder::stroke(px(1.0));
+                    let mut grid = PathBuilder::stroke(px(MONITOR_SPARKLINE_GRID_STROKE));
                     grid.move_to(point(bounds.origin.x + px(pad), mid_y));
                     grid.line_to(point(bounds.origin.x + px(w - pad), mid_y));
                     if let Ok(path) = grid.build() {
@@ -3333,7 +3341,8 @@ fn monitor_sparkline(series: Vec<(Vec<Option<f32>>, gpui::Rgba)>, metrics: Metri
                         let flush = |segment: &mut Vec<gpui::Point<Pixels>>,
                                      window: &mut Window| {
                             if segment.len() >= 2 {
-                                let mut builder = PathBuilder::stroke(px(1.75));
+                                let mut builder =
+                                    PathBuilder::stroke(px(MONITOR_SPARKLINE_LINE_STROKE));
                                 builder.move_to(segment[0]);
                                 for pt in segment.iter().skip(1) {
                                     builder.line_to(*pt);
@@ -3343,9 +3352,10 @@ fn monitor_sparkline(series: Vec<(Vec<Option<f32>>, gpui::Rgba)>, metrics: Metri
                                 }
                             } else if segment.len() == 1 {
                                 let pt = segment[0];
-                                let mut builder = PathBuilder::stroke(px(2.5));
-                                builder.move_to(point(pt.x - px(1.0), pt.y));
-                                builder.line_to(point(pt.x + px(1.0), pt.y));
+                                let mut builder =
+                                    PathBuilder::stroke(px(MONITOR_SPARKLINE_DOT_STROKE));
+                                builder.move_to(point(pt.x - px(MONITOR_SPARKLINE_DOT_HALF), pt.y));
+                                builder.line_to(point(pt.x + px(MONITOR_SPARKLINE_DOT_HALF), pt.y));
                                 if let Ok(path) = builder.build() {
                                     window.paint_path(path, *color);
                                 }

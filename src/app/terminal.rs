@@ -8708,13 +8708,15 @@ impl TerminalPane {
         } else {
             px((cursor.row + 1) as f32 * cell.height)
         };
+        const PATH_COMPLETION_MIN_WIDTH: f32 = 220.0;
+        const PATH_COMPLETION_MAX_WIDTH: f32 = 340.0;
         let left = px((cursor.column as f32 * cell.width).min(280.0));
         let mut card = div()
             .absolute()
             .left(left)
             .top(top)
-            .min_w(metrics.scale(220.0))
-            .max_w(metrics.scale(340.0))
+            .min_w(metrics.scale(PATH_COMPLETION_MIN_WIDTH))
+            .max_w(metrics.scale(PATH_COMPLETION_MAX_WIDTH))
             .p(metrics.scale(spacing::HAIRLINE))
             .rounded(px(radius::MEDIUM))
             .bg(theme::swatch(shell_palette::SURFACE))
@@ -8722,7 +8724,7 @@ impl TerminalPane {
             .border_color(theme::swatch(shell_palette::BORDER))
             .flex()
             .flex_col()
-            .gap(px(1.0))
+            .gap(px(components::HAIRLINE_WIDTH))
             .debug_selector(|| "terminal.path-completion".to_owned())
             .child(
                 div()

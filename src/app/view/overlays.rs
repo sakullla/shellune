@@ -4962,13 +4962,14 @@ impl ShelluneView {
                 })),
             );
 
+        const COMMAND_HISTORY_LIST_MAX_HEIGHT: f32 = 320.0;
         let mut list = div()
             .id("history.list")
             .debug_selector(|| "history.list".to_owned())
             .flex()
             .flex_col()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .max_h(metrics.scale(320.0))
+            .max_h(metrics.scale(COMMAND_HISTORY_LIST_MAX_HEIGHT))
             .overflow_y_scroll();
 
         if matches.is_empty() {
@@ -5164,8 +5165,10 @@ impl ShelluneView {
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let name_field = cx.new(|cx| TextField::new(ops.highlights_name_placeholder, cx));
         let pattern_field = cx.new(|cx| TextField::new(ops.highlights_pattern_placeholder, cx));
+        const HIGHLIGHTS_IMPORT_AREA_HEIGHT: f32 = 120.0;
         let import_field = cx.new(|cx| {
-            let mut area = crate::app::text_area::TextArea::new("", px(120.0), cx);
+            let mut area =
+                crate::app::text_area::TextArea::new("", px(HIGHLIGHTS_IMPORT_AREA_HEIGHT), cx);
             area.set_placeholder(ops.highlights_import_placeholder, cx);
             area.set_monospace(true, cx);
             area
@@ -5471,13 +5474,14 @@ impl ShelluneView {
                 })),
             );
 
+        const HIGHLIGHTS_LIST_MAX_HEIGHT: f32 = 200.0;
         let mut list = div()
             .id("highlights.list")
             .debug_selector(|| "highlights.list".to_owned())
             .flex()
             .flex_col()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .max_h(metrics.scale(200.0))
+            .max_h(metrics.scale(HIGHLIGHTS_LIST_MAX_HEIGHT))
             .overflow_y_scroll();
 
         if scope == shellune_core::HighlightScope::Session && !has_session {

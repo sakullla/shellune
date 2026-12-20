@@ -9905,12 +9905,16 @@ impl ShelluneView {
             .min(mention_matches.len().saturating_sub(1));
 
         let mention_popover = mention_open.then(|| {
+            const AI_MENTION_MENU_VIEWPORT_MARGIN: f32 = 220.0;
+            const AI_MENTION_MENU_MIN_HEIGHT: f32 = 112.0;
+            const AI_MENTION_HEADER_BOTTOM_PAD: f32 = 2.0;
             let locale = self.workspace.locale();
             let mention_strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
-            let max_menu_h = (self.viewport_height - metrics.scale(220.0)).clamp(
-                metrics.scale(112.0),
-                metrics.scale(AI_MENTION_MENU_MAX_HEIGHT),
-            );
+            let max_menu_h =
+                (self.viewport_height - metrics.scale(AI_MENTION_MENU_VIEWPORT_MARGIN)).clamp(
+                    metrics.scale(AI_MENTION_MENU_MIN_HEIGHT),
+                    metrics.scale(AI_MENTION_MENU_MAX_HEIGHT),
+                );
             let mut list = div()
                 .id("ai.mention_menu.list")
                 .debug_selector(|| "ai.mention_menu.list".to_owned())
@@ -9937,7 +9941,7 @@ impl ShelluneView {
                             } else {
                                 spacing::HALF
                             }))
-                            .pb(px(2.0))
+                            .pb(px(AI_MENTION_HEADER_BOTTOM_PAD))
                             .text_size(metrics.caption_size())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -10046,7 +10050,7 @@ impl ShelluneView {
                                 .min_w_0()
                                 .truncate()
                                 .px(metrics.scale(spacing::TIGHT))
-                                .pb(px(2.0))
+                                .pb(px(AI_MENTION_HEADER_BOTTOM_PAD))
                                 .border_b_1()
                                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
                                 .text_size(metrics.caption_size())

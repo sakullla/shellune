@@ -330,6 +330,8 @@ fn render_text_diff_hunks(
         .font_family(crate::app::terminal::monospace_family())
         .text_size(metrics.caption_size());
 
+    const SFTP_DIFF_HUNK_PAD_Y: f32 = 2.0;
+    const SFTP_DIFF_MARKER_WIDTH: f32 = 12.0;
     let mut shown = 0usize;
     'outer: for hunk in &text_diff.hunks {
         if shown >= max_rows {
@@ -341,7 +343,7 @@ fn render_text_diff_hunks(
                 .w_full()
                 .min_w_0()
                 .px(metrics.scale(spacing::HALF))
-                .py(px(2.0))
+                .py(px(SFTP_DIFF_HUNK_PAD_Y))
                 .bg(hunk_bg)
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .debug_selector(move || format!("{prefix}.diff.hunk"))
@@ -386,7 +388,7 @@ fn render_text_diff_hunks(
                     .min_w_0()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .px(metrics.scale(spacing::HALF))
-                    .py(px(1.0))
+                    .py(px(components::HAIRLINE_WIDTH))
                     .when_some(bg, |row, color| row.bg(color))
                     .debug_selector(move || format!("{prefix}.diff.{kind_sel}"))
                     .child(
@@ -408,7 +410,7 @@ fn render_text_diff_hunks(
                     .child(
                         div()
                             .flex_none()
-                            .w(px(12.0))
+                            .w(px(SFTP_DIFF_MARKER_WIDTH))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(marker_color)
                             .child(marker),

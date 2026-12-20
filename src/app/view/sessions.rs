@@ -531,11 +531,11 @@ impl ShelluneView {
                 let terminal = self.pane_for(id).is_some();
                 if terminal {
                     items.push(MoreAction::InsertSnippet);
-                    items.push(MoreAction::ToggleSnippetQuickBar);
-                    items.push(MoreAction::CommandHistory);
-                    items.push(MoreAction::CustomHighlights);
                 }
                 items.extend([MoreAction::Snippets, MoreAction::Batch]);
+                if terminal {
+                    items.push(MoreAction::ToggleSnippetQuickBar);
+                }
                 if self.monitor_available_for(id) {
                     items.push(MoreAction::Monitor);
                 }
@@ -632,18 +632,6 @@ impl ShelluneView {
                 "session.more.snippet_quick_bar",
                 Icon::Star,
             ),
-            MoreAction::CommandHistory => (
-                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale())
-                    .history_open_menu,
-                "session.more.command_history",
-                Icon::Clock,
-            ),
-            MoreAction::CustomHighlights => (
-                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale())
-                    .highlights_menu_entry,
-                "session.more.custom_highlights",
-                Icon::Sparkle,
-            ),
             MoreAction::Snippets => (
                 redesign.manage_snippets,
                 "session.more.snippets",
@@ -729,10 +717,6 @@ impl ShelluneView {
             MoreAction::Transfers => self.open_tool(super::shell::Tool::Transfers, cx),
             MoreAction::InsertSnippet => self.open_snippet_picker_for(id, cx),
             MoreAction::ToggleSnippetQuickBar => self.toggle_snippet_quick_bar(cx),
-            MoreAction::CommandHistory => self.open_command_history_modal(cx),
-            MoreAction::CustomHighlights => {
-                self.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx)
-            }
             MoreAction::Snippets => self.open_snippets(false, cx),
             MoreAction::Batch => self.open_batch_tool(cx),
             MoreAction::Monitor => {
@@ -1084,6 +1068,8 @@ impl ShelluneView {
         };
         let mut panel = components::submenu_card(card, metrics)
             .id(card)
+            .max_h(viewport.height - metrics.scale(spacing::BASE))
+            .overflow_y_scroll()
             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 if *hovered {
                     this.session_more_submenu.hover_submenu();
@@ -1294,8 +1280,6 @@ enum MoreAction {
     Transfers,
     InsertSnippet,
     ToggleSnippetQuickBar,
-    CommandHistory,
-    CustomHighlights,
     Snippets,
     Batch,
     Monitor,

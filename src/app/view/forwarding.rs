@@ -2187,7 +2187,36 @@ impl ShelluneView {
                     .flex_col()
                     .gap(metrics.scale(spacing::NARROW))
                     .child(field_label(ux.fwd_type))
-                    .child(div().flex().child(kind_control))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(kind_control)
+                            .child({
+                                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(
+                                    self.workspace.locale(),
+                                );
+                                components::checkbox(
+                                    "forwards.auto_start",
+                                    ops.forward_auto_start_label,
+                                    editor.auto_start,
+                                    metrics,
+                                )
+                                .debug_selector(|| "forwards.auto_start".to_owned())
+                                .tooltip(components::tooltip(ops.forward_auto_start_hint))
+                                .on_click(cx.listener(
+                                    |view, _event, _window, cx| {
+                                        if let Some(editor) = view.forwards.editor_mut() {
+                                            editor.auto_start = !editor.auto_start;
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    )
                     .child(
                         div()
                             .text_size(metrics.caption_size())
@@ -2226,40 +2255,6 @@ impl ShelluneView {
                 "forwards.target",
             ));
         }
-        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        form = form.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(metrics.scale(spacing::TIGHT))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(field_label(ops.forward_auto_start_label))
-                        .child(
-                            div()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .child(ops.forward_auto_start_hint),
-                        ),
-                )
-                .child(self.switch_control(
-                    "forwards.auto_start",
-                    editor.auto_start,
-                    cx,
-                    |view, on, cx| {
-                        if let Some(editor) = view.forwards.editor_mut() {
-                            editor.auto_start = on;
-                        }
-                        cx.notify();
-                    },
-                )),
-        );
         form = form.child(
             components::banner(Tone::Accent, metrics)
                 .debug_selector(|| "forwards.preview".to_owned())

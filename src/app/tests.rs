@@ -60153,7 +60153,7 @@ async fn a_newer_cloud_file_pauses_sync_until_a_retry_the_user_asks_for(cx: &mut
     // A newer Shellune writes the cloud: its hosts are a format this build cannot read.
     let mut value: serde_json::Value =
         serde_json::from_slice(&readable).expect("the cloud file is JSON");
-    value["shared"]["hosts"]["version"] = serde_json::json!(3);
+    value["shared"]["hosts"]["version"] = serde_json::json!(99);
     let newer = serde_json::to_vec_pretty(&value).expect("encodes");
     server.put_file(&cloud_path(), &newer);
     after_poll(cx);
@@ -60239,7 +60239,7 @@ fn paused_sync_window<'a>(
     let readable = server.file(&cloud_path()).expect("the first sync uploaded");
     let mut value: serde_json::Value =
         serde_json::from_slice(&readable).expect("the cloud file is JSON");
-    value["shared"]["hosts"]["version"] = serde_json::json!(3);
+    value["shared"]["hosts"]["version"] = serde_json::json!(99);
     server.put_file(
         &cloud_path(),
         &serde_json::to_vec_pretty(&value).expect("encodes"),

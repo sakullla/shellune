@@ -103,8 +103,8 @@ locale_table! {
         snippet_line_delay_invalid: "Enter a whole number between 0 and 10000 ms.", "请输入 0 到 10000 之间的整数毫秒值。";
         snippet_sending_progress: "Sending line {current}/{total}…", "正在分段发送第 {current}/{total} 行…";
         snippet_stop_sending: "Stop", "停止发送";
-        snippet_quick_bar_toggle: "Favorite Snippets Bar", "收藏快捷命令条";
-        snippet_quick_bar_title: "Snippets", "快捷命令";
+        snippet_quick_bar_toggle: "Favorite shortcut bar", "收藏快捷命令条";
+        snippet_quick_bar_title: "Shortcuts", "快捷命令";
         snippet_quick_bar_empty: "No saved snippets yet. Create one from the Snippets library.", "暂无快捷命令，可在快捷命令库中添加。";
         snippet_quick_bar_close: "Hide bar", "收起";
 

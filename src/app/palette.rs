@@ -596,7 +596,9 @@ fn score(entry: &Entry, words: &[String]) -> Option<u32> {
     let mut total = 0;
     for word in words {
         let word_len = word.chars().count();
-        total += if title.starts_with(word.as_str()) {
+        total += if title == word.as_str() {
+            12
+        } else if title.starts_with(word.as_str()) {
             10
         } else if title
             .split(|c: char| !c.is_alphanumeric())

@@ -6233,11 +6233,12 @@ fn card_facts(
                 .max_w(metrics.scale(CARD_TAG_MAX_WIDTH))
                 .debug_selector(move || format!("{prefix}.tag.{number}"))
         }));
+    const HOST_TAG_MAX_WIDTH: f32 = 84.0;
     for (tag_idx, tag) in tags.iter().take(2).enumerate() {
         facts = facts.child(
             components::tag(SharedString::from(format!("#{tag}")), metrics)
                 .flex_shrink()
-                .max_w(metrics.scale(84.0))
+                .max_w(metrics.scale(HOST_TAG_MAX_WIDTH))
                 .debug_selector(move || format!("{prefix}.host_tag.{number}.{tag_idx}")),
         );
     }
