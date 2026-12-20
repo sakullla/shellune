@@ -2901,7 +2901,7 @@ fn parse_single_local_file_path(text: &str) -> Option<std::path::PathBuf> {
         return Some(std::path::PathBuf::from(decoded));
     }
     let path = std::path::Path::new(trimmed);
-    if path.is_absolute() {
+    if path.is_absolute() || trimmed.starts_with('/') {
         Some(path.to_path_buf())
     } else {
         None
