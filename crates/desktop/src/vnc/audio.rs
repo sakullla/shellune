@@ -1,17 +1,27 @@
 //! VNC QEMU Audio extension (RFB pseudo-encoding `-259`, message `255` subtype `1`).
 //!
-//! Standard RFB carries no audio channel. When audio playback is enabled, the
-//! client advertises QEMU Audio (`-259`) in `SetEncodings`:
+//! Standard RFB carries no audio channel. In real QEMU/KVM, Proxmox, and libvirt
+//! VNC servers (`ui/vnc.c`), advertising `-259` in `SetEncodings` enables the audio
+//! feature without sending any pseudo-rectangle acknowledgment, and audio capture
+//! only begins after the client sends `SetFormat` (`255, 1, 0, 2`) and `Enable`
+//! (`255, 1, 0, 0`).
 //!
-//! * A server that supports QEMU Audio acknowledges `-259` or initiates server
-//!   message `255` subtype `1`. The client then sends `SetFormat` (44.1 kHz,
-//!   16-bit signed LE stereo PCM) and `Enable`, and plays incoming `Begin` /
-//!   `Data` / `End` messages through the bounded [`AudioPlayer`].
-//! * A standard VNC server (TigerVNC, RealVNC, x11vnc, or QEMU without audio)
-//!   ignores `-259` (even if it supports `-258` extended key events). The client
-//!   never sends message `255` subtype `1` to it, so the connection is never
-//!   dropped, and after the first framebuffer update completes with no QEMU audio
-//!   support the client reports [`AudioState::UnsupportedByServer`].
+//! Because RFB client messages carry no top-level length header, this client uses
+//! an optimistic probe with a single-shot safe fallback:
+//!
+//! * When audio is enabled and not yet known to be unsupported, the initial setup
+//!   sends `SetPixelFormat`, `SetEncodings(..., -259)`, QEMU Audio `SetFormat` +
+//!   `Enable` (or `Disable` if initially muted), and a full
+//!   `FramebufferUpdateRequest` in that wire order before publishing
+//!   `State::Connected`.
+//! * A server that supports QEMU Audio parses message `255` subtype `1` and answers
+//!   the subsequent `FramebufferUpdateRequest` (and/or sends `Begin`/`Data`/`End`),
+//!   confirming support without waiting for a `-259` pseudo-rectangle.
+//! * A non-audio server (TigerVNC, RealVNC, x11vnc/LibVNCServer, wayvnc, or QEMU
+//!   without audio) closes the connection on unknown message `255` subtype `1`
+//!   before delivering a frame. The session loop catches that pre-frame disconnect,
+//!   marks audio unsupported, and performs one clean reconnect without `-259` or
+//!   `255/1`, publishing `State::Connected` and [`AudioState::UnsupportedByServer`].
 
 use crate::Event;
 use crate::audio::{AudioFormat, AudioPlayer, AudioSinkFactory, AudioState};
@@ -85,6 +95,7 @@ pub(super) fn encode_disable() -> [u8; 4] {
 
 pub(super) struct VncAudio {
     enabled: bool,
+    unsupported: bool,
     muted: bool,
     negotiated: bool,
     format_sent: bool,
@@ -102,11 +113,13 @@ impl VncAudio {
     pub(super) fn new(
         enabled: bool,
         muted: bool,
+        unsupported: bool,
         emit: crate::control::Emit,
         sink_factory: Arc<dyn AudioSinkFactory>,
     ) -> Self {
         Self {
             enabled,
+            unsupported,
             muted,
             negotiated: false,
             format_sent: false,
@@ -121,21 +134,63 @@ impl VncAudio {
         }
     }
 
-    pub(super) fn is_enabled(&self) -> bool {
-        self.enabled
+    /// Whether this connection attempt should advertise `-259` and optimistically
+    /// probe QEMU Audio (`255/1`).
+    pub(super) fn should_probe(&self) -> bool {
+        self.enabled && !self.unsupported
     }
 
-    pub(super) fn on_connected(&mut self) {
+    pub(super) fn is_unsupported(&self) -> bool {
+        self.enabled && self.unsupported
+    }
+
+    pub(super) fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// Reports [`AudioState::UnsupportedByServer`] on the fallback connection
+    /// after an optimistic probe was rejected.
+    pub(super) fn report_unsupported(&mut self) {
         if self.enabled {
-            self.set_state(AudioState::Pending);
+            self.unsupported = true;
+            self.negotiated = false;
+            self.stream_enabled = false;
+            self.set_state(AudioState::UnsupportedByServer);
         }
     }
 
-    /// Called when the server acknowledges QEMU Audio (`-259` pseudo-rectangle).
-    /// Returns client-to-server wire bytes (`SetFormat` and `Enable` or `Disable`)
-    /// to send immediately.
-    pub(super) fn on_server_ack(&mut self) -> Vec<u8> {
-        if !self.enabled {
+    /// Returns the optimistic QEMU Audio probe wire bytes (`SetFormat` + `Enable`,
+    /// or `SetFormat` + `Disable` when starting muted) to send immediately after
+    /// `SetEncodings(..., -259)` and before the initial `FramebufferUpdateRequest`.
+    pub(super) fn begin_probe(&mut self) -> Vec<u8> {
+        if !self.should_probe() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(14);
+        if !self.format_sent {
+            out.extend_from_slice(&encode_set_format(self.format));
+            self.format_sent = true;
+        }
+        if self.muted {
+            out.extend_from_slice(&encode_disable());
+            self.stream_enabled = false;
+        } else {
+            out.extend_from_slice(&encode_enable());
+            self.stream_enabled = true;
+        }
+        out
+    }
+
+    /// Confirms that the server survived the QEMU Audio probe (by answering the
+    /// subsequent `FramebufferUpdateRequest` with pixels, sending a server `255/1`
+    /// audio message, or sending a `-259` pseudo-rectangle).
+    ///
+    /// Transitions immediately to [`AudioState::Muted`] when muted (including
+    /// sessions that started muted or were muted while probing), or
+    /// [`AudioState::Pending`] while awaiting `Begin`. Returns any wire bytes
+    /// needed to reconcile a mute toggle that occurred while probing.
+    pub(super) fn confirm_negotiated(&mut self) -> Vec<u8> {
+        if !self.should_probe() {
             return Vec::new();
         }
         self.negotiated = true;
@@ -144,38 +199,36 @@ impl VncAudio {
             out.extend_from_slice(&encode_set_format(self.format));
             self.format_sent = true;
         }
-        if !self.muted && !self.stream_enabled {
-            out.extend_from_slice(&encode_enable());
-            self.stream_enabled = true;
-        } else if self.muted && self.stream_enabled {
+        if self.muted && self.stream_enabled {
             out.extend_from_slice(&encode_disable());
             self.stream_enabled = false;
+        } else if !self.muted && !self.stream_enabled {
+            out.extend_from_slice(&encode_enable());
+            self.stream_enabled = true;
+        }
+        if self.device_failed.is_none() {
+            let next = if self.muted {
+                AudioState::Muted
+            } else if self.saw_audio_stream || self.player.is_some() {
+                AudioState::Playing
+            } else {
+                AudioState::Pending
+            };
+            self.set_state(next);
         }
         out
     }
 
     /// Handles one parsed server QEMU Audio message (`Begin`, `End`, or `Data`).
-    /// Returns any client-to-server wire bytes needed (for example if the server
-    /// started streaming before sending a pseudo-rectangle ack).
     pub(super) fn on_event(&mut self, event: QemuAudioEvent) -> Vec<u8> {
-        if !self.enabled {
+        if !self.should_probe() {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        if !self.negotiated {
-            self.negotiated = true;
-        }
-        if !self.format_sent {
-            out.extend_from_slice(&encode_set_format(self.format));
-            self.format_sent = true;
-            if self.muted {
-                out.extend_from_slice(&encode_disable());
-                self.stream_enabled = false;
-            } else {
-                out.extend_from_slice(&encode_enable());
-                self.stream_enabled = true;
-            }
-        }
+        let out = if !self.negotiated {
+            self.confirm_negotiated()
+        } else {
+            Vec::new()
+        };
 
         match event {
             QemuAudioEvent::Begin => {
@@ -214,23 +267,14 @@ impl VncAudio {
         out
     }
 
-    /// Called once the first framebuffer update completes. If the server never
-    /// acknowledged QEMU extensions or sent any audio message, mark audio as
-    /// unsupported without interrupting video or input.
-    pub(super) fn on_first_update_end(&mut self) {
-        if self.enabled && !self.negotiated {
-            self.set_state(AudioState::UnsupportedByServer);
-        }
-    }
-
     /// Toggles mute immediately and returns `Disable` / `Enable` wire bytes when
-    /// QEMU audio has been negotiated with the server.
+    /// QEMU audio has been confirmed with the server.
     pub(super) fn set_muted(&mut self, muted: bool) -> Vec<u8> {
         self.muted = muted;
         if let Some(player) = &self.player {
             player.set_muted(muted);
         }
-        if !self.enabled {
+        if !self.should_probe() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -331,13 +375,13 @@ mod tests {
         let emit: crate::control::Emit = Arc::new(move |e| sink_events.lock().unwrap().push(e));
         let (factory, state) = MemoryAudioSinkFactory::new();
 
-        let mut audio = VncAudio::new(true, false, emit, Arc::new(factory));
-        audio.on_connected();
-        let ack_wire = audio.on_server_ack();
+        let mut audio = VncAudio::new(true, false, false, emit, Arc::new(factory));
+        let probe_wire = audio.begin_probe();
         assert_eq!(
-            ack_wire,
+            probe_wire,
             [255, 1, 0, 2, 3, 2, 0, 0, 0xAC, 0x44, 255, 1, 0, 0]
         );
+        assert!(audio.confirm_negotiated().is_empty());
 
         assert!(audio.on_event(QemuAudioEvent::Begin).is_empty());
         let pcm = vec![10u8, 20, 30, 40, 50, 60, 70, 80];
@@ -371,21 +415,23 @@ mod tests {
     }
 
     #[test]
-    fn vnc_audio_reports_unsupported_when_server_never_acks_qemu_audio() {
+    fn vnc_audio_fallback_reports_unsupported_and_ignores_mute_wire() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink_events = Arc::clone(&events);
         let emit: crate::control::Emit = Arc::new(move |e| sink_events.lock().unwrap().push(e));
         let (factory, _state) = MemoryAudioSinkFactory::new();
 
-        let mut audio = VncAudio::new(true, false, emit, Arc::new(factory));
-        audio.on_connected();
-        audio.on_first_update_end();
+        let mut audio = VncAudio::new(true, false, true, emit, Arc::new(factory));
+        assert!(!audio.should_probe());
+        assert!(audio.is_unsupported());
+        assert!(audio.begin_probe().is_empty());
+        audio.report_unsupported();
+        assert!(audio.set_muted(true).is_empty());
+        assert!(audio.set_muted(false).is_empty());
+        assert!(audio.shutdown().is_empty());
         assert_eq!(
             *events.lock().unwrap(),
-            vec![
-                Event::AudioState(AudioState::Pending),
-                Event::AudioState(AudioState::UnsupportedByServer),
-            ]
+            vec![Event::AudioState(AudioState::UnsupportedByServer)]
         );
     }
 
@@ -396,9 +442,9 @@ mod tests {
         let emit: crate::control::Emit = Arc::new(move |e| sink_events.lock().unwrap().push(e));
         let failing = Arc::new(FailingAudioSinkFactory::new("ALSA unavailable"));
 
-        let mut audio = VncAudio::new(true, false, emit, failing);
-        audio.on_connected();
-        let _ = audio.on_server_ack();
+        let mut audio = VncAudio::new(true, false, false, emit, failing);
+        let _ = audio.begin_probe();
+        let _ = audio.confirm_negotiated();
         let _ = audio.on_event(QemuAudioEvent::Begin);
         let _ = audio.on_event(QemuAudioEvent::Data(vec![1, 2, 3, 4]));
 
@@ -417,13 +463,13 @@ mod tests {
         let emit: crate::control::Emit = Arc::new(move |e| sink_events.lock().unwrap().push(e));
         let (factory, _state) = MemoryAudioSinkFactory::new();
 
-        let mut audio = VncAudio::new(true, false, emit, Arc::new(factory));
-        audio.on_connected();
-        let ack_wire = audio.on_server_ack();
+        let mut audio = VncAudio::new(true, false, false, emit, Arc::new(factory));
+        let probe_wire = audio.begin_probe();
         assert_eq!(
-            ack_wire,
+            probe_wire,
             [255, 1, 0, 2, 3, 2, 0, 0, 0xAC, 0x44, 255, 1, 0, 0]
         );
+        assert!(audio.confirm_negotiated().is_empty());
 
         // Mute before the server sends Begin: must emit Muted and send Disable.
         assert_eq!(audio.set_muted(true), encode_disable());
@@ -440,6 +486,58 @@ mod tests {
                 Event::AudioState(AudioState::Pending),
                 Event::AudioState(AudioState::Playing),
             ]
+        );
+    }
+
+    #[test]
+    fn vnc_audio_starting_muted_transitions_directly_to_muted_on_confirmation() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let emit: crate::control::Emit = Arc::new(move |e| sink_events.lock().unwrap().push(e));
+        let (factory, _state) = MemoryAudioSinkFactory::new();
+
+        let mut audio = VncAudio::new(true, true, false, emit, Arc::new(factory));
+        let probe_wire = audio.begin_probe();
+        assert_eq!(
+            probe_wire,
+            [255, 1, 0, 2, 3, 2, 0, 0, 0xAC, 0x44, 255, 1, 0, 1]
+        );
+        assert!(audio.confirm_negotiated().is_empty());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Event::AudioState(AudioState::Muted)]
+        );
+
+        // Unmuting later sends Enable and waits for server Begin.
+        assert_eq!(audio.set_muted(false), encode_enable());
+        assert!(audio.on_event(QemuAudioEvent::Begin).is_empty());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                Event::AudioState(AudioState::Muted),
+                Event::AudioState(AudioState::Pending),
+                Event::AudioState(AudioState::Playing),
+            ]
+        );
+    }
+
+    #[test]
+    fn vnc_audio_muted_while_probing_reconciles_on_confirmation() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let emit: crate::control::Emit = Arc::new(move |e| sink_events.lock().unwrap().push(e));
+        let (factory, _state) = MemoryAudioSinkFactory::new();
+
+        let mut audio = VncAudio::new(true, false, false, emit, Arc::new(factory));
+        let _ = audio.begin_probe();
+        // Muted before server confirms the probe: held until confirmation.
+        assert!(audio.set_muted(true).is_empty());
+        assert!(events.lock().unwrap().is_empty());
+        // On confirmation, emits Disable and transitions straight to Muted.
+        assert_eq!(audio.confirm_negotiated(), encode_disable());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Event::AudioState(AudioState::Muted)]
         );
     }
 }

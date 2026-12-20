@@ -15,7 +15,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -3442,6 +3442,7 @@ fn spawn_qemu_audio_vnc_peer(
         if start_vnc_session(&mut stream, 2, 2).is_err() {
             return;
         }
+        let mut audio_feature = false;
         let mut enables_seen = 0usize;
         let mut frame_sent = false;
         loop {
@@ -3451,11 +3452,17 @@ fn spawn_qemu_audio_vnc_peer(
             }
             match kind[0] {
                 255 => {
+                    if !audio_feature {
+                        // Real QEMU ui/vnc.c rejects 255/1 unless -259 was negotiated.
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
                     let mut hdr = [0u8; 3];
                     if stream.read_exact(&mut hdr).is_err() {
                         return;
                     }
                     if hdr[0] != 1 {
+                        let _ = stream.shutdown(Shutdown::Both);
                         return;
                     }
                     let op = u16::from_be_bytes([hdr[1], hdr[2]]);
@@ -3482,15 +3489,17 @@ fn spawn_qemu_audio_vnc_peer(
                             } else {
                                 &pcm_after_unmute
                             };
-                            let mut msg = vec![255, 1, 0, 1]; // Begin
-                            msg.extend_from_slice(&[255, 1, 0, 2]); // Data
-                            msg.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                            msg.extend_from_slice(payload);
-                            if enables_seen > 1 {
-                                msg.extend_from_slice(&[255, 1, 0, 0]); // End
-                            }
-                            if stream.write_all(&msg).is_err() {
-                                return;
+                            if !payload.is_empty() {
+                                let mut msg = vec![255, 1, 0, 1]; // Begin
+                                msg.extend_from_slice(&[255, 1, 0, 2]); // Data
+                                msg.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                msg.extend_from_slice(payload);
+                                if enables_seen > 1 {
+                                    msg.extend_from_slice(&[255, 1, 0, 0]); // End
+                                }
+                                if stream.write_all(&msg).is_err() {
+                                    return;
+                                }
                             }
                         }
                         1 => {
@@ -3513,15 +3522,10 @@ fn spawn_qemu_audio_vnc_peer(
                         return;
                     };
                     if let ClientMessage::Encodings(list) = message {
-                        *enc_out.lock().unwrap() = list.clone();
-                        if list.contains(&-259) {
-                            // Acknowledge QEMU Audio (-259) before the first pixel frame.
-                            let mut ack = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-                            ack.extend_from_slice(&(-259i32).to_be_bytes());
-                            if stream.write_all(&ack).is_err() {
-                                return;
-                            }
-                        }
+                        // Real QEMU ui/vnc.c enables VNC_FEATURE_AUDIO on -259
+                        // without transmitting any -259 pseudo-rectangle ack.
+                        audio_feature = list.contains(&-259);
+                        *enc_out.lock().unwrap() = list;
                     } else if matches!(message, ClientMessage::UpdateRequest { .. }) && !frame_sent
                     {
                         frame_sent = true;
@@ -3566,14 +3570,30 @@ fn vnc_qemu_audio_tcp_session_plays_pcm_handles_mute_and_cleans_up_on_cancel() {
         .expect("inject sink");
     client.connect().expect("connect");
 
+    let mut saw_playing = false;
+    let mut saw_frame = false;
     let events = pump(&client, PATIENCE, |e| {
-        matches!(e, Event::AudioState(AudioState::Playing))
+        if matches!(e, Event::AudioState(AudioState::Playing)) {
+            saw_playing = true;
+        }
+        if matches!(
+            e,
+            Event::Frame {
+                width: 2,
+                height: 2,
+                ..
+            }
+        ) {
+            saw_frame = true;
+        }
+        saw_playing && saw_frame
     });
     assert!(states(&events).contains(&State::Connected), "{events:?}");
     assert!(
-        events.contains(&Event::AudioState(AudioState::Playing)),
-        "{events:?}"
+        saw_playing,
+        "must enter Playing without -259 ack: {events:?}"
     );
+    assert!(saw_frame, "video frame must arrive: {events:?}");
     assert!(
         encodings.lock().unwrap().contains(&-259),
         "VNC SetEncodings must advertise QEMU Audio -259"
@@ -3660,53 +3680,164 @@ fn vnc_qemu_audio_tcp_session_plays_pcm_handles_mute_and_cleans_up_on_cancel() {
 }
 
 #[test]
+fn vnc_quiet_qemu_audio_server_confirms_without_ack_and_mutes_before_begin() {
+    // Real QEMU/Proxmox/libvirt VM that is initially silent: sends no -259 ack
+    // and no Begin on first Enable, only pixel frames until sound plays later.
+    let pcm_after_unmute = vec![21u8, 22, 23, 24, 25, 26, 27, 28];
+    let QemuAudioPeer {
+        port, audio_msgs, ..
+    } = spawn_qemu_audio_vnc_peer(Vec::new(), Vec::new(), pcm_after_unmute.clone());
+
+    let (factory, sink_state) = MemoryAudioSinkFactory::new();
+    let mut client = DesktopClient::new(Protocol::Vnc).expect("vnc client");
+    client.set_server("127.0.0.1", port).expect("server");
+    client.set_audio(true).expect("enable audio");
+    client
+        .set_audio_sink_factory(Arc::new(factory))
+        .expect("inject sink");
+    client.connect().expect("connect");
+
+    let mut saw_frame = false;
+    let mut saw_pending = false;
+    let events = pump(&client, PATIENCE, |e| {
+        if matches!(
+            e,
+            Event::Frame {
+                width: 2,
+                height: 2,
+                ..
+            }
+        ) {
+            saw_frame = true;
+        }
+        if matches!(e, Event::AudioState(AudioState::Pending)) {
+            saw_pending = true;
+        }
+        saw_frame && saw_pending
+    });
+    assert!(states(&events).contains(&State::Connected), "{events:?}");
+    assert!(saw_frame, "video frame must arrive: {events:?}");
+    assert!(
+        saw_pending,
+        "quiet QEMU server must stay Pending rather than UnsupportedByServer: {events:?}"
+    );
+    assert!(
+        !events.contains(&Event::AudioState(AudioState::UnsupportedByServer)),
+        "quiet QEMU server must not be flagged unsupported: {events:?}"
+    );
+
+    // Muting before any Begin arrives immediately reports Muted and sends Disable.
+    client.set_audio_muted(true).expect("mute");
+    let muted_events = pump(&client, PATIENCE, |e| {
+        matches!(e, Event::AudioState(AudioState::Muted))
+    });
+    assert!(
+        muted_events.contains(&Event::AudioState(AudioState::Muted)),
+        "{muted_events:?}"
+    );
+
+    // Unmuting sends Enable, after which the server starts streaming PCM.
+    client.set_audio_muted(false).expect("unmute");
+    let playing_events = pump(&client, PATIENCE, |e| {
+        matches!(e, Event::AudioState(AudioState::Playing))
+    });
+    assert!(
+        playing_events.contains(&Event::AudioState(AudioState::Playing)),
+        "{playing_events:?}"
+    );
+
+    let deadline = Instant::now() + PATIENCE;
+    while sink_state.lock().unwrap().written_bytes.len() < pcm_after_unmute.len() {
+        assert!(Instant::now() < deadline, "PCM after unmute did not play");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sink_state.lock().unwrap().written_bytes, pcm_after_unmute);
+    assert_eq!(
+        *audio_msgs.lock().unwrap(),
+        vec![
+            VncAudioClientMsg::SetFormat {
+                sample_format: 3,
+                channels: 2,
+                rate: 44_100,
+            },
+            VncAudioClientMsg::Enable,
+            VncAudioClientMsg::Disable,
+            VncAudioClientMsg::Enable,
+        ]
+    );
+
+    client.cancel().expect("cancel");
+    client.wait_for_worker(PATIENCE).expect("worker exits");
+    assert_eq!(sink_state.lock().unwrap().dropped_sinks, 1);
+    assert_eq!(leaked_handles(), 0);
+}
+
+#[test]
 fn vnc_standard_server_without_qemu_audio_stays_connected_and_reports_unsupported() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind standard vnc peer");
     let port = listener.local_addr().expect("addr").port();
-    let saw_255 = Arc::new(AtomicBool::new(false));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let probe_disconnects = Arc::new(AtomicUsize::new(0));
+    let fallback_saw_255 = Arc::new(AtomicBool::new(false));
+    let fallback_encodings = Arc::new(Mutex::new(Vec::new()));
     let saw_key = Arc::new(AtomicBool::new(false));
-    let saw_255_peer = Arc::clone(&saw_255);
+
+    let connections_peer = Arc::clone(&connections);
+    let probe_disconnects_peer = Arc::clone(&probe_disconnects);
+    let fallback_saw_255_peer = Arc::clone(&fallback_saw_255);
+    let fallback_enc_peer = Arc::clone(&fallback_encodings);
     let saw_key_peer = Arc::clone(&saw_key);
 
     thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        let _ = stream.set_nodelay(true);
-        if start_vnc_session(&mut stream, 2, 2).is_err() {
-            return;
-        }
-        let mut frame_sent = false;
-        loop {
-            let mut kind = [0u8; 1];
-            if stream.read_exact(&mut kind).is_err() {
-                return;
-            }
-            if kind[0] == 255 {
-                // Like real TigerVNC/x11vnc, a standard server disconnects on unknown message 255.
-                saw_255_peer.store(true, Ordering::SeqCst);
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-            let Some(msg) = read_message(&mut stream, kind[0]) else {
+        for conn_index in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
-            match msg {
-                ClientMessage::UpdateRequest { .. } if !frame_sent => {
-                    frame_sent = true;
-                    let mut update = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2];
-                    update.extend_from_slice(&0i32.to_be_bytes());
-                    for _ in 0..4 {
-                        update.extend_from_slice(&[5, 6, 7, 0]);
-                    }
-                    if stream.write_all(&update).is_err() {
-                        return;
-                    }
+            connections_peer.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_nodelay(true);
+            if start_vnc_session(&mut stream, 2, 2).is_err() {
+                return;
+            }
+            let mut frame_sent = false;
+            loop {
+                let mut kind = [0u8; 1];
+                if stream.read_exact(&mut kind).is_err() {
+                    break;
                 }
-                ClientMessage::Key { .. } => {
-                    saw_key_peer.store(true, Ordering::SeqCst);
+                if kind[0] == 255 {
+                    // Like real TigerVNC/RealVNC/x11vnc, a standard server
+                    // disconnects on unknown message 255.
+                    if conn_index == 0 {
+                        probe_disconnects_peer.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        fallback_saw_255_peer.store(true, Ordering::SeqCst);
+                    }
+                    let _ = stream.shutdown(Shutdown::Both);
+                    break;
                 }
-                _ => {}
+                let Some(msg) = read_message(&mut stream, kind[0]) else {
+                    break;
+                };
+                match msg {
+                    ClientMessage::Encodings(list) if conn_index > 0 => {
+                        *fallback_enc_peer.lock().unwrap() = list;
+                    }
+                    ClientMessage::UpdateRequest { .. } if !frame_sent => {
+                        frame_sent = true;
+                        let mut update = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+                        update.extend_from_slice(&0i32.to_be_bytes());
+                        for _ in 0..4 {
+                            update.extend_from_slice(&[5, 6, 7, 0]);
+                        }
+                        if stream.write_all(&update).is_err() {
+                            break;
+                        }
+                    }
+                    ClientMessage::Key { .. } => {
+                        saw_key_peer.store(true, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
             }
         }
     });
@@ -3720,31 +3851,63 @@ fn vnc_standard_server_without_qemu_audio_stays_connected_and_reports_unsupporte
         .expect("inject sink");
     client.connect().expect("connect");
 
+    let mut saw_frame = false;
+    let mut saw_unsupported = false;
     let events = pump(&client, PATIENCE, |e| {
-        matches!(e, Event::AudioState(AudioState::UnsupportedByServer))
-    });
-    assert!(states(&events).contains(&State::Connected), "{events:?}");
-    assert!(
-        events.iter().any(|e| matches!(
+        if matches!(
             e,
             Event::Frame {
                 width: 2,
                 height: 2,
                 ..
             }
+        ) {
+            saw_frame = true;
+        }
+        if matches!(e, Event::AudioState(AudioState::UnsupportedByServer)) {
+            saw_unsupported = true;
+        }
+        saw_frame && saw_unsupported
+    });
+    assert!(states(&events).contains(&State::Connected), "{events:?}");
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::State {
+                state: State::Failed(_) | State::Closed,
+                ..
+            }
         )),
+        "single-shot fallback must not publish Failed or Closed: {events:?}"
+    );
+    assert!(
+        saw_frame,
         "video frame must arrive normally on non-audio VNC server: {events:?}"
     );
     assert!(
-        events.contains(&Event::AudioState(AudioState::UnsupportedByServer)),
+        saw_unsupported,
         "must report UnsupportedByServer: {events:?}"
     );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "must perform exactly one clean fallback reconnect"
+    );
+    assert_eq!(
+        probe_disconnects.load(Ordering::SeqCst),
+        1,
+        "only the initial optimistic probe should trigger a server close on 255"
+    );
     assert!(
-        !saw_255.load(Ordering::SeqCst),
-        "must not send RFB message 255 to a standard VNC server"
+        !fallback_saw_255.load(Ordering::SeqCst),
+        "fallback connection must never send RFB message 255"
+    );
+    assert!(
+        !fallback_encodings.lock().unwrap().contains(&-259),
+        "fallback connection must not advertise -259"
     );
 
-    // Input keeps working on the live session.
+    // Input keeps working on the live fallback session.
     client.key(0, 0x61, true, false).expect("key down");
     client.key(0, 0x61, false, false).expect("key up");
     let deadline = Instant::now() + PATIENCE;
@@ -3762,66 +3925,85 @@ fn vnc_standard_server_without_qemu_audio_stays_connected_and_reports_unsupporte
 fn vnc_server_acking_ext_key_event_258_without_audio_stays_connected_and_reports_unsupported() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind tigervnc-style peer");
     let port = listener.local_addr().expect("addr").port();
-    let saw_255_audio = Arc::new(AtomicBool::new(false));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let probe_disconnects = Arc::new(AtomicUsize::new(0));
+    let fallback_saw_255_audio = Arc::new(AtomicBool::new(false));
     let saw_key = Arc::new(AtomicBool::new(false));
-    let encodings_seen = Arc::new(Mutex::new(Vec::new()));
-    let saw_255_peer = Arc::clone(&saw_255_audio);
+    let probe_encodings = Arc::new(Mutex::new(Vec::new()));
+    let fallback_encodings = Arc::new(Mutex::new(Vec::new()));
+
+    let connections_peer = Arc::clone(&connections);
+    let probe_disconnects_peer = Arc::clone(&probe_disconnects);
+    let fallback_saw_255_peer = Arc::clone(&fallback_saw_255_audio);
     let saw_key_peer = Arc::clone(&saw_key);
-    let enc_peer = Arc::clone(&encodings_seen);
+    let probe_enc_peer = Arc::clone(&probe_encodings);
+    let fallback_enc_peer = Arc::clone(&fallback_encodings);
 
     thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        let _ = stream.set_nodelay(true);
-        if start_vnc_session(&mut stream, 2, 2).is_err() {
-            return;
-        }
-        let mut frame_sent = false;
-        loop {
-            let mut kind = [0u8; 1];
-            if stream.read_exact(&mut kind).is_err() {
-                return;
-            }
-            if kind[0] == 255 {
-                let mut sub = [0u8; 1];
-                let _ = stream.read_exact(&mut sub);
-                if sub[0] == 1 {
-                    // TigerVNC / x11vnc / QEMU-without-audio disconnect on RFB msg 255 subtype 1.
-                    saw_255_peer.store(true, Ordering::SeqCst);
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return;
-                }
-            }
-            let Some(msg) = read_message(&mut stream, kind[0]) else {
+        for conn_index in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
-            match msg {
-                ClientMessage::Encodings(list) => {
-                    *enc_peer.lock().unwrap() = list;
-                    // Simulate a TigerVNC/x11vnc-style server acknowledging -258
-                    // (QEMU Extended Key Event) while not supporting -259 audio.
-                    let mut ack_258 = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-                    ack_258.extend_from_slice(&(-258i32).to_be_bytes());
-                    if stream.write_all(&ack_258).is_err() {
-                        return;
+            connections_peer.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_nodelay(true);
+            if start_vnc_session(&mut stream, 2, 2).is_err() {
+                return;
+            }
+            let mut frame_sent = false;
+            loop {
+                let mut kind = [0u8; 1];
+                if stream.read_exact(&mut kind).is_err() {
+                    break;
+                }
+                if kind[0] == 255 {
+                    let mut sub = [0u8; 1];
+                    let _ = stream.read_exact(&mut sub);
+                    if sub[0] == 1 {
+                        // TigerVNC / x11vnc / QEMU-without-audio disconnect on RFB msg 255 subtype 1.
+                        if conn_index == 0 {
+                            probe_disconnects_peer.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            fallback_saw_255_peer.store(true, Ordering::SeqCst);
+                        }
+                        let _ = stream.shutdown(Shutdown::Both);
+                        break;
                     }
                 }
-                ClientMessage::UpdateRequest { .. } if !frame_sent => {
-                    frame_sent = true;
-                    let mut update = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2];
-                    update.extend_from_slice(&0i32.to_be_bytes());
-                    for _ in 0..4 {
-                        update.extend_from_slice(&[12, 34, 56, 0]);
+                let Some(msg) = read_message(&mut stream, kind[0]) else {
+                    break;
+                };
+                match msg {
+                    ClientMessage::Encodings(list) => {
+                        if conn_index == 0 {
+                            *probe_enc_peer.lock().unwrap() = list;
+                        } else {
+                            *fallback_enc_peer.lock().unwrap() = list;
+                        }
+                        // Simulate a TigerVNC/x11vnc-style server echoing a -258
+                        // (QEMU Extended Key Event) pseudo-rectangle right on
+                        // SetEncodings before reading the next message (255/1).
+                        let mut ack_258 = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                        ack_258.extend_from_slice(&(-258i32).to_be_bytes());
+                        if stream.write_all(&ack_258).is_err() {
+                            break;
+                        }
                     }
-                    if stream.write_all(&update).is_err() {
-                        return;
+                    ClientMessage::UpdateRequest { .. } if !frame_sent => {
+                        frame_sent = true;
+                        let mut update = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2];
+                        update.extend_from_slice(&0i32.to_be_bytes());
+                        for _ in 0..4 {
+                            update.extend_from_slice(&[12, 34, 56, 0]);
+                        }
+                        if stream.write_all(&update).is_err() {
+                            break;
+                        }
                     }
+                    ClientMessage::Key { .. } => {
+                        saw_key_peer.store(true, Ordering::SeqCst);
+                    }
+                    _ => {}
                 }
-                ClientMessage::Key { .. } => {
-                    saw_key_peer.store(true, Ordering::SeqCst);
-                }
-                _ => {}
             }
         }
     });
@@ -3869,20 +4051,29 @@ fn vnc_server_acking_ext_key_event_258_without_audio_stays_connected_and_reports
         saw_unsupported,
         "must report UnsupportedByServer for -258-only server: {events:?}"
     );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(probe_disconnects.load(Ordering::SeqCst), 1);
     assert!(
-        !saw_255_audio.load(Ordering::SeqCst),
-        "must never send RFB msg 255 subtype 1 to a -258-only server"
+        !fallback_saw_255_audio.load(Ordering::SeqCst),
+        "fallback connection must never send RFB msg 255 subtype 1"
     );
     {
-        let encs = encodings_seen.lock().unwrap();
-        assert!(encs.contains(&-259), "must still advertise -259: {encs:?}");
+        let encs = probe_encodings.lock().unwrap();
+        assert!(encs.contains(&-259), "probe must advertise -259: {encs:?}");
         assert!(
             !encs.contains(&-258),
-            "must not advertise -258 as an audio probe: {encs:?}"
+            "probe must not advertise -258 as an audio probe: {encs:?}"
+        );
+    }
+    {
+        let encs = fallback_encodings.lock().unwrap();
+        assert!(
+            !encs.contains(&-259) && !encs.contains(&-258),
+            "fallback must not advertise -259 or -258: {encs:?}"
         );
     }
 
-    // Keyboard input still flows over the live connection.
+    // Keyboard input still flows over the live fallback connection.
     client.key(0, 0x62, true, false).expect("key down");
     client.key(0, 0x62, false, false).expect("key up");
     let deadline = Instant::now() + PATIENCE;

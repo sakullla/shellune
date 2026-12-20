@@ -21,14 +21,19 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 /// The decoder retains an incomplete tile or pixel band across reads.
 const CHUNK: usize = 32 * 1024;
 
-/// Runs one attempt, retrying once if the server drops an established session.
+/// Runs one attempt, retrying once if the server drops an established session,
+/// plus at most one clean fallback reconnect if an optimistic QEMU Audio probe
+/// is rejected before the first frame arrives.
 pub(super) fn run(
     config: &Config,
     emit: &Emit,
     control: &Arc<Control>,
     commands: Receiver<Command>,
 ) {
-    for attempt in 1..=super::ATTEMPTS {
+    let mut audio_unsupported = false;
+    let mut audio_muted = config.audio_muted;
+    let mut attempt: u8 = 1;
+    loop {
         if control.cancelled() {
             // A cancel that arrives before the worker starts still ends the attempt,
             // and the host must see that it did.
@@ -37,8 +42,11 @@ pub(super) fn run(
         }
         match handshake::open(config, emit, control) {
             Ok(opened) => {
-                let mut session = Session::new(opened, config, emit);
-                match session.run(control, &commands) {
+                let mut session =
+                    Session::new(opened, config, emit, audio_unsupported, audio_muted);
+                let outcome = session.run(control, &commands);
+                audio_muted = session.audio.is_muted();
+                match outcome {
                     Ok(()) => {
                         publish(emit, control, &State::Closed, Failure::None, "");
                         return;
@@ -48,7 +56,15 @@ pub(super) fn run(
                             publish(emit, control, &State::Closed, Failure::None, "");
                             return;
                         }
+                        if ended.audio_probe_rejected && !audio_unsupported {
+                            super::trace(
+                                "server closed during QEMU Audio probe; reconnecting without audio",
+                            );
+                            audio_unsupported = true;
+                            continue;
+                        }
                         if attempt < super::ATTEMPTS && ended.reconnect {
+                            attempt += 1;
                             commands.disconnect();
                             publish(
                                 emit,
@@ -258,11 +274,32 @@ struct Session {
     /// The Latin-1 notice is said once per session.
     latin1_reported: bool,
     audio: VncAudio,
+    /// True while we sent an optimistic QEMU Audio probe (`-259` + `255/1`)
+    /// ahead of the initial `FramebufferUpdateRequest` and have not yet seen
+    /// a pixel frame or QEMU Audio message confirming the server survived it.
+    probing_audio: bool,
+    /// Pointer shape received while `probing_audio` is still true, flushed
+    /// right after `State::Connected` is published.
+    pending_pointer: Option<crate::PointerShape>,
     stats: Stats,
 }
 
 impl Session {
-    fn new(opened: Opened, config: &Config, emit: &Emit) -> Session {
+    fn new(
+        opened: Opened,
+        config: &Config,
+        emit: &Emit,
+        audio_unsupported: bool,
+        audio_muted: bool,
+    ) -> Session {
+        let audio = VncAudio::new(
+            config.audio,
+            audio_muted,
+            audio_unsupported,
+            Arc::clone(emit),
+            Arc::clone(&config.audio_sink_factory),
+        );
+        let probing_audio = audio.should_probe();
         Session {
             transport: opened.transport,
             incoming: Incoming::default(),
@@ -282,12 +319,9 @@ impl Session {
             resizing: false,
             legacy_refresh: false,
             latin1_reported: false,
-            audio: VncAudio::new(
-                config.audio,
-                config.audio_muted,
-                Arc::clone(emit),
-                Arc::clone(&config.audio_sink_factory),
-            ),
+            audio,
+            probing_audio,
+            pending_pointer: None,
             stats: Stats::default(),
         }
     }
@@ -308,12 +342,33 @@ impl Session {
     }
 
     fn pump(&mut self, control: &Arc<Control>, commands: &Receiver<Command>) -> Result<(), Ended> {
+        let result = self.pump_inner(control, commands);
+        match result {
+            Ok(()) => Ok(()),
+            Err(mut ended) => {
+                if self.probing_audio && !control.cancelled() && ended.reconnect {
+                    ended.audio_probe_rejected = true;
+                }
+                Err(ended)
+            }
+        }
+    }
+
+    fn pump_inner(
+        &mut self,
+        control: &Arc<Control>,
+        commands: &Receiver<Command>,
+    ) -> Result<(), Ended> {
         let poller = self.transport.poll_reads_every(IDLE_WAIT)?;
         commands.wake_on_input(poller);
         control.wake_on_cancel(poller);
         self.configure()?;
-        publish(&self.emit, control, &State::Connected, Failure::None, "");
-        self.audio.on_connected();
+        if !self.probing_audio {
+            publish(&self.emit, control, &State::Connected, Failure::None, "");
+            if self.audio.is_unsupported() {
+                self.audio.report_unsupported();
+            }
+        }
         let mut chunk = vec![0u8; CHUNK];
         loop {
             if control.cancelled() {
@@ -356,6 +411,20 @@ impl Session {
         }
     }
 
+    fn confirm_audio_probe(&mut self, control: &Control) -> Result<(), Ended> {
+        if !self.probing_audio {
+            return Ok(());
+        }
+        self.probing_audio = false;
+        publish(&self.emit, control, &State::Connected, Failure::None, "");
+        let wire = self.audio.confirm_negotiated();
+        self.send(&wire)?;
+        if let Some(shape) = self.pending_pointer.take() {
+            (self.emit)(Event::Pointer(shape));
+        }
+        Ok(())
+    }
+
     /// The pixel format, the encodings and the first full request. A server sends
     /// nothing until it is asked, so this is what makes a frame arrive.
     fn configure(&mut self) -> Result<(), Ended> {
@@ -389,7 +458,7 @@ impl Session {
         if self.clipboard {
             encodings.push(EXTENDED_CLIPBOARD);
         }
-        if self.audio.is_enabled() {
+        if self.audio.should_probe() {
             encodings.push(QEMU_AUDIO);
         }
         let mut request = vec![2u8, 0];
@@ -398,6 +467,13 @@ impl Session {
             request.extend_from_slice(&encoding.to_be_bytes());
         }
         format.extend_from_slice(&request);
+        if self.audio.should_probe() {
+            // Send QEMU Audio SetFormat + Enable/Disable ahead of the initial
+            // FramebufferUpdateRequest. QEMU-compatible servers parse 255/1 and
+            // answer the update request; non-audio servers close on 255/1 before
+            // sending a frame, triggering the single-shot audio-off fallback.
+            format.extend_from_slice(&self.audio.begin_probe());
+        }
         format.extend_from_slice(&self.region_request_bytes(3, false));
         self.send(&format)
     }
@@ -518,6 +594,9 @@ impl Session {
                         .apply(rect)
                         .map_err(|reason| Ended::new(Failure::ProtocolFailure, reason))?
                     {
+                        if self.probing_audio {
+                            self.confirm_audio_probe(control)?;
+                        }
                         if self.stats.frames == 0 {
                             commands.resume();
                         }
@@ -535,9 +614,14 @@ impl Session {
                         }
                     }
                 }
-                Message::Pointer(shape) => (self.emit)(Event::Pointer(shape)),
+                Message::Pointer(shape) => {
+                    if self.probing_audio {
+                        self.pending_pointer = Some(shape);
+                    } else {
+                        (self.emit)(Event::Pointer(shape));
+                    }
+                }
                 Message::UpdateEnd => {
-                    self.audio.on_first_update_end();
                     self.resize_if_ready()?;
                     let size = (self.desktop.width, self.desktop.height);
                     // A full request can elicit another ExtendedDesktopSize
@@ -634,10 +718,17 @@ impl Session {
                     }
                 }
                 Message::QemuAudioAck => {
-                    let wire = self.audio.on_server_ack();
-                    self.send(&wire)?;
+                    if self.probing_audio {
+                        self.confirm_audio_probe(control)?;
+                    } else {
+                        let wire = self.audio.confirm_negotiated();
+                        self.send(&wire)?;
+                    }
                 }
                 Message::QemuAudio(event) => {
+                    if self.probing_audio {
+                        self.confirm_audio_probe(control)?;
+                    }
                     let wire = self.audio.on_event(event);
                     self.send(&wire)?;
                 }

@@ -119,6 +119,7 @@ pub(super) struct Ended {
     pub(super) failure: Failure,
     pub(super) reason: String,
     reconnect: bool,
+    pub(super) audio_probe_rejected: bool,
 }
 
 impl Ended {
@@ -127,6 +128,7 @@ impl Ended {
             failure,
             reason: reason.into(),
             reconnect: failure == Failure::RemoteClosed,
+            audio_probe_rejected: false,
         }
     }
 
