@@ -6333,8 +6333,14 @@ impl ShelluneView {
         let active_provider = resolved_model.as_ref().map(|r| r.provider.has_api_key());
         let fallback_notice = resolved_model.and_then(|r| r.fallback_notice);
         // Expanded to full screen or docked back, the same conversation keeps the
-        // reader's place (R4).
-        self.ai_panel.keep_place_on_surface(&conv_id, mode);
+        // reader's place (R4). The exact placement needs one more frame measured on
+        // the new surface; ask for it now so the first scroll is never swallowed by
+        // the late correction.
+        if self.ai_panel.keep_place_on_surface(&conv_id, mode)
+            && let Some(window) = window
+        {
+            cx.defer_in(window, |_, _, cx| cx.notify());
+        }
         self.ai_panel
             .sync_transcript(&conv_id, metrics.scale(AI_FOLLOW_SLACK));
         let in_chat_find_query = self.ai_in_chat_find_query(cx);
@@ -16412,6 +16418,12 @@ impl ShelluneView {
             self.ai_panel.follow_bottom,
             self.ai_panel.unread_while_scrolled,
         )
+    }
+
+    /// Whether a surface move still owes the transcript its exact placement, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_place_pending_for_test(&self) -> bool {
+        self.ai_panel.place_anchor.is_some()
     }
 
     /// Whether the transcript on screen offers the way back to its end, and whether it

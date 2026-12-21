@@ -4633,8 +4633,13 @@ fn expanding_and_docking_keeps_the_conversation_draft_and_place(cx: &mut TestApp
     let top = ai_first_message_in_view(cx, 16);
     assert!(top > 0 && top < 12, "the reader is mid-conversation: {top}");
 
+    // No extra frame is forced here: the move itself asks for the frame that puts the
+    // message exactly at the top, so the first scroll afterwards is never swallowed.
     click(cx, "ai.side.expand");
-    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_place_pending_for_test()),
+        "the full page settles its placement without waiting for input"
+    );
     assert_eq!(destination_of(&view, cx), Destination::Ai);
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
@@ -4651,7 +4656,10 @@ fn expanding_and_docking_keeps_the_conversation_draft_and_place(cx: &mut TestApp
     );
 
     click(cx, "ai.fullscreen.dock");
-    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_place_pending_for_test()),
+        "the panel settles its placement without waiting for input"
+    );
     assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),

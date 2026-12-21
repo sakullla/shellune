@@ -1821,8 +1821,11 @@ impl AiPanelState {
     ///
     /// A scroll to a message is measured against the viewport of the frame before, so
     /// the first frame on the new surface lands near the message and the next one,
-    /// measured against the new viewport, puts it exactly at the top.
-    pub fn keep_place_on_surface(&mut self, conversation: &str, mode: AiSurfaceMode) {
+    /// measured against the new viewport, puts it exactly at the top. Returns whether
+    /// that next frame is still owed: the caller must ask for it rather than leave the
+    /// correction to whatever input happens to redraw next.
+    #[must_use]
+    pub fn keep_place_on_surface(&mut self, conversation: &str, mode: AiSurfaceMode) -> bool {
         let surface = std::mem::discriminant(&mode);
         let previous = self.transcript_surface.replace(surface);
         if let Some(item) = self.place_anchor.take() {
@@ -1831,7 +1834,7 @@ impl AiPanelState {
         if previous.is_none_or(|previous| previous == surface)
             || self.transcript_conversation.as_deref() != Some(conversation)
         {
-            return;
+            return false;
         }
         if self.follow_bottom {
             self.scroll.scroll_to_bottom();
@@ -1840,6 +1843,7 @@ impl AiPanelState {
             self.scroll.scroll_to_top_of_item(item);
             self.place_anchor = Some(item);
         }
+        self.place_anchor.is_some()
     }
 
     /// Sends the reader back to the end, following again and clearing the mark.
