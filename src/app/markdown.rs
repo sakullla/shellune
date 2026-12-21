@@ -671,6 +671,9 @@ pub struct MarkdownOptions {
     pub active_find_index: Option<usize>,
     /// The labelled code toolbar of an AI reply; `None` draws the icon toolbar (R8).
     pub labeled_code: Option<LabeledCodeToolbar>,
+    /// Whether code blocks offer only Copy: a reply still being written can be copied,
+    /// but its Insert and Run wait for the finished text (R4).
+    pub copy_only_code: bool,
 }
 
 impl MarkdownOptions {
@@ -688,7 +691,15 @@ impl MarkdownOptions {
             find_query: None,
             active_find_index: None,
             labeled_code: None,
+            copy_only_code: false,
         }
+    }
+
+    /// The same document whose code blocks offer only Copy (R4).
+    #[must_use]
+    pub fn with_copy_only_code(mut self) -> Self {
+        self.copy_only_code = true;
+        self
     }
 
     /// The same document with the labelled code toolbar of an AI reply (R8).
@@ -2133,7 +2144,11 @@ fn code_card(
     // One compact row: the language on the left and three square buttons of one size
     // on the right, so Copy, Insert and Run read as a set and none outweighs another.
     // The row never wraps: the language gives way, truncated, before a button does.
-    let header: AnyElement = match (options.actions.as_ref(), options.labeled_code.as_ref()) {
+    let labeled_code = options
+        .labeled_code
+        .as_ref()
+        .filter(|_| !options.copy_only_code);
+    let header: AnyElement = match (options.actions.as_ref(), labeled_code) {
         (Some(actions), Some(labeled)) => {
             labeled_code_header(block, &language, options, actions, labeled, metrics)
         }
@@ -2290,22 +2305,25 @@ fn icon_code_buttons(
         })
     };
     let risky = is_risky_shell_command(&block.code);
+    header = header.child(code_button(
+        CodeAction::Copy,
+        SharedString::from(if copied {
+            strings.copied_short
+        } else {
+            strings.code_copy_hint
+        }),
+        copied,
+        false,
+        true,
+        &action_block,
+        prefix,
+        actions,
+        metrics,
+    ));
+    if options.copy_only_code {
+        return header;
+    }
     header = header
-        .child(code_button(
-            CodeAction::Copy,
-            SharedString::from(if copied {
-                strings.copied_short
-            } else {
-                strings.code_copy_hint
-            }),
-            copied,
-            false,
-            true,
-            &action_block,
-            prefix,
-            actions,
-            metrics,
-        ))
         .child(code_button(
             CodeAction::Insert,
             terminal_hint(strings.code_insert_hint),

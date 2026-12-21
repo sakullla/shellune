@@ -166,6 +166,27 @@ impl AiProviderLibrary {
         self.write_problem.as_deref()
     }
 
+    /// Reads `ai_providers.json` again after it could not be read. Only an unreadable
+    /// file is read again: nothing was written over it meanwhile, so the empty book kept
+    /// in its place holds nothing to lose. Returns whether the file is readable now.
+    pub fn reload_after_read_problem(&mut self) -> bool {
+        if self.read_problem.is_none() {
+            return true;
+        }
+        match self.store.load() {
+            Ok(book) => {
+                self.book = book;
+                self.read_problem = None;
+                self.write_problem = None;
+                true
+            }
+            Err(error) => {
+                self.read_problem = Some(error.to_string());
+                false
+            }
+        }
+    }
+
     /// Sets the default provider id and commits atomically.
     pub fn set_default(&mut self, id: Option<AiProviderId>) -> Result<(), AiProviderSaveError> {
         let mut next = self.book.clone();
@@ -433,6 +454,41 @@ impl AiHistoryLibrary {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.book.is_empty()
+    }
+
+    /// Reads `ai_history.json` again after it could not be read. Writes were held
+    /// back while it was unreadable, so the empty book in its place holds nothing to
+    /// lose. Returns whether the file is readable now.
+    pub fn reload_after_read_problem(&mut self) -> bool {
+        if self.read_problem.is_none() {
+            return true;
+        }
+        match self.store.load() {
+            Ok(book) => {
+                self.book = book;
+                self.read_problem = None;
+                self.write_problem = None;
+                true
+            }
+            Err(error) => {
+                self.read_problem = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Saves the history again after a save failed, so a cause that went away (a full
+    /// disk, a locked file) clears the warning. Returns whether the save worked.
+    pub fn retry_write(&mut self) -> bool {
+        if self.write_problem.is_none() {
+            return true;
+        }
+        if self.read_problem.is_some() {
+            return false;
+        }
+        let book = self.book.clone();
+        self.commit(book);
+        self.write_problem.is_none()
     }
 
     /// Load error message, if `ai_history.json` was corrupt or newer.
@@ -1360,6 +1416,12 @@ pub struct AiPanelState {
     pub unread_while_scrolled: bool,
     /// The conversation the scroll/unread marks describe.
     pub transcript_conversation: Option<String>,
+    /// The surface the transcript was last drawn on (side panel, full screen or
+    /// dialog), so a move between them keeps the reader's place (R4).
+    pub transcript_surface: Option<std::mem::Discriminant<AiSurfaceMode>>,
+    /// The message a move between surfaces scrolls to the top once more on the next
+    /// frame, when the new viewport has been measured.
+    pub place_anchor: Option<usize>,
     /// Scroll handle for the conversation transcript.
     pub scroll: ScrollHandle,
     /// Keyboard focus of the transcript, reached from the composer by Shift+Tab.
@@ -1455,6 +1517,8 @@ impl AiPanelState {
             follow_bottom: true,
             unread_while_scrolled: false,
             transcript_conversation: None,
+            transcript_surface: None,
+            place_anchor: None,
             scroll: ScrollHandle::new(),
             transcript_focus: None,
             last_scroll_offset: px(0.0),
@@ -1747,6 +1811,35 @@ impl AiPanelState {
         let tracked = self.transcript_conversation.as_deref() == Some(conversation);
         let away = tracked && (!self.follow_bottom || !self.at_end(slack));
         away.then_some(self.unread_while_scrolled)
+    }
+
+    /// Notes that the transcript of `conversation` is about to be drawn on `mode`.
+    /// When the same conversation moves to another surface - the side panel expanded
+    /// to full screen or docked back - the reader keeps their place: a reader at the
+    /// end stays at the end, and one scrolled up finds the message that was at the top
+    /// of the old surface at the top of the new one (R4).
+    ///
+    /// A scroll to a message is measured against the viewport of the frame before, so
+    /// the first frame on the new surface lands near the message and the next one,
+    /// measured against the new viewport, puts it exactly at the top.
+    pub fn keep_place_on_surface(&mut self, conversation: &str, mode: AiSurfaceMode) {
+        let surface = std::mem::discriminant(&mode);
+        let previous = self.transcript_surface.replace(surface);
+        if let Some(item) = self.place_anchor.take() {
+            self.scroll.scroll_to_top_of_item(item);
+        }
+        if previous.is_none_or(|previous| previous == surface)
+            || self.transcript_conversation.as_deref() != Some(conversation)
+        {
+            return;
+        }
+        if self.follow_bottom {
+            self.scroll.scroll_to_bottom();
+        } else if self.scroll.children_count() > 0 {
+            let (item, _) = self.scroll.logical_scroll_top();
+            self.scroll.scroll_to_top_of_item(item);
+            self.place_anchor = Some(item);
+        }
     }
 
     /// Sends the reader back to the end, following again and clearing the mark.

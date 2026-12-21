@@ -84,6 +84,9 @@ const AI_EMPTY_EMBLEM_FULL_SIZE: f32 = 48.0;
 const AI_EMPTY_EMBLEM_FULL_ICON_SIZE: f32 = 22.0;
 const AI_COMPOSER_MIN_HEIGHT: f32 = 48.0;
 const AI_COMPOSER_FULL_MIN_HEIGHT: f32 = 56.0;
+/// Docked panel width, before text scale, under which the composer's bottom row is
+/// drawn compact so Send stays in view (R4).
+pub(crate) const AI_COMPOSER_COMPACT_WIDTH: f32 = 340.0;
 const AI_THINKING_MAX_HEIGHT: f32 = 140.0;
 const AI_SIDEBAR_WIDTH: f32 = 252.0;
 const AI_SIDEBAR_BREAKPOINT: f32 = 760.0;
@@ -375,6 +378,17 @@ impl ShelluneView {
             resolved.model
         )
     }
+}
+
+/// What the Retry of a storage banner over the conversation does again (R4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AiStorageRetry {
+    /// Read `ai_providers.json` again.
+    ProvidersRead,
+    /// Read `ai_history.json` again.
+    HistoryRead,
+    /// Save `ai_history.json` again.
+    HistoryWrite,
 }
 
 /// Action backing each row of the conversation menu beside the thread switcher.
@@ -1216,6 +1230,23 @@ impl ShelluneView {
             && self.tool.is_none()
             && self.side_panel_context()
             && !self.active.is_some_and(|id| self.files.is_open(id))
+    }
+
+    /// Before the full-screen AI docks beside the terminal: the conversation on the
+    /// page becomes the one the terminal's panel shows, even one chosen from another
+    /// scope in the full-screen list, so docking continues the same conversation with
+    /// its draft and place (R4).
+    pub(super) fn ai_keep_conversation_for_dock(&mut self) {
+        let conversation = self.ai_conversation_id();
+        self.ai_panel.fullscreen_thread_override = None;
+        let scope = self.ai_scope_key();
+        if conversation != scope
+            && (self.ai_history.get(&conversation).is_some()
+                || self.ai_panel.streams.contains_key(&conversation)
+                || self.ai_panel.draft_threads.contains(&conversation))
+        {
+            self.ai_panel.active_threads.insert(scope, conversation);
+        }
     }
 
     /// Opens the AI tab of the session side panel, or closes the panel when it
@@ -6218,9 +6249,19 @@ impl ShelluneView {
     }
 
     /// Renders the Built-in AI Assistant session right-side docked panel (`SessionSidePanel::Ai`).
-    pub(super) fn ai_side_panel(&mut self, cx: &mut Context<Self>) -> Div {
+    ///
+    /// The panel's tabs and the conversation's own row form one head with one rule
+    /// under both, so the panel does not stack two bordered bars; the body below keeps
+    /// the panel's even inset. `window` lets the composer show its focus ring (R4).
+    pub(super) fn ai_side_panel(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let header = self.side_panel_header(super::SessionSidePanel::Ai, cx);
+        let header = self
+            .side_panel_header(super::SessionSidePanel::Ai, cx)
+            .border_b_0();
+        let conv_id = self.ai_conversation_id();
+        let thread_bar = self
+            .ai_thread_bar(&conv_id, AiSurfaceMode::SidePanel, cx)
+            .px(metrics.scale(spacing::SNUG));
 
         div()
             .flex()
@@ -6230,7 +6271,19 @@ impl ShelluneView {
             .min_h_0()
             .bg(theme::swatch(palette::SURFACE))
             .debug_selector(|| "ai.side_panel".to_owned())
-            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .border_b_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .debug_selector(|| "ai.side_panel.head".to_owned())
+                    .child(header)
+                    .child(thread_bar),
+            )
             .child(
                 div()
                     .flex()
@@ -6240,7 +6293,7 @@ impl ShelluneView {
                     .min_h_0()
                     .overflow_hidden()
                     .p(metrics.scale(spacing::SNUG))
-                    .child(self.ai_panel_body(AiSurfaceMode::SidePanel, px(0.0), None, cx)),
+                    .child(self.ai_panel_body(AiSurfaceMode::SidePanel, px(0.0), Some(window), cx)),
             )
     }
 
@@ -6279,6 +6332,9 @@ impl ShelluneView {
         let resolved_model = self.ai_resolve_model_for(&conv_id);
         let active_provider = resolved_model.as_ref().map(|r| r.provider.has_api_key());
         let fallback_notice = resolved_model.and_then(|r| r.fallback_notice);
+        // Expanded to full screen or docked back, the same conversation keeps the
+        // reader's place (R4).
+        self.ai_panel.keep_place_on_surface(&conv_id, mode);
         self.ai_panel
             .sync_transcript(&conv_id, metrics.scale(AI_FOLLOW_SLACK));
         let in_chat_find_query = self.ai_in_chat_find_query(cx);
@@ -6323,7 +6379,10 @@ impl ShelluneView {
                 }
             }));
 
-        root = root.child(self.ai_thread_bar(&conv_id, mode, cx));
+        // The side panel draws the conversation's row in its head, beside its tabs.
+        if mode != AiSurfaceMode::SidePanel {
+            root = root.child(self.ai_thread_bar(&conv_id, mode, cx));
+        }
 
         let mut banners: Vec<Div> = Vec::new();
         if self.ai_panel.in_chat_find_open {
@@ -6420,43 +6479,42 @@ impl ShelluneView {
             );
         }
 
-        // Read error banners for providers or local history.
+        // Read and write problems of the providers or the local history, each with the
+        // way on: read or save again, and the provider settings (R4).
+        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
         if let Some(problem) = self.ai_providers.read_problem() {
-            banners.push(
-                components::callout_frame(Tone::Danger, "ai.providers_read_error", metrics).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(metrics.caption_size())
-                        .whitespace_normal()
-                        .child(format!("{} ({problem})", strings.providers_read_error)),
-                ),
-            );
+            banners.push(self.ai_storage_banner(
+                Tone::Danger,
+                "ai.providers_read_error",
+                format!("{} ({problem})", strings.providers_read_error),
+                AiStorageRetry::ProvidersRead,
+                true,
+                ux,
+                cx,
+            ));
         }
         if let Some(problem) = self.ai_history.read_problem() {
-            banners.push(
-                components::callout_frame(Tone::Warning, "ai.history_read_error", metrics).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(metrics.caption_size())
-                        .whitespace_normal()
-                        .child(format!("{} ({problem})", strings.history_read_error)),
-                ),
-            );
+            banners.push(self.ai_storage_banner(
+                Tone::Warning,
+                "ai.history_read_error",
+                format!("{} ({problem})", strings.history_read_error),
+                AiStorageRetry::HistoryRead,
+                false,
+                ux,
+                cx,
+            ));
         }
 
         if let Some(problem) = self.ai_history.write_problem() {
-            banners.push(
-                components::callout_frame(Tone::Warning, "ai.history_write_error", metrics).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(metrics.caption_size())
-                        .whitespace_normal()
-                        .child(SharedString::from(problem.to_owned())),
-                ),
-            );
+            banners.push(self.ai_storage_banner(
+                Tone::Warning,
+                "ai.history_write_error",
+                problem.to_owned(),
+                AiStorageRetry::HistoryWrite,
+                false,
+                ux,
+                cx,
+            ));
         }
 
         // Vault locked guidance when selected provider requires an encrypted API key (R5).
@@ -6688,18 +6746,24 @@ impl ShelluneView {
                 rendered_messages.push(notice);
             }
             if fullscreen {
-                lines = lines.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::LOOSE))
-                        .px(h_pad)
-                        .py(metrics.scale(spacing::SNUG))
-                        .children(rendered_messages),
-                );
+                // Each message is a child of the scrolled column of its own, held to
+                // the reading width, so the column's children are the messages in
+                // order and ↑/↓ scroll to the message they reach (R4).
+                lines = lines
+                    .gap(metrics.scale(spacing::LOOSE))
+                    .pt(metrics.scale(spacing::TIGHT) + metrics.scale(spacing::SNUG))
+                    .pb(metrics.scale(spacing::TIGHT) + metrics.scale(spacing::SNUG))
+                    .children(rendered_messages.into_iter().map(|message| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w_full()
+                            .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
+                            .min_w_0()
+                            .px(h_pad)
+                            .child(message)
+                    }));
             } else {
                 lines = lines.children(rendered_messages);
             }
@@ -6755,7 +6819,7 @@ impl ShelluneView {
 
         // The last attempt could not start (no provider, a locked vault): say so here,
         // over the composer the answer is typed in again.
-        if let Some(problem) = self.ai_start_error_banner(&conv_id) {
+        if let Some(problem) = self.ai_start_error_banner(&conv_id, cx) {
             if fullscreen {
                 root = root.child(
                     div()
@@ -7065,6 +7129,9 @@ impl ShelluneView {
                 .flex_none()
                 .id("ai.find_bar.close")
                 .debug_selector(|| "ai.find_bar.close".to_owned())
+                .tooltip(components::tooltip(
+                    copy::ai_ux::ai_ux_for(self.workspace.locale()).find_bar_close,
+                ))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.ai_close_in_chat_find(cx);
                 })),
@@ -7342,7 +7409,7 @@ impl ShelluneView {
                         .debug_selector(|| "ai.fullscreen.dock".to_owned())
                         .tooltip(components::tooltip(shared.dock_side_panel))
                         .on_click(cx.listener(|this, _event, window, cx| {
-                            this.ai_panel.fullscreen_thread_override = None;
+                            this.ai_keep_conversation_for_dock();
                             this.dock_fullscreen_to_side_panel(
                                 super::SessionSidePanel::Ai,
                                 window,
@@ -7424,6 +7491,8 @@ impl ShelluneView {
                     .child(more_button)
                     .children(more_popover);
 
+                // In the side panel the row shares the panel's head and its one rule;
+                // the dialog keeps a rule of its own under it.
                 div()
                     .flex()
                     .flex_none()
@@ -7432,8 +7501,10 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .pb(metrics.scale(spacing::TIGHT))
-                    .border_b_1()
-                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                    .when(mode == AiSurfaceMode::Modal, |bar| {
+                        bar.border_b_1()
+                            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                    })
                     .debug_selector(|| "ai.thread_bar".to_owned())
                     .children(inline_thread_picker)
                     .child(trailing)
@@ -7524,6 +7595,12 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
         let assistant_mode = self.ai_assistant_mode_for(conversation);
+        // A narrow docked panel keeps Send in view: the mode switch shows only its
+        // icon (its tooltip names the mode) and the token count moves into the model's
+        // tooltip (R4).
+        let compact = self.ai_composer_compact(mode);
+        // Compact token usage summary beside Send/Stop with exact breakdown in tooltip.
+        let usage_indicator = self.ai_usage_indicator(conversation);
 
         let mode_button = {
             let icon = if assistant_mode {
@@ -7542,7 +7619,10 @@ impl ShelluneView {
                 .items_center()
                 .gap(metrics.scale(spacing::HAIRLINE))
                 .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::TIGHT))
+                .when(compact, |pill| {
+                    pill.w(metrics.compact_control_height()).justify_center()
+                })
+                .when(!compact, |pill| pill.px(metrics.scale(spacing::TIGHT)))
                 .rounded_full()
                 .border_1()
                 .text_size(metrics.caption_size())
@@ -7568,7 +7648,7 @@ impl ShelluneView {
                         )
                         .flex_none(),
                     )
-                    .child(label)
+                    .when(!compact, |pill| pill.child(label))
             } else {
                 let hover_bg = theme::swatch(palette::SURFACE_PRESSED);
                 let hover_border = theme::swatch(palette::BORDER_STRONG);
@@ -7590,7 +7670,7 @@ impl ShelluneView {
                         )
                         .flex_none(),
                     )
-                    .child(label)
+                    .when(!compact, |pill| pill.child(label))
             }
         };
 
@@ -7652,9 +7732,16 @@ impl ShelluneView {
                 .as_ref()
                 .filter(|_| multiple)
                 .map(|r| SharedString::from(self.ai_provider_label(r.provider)));
-            let model_tooltip = resolved
-                .as_ref()
-                .map(|r| SharedString::from(self.ai_model_label(r)));
+            let model_tooltip = resolved.as_ref().map(|r| {
+                let model = self.ai_model_label(r);
+                match usage_indicator.as_ref().filter(|_| compact) {
+                    Some((_, usage)) => SharedString::from(copy::fill(
+                        copy::ai_ux::ai_ux_for(locale).model_with_usage,
+                        &[("model", &model), ("usage", usage)],
+                    )),
+                    None => SharedString::from(model),
+                }
+            });
 
             // A catalog belongs to one opening. Reuse its strings while typing or scrolling.
             let (items, targets) = self
@@ -7731,14 +7818,12 @@ impl ShelluneView {
                     )),
             );
         }
-        // Compact token usage summary beside Send/Stop with exact breakdown in tooltip.
-        let usage_indicator = self.ai_usage_indicator(conversation);
-
         // The usage and Send sit at the far end, pushed there by an auto margin rather
         // than a spacer: a spacer costs the row one more gap, and a short row needs
         // every point of it for the model's name (R10).
+        let usage_indicator = usage_indicator.filter(|_| !compact);
         let usage_shown = usage_indicator.is_some();
-        if let Some((compact, detail)) = usage_indicator {
+        if let Some((count, detail)) = usage_indicator {
             bar = bar.child(
                 div()
                     .id("ai.thread.usage")
@@ -7749,7 +7834,7 @@ impl ShelluneView {
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .tooltip(components::tooltip(detail))
-                    .child(SharedString::from(compact)),
+                    .child(SharedString::from(count)),
             );
         }
         bar.child(
@@ -7815,6 +7900,15 @@ impl ShelluneView {
                 )
             })
         }
+    }
+
+    /// Whether the composer's bottom row is drawn compact: in a docked side panel
+    /// narrower than [`AI_COMPOSER_COMPACT_WIDTH`], where the mode's name and the token
+    /// count would push Send out of the row (R4).
+    fn ai_composer_compact(&self, mode: AiSurfaceMode) -> bool {
+        mode == AiSurfaceMode::SidePanel
+            && self.side_panel_dock_capable()
+            && self.side_panel_width() < self.metrics().scale(AI_COMPOSER_COMPACT_WIDTH)
     }
 
     /// Whether the transcript is scrolled down from its top, so the text above its top
@@ -8285,6 +8379,7 @@ impl ShelluneView {
             Icon::ChevronRight
         };
         let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
+        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
         let (status_label, status_tone) = match record.status.as_str() {
             "submitted" => (words.submitted, Tone::Info),
             "command_unknown" => (words.command_unknown, Tone::Warning),
@@ -8309,6 +8404,7 @@ impl ShelluneView {
             &[("tool", record.tool_name.as_str())],
         );
         let toggle_id = SharedString::from(format!("{id_prefix}.toggle"));
+        let toggle_sel = toggle_id.clone();
         let card_sel = id_prefix.clone();
         let mut card = div()
             .flex()
@@ -8316,16 +8412,17 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
+            // A call inside a reply is set apart by a thin rule on its left, not a
+            // framed card, so its input and result are the only surface it draws (R4).
+            .pl(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::HALF))
+            .border_l_1()
             .border_color(theme::faded(theme::swatch(palette::BORDER), 0.75))
-            .bg(theme::swatch(palette::RAISED))
             .debug_selector(move || card_sel.clone())
             .child(
                 div()
                     .id(toggle_id)
+                    .debug_selector(move || toggle_sel.to_string())
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -8393,77 +8490,118 @@ impl ShelluneView {
 
         if expanded {
             if let Some(input) = record.input_summary.as_ref() {
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(
-                            div()
-                                .text_size(metrics.caption_size())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(strings.tool_input_label),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}.input")))
-                                .w_full()
-                                .min_w_0()
-                                .max_h(metrics.scale(AI_TOOL_SUMMARY_MAX_HEIGHT))
-                                .overflow_y_scroll()
-                                .p(metrics.scale(spacing::HALF))
-                                .rounded(px(radius::SMALL))
-                                .bg(theme::swatch(palette::CANVAS))
-                                .font_family(crate::app::terminal::monospace_family())
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .whitespace_normal()
-                                .child(SharedString::from(input.clone())),
-                        ),
-                );
+                card = card.child(self.ai_tool_io_section(
+                    &id_prefix,
+                    "input",
+                    strings.tool_input_label,
+                    ux.tool_copy_input,
+                    input,
+                    cx,
+                ));
             }
             if let Some(result) = record
                 .result_summary
                 .as_ref()
                 .filter(|_| policy_reason.is_none())
             {
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(
-                            div()
-                                .text_size(metrics.caption_size())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(strings.tool_result_label),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}.result")))
-                                .w_full()
-                                .min_w_0()
-                                .max_h(metrics.scale(AI_TOOL_SUMMARY_MAX_HEIGHT))
-                                .overflow_y_scroll()
-                                .p(metrics.scale(spacing::HALF))
-                                .rounded(px(radius::SMALL))
-                                .bg(theme::swatch(palette::CANVAS))
-                                .font_family(crate::app::terminal::monospace_family())
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .whitespace_normal()
-                                .child(SharedString::from(result.clone())),
-                        ),
-                );
+                card = card.child(self.ai_tool_io_section(
+                    &id_prefix,
+                    "result",
+                    strings.tool_result_label,
+                    ux.tool_copy_result,
+                    result,
+                    cx,
+                ));
             }
         }
         card
+    }
+
+    /// One side of an opened tool call, its input or its result: a caption with a Copy
+    /// button, over the redacted text on the one surface the call draws (R4). `part`
+    /// names it in the selectors: `{prefix}.{part}` and `{prefix}.{part}.copy`.
+    fn ai_tool_io_section(
+        &self,
+        prefix: &str,
+        part: &'static str,
+        label: &'static str,
+        copy_hint: &'static str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let shared = copy::shared_for(self.workspace.locale());
+        let body_id = format!("{prefix}.{part}");
+        let copy_selector = format!("{prefix}.{part}.copy");
+        let copy_key = SharedString::from(copy_selector.clone());
+        let copied = self.is_copied_feedback(copy_key.as_ref());
+        let copy_id = copy_selector.clone();
+        let copied_text = text.to_owned();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(label),
+                    )
+                    .child(
+                        if copied {
+                            components::done_icon_button(metrics)
+                        } else {
+                            components::icon_only_button(Icon::Copy, metrics)
+                        }
+                        .flex_none()
+                        .id(SharedString::from(copy_id))
+                        .debug_selector(move || copy_selector.clone())
+                        .tooltip(components::tooltip(if copied {
+                            shared.copied_short
+                        } else {
+                            copy_hint
+                        }))
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.copy_text_with_feedback(
+                                    copied_text.clone(),
+                                    copy_key.clone(),
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(body_id))
+                    .w_full()
+                    .min_w_0()
+                    .max_h(metrics.scale(AI_TOOL_SUMMARY_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .p(metrics.scale(spacing::HALF))
+                    .rounded(px(radius::SMALL))
+                    .bg(theme::swatch(palette::CANVAS))
+                    .font_family(crate::app::terminal::monospace_family())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .whitespace_normal()
+                    .child(SharedString::from(text.to_owned())),
+            )
     }
 
     /// Sticky approval card pinned directly above the composer when Troubleshooting
@@ -9015,12 +9153,12 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .px(metrics.scale(spacing::SNUG))
-                .py(metrics.scale(spacing::TIGHT))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
+                // Inside a reply the thought sets itself apart with a thin rule on
+                // its left, not a framed card of its own (R4).
+                .pl(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HALF))
+                .border_l_1()
                 .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-                .bg(theme::swatch(palette::RAISED))
                 .debug_selector(|| "ai.stream.thinking".to_owned())
                 .child(
                     div()
@@ -9084,8 +9222,9 @@ impl ShelluneView {
         // Approval UI is rendered sticky in `ai_panel_body` above the composer (R11).
         if !stream.partial.trim().is_empty() {
             let blocks = stream.parsed_partial();
-            let options = MarkdownOptions::new("ai.stream", locale)
-                .with_selection(self.markdown_selection.clone());
+            // Code written so far can be copied at once; Insert and Run wait for the
+            // finished reply, whose blocks carry them (R4).
+            let options = self.markdown_options("ai.stream", cx).with_copy_only_code();
             bubble = bubble.child(render_markdown(&blocks, &options, metrics));
         }
         ai_bubble_row(true).child(bubble)
@@ -9094,8 +9233,14 @@ impl ShelluneView {
     /// The banner over the composer of `conversation` when its last attempt could not
     /// start: no provider, a locked vault. A turn that was sent and failed is told in
     /// the transcript instead ([`Self::ai_failure_notice`]).
-    fn ai_start_error_banner(&self, conversation: &str) -> Option<Div> {
+    ///
+    /// It offers the ways on: Retry sends what is still in the composer again, and
+    /// the provider settings are one press away (R4).
+    fn ai_start_error_banner(&self, conversation: &str, cx: &mut Context<Self>) -> Option<Div> {
         let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let ux = copy::ai_ux::ai_ux_for(locale);
         let error = self.ai_panel.start_error_for(conversation)?;
         Some(
             components::banner(Tone::Danger, metrics)
@@ -9119,8 +9264,119 @@ impl ShelluneView {
                         .text_size(metrics.caption_size())
                         .whitespace_normal()
                         .child(SharedString::from(error.to_owned())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HALF))
+                        .child(
+                            components::icon_label_button_sized(
+                                Icon::Refresh,
+                                strings.retry,
+                                Variant::Secondary,
+                                ButtonSize::Compact,
+                                metrics,
+                            )
+                            .flex_none()
+                            .id("ai.start_error.retry")
+                            .debug_selector(|| "ai.start_error.retry".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.ai_send_prompt(cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            components::compact_button(ux.open_settings, Variant::Ghost, metrics)
+                                .flex_none()
+                                .id("ai.start_error.settings")
+                                .debug_selector(|| "ai.start_error.settings".to_owned())
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_ai_provider_settings(cx);
+                                })),
+                        ),
                 ),
         )
+    }
+
+    /// A banner over the conversation about a file the AI keeps - its providers or
+    /// its local history - that could not be read or saved, with Retry (read or save
+    /// it again) and, for the providers, the provider settings (R4).
+    #[allow(clippy::too_many_arguments)]
+    fn ai_storage_banner(
+        &self,
+        tone: Tone,
+        selector: &'static str,
+        message: String,
+        retry: AiStorageRetry,
+        offer_settings: bool,
+        ux: &'static copy::ai_ux::AiUxStrings,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let retry_selector = format!("{selector}.retry");
+        let retry_id = retry_selector.clone();
+        let settings_selector = format!("{selector}.settings");
+        let settings_id = settings_selector.clone();
+        components::callout_frame(tone, selector, metrics)
+            .flex_wrap()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(metrics.caption_size())
+                    .whitespace_normal()
+                    .child(SharedString::from(message)),
+            )
+            .child(
+                components::icon_label_button_sized(
+                    Icon::Refresh,
+                    ux.storage_retry,
+                    Variant::Secondary,
+                    ButtonSize::Compact,
+                    metrics,
+                )
+                .flex_none()
+                .id(SharedString::from(retry_id))
+                .debug_selector(move || retry_selector.clone())
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.ai_retry_storage(retry, cx);
+                })),
+            )
+            .when(offer_settings, |banner| {
+                banner.child(
+                    components::compact_button(ux.open_settings, Variant::Ghost, metrics)
+                        .flex_none()
+                        .id(SharedString::from(settings_id))
+                        .debug_selector(move || settings_selector.clone())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.open_ai_provider_settings(cx);
+                        })),
+                )
+            })
+    }
+
+    /// Reads or saves an AI file again after it failed, as its banner's Retry asks.
+    /// A provider book that becomes readable again is offered to every conversation
+    /// at once; a failure that remains keeps its banner, with the latest reason (R4).
+    pub(super) fn ai_retry_storage(&mut self, retry: AiStorageRetry, cx: &mut Context<Self>) {
+        let fixed = match retry {
+            AiStorageRetry::ProvidersRead => self.ai_providers.reload_after_read_problem(),
+            AiStorageRetry::HistoryRead => self.ai_history.reload_after_read_problem(),
+            AiStorageRetry::HistoryWrite => self.ai_history.retry_write(),
+        };
+        if fixed && retry == AiStorageRetry::ProvidersRead {
+            let conversation = self.ai_conversation_id();
+            self.ai_panel.clear_start_error_for(&conversation);
+        }
+        cx.notify();
     }
 
     /// The notice after the last turn of `conversation` when it failed or was stopped,
@@ -9440,6 +9696,7 @@ impl ShelluneView {
         }
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
+        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
         let mut row = div()
             .flex()
             .flex_none()
@@ -9468,9 +9725,9 @@ impl ShelluneView {
                     .items_center()
                     .min_w_0()
                     .max_w_full()
-                    .gap(metrics.scale(spacing::HALF))
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
+                    .h(metrics.hit_target())
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .pl(metrics.scale(spacing::TIGHT))
                     .rounded(px(radius::SMALL))
                     .border_1()
                     .border_color(theme::swatch(border))
@@ -9494,19 +9751,20 @@ impl ShelluneView {
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .child(SharedString::from(chip.summary_label())),
                     )
+                    // A square of the full hit target that names the chip it removes.
                     .child(
-                        div()
+                        components::icon_only_button(Icon::Close, metrics)
+                            .flex_none()
                             .id(("ai.chip.remove", idx))
                             .debug_selector(move || format!("ai.chip.remove.{idx}"))
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .tooltip(components::tooltip(copy::fill(
+                                ux.chip_remove,
+                                &[("name", &chip.summary_label())],
+                            )))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 this.ai_remove_context_chip(idx, cx);
-                            }))
-                            .child("×"),
+                            })),
                     ),
             );
         }
@@ -9557,10 +9815,10 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .gap(metrics.scale(spacing::HAIRLINE))
+                    // Inside the composer's own frame the preview is a tinted block,
+                    // not a second bordered card (R4).
                     .p(metrics.scale(spacing::HALF))
                     .rounded(px(radius::SMALL))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
                     .bg(theme::swatch(palette::RAISED))
                     .debug_selector(|| "ai.chip.preview_card".to_owned())
                     .child(
@@ -9593,6 +9851,7 @@ impl ShelluneView {
                                     .flex_none()
                                     .id("ai.chip.preview.close")
                                     .debug_selector(|| "ai.chip.preview.close".to_owned())
+                                    .tooltip(components::tooltip(ux.chip_preview_close))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.ai_panel.preview_chip = None;
                                         cx.notify();
@@ -10176,7 +10435,10 @@ impl ShelluneView {
                 theme::swatch(palette::BORDER_STRONG)
             })
             .bg(theme::swatch(palette::CARD))
-            .when(prompt_focused, |card| card.elevation(Elevation::Raised))
+            .when(prompt_focused, |card| {
+                card.elevation(Elevation::Raised)
+                    .debug_selector(|| "ai.composer.focused".to_owned())
+            })
             .when(!prompt_focused, |card| {
                 card.hover(move |style| style.border_color(hover_border))
             })
@@ -10654,12 +10916,12 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .px(metrics.scale(spacing::SNUG))
-                .py(metrics.scale(spacing::TIGHT))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
+                // Inside a reply the thought sets itself apart with a thin rule on
+                // its left, not a framed card of its own (R4).
+                .pl(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HALF))
+                .border_l_1()
                 .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-                .bg(theme::swatch(palette::RAISED))
                 .debug_selector(move || format!("ai.msg.{idx}.thinking"))
                 .child(
                     div()
@@ -10920,8 +11182,10 @@ impl ShelluneView {
                 };
                 let target = replies[next];
                 self.ai_panel.keyboard_reply = Some((conv_id, target));
-                // The transcript's children are its messages, in order.
-                self.ai_panel.scroll.scroll_to_item(target);
+                // The transcript's children are its messages, in order, on the side
+                // panel and the full page alike; the message reached starts at the
+                // top of the view, so its start is always read first (R4).
+                self.ai_panel.scroll.scroll_to_top_of_item(target);
                 cx.notify();
                 true
             }
@@ -16316,6 +16580,29 @@ impl ShelluneView {
             .into_iter()
             .map(|conv| (conv.id.clone(), conv.display_title()))
             .collect()
+    }
+
+    /// Whether the docked panel's composer row is drawn compact, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_composer_compact_for_test(&self) -> bool {
+        self.ai_composer_compact(AiSurfaceMode::SidePanel)
+    }
+
+    /// Whether the in-chat find bar is open, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_in_chat_find_open_for_test(&self) -> bool {
+        self.ai_panel.in_chat_find_open
+    }
+
+    /// Whether the providers cannot be read, the history cannot be read, and the
+    /// history could not be saved, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_storage_problems_for_test(&self) -> (bool, bool, bool) {
+        (
+            self.ai_providers.read_problem().is_some(),
+            self.ai_history.read_problem().is_some(),
+            self.ai_history.write_problem().is_some(),
+        )
     }
 
     #[cfg(test)]

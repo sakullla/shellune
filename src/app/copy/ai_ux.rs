@@ -63,6 +63,22 @@ locale_table! {
         failure_change_model: "Change model", "换模型";
         /// Opens the provider of the failed turn in Settings.
         failure_provider_settings: "Provider settings", "服务商设置";
+        /// Tooltip and name of the find bar's close button.
+        find_bar_close: "Close find", "关闭查找";
+        /// Tooltip and name of the button that removes one attached context chip.
+        chip_remove: "Remove {name}", "移除 {name}";
+        /// Tooltip and name of the button that closes a chip's preview.
+        chip_preview_close: "Close preview", "关闭预览";
+        /// Tooltip and name of the button copying a tool call's input.
+        tool_copy_input: "Copy input", "复制输入";
+        /// Tooltip and name of the button copying a tool call's result.
+        tool_copy_result: "Copy result", "复制结果";
+        /// Retries what a storage banner is about: reading or saving the file again.
+        storage_retry: "Retry", "重试";
+        /// Opens the AI provider settings from a banner.
+        open_settings: "Open settings", "打开设置";
+        /// The model trigger's tooltip on a narrow composer: the model, then the token count.
+        model_with_usage: "{model} · {usage}", "{model}（{usage}）";
         /// Tooltip of the token count when the provider reported usage.
         usage_reported_hint: "Reported by the provider: {detail}", "服务商报告的用量：{detail}";
         /// Tooltip of the token count when it is estimated.

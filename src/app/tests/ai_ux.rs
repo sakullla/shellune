@@ -4165,3 +4165,607 @@ fn model_discovery_bulk_selection_is_limited_to_matching_ids(cx: &mut TestAppCon
     assert!(!provider.has_model("model-4899"));
     assert_eq!(provider.model(), "Gateway-model");
 }
+
+// ---------------------------------------------------------------------------
+// AI panel polish: one head, flat replies, copy and recovery actions, named icon
+// buttons, the composer's focus ring and narrow row, reply navigation and the move
+// between the side panel and the full page (R4, R6).
+// ---------------------------------------------------------------------------
+
+/// A conversation of `count` messages, questions and replies in turn, each long
+/// enough to wrap over a few lines.
+fn ai_long_conversation(count: usize) -> Vec<(shellune_storage::AiMessageRole, String)> {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    (0..count)
+        .map(|idx| {
+            let role = if idx % 2 == 0 { User } else { Assistant };
+            (
+                role,
+                format!("Message {idx}: {}", "the service restarts again ".repeat(6)),
+            )
+        })
+        .collect()
+}
+
+/// The first message of `count` whose box reaches below the transcript's top edge.
+fn ai_first_message_in_view(cx: &mut VisualTestContext, count: usize) -> usize {
+    let viewport = bounds_of(cx, "ai.transcript.lines");
+    (0..count)
+        .find(|idx| {
+            let selector: &'static str = Box::leak(format!("ai.msg.{idx}").into_boxed_str());
+            cx.debug_bounds(selector)
+                .is_some_and(|message| message.bottom() > viewport.top() + px(1.0))
+        })
+        .expect("a message is in view")
+}
+
+/// In the docked panel the tabs and the conversation's row form one head with one
+/// rule under both, and the body below keeps the panel's even inset (R4).
+#[gpui::test]
+fn the_side_panel_draws_its_tabs_and_conversation_row_as_one_head(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-side-one-head");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "how?".to_owned()),
+            (Assistant, AI_CODE_REPLY.to_owned()),
+        ],
+    );
+    let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
+    let head = bounds_of(cx, "ai.side_panel.head");
+    let tabs = bounds_of(cx, "side_panel.header");
+    let row = bounds_of(cx, "ai.thread_bar");
+    assert!(
+        tabs.top() >= head.top() - px(0.5) && row.bottom() <= head.bottom() + px(0.5),
+        "the tabs and the conversation's row share the head: {tabs:?} {row:?} in {head:?}"
+    );
+    assert!(
+        row.top() >= tabs.bottom() - px(0.5),
+        "the conversation's row sits under the tabs: {tabs:?} {row:?}"
+    );
+    assert!(
+        row.top() - tabs.bottom() < metrics.scale(theme::spacing::TIGHT),
+        "no second padded bar between them: {tabs:?} {row:?}"
+    );
+    let panel = bounds_of(cx, "ai.side_panel");
+    let input = bounds_of(cx, "ai.input");
+    let inset = metrics.scale(theme::spacing::SNUG);
+    assert!(
+        (input.left() - panel.left() - inset).abs() < px(1.0),
+        "the body keeps the panel's inset: {input:?} in {panel:?}"
+    );
+    assert!(
+        (panel.right() - input.right() - inset).abs() < px(1.5),
+        "the body keeps the panel's inset on the right: {input:?} in {panel:?}"
+    );
+}
+
+/// An opened tool call copies its input and its result, each from its own button
+/// named by its tooltip (R4).
+#[gpui::test]
+fn a_tool_call_copies_its_input_and_its_result(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-tool-copy");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::User,
+                "disk?",
+                cx,
+            );
+            let mut reply = shellune_storage::AiHistoryMessage::new(
+                shellune_storage::AiMessageRole::Assistant,
+                "The disk is fine.",
+                1,
+            );
+            reply
+                .tool_records
+                .push(shellune_storage::AiStoredToolRecord {
+                    tool_name: "terminal_run".to_owned(),
+                    target: Some("web".to_owned()),
+                    status: "ok".to_owned(),
+                    input_summary: Some("df -h /".to_owned()),
+                    result_summary: Some("/dev/sda1 40G 12G 28G 30% /".to_owned()),
+                    redacted: false,
+                    duration_ms: Some(120),
+                });
+            view.ai_push_message_for_test("global", reply, cx);
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.msg.1.tool.0").is_some());
+    assert!(
+        cx.debug_bounds("ai.msg.1.tool.0.input.copy").is_none(),
+        "a closed call shows its one-line summary only"
+    );
+    click(cx, "ai.msg.1.tool.0.toggle");
+    let hit = cx.update(|_window, app| view.read(app).metrics_for_test().hit_target());
+    for (selector, text, hint) in [
+        ("ai.msg.1.tool.0.input.copy", "df -h /", "Copy input"),
+        (
+            "ai.msg.1.tool.0.result.copy",
+            "/dev/sda1 40G 12G 28G 30% /",
+            "Copy result",
+        ),
+    ] {
+        let button = bounds_of(cx, selector);
+        assert!(
+            button.size.width >= hit - px(0.5) && button.size.height >= hit - px(0.5),
+            "{selector} is a full hit target: {button:?}"
+        );
+        assert_eq!(ai_tooltip_of(cx, selector).as_deref(), Some(hint));
+        click(cx, selector);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(text.to_owned()),
+            "{selector} copies its text"
+        );
+    }
+}
+
+/// While a reply streams, a code block already written offers Copy; Insert and Run
+/// wait for the finished reply (R4).
+#[gpui::test]
+fn a_streaming_code_block_can_be_copied_before_the_reply_ends(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-stream-code-copy");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let mut frames = vec![openai_chunk_frame("Check it:\\n\\n```sh\\nuptime\\n```\\n")];
+    frames.extend((0..10).map(|_| openai_chunk_frame("More words. ")));
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"model\":\"Local-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    ));
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: [DONE]\n\n",
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::ZERO,
+        frames,
+        tail_delay: std::time::Duration::ZERO,
+    });
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("load?", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, "Check it:\n\n```sh\nuptime\n```\n".len() - 1);
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()),
+        "the reply is still being written"
+    );
+    assert!(
+        cx.debug_bounds("ai.stream.code.copy.0").is_some(),
+        "the streamed code block offers Copy"
+    );
+    assert!(cx.debug_bounds("ai.stream.code.insert.0").is_none());
+    assert!(cx.debug_bounds("ai.stream.code.run.0").is_none());
+    click(cx, "ai.stream.code.copy.0");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("uptime".to_owned())
+    );
+    wait_for_ai_stream(cx, &view);
+}
+
+/// A turn that could not start says why over the composer with Retry, which sends
+/// the words still in the composer, and the provider settings (R4).
+#[gpui::test]
+fn a_start_error_offers_retry_and_the_provider_settings(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-start-error-actions");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 500,
+        headers: Vec::new(),
+        body: r#"{"error":{"message":"down"}}"#.to_owned(),
+    });
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("check disk", cx);
+            let conversation = view.ai_conversation_id_for_test();
+            view.ai_set_start_error_for_test(&conversation, "The vault is locked.", cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.error").is_some());
+    assert!(cx.debug_bounds("ai.start_error.settings").is_some());
+    click(cx, "ai.start_error.retry");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(
+        server.recorded_requests().len(),
+        1,
+        "Retry sent what the composer held"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_start_error_for_test()),
+        None,
+        "a turn that starts clears the start error"
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let conversation = view.ai_conversation_id_for_test();
+            view.ai_set_start_error_for_test(&conversation, "No provider.", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.start_error.settings");
+    assert_eq!(destination_of(&view, cx), Destination::Settings);
+}
+
+/// Unreadable provider and history files say so over the conversation with Retry,
+/// which reads them again once they are fixed, and the providers' banner opens their
+/// settings (R4).
+#[gpui::test]
+fn unreadable_ai_files_can_be_read_again_from_their_banners(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-storage-retry");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    std::fs::write(dir.path().join("ai_providers.json"), "{ not json").expect("write");
+    std::fs::write(dir.path().join("ai_history.json"), "{ not json").expect("write");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    for selector in [
+        "ai.providers_read_error",
+        "ai.providers_read_error.retry",
+        "ai.providers_read_error.settings",
+        "ai.history_read_error",
+        "ai.history_read_error.retry",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+    }
+    assert!(cx.debug_bounds("ai.history_read_error.settings").is_none());
+
+    let problems = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).ai_storage_problems_for_test())
+    };
+    assert_eq!(problems(cx), (true, true, false));
+    // Still broken: the banner stays.
+    click(cx, "ai.providers_read_error.retry");
+    assert_eq!(problems(cx), (true, true, false));
+    // The providers' banner leads to their settings.
+    click(cx, "ai.providers_read_error.settings");
+    assert_eq!(destination_of(&view, cx), Destination::Settings);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+
+    // Fixed on disk: Retry reads it and the banner goes.
+    seed_plain_ai_providers(&dir, &["Local"], "http://127.0.0.1:9/v1");
+    click(cx, "ai.providers_read_error.retry");
+    assert_eq!(
+        problems(cx),
+        (false, true, false),
+        "the providers read again"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_providers_book_for_test()
+            .providers()
+            .len()),
+        1
+    );
+    std::fs::remove_file(dir.path().join("ai_history.json")).expect("remove");
+    click(cx, "ai.history_read_error.retry");
+    assert_eq!(
+        problems(cx),
+        (false, false, false),
+        "the history reads again"
+    );
+}
+
+/// The find bar's close, a chip's remove and a chip preview's close are icon buttons
+/// of the full hit target, each named by its tooltip (R4, R6).
+#[gpui::test]
+fn the_ai_icon_buttons_are_full_targets_named_by_their_tooltips(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-icon-buttons");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(cx, &view, &[(User, "one"), (Assistant, "First.")]);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_selection_text_to_ai("journalctl -u nginx".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    let hit = cx.update(|_window, app| view.read(app).metrics_for_test().hit_target());
+    let full = |cx: &mut VisualTestContext, selector: &'static str| {
+        let button = bounds_of(cx, selector);
+        assert!(
+            button.size.width >= hit - px(0.5) && button.size.height >= hit - px(0.5),
+            "{selector} is a full hit target: {button:?}"
+        );
+    };
+
+    full(cx, "ai.chip.remove.0");
+    let remove = ai_tooltip_of(cx, "ai.chip.remove.0").expect("the remove button is named");
+    assert!(remove.starts_with("Remove "), "{remove}");
+    click(cx, "ai.chip.0");
+    full(cx, "ai.chip.preview.close");
+    assert_eq!(
+        ai_tooltip_of(cx, "ai.chip.preview.close").as_deref(),
+        Some("Close preview")
+    );
+    click(cx, "ai.chip.preview.close");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_preview_chip_for_test()),
+        None,
+        "the preview is closed"
+    );
+    click(cx, "ai.chip.remove.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        0,
+        "the chip is removed"
+    );
+
+    click(cx, "ai.fullscreen.find");
+    full(cx, "ai.find_bar.close");
+    assert_eq!(
+        ai_tooltip_of(cx, "ai.find_bar.close").as_deref(),
+        Some("Close find")
+    );
+    click(cx, "ai.find_bar.close");
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_in_chat_find_open_for_test()),
+        "the find bar is closed"
+    );
+}
+
+/// The docked panel's composer shows its focus ring while the prompt has the keys,
+/// and drops it when they move to the transcript (R4).
+#[gpui::test]
+fn the_side_panel_composer_shows_its_focus_ring(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-side-focus-ring");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "how?".to_owned()),
+            (Assistant, "Like so.".to_owned()),
+        ],
+    );
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("ai.composer.focused").is_some(),
+        "the focused composer draws its ring in the side panel"
+    );
+}
+
+/// ↑ and ↓ in the transcript bring the message they reach into view on the full page
+/// and in the docked panel alike (R4).
+#[gpui::test]
+fn reply_navigation_scrolls_to_the_message_on_the_page(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-nav-page");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let messages = ai_long_conversation(12);
+    let borrowed: Vec<(shellune_storage::AiMessageRole, &str)> = messages
+        .iter()
+        .map(|(role, text)| (*role, text.as_str()))
+        .collect();
+    ai_with_replies(cx, &view, &borrowed);
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
+    ai_walk_replies_into_view(cx, &view);
+}
+
+/// See [`reply_navigation_scrolls_to_the_message_on_the_page`].
+#[gpui::test]
+fn reply_navigation_scrolls_to_the_message_in_the_side_panel(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-nav-side");
+    let (view, cx) = ai_side_panel_with(cx, &dir, &ai_long_conversation(12));
+    ai_walk_replies_into_view(cx, &view);
+}
+
+/// Walks the 12 messages on screen with ↑/↓ from the last reply and checks each one
+/// reached is wholly in the transcript's view.
+fn ai_walk_replies_into_view(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    press_key(cx, "shift-tab");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(11)
+    );
+    for _ in 0..9 {
+        press_key(cx, "up");
+    }
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(2)
+    );
+    assert_in_transcript_viewport(cx, "ai.msg.2", "after ↑ to message 2");
+    for _ in 0..6 {
+        press_key(cx, "down");
+    }
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(8)
+    );
+    assert_in_transcript_viewport(cx, "ai.msg.8", "after ↓ to message 8");
+}
+
+/// Expanding the docked panel to the full page and docking it back keeps the same
+/// conversation, its draft and the reader's place; a conversation chosen on the full
+/// page from another scope is the one docked back (R4).
+#[gpui::test]
+fn expanding_and_docking_keeps_the_conversation_draft_and_place(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-expand-dock");
+    let (view, cx) = ai_side_panel_with(cx, &dir, &ai_long_conversation(16));
+    let conversation = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("draft that must survive", cx);
+            view.ai_scroll_transcript_for_test(900.0);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let (_, _, follow, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(!follow, "the reader scrolled away from the end");
+    let top = ai_first_message_in_view(cx, 16);
+    assert!(top > 0 && top < 12, "the reader is mid-conversation: {top}");
+
+    click(cx, "ai.side.expand");
+    redraw(cx);
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        conversation
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("draft that must survive".to_owned())
+    );
+    assert_eq!(
+        ai_first_message_in_view(cx, 16),
+        top,
+        "the full page opens where the panel was"
+    );
+
+    click(cx, "ai.fullscreen.dock");
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        conversation
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("draft that must survive".to_owned())
+    );
+    assert_eq!(
+        ai_first_message_in_view(cx, 16),
+        top,
+        "the panel opens where the page was"
+    );
+
+    // A reader following the end stays at the end across the move.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_scroll_transcript_for_test(1_000_000.0);
+            cx.notify();
+        });
+    });
+    redraw(cx);
+    click(cx, "ai.side.expand");
+    redraw(cx);
+    let (offset, max, follow, _) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(follow, "the reader at the end still follows it");
+    assert!(
+        (offset + max).abs() < 1.0,
+        "the full page opens at the end: {offset} of {max}"
+    );
+
+    // A conversation chosen on the page from another scope docks back with it.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::User,
+                "a global question",
+                cx,
+            );
+            view.ai_select_thread("global".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        "global"
+    );
+    click(cx, "ai.fullscreen.dock");
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        "global",
+        "docking continues the conversation on the page"
+    );
+}
+
+/// In a narrow docked panel the composer's row keeps Send in view: the mode switch
+/// shows only its icon and the token count moves into the model's tooltip; at the
+/// panel's usual width both are drawn in full (R4).
+#[gpui::test]
+fn a_narrow_composer_row_folds_the_mode_and_the_token_count(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-narrow-composer");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "how?".to_owned()),
+            (Assistant, "Like so, in detail.".to_owned()),
+        ],
+    );
+    let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
+    assert!(
+        cx.debug_bounds("ai.thread.usage").is_some(),
+        "the usual width shows the token count"
+    );
+    assert!(!cx.update(|_window, app| view.read(app).ai_composer_compact_for_test()));
+    let wide_mode = bounds_of(cx, "ai.mode.toggle");
+    assert!(wide_mode.size.width > metrics.compact_control_height() + px(4.0));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_side_panel_width_for_test(crate::app::view::SIDE_PANEL_MIN_WIDTH, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_composer_compact_for_test()),
+        "the narrow row leaves the token count to the tooltip"
+    );
+    let narrow_mode = bounds_of(cx, "ai.mode.toggle");
+    assert!(
+        narrow_mode.size.width <= metrics.compact_control_height() + px(0.5),
+        "the mode switch shows only its icon: {narrow_mode:?}"
+    );
+    let panel = bounds_of(cx, "ai.side_panel");
+    assert_inside_horizontally(bounds_of(cx, "ai.send"), panel, "Send stays in the panel");
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_usage_for_test())
+            .is_some(),
+        "the conversation has a token count"
+    );
+    let tooltip = cx
+        .update(|_window, app| view.read(app).ai_model_tooltip_for_test())
+        .expect("the model is named");
+    assert!(!tooltip.is_empty());
+    let shown = ai_tooltip_of(cx, "ai.provider.trigger").unwrap_or_default();
+    assert!(
+        shown.starts_with(&tooltip) && shown.contains("token"),
+        "the model's tooltip carries the token count: {shown:?}"
+    );
+}
