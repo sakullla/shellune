@@ -2712,7 +2712,7 @@ impl ShelluneView {
             let selected_pid = st.selected_pid;
             let actions_open = st.open_dropdown == Some(MonitorDropdown::ProcessActions);
             let can_act = connected && !st.process_action_busy;
-            for proc in filtered.into_iter().take(MAX_PROCESS_ROWS) {
+            for proc in st.visible_processes() {
                 let is_selected = selected_pid == Some(proc.pid);
                 list = list.child(self.monitor_process_row(
                     session_id,

@@ -646,6 +646,11 @@ async fn the_panel_reports_state_caps_lists_and_keeps_the_selection(cx: &mut Tes
         (st.selected_pid, st.open_dropdown)
     });
     assert_eq!(kept, (Some(42), Some(MonitorDropdown::ProcessActions)));
+    // Sorted by CPU, PID 42 sits past the 200-row cap, yet its row and details stay drawn.
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.processes.cap").is_some());
+    assert!(vcx.debug_bounds("monitor.process.42").is_some());
+    assert!(vcx.debug_bounds("monitor.process.details").is_some());
 
     // One transient failure says it is retrying; three stop polling and mark data stale.
     vcx.update(|_window, app| {

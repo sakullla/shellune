@@ -577,6 +577,27 @@ impl SessionMonitorState {
         }
     }
 
+    /// The rows the process list draws: the first [`MAX_PROCESS_ROWS`] of
+    /// [`Self::filtered_processes`], plus the selected process appended after the cap when a
+    /// refresh or re-sort moved it past row [`MAX_PROCESS_ROWS`], so the selection, its details
+    /// and its actions never disappear (R3).
+    #[must_use]
+    pub fn visible_processes(&self) -> Vec<&ProcessEntry> {
+        let mut rows = self.filtered_processes();
+        if rows.len() > MAX_PROCESS_ROWS {
+            let selected = self.selected_pid.and_then(|pid| {
+                rows.iter()
+                    .skip(MAX_PROCESS_ROWS)
+                    .position(|entry| entry.pid == pid)
+                    .map(|offset| MAX_PROCESS_ROWS + offset)
+            });
+            let selected = selected.map(|index| rows[index]);
+            rows.truncate(MAX_PROCESS_ROWS);
+            rows.extend(selected);
+        }
+        rows
+    }
+
     /// Processes filtered by `process_filter` and ordered by `(process_sort_key, process_sort_desc)`.
     #[must_use]
     pub fn filtered_processes(&self) -> Vec<&ProcessEntry> {
@@ -1211,6 +1232,46 @@ mod tests {
         let filtered = state.filtered_processes();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].pid, 100);
+    }
+
+    #[test]
+    fn a_selected_process_past_the_row_cap_is_still_drawn() {
+        let mut state = SessionMonitorState::new(MonitorTab::Processes);
+        let entry = |pid: u32| ProcessEntry {
+            pid,
+            ppid: None,
+            user: String::new(),
+            state: String::new(),
+            cpu_percent: Some(pid as f32),
+            mem_percent: Some(0.0),
+            rss_kib: None,
+            elapsed: None,
+            command: format!("p{pid}"),
+            command_line: format!("p{pid}"),
+        };
+        let count = (MAX_PROCESS_ROWS + 50) as u32;
+        state.apply_processes((1..=count).map(entry).collect());
+
+        // Nothing selected: exactly the cap, in sort order.
+        let rows = state.visible_processes();
+        assert_eq!(rows.len(), MAX_PROCESS_ROWS);
+        assert_eq!(rows[0].pid, count);
+
+        // CPU descending puts PID 10 far past the cap; it is appended once, last.
+        state.selected_pid = Some(10);
+        let rows = state.visible_processes();
+        assert_eq!(rows.len(), MAX_PROCESS_ROWS + 1);
+        assert_eq!(rows.last().map(|p| p.pid), Some(10));
+        assert_eq!(rows.iter().filter(|p| p.pid == 10).count(), 1);
+
+        // A selection inside the cap is not duplicated.
+        state.selected_pid = Some(count);
+        assert_eq!(state.visible_processes().len(), MAX_PROCESS_ROWS);
+
+        // A selection the filter hides is not forced back in.
+        state.selected_pid = Some(10);
+        state.process_filter = "p2".to_owned();
+        assert!(state.visible_processes().iter().all(|p| p.pid != 10));
     }
 
     #[test]
