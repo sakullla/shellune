@@ -13212,8 +13212,9 @@ impl TerminalPane {
     /// reconnect, a save or a close that is waiting, the files switch, the AI/Notes
     /// sidebar toggle - then search and the session's menu. Splitting and every other
     /// tool of the pane - the grid size, the presentation, copy and the font size - are
-    /// in that menu, so the bar always reads files, sidebar, search, more. A pane that does not carry the session's half keeps
-    /// search and its own "more" menu at the right instead.
+    /// in that menu, so the bar always reads files, sidebar, search, more. A pane that
+    /// does not carry the session's half keeps search and its own "more" menu at the
+    /// right instead.
     ///
     /// A live process needs no badge: the session's half states the connection, so the
     /// state is only spelled out once the program stopped, in the tone of how it

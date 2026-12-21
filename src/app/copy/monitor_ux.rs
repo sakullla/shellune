@@ -69,6 +69,7 @@ locale_table! {
         confirm_end_title: "End {name} (PID {pid})?", "确认结束 {name}（PID {pid}）？";
         confirm_end_body: "The process ends immediately without cleanup: {command}", "进程将被立即结束且不做清理：{command}";
         sensitive_warning: "Warning: this is Shellune itself or a system-critical process. Acting on it may close Shellune or destabilize the system.", "警告：这是 Shellune 自身或系统关键进程，操作可能导致 Shellune 退出或系统不稳定。";
+        remote_sensitive_warning: "Warning: this is a system-critical process on the remote host. Acting on it may destabilize the host or end this connection.", "警告：这是远端主机的系统关键进程，操作可能导致主机不稳定或连接中断。";
 
         // Local containers (R2)
         local_engine_missing: "Docker or Podman isn't installed on this machine.", "本机未安装 Docker 或 Podman。";

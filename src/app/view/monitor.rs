@@ -137,11 +137,6 @@ const MONITOR_HIGH_USAGE_PERCENT: f32 = 90.0;
 /// The header's status dot, before zoom scaling (R3).
 const STATUS_DOT_SIZE: f32 = 6.0;
 
-/// The pause glyph's two bars and the room between them, before zoom scaling (R3).
-const PAUSE_BAR_WIDTH: f32 = 2.5;
-const PAUSE_BAR_HEIGHT: f32 = 10.0;
-const PAUSE_BAR_GAP: f32 = 3.0;
-
 /// Height of one first-load placeholder row, before zoom scaling (R3).
 const PLACEHOLDER_ROW_HEIGHT: f32 = 28.0;
 
@@ -1331,7 +1326,7 @@ impl ShelluneView {
                 .child(
                     div()
                         .flex_1()
-                        .p(metrics.scale(spacing::BASE))
+                        .p(metrics.scale(spacing::SNUG))
                         .whitespace_normal()
                         .text_size(metrics.label_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -1615,22 +1610,19 @@ impl ShelluneView {
                     view.monitor_toggle_dropdown(session_id, MonitorDropdown::Interval, cx);
                 }));
 
-        let pause_btn = if paused {
-            components::icon_only_button(Icon::Play, metrics)
-        } else {
-            monitor_pause_button(metrics)
-        }
-        .id("monitor.pause")
-        .debug_selector(|| "monitor.pause".to_owned())
-        .tooltip(components::tooltip(if paused {
-            ux.resume
-        } else {
-            ux.pause
-        }))
-        .when(!connected, |b| b.opacity(0.45).cursor_default())
-        .when(connected, |b| {
-            b.on_click(cx.listener(|view, _, _, cx| view.monitor_toggle_pause(cx)))
-        });
+        let pause_btn =
+            components::icon_only_button(if paused { Icon::Play } else { Icon::Pause }, metrics)
+                .id("monitor.pause")
+                .debug_selector(|| "monitor.pause".to_owned())
+                .tooltip(components::tooltip(if paused {
+                    ux.resume
+                } else {
+                    ux.pause
+                }))
+                .when(!connected, |b| b.opacity(0.45).cursor_default())
+                .when(connected, |b| {
+                    b.on_click(cx.listener(|view, _, _, cx| view.monitor_toggle_pause(cx)))
+                });
 
         let refresh_btn = components::icon_only_button(Icon::Refresh, metrics)
             .id("monitor.refresh")
@@ -1778,7 +1770,10 @@ impl ShelluneView {
                 sensitive,
             } => {
                 if *sensitive {
-                    warning = Some(ux.sensitive_warning);
+                    warning = Some(match self.monitor_source_kind(session_id) {
+                        Some(MonitorSourceKind::Ssh) => ux.remote_sensitive_warning,
+                        _ => ux.sensitive_warning,
+                    });
                 }
                 let pid = pid.to_string();
                 match action {
@@ -2659,12 +2654,11 @@ impl ShelluneView {
         let shown = filtered.len();
         let capped = shown > MAX_PROCESS_ROWS;
         let count_line = if capped {
+            // A selection pinned past the cap is drawn too, so it is counted too.
+            let drawn = st.visible_processes().len();
             copy::fill(
                 ux.process_cap,
-                &[
-                    ("shown", &MAX_PROCESS_ROWS.to_string()),
-                    ("total", &shown.to_string()),
-                ],
+                &[("shown", &drawn.to_string()), ("total", &shown.to_string())],
             )
         } else {
             copy::fill(
@@ -3972,31 +3966,6 @@ fn monitor_dropdown_trigger(
             metrics.small_icon_size(),
             theme::swatch(palette::TEXT_MUTED),
         ))
-}
-
-/// The toolbar's pause button: two upright bars, the platform's pause glyph (R3).
-fn monitor_pause_button(metrics: Metrics) -> Div {
-    let size = metrics.hit_target();
-    let bar = || {
-        div()
-            .w(metrics.scale(PAUSE_BAR_WIDTH))
-            .h(metrics.scale(PAUSE_BAR_HEIGHT))
-            .rounded_full()
-            .bg(theme::swatch(palette::TEXT_SECONDARY))
-    };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(metrics.scale(PAUSE_BAR_GAP))
-        .w(size)
-        .h(size)
-        .rounded(px(radius::MEDIUM))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
-        .child(bar())
-        .child(bar())
 }
 
 fn monitor_chip(

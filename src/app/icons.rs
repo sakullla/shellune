@@ -113,6 +113,8 @@ pub enum Icon {
     ArrowUp,
     /// A square: stop.
     Stop,
+    /// Two upright bars: pause.
+    Pause,
     /// An outlined star: mark as a favourite.
     Star,
     /// A filled star: a favourite.
@@ -160,7 +162,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon, for the asset listing and the tests.
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 69] = [
         Self::Terminal,
         Self::Server,
         Self::Layers,
@@ -209,6 +211,7 @@ impl Icon {
         Self::FolderPlus,
         Self::ArrowUp,
         Self::Stop,
+        Self::Pause,
         Self::Star,
         Self::StarFilled,
         Self::TabList,
@@ -282,6 +285,7 @@ impl Icon {
             Self::FolderPlus => "icons/folder-plus.svg",
             Self::ArrowUp => "icons/arrow-up.svg",
             Self::Stop => "icons/stop.svg",
+            Self::Pause => "icons/pause.svg",
             Self::Star => "icons/star.svg",
             Self::StarFilled => "icons/star-filled.svg",
             Self::TabList => "icons/tab-list.svg",
@@ -422,6 +426,7 @@ impl Icon {
             }
             Self::ArrowUp => r#"<path d="M12 19V5"/><path d="M6 11l6-6 6 6"/>"#,
             Self::Stop => r#"<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>"#,
+            Self::Pause => r#"<path d="M9 6v12"/><path d="M15 6v12"/>"#,
             Self::Star => {
                 r#"<path d="M12 3.4l2.66 5.39 5.94.86-4.3 4.19 1.02 5.92L12 16.97l-5.32 2.79 1.02-5.92-4.3-4.19 5.94-.86z"/>"#
             }
