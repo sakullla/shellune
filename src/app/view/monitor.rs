@@ -1,30 +1,45 @@
-//! GPUI rendering and async SSH probe orchestration for the on-demand remote Monitor side panel (R1, R2).
+//! GPUI rendering and async probe orchestration for the on-demand Monitor side panel
+//! (R1, R2, R3).
+//!
+//! The panel watches either an SSH host (probes over the session's transport) or, for a
+//! local terminal tab, the machine Shellune runs on ([`LocalMonitor`] and the local
+//! Docker/Podman CLI). Both sources feed the same [`SessionMonitorState`].
 
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
-    Bounds, ClipboardItem, Context, Div, FontWeight, PathBuilder, Pixels, SharedString, Window,
-    canvas, div, point, px,
+    AnyElement, Bounds, ClipboardItem, Context, Div, FontWeight, PathBuilder, Pixels, SharedString,
+    Stateful, Window, canvas, div, point, px,
+};
+use shellune_core::monitor::{
+    ExecError, POSIX_PROCESS_ACTIONS, ProcessAction, ProcessPlatform, is_sensitive_process,
 };
 use shellune_core::{SessionId, SessionKind, SessionState};
+use shellune_ssh::Cancel;
+use shellune_ssh::SharedSshTransport;
 use shellune_ssh::monitor::{
     ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerPrivilege,
-    DEFAULT_MONITOR_TIMEOUT, MonitorError, ProcessSignal, container_logs_command,
+    DEFAULT_MONITOR_TIMEOUT, DiskMountUsage, HostSystemInfo, MemoryUsage, MonitorError,
+    NetInterfaceRate, ProcessEntry, ProcessSignal, SwapUsage, container_logs_command,
     container_shell_command, probe_containers, probe_processes, probe_resources,
     remove_container_image, run_container_action, send_process_signal,
 };
+use shellune_terminal::{LocalContainerCli, LocalMonitor, probe_local_containers};
 
 use super::{SessionSidePanel, ShelluneView};
 use crate::app::components::{self, Variant};
-use crate::app::copy::{self, monitor_ux::monitor_ux_for};
+use crate::app::copy::{self, monitor_ux::MonitorUxStrings, monitor_ux::monitor_ux_for};
 use crate::app::icons::{self, Icon};
 use crate::app::monitor::{
-    ContainerSubTab, MonitorConfirm, MonitorFailure, MonitorTab, ProcessSortKey, ResourceViewMode,
-    SessionMonitorState, format_bytes, format_rate, format_uptime,
+    ContainerSubTab, MAX_CONSECUTIVE_FAILURES, MAX_PROCESS_ROWS, MonitorConfirm, MonitorDropdown,
+    MonitorFailure, MonitorSourceKind, MonitorTab, ProcessSortKey, ResourceViewMode,
+    SessionMonitorState, format_age, format_bytes, format_percent, format_rate, format_uptime,
+    ranked_disks,
 };
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
@@ -71,41 +86,135 @@ where
     rx
 }
 
+/// Runs a blocking local collector call on the runtime's blocking pool (R2).
+async fn run_blocking<T, F>(work: F) -> Result<T, MonitorError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, MonitorError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| {
+            Err(MonitorError::CommandFailed {
+                detail: format!("local sampler stopped: {error}"),
+            })
+        })
+}
+
+/// Resolves to `future`'s result, or to a cancellation once `cancel` fires; dropping the
+/// local container future kills its child process (R2).
+async fn cancellable<T, Fut>(future: Fut, cancel: Cancel) -> Result<T, MonitorError>
+where
+    Fut: Future<Output = Result<T, MonitorError>>,
+{
+    let mut future = std::pin::pin!(future);
+    let cancelled = cancel.clone();
+    let mut fired = std::pin::pin!(cancelled.cancelled());
+    std::future::poll_fn(|cx| {
+        if fired.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(MonitorError::Exec(ExecError::Cancelled)));
+        }
+        future.as_mut().poll(cx)
+    })
+    .await
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-const MONITOR_INTERVAL_PRESETS: &[u16] = &[1, 2, 3, 5, 10, 15, 30];
+/// Refresh intervals offered by the toolbar dropdown, in seconds (R3).
+pub(super) const MONITOR_INTERVAL_PRESETS: &[u16] = &[1, 2, 3, 5, 10, 15, 30, 60];
 
-fn next_monitor_interval_secs(current: u16) -> u16 {
-    MONITOR_INTERVAL_PRESETS
-        .iter()
-        .copied()
-        .find(|&secs| secs > current)
-        .unwrap_or(MONITOR_INTERVAL_PRESETS[0])
+/// Width below which the process table drops its secondary columns (R3).
+const MONITOR_NARROW_WIDTH: f32 = 380.0;
+
+/// CPU, memory, swap or disk usage at or above which a value is flagged as high (R3).
+const MONITOR_HIGH_USAGE_PERCENT: f32 = 90.0;
+
+/// The header's status dot, before zoom scaling (R3).
+const STATUS_DOT_SIZE: f32 = 6.0;
+
+/// The pause glyph's two bars and the room between them, before zoom scaling (R3).
+const PAUSE_BAR_WIDTH: f32 = 2.5;
+const PAUSE_BAR_HEIGHT: f32 = 10.0;
+const PAUSE_BAR_GAP: f32 = 3.0;
+
+/// Height of one first-load placeholder row, before zoom scaling (R3).
+const PLACEHOLDER_ROW_HEIGHT: f32 = 28.0;
+
+/// Fixed widths of the process table's columns, before zoom scaling (R3).
+const COL_PID_WIDTH: f32 = 56.0;
+const COL_PCT_WIDTH: f32 = 52.0;
+const COL_USER_WIDTH: f32 = 72.0;
+const COL_RSS_WIDTH: f32 = 64.0;
+
+/// Where one session's samples come from, with what reaching it needs (R2).
+#[derive(Clone)]
+enum MonitorSource {
+    Ssh(SharedSshTransport),
+    Local(Arc<LocalMonitor>),
+}
+
+/// The engine preference that names exactly `engine` (R2).
+const fn exact_engine(engine: ContainerEngine) -> ContainerEnginePreference {
+    match engine {
+        ContainerEngine::Docker => ContainerEnginePreference::Docker,
+        ContainerEngine::Podman => ContainerEnginePreference::Podman,
+    }
+}
+
+/// The process actions a source offers, in display order (R2).
+fn process_actions_for(kind: MonitorSourceKind) -> &'static [ProcessAction] {
+    match kind {
+        MonitorSourceKind::Ssh => &POSIX_PROCESS_ACTIONS,
+        MonitorSourceKind::Local => ProcessPlatform::current().process_actions(),
+    }
+}
+
+fn process_action_label(action: ProcessAction, ux: &MonitorUxStrings) -> String {
+    match action {
+        ProcessAction::Signal(signal) => signal.name().to_owned(),
+        ProcessAction::Terminate => ux.end_process.to_owned(),
+    }
+}
+
+fn process_action_selector(action: ProcessAction) -> String {
+    match action {
+        ProcessAction::Signal(signal) => {
+            format!("monitor.process.sig.{}", signal.name().to_ascii_lowercase())
+        }
+        ProcessAction::Terminate => "monitor.process.end".to_owned(),
+    }
 }
 
 impl ShelluneView {
-    /// Whether `id` is an SSH remote session (eligible for remote monitoring).
-    pub(super) fn is_ssh_session(&self, id: SessionId) -> bool {
-        self.workspace
-            .session(id)
-            .is_some_and(|session| matches!(session.kind(), SessionKind::Remote { .. }))
+    /// Where session `id` would be monitored from: its SSH host, this machine for a local
+    /// terminal tab, or nothing for serial, Telnet, RDP and VNC (R1, R2).
+    pub(super) fn monitor_source_kind(&self, id: SessionId) -> Option<MonitorSourceKind> {
+        match self.workspace.session(id)?.kind() {
+            SessionKind::Remote { .. } => Some(MonitorSourceKind::Ssh),
+            SessionKind::Local { .. } if self.pane_for(id).is_some() => {
+                Some(MonitorSourceKind::Local)
+            }
+            _ => None,
+        }
     }
 
-    /// Whether remote monitoring is available for session `id` (SSH session + at least one monitor module enabled).
+    /// Whether monitoring is available for session `id`: an SSH or local terminal tab
+    /// with at least one monitor module enabled (R1, R2).
     pub(super) fn monitor_available_for(&self, id: SessionId) -> bool {
-        self.monitor_prefs.any_enabled() && self.is_ssh_session(id)
+        self.monitor_prefs.any_enabled() && self.monitor_source_kind(id).is_some()
     }
 
-    /// Whether remote monitoring is available for the currently active session.
+    /// Whether monitoring is available for the currently active session.
     pub(super) fn monitor_available_for_active(&self) -> bool {
         self.active.is_some_and(|id| self.monitor_available_for(id))
     }
 
-    /// Whether the monitor side panel is currently open and drawn beside an SSH terminal.
+    /// Whether the monitor side panel is currently open and drawn beside a terminal.
     pub(super) fn monitor_side_panel_drawn(&self) -> bool {
         self.session_side_panel == Some(SessionSidePanel::Monitor)
             && self.monitor_available_for_active()
@@ -114,7 +223,13 @@ impl ShelluneView {
             && !self.active.is_some_and(|id| self.files.is_open(id))
     }
 
-    /// Whether `id` currently has an active SSH transport ready for read-only probes.
+    /// Whether the panel may poll right now: drawn and the window in front (R2).
+    fn monitor_may_poll(&self) -> bool {
+        self.monitor_side_panel_drawn() && !self.monitor.window_inactive
+    }
+
+    /// Whether `id` can be probed right now: a connected SSH session with a live
+    /// transport, or a running local terminal (R1, R2).
     fn monitor_session_connected(&self, id: SessionId, cx: &gpui::App) -> bool {
         let Some(session) = self.workspace.session(id) else {
             return false;
@@ -122,12 +237,32 @@ impl ShelluneView {
         if !matches!(session.state(), SessionState::Connected) {
             return false;
         }
-        self.pane_for(id)
-            .and_then(|pane| pane.read(cx).shared_ssh_transport())
-            .is_some()
+        match self.monitor_source_kind(id) {
+            Some(MonitorSourceKind::Ssh) => self
+                .pane_for(id)
+                .and_then(|pane| pane.read(cx).shared_ssh_transport())
+                .is_some(),
+            Some(MonitorSourceKind::Local) => true,
+            None => false,
+        }
     }
 
-    /// Opens the remote monitor side panel for the active SSH session.
+    fn monitor_source(&mut self, id: SessionId, cx: &gpui::App) -> Option<MonitorSource> {
+        match self.monitor_source_kind(id)? {
+            MonitorSourceKind::Ssh => self
+                .pane_for(id)
+                .and_then(|pane| pane.read(cx).shared_ssh_transport())
+                .map(MonitorSource::Ssh),
+            MonitorSourceKind::Local => {
+                if !self.monitor_session_connected(id, cx) {
+                    return None;
+                }
+                Some(MonitorSource::Local(self.monitor.local_monitor()))
+            }
+        }
+    }
+
+    /// Opens the monitor side panel for the active SSH or local terminal session.
     pub(super) fn open_monitor_panel(&mut self, cx: &mut Context<Self>) {
         if !self.monitor_available_for_active() {
             return;
@@ -139,7 +274,7 @@ impl ShelluneView {
     pub(super) fn monitor_prepare_for_display(&mut self, cx: &mut Context<Self>) {
         self.ensure_monitor_filter_fields(cx);
         if let Some(session_id) = self.active
-            && self.is_ssh_session(session_id)
+            && self.monitor_source_kind(session_id).is_some()
         {
             self.monitor.ensure(session_id, &self.monitor_prefs);
         }
@@ -152,7 +287,7 @@ impl ShelluneView {
         let Some(session_id) = self.active else {
             return;
         };
-        if !self.is_ssh_session(session_id) {
+        if self.monitor_source_kind(session_id).is_none() {
             return;
         }
         let (proc_filter, ctr_filter) = self
@@ -184,6 +319,21 @@ impl ShelluneView {
         self.monitor_sync_polling(true, cx);
     }
 
+    /// The window came to the front or went to the background: polling stops in the
+    /// background and resumes, with an immediate sample, on return (R2).
+    pub(super) fn monitor_on_window_activation(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.monitor.window_inactive == !active {
+            return;
+        }
+        self.monitor.window_inactive = !active;
+        if active {
+            self.monitor_sync_polling(true, cx);
+        } else {
+            self.monitor.stop_all_polling();
+        }
+        cx.notify();
+    }
+
     /// Safety net called during render so polling always tracks Monitor visibility even when
     /// an external overlay (e.g. Notes, AI, Snippets, or MCP) closes `self.tool`.
     pub(super) fn monitor_reconcile_on_render(
@@ -191,7 +341,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.monitor_side_panel_drawn() {
+        if !self.monitor_may_poll() {
             if self.monitor.poll_timer_session.is_some() {
                 self.monitor.stop_all_polling();
             }
@@ -264,12 +414,13 @@ impl ShelluneView {
         }
     }
 
-    /// Synchronizes monitor polling with panel visibility, active session, sub-tab, and preferences.
+    /// Synchronizes monitor polling with panel visibility, active session, sub-tab,
+    /// window activation and preferences.
     ///
-    /// Guarantees zero probes when disabled, collapsed, on a non-SSH session, paused,
-    /// disconnected, or stopped after consecutive failures.
+    /// Guarantees zero probes when disabled, collapsed, on a session that cannot be
+    /// monitored, in the background, paused, disconnected, or stopped after failures.
     pub(super) fn monitor_sync_polling(&mut self, immediate: bool, cx: &mut Context<Self>) {
-        if !self.monitor_side_panel_drawn() {
+        if !self.monitor_may_poll() {
             self.monitor.stop_all_polling();
             return;
         }
@@ -313,7 +464,7 @@ impl ShelluneView {
                 if view.monitor.poll_timer_generation != timer_gen {
                     return;
                 }
-                if !view.monitor_side_panel_drawn() || view.active != Some(session_id) {
+                if !view.monitor_may_poll() || view.active != Some(session_id) {
                     view.monitor.stop_all_polling();
                     return;
                 }
@@ -322,6 +473,7 @@ impl ShelluneView {
                     if let Some(state) = view.monitor.get_mut(session_id) {
                         state.cancel_in_flight();
                     }
+                    cx.notify();
                     return;
                 }
                 let should_fire = view
@@ -346,13 +498,10 @@ impl ShelluneView {
     }
 
     fn monitor_dispatch_probe(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
-        if !self.monitor_side_panel_drawn() || self.active != Some(session_id) {
+        if !self.monitor_may_poll() || self.active != Some(session_id) || self.monitor.frozen {
             return;
         }
-        let Some(transport) = self
-            .pane_for(session_id)
-            .and_then(|pane| pane.read(cx).shared_ssh_transport())
-        else {
+        let Some(source) = self.monitor_source(session_id, cx) else {
             return;
         };
         let state = self.monitor.ensure(session_id, &self.monitor_prefs);
@@ -366,89 +515,74 @@ impl ShelluneView {
         #[cfg(test)]
         {
             self.monitor.probe_dispatch_count = self.monitor.probe_dispatch_count.saturating_add(1);
+            // GPUI tests seed local samples directly: sampling the real machine from a
+            // test would race the assertions on its rows.
+            if matches!(source, MonitorSource::Local(_)) {
+                if let Some(state) = self.monitor.get_mut(session_id) {
+                    state.in_flight = false;
+                    state.cancel = None;
+                }
+                return;
+            }
         }
         cx.notify();
 
-        match tab {
-            MonitorTab::Resources => {
+        match (tab, source) {
+            (MonitorTab::Resources, MonitorSource::Ssh(transport)) => {
                 let rx = spawn_monitor_op(async move {
                     probe_resources(&transport, DEFAULT_MONITOR_TIMEOUT, Some(&cancel)).await
                 });
-                cx.spawn(async move |this, cx| {
-                    let outcome = rx.await;
-                    let _ = this.update(cx, |view, cx| {
-                        let Some(state) = view.monitor.get_mut(session_id) else {
-                            return;
-                        };
-                        if state.generation != generation
-                            || state.active_tab != MonitorTab::Resources
-                        {
-                            return;
-                        }
-                        match outcome {
-                            Ok(Ok(sample)) => state.apply_resource_sample(sample),
-                            Ok(Err(MonitorError::Exec(shellune_ssh::ExecError::Cancelled))) => {
-                                state.in_flight = false;
-                                state.cancel = None;
-                            }
-                            Ok(Err(error)) => {
-                                state.apply_failure(
-                                    MonitorFailure::from_error(&error),
-                                    now_unix_ms(),
-                                );
-                            }
-                            Err(_) => {
-                                state.apply_failure(
-                                    MonitorFailure::Transient("probe channel closed".to_owned()),
-                                    now_unix_ms(),
-                                );
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.monitor_await_probe(
+                    session_id,
+                    generation,
+                    tab,
+                    rx,
+                    SessionMonitorState::apply_resource_sample,
+                    cx,
+                );
             }
-            MonitorTab::Processes => {
+            (MonitorTab::Resources, MonitorSource::Local(local)) => {
+                let rx = spawn_monitor_op(cancellable(
+                    run_blocking(move || local.sample_resources()),
+                    cancel,
+                ));
+                self.monitor_await_probe(
+                    session_id,
+                    generation,
+                    tab,
+                    rx,
+                    SessionMonitorState::apply_resource_snapshot,
+                    cx,
+                );
+            }
+            (MonitorTab::Processes, MonitorSource::Ssh(transport)) => {
                 let rx = spawn_monitor_op(async move {
                     probe_processes(&transport, DEFAULT_MONITOR_TIMEOUT, Some(&cancel)).await
                 });
-                cx.spawn(async move |this, cx| {
-                    let outcome = rx.await;
-                    let _ = this.update(cx, |view, cx| {
-                        let Some(state) = view.monitor.get_mut(session_id) else {
-                            return;
-                        };
-                        if state.generation != generation
-                            || state.active_tab != MonitorTab::Processes
-                        {
-                            return;
-                        }
-                        match outcome {
-                            Ok(Ok(list)) => state.apply_processes(list),
-                            Ok(Err(MonitorError::Exec(shellune_ssh::ExecError::Cancelled))) => {
-                                state.in_flight = false;
-                                state.cancel = None;
-                            }
-                            Ok(Err(error)) => {
-                                state.apply_failure(
-                                    MonitorFailure::from_error(&error),
-                                    now_unix_ms(),
-                                );
-                            }
-                            Err(_) => {
-                                state.apply_failure(
-                                    MonitorFailure::Transient("probe channel closed".to_owned()),
-                                    now_unix_ms(),
-                                );
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.monitor_await_probe(
+                    session_id,
+                    generation,
+                    tab,
+                    rx,
+                    SessionMonitorState::apply_processes,
+                    cx,
+                );
             }
-            MonitorTab::Containers => {
+            (MonitorTab::Processes, MonitorSource::Local(local)) => {
+                let rx = spawn_monitor_op(cancellable(
+                    run_blocking(move || local.sample_processes()),
+                    cancel,
+                ));
+                self.monitor_await_probe(
+                    session_id,
+                    generation,
+                    tab,
+                    rx,
+                    SessionMonitorState::apply_processes,
+                    cx,
+                );
+            }
+            (MonitorTab::Containers, MonitorSource::Ssh(transport)) => {
                 let rx = spawn_monitor_op(async move {
                     probe_containers(
                         &transport,
@@ -459,49 +593,85 @@ impl ShelluneView {
                     )
                     .await
                 });
-                cx.spawn(async move |this, cx| {
-                    let outcome = rx.await;
-                    let _ = this.update(cx, |view, cx| {
-                        let Some(state) = view.monitor.get_mut(session_id) else {
-                            return;
-                        };
-                        if state.generation != generation
-                            || state.active_tab != MonitorTab::Containers
-                        {
-                            return;
-                        }
-                        match outcome {
-                            Ok(Ok(overview)) => state.apply_containers(overview),
-                            Ok(Err(MonitorError::Exec(shellune_ssh::ExecError::Cancelled))) => {
-                                state.in_flight = false;
-                                state.cancel = None;
-                            }
-                            Ok(Err(error)) => {
-                                state.apply_failure(
-                                    MonitorFailure::from_error(&error),
-                                    now_unix_ms(),
-                                );
-                            }
-                            Err(_) => {
-                                state.apply_failure(
-                                    MonitorFailure::Transient("probe channel closed".to_owned()),
-                                    now_unix_ms(),
-                                );
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.monitor_await_probe(
+                    session_id,
+                    generation,
+                    tab,
+                    rx,
+                    SessionMonitorState::apply_containers,
+                    cx,
+                );
+            }
+            (MonitorTab::Containers, MonitorSource::Local(_)) => {
+                let rx = spawn_monitor_op(cancellable(
+                    probe_local_containers(engine_pref, DEFAULT_MONITOR_TIMEOUT),
+                    cancel,
+                ));
+                self.monitor_await_probe(
+                    session_id,
+                    generation,
+                    tab,
+                    rx,
+                    SessionMonitorState::apply_containers,
+                    cx,
+                );
             }
         }
+    }
+
+    /// Waits for one probe and applies its outcome, unless the session moved on (a newer
+    /// probe, another sub-tab) in the meantime (R2).
+    fn monitor_await_probe<T: Send + 'static>(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+        tab: MonitorTab,
+        rx: oneshot::Receiver<Result<T, MonitorError>>,
+        apply: fn(&mut SessionMonitorState, T),
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(state) = view.monitor.get_mut(session_id) else {
+                    return;
+                };
+                if state.generation != generation || state.active_tab != tab {
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(value)) => apply(state, value),
+                    Ok(Err(MonitorError::Exec(ExecError::Cancelled))) => {
+                        state.in_flight = false;
+                        state.cancel = None;
+                    }
+                    Ok(Err(error)) => {
+                        state.apply_failure(MonitorFailure::from_error(&error), now_unix_ms());
+                    }
+                    Err(_) => {
+                        state.apply_failure(
+                            MonitorFailure::Transient("probe channel closed".to_owned()),
+                            now_unix_ms(),
+                        );
+                    }
+                }
+                let stopped = !state.should_poll();
+                if stopped && view.monitor.poll_timer_session == Some(session_id) {
+                    view.monitor.poll_timer_generation =
+                        view.monitor.poll_timer_generation.wrapping_add(1);
+                    view.monitor.poll_timer_session = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // -----------------------------------------------------------------------
     // Preference setters (R1, R2)
     // -----------------------------------------------------------------------
 
-    /// Enables or disables the remote monitoring master switch (R1, R2).
+    /// Enables or disables the monitoring master switch (R1, R2).
     pub(super) fn set_monitor_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.monitor_prefs.is_enabled() == enabled && self.monitor_prefs.enabled.is_some() {
             return;
@@ -528,7 +698,7 @@ impl ShelluneView {
         self.reconcile_monitor_after_pref_change(cx);
     }
 
-    /// Updates the remote monitor polling interval in seconds (`1..=60`, R1).
+    /// Updates the monitor polling interval in seconds (`1..=60`, R1).
     pub(super) fn set_monitor_interval_secs(&mut self, secs: u16, cx: &mut Context<Self>) {
         self.monitor_prefs.set_interval_secs(secs);
         self.monitor_sync_polling(false, cx);
@@ -537,21 +707,14 @@ impl ShelluneView {
 
     pub(super) fn reconcile_monitor_after_pref_change(&mut self, cx: &mut Context<Self>) {
         self.monitor.reconcile_all(&self.monitor_prefs);
-        if !self.monitor_prefs.any_enabled() {
+        if self.monitor_prefs.any_enabled() {
+            self.monitor_sync_polling(true, cx);
+        } else {
             if self.session_side_panel == Some(SessionSidePanel::Monitor) {
                 self.session_side_panel = None;
                 self.pane_focus_pending = self.active;
             }
-            if self.last_side_panel == SessionSidePanel::Monitor {
-                self.last_side_panel = if self.ai_enabled {
-                    SessionSidePanel::Ai
-                } else {
-                    SessionSidePanel::Notes
-                };
-            }
             self.monitor.stop_all_polling();
-        } else {
-            self.monitor_sync_polling(true, cx);
         }
         cx.notify();
     }
@@ -569,7 +732,23 @@ impl ShelluneView {
         };
         let state = self.monitor.ensure(session_id, &self.monitor_prefs);
         state.select_tab(tab);
+        state.open_dropdown = None;
         self.monitor_sync_polling(true, cx);
+        cx.notify();
+    }
+
+    fn monitor_toggle_dropdown(
+        &mut self,
+        session_id: SessionId,
+        dropdown: MonitorDropdown,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.monitor.ensure(session_id, &self.monitor_prefs);
+        state.open_dropdown = if state.open_dropdown == Some(dropdown) {
+            None
+        } else {
+            Some(dropdown)
+        };
         cx.notify();
     }
 
@@ -597,73 +776,107 @@ impl ShelluneView {
             state.should_poll()
         };
         self.monitor_dispatch_probe(session_id, cx);
-        if should_poll {
+        if should_poll && !self.monitor.window_inactive {
             self.monitor_schedule_next_tick(session_id, cx);
         }
         cx.notify();
     }
 
-    fn monitor_request_process_signal(
+    /// Asks for `action` on process `pid`: `KILL`, End process, and anything aimed at
+    /// Shellune itself or a system-critical process wait for a confirmation naming the
+    /// PID and name; the rest run at once (R2).
+    fn monitor_request_process_action(
         &mut self,
         session_id: SessionId,
-        pid: u32,
-        command: String,
-        signal: ProcessSignal,
+        process: &ProcessEntry,
+        action: ProcessAction,
         cx: &mut Context<Self>,
     ) {
         if !self.monitor_session_connected(session_id, cx) {
             return;
         }
-        if signal.requires_confirmation() {
-            let state = self.monitor.ensure(session_id, &self.monitor_prefs);
-            state.pending_confirm = Some(MonitorConfirm::ProcessKill { pid, command });
+        let Some(kind) = self.monitor_source_kind(session_id) else {
+            return;
+        };
+        if !process_actions_for(kind).contains(&action) {
+            return;
+        }
+        let sensitive = match kind {
+            MonitorSourceKind::Local => {
+                LocalMonitor::is_sensitive_process(process.pid, &process.command)
+            }
+            // A remote host's PID never matches Shellune's own process.
+            MonitorSourceKind::Ssh => is_sensitive_process(process.pid, &process.command, 0),
+        };
+        let state = self.monitor.ensure(session_id, &self.monitor_prefs);
+        state.open_dropdown = None;
+        if action.requires_confirmation() || sensitive {
+            state.pending_confirm = Some(MonitorConfirm::Process {
+                pid: process.pid,
+                name: process.command.clone(),
+                command: process.command_line.clone(),
+                action,
+                sensitive,
+            });
             cx.notify();
             return;
         }
-        self.monitor_execute_process_signal(session_id, pid, signal, cx);
+        self.monitor_execute_process_action(session_id, process.pid, action, cx);
     }
 
-    fn monitor_execute_process_signal(
+    fn monitor_execute_process_action(
         &mut self,
         session_id: SessionId,
         pid: u32,
-        signal: ProcessSignal,
+        action: ProcessAction,
         cx: &mut Context<Self>,
     ) {
-        let Some(transport) = self
-            .pane_for(session_id)
-            .and_then(|pane| pane.read(cx).shared_ssh_transport())
-        else {
+        let Some(source) = self.monitor_source(session_id, cx) else {
             return;
+        };
+        let rx = match (source, action) {
+            (MonitorSource::Ssh(transport), ProcessAction::Signal(signal)) => {
+                spawn_monitor_op(async move {
+                    send_process_signal(&transport, pid, signal, DEFAULT_MONITOR_TIMEOUT, None)
+                        .await
+                })
+            }
+            (MonitorSource::Ssh(_), ProcessAction::Terminate) => return,
+            (MonitorSource::Local(local), action) => {
+                spawn_monitor_op(run_blocking(move || local.send_process_action(pid, action)))
+            }
         };
         let state = self.monitor.ensure(session_id, &self.monitor_prefs);
         state.process_action_busy = true;
         state.process_notice = None;
+        #[cfg(test)]
+        {
+            self.monitor.process_action_count = self.monitor.process_action_count.saturating_add(1);
+        }
         cx.notify();
 
-        let rx = spawn_monitor_op(async move {
-            send_process_signal(&transport, pid, signal, DEFAULT_MONITOR_TIMEOUT, None).await
-        });
         cx.spawn(async move |this, cx| {
             let outcome = rx.await;
             let _ = this.update(cx, |view, cx| {
-                let locale = view.workspace.locale();
-                let ux = monitor_ux_for(locale);
+                let ux = monitor_ux_for(view.workspace.locale());
                 let Some(state) = view.monitor.get_mut(session_id) else {
                     return;
                 };
                 state.process_action_busy = false;
+                let pid_text = pid.to_string();
                 match outcome {
                     Ok(Ok(())) => {
-                        state.process_notice = Some((
-                            Tone::Positive,
-                            copy::fill(
+                        let message = match action {
+                            ProcessAction::Signal(signal) => copy::fill(
                                 ux.signal_sent,
-                                &[("signal", signal.name()), ("pid", &pid.to_string())],
+                                &[("signal", signal.name()), ("pid", &pid_text)],
                             ),
-                        ));
-                        let refresh = state.active_tab == MonitorTab::Processes;
-                        if refresh {
+                            ProcessAction::Terminate => {
+                                copy::fill(ux.process_ended, &[("pid", &pid_text)])
+                            }
+                        };
+                        state.process_notice = Some((Tone::Positive, message));
+                        if state.active_tab == MonitorTab::Processes {
                             view.monitor_dispatch_probe(session_id, cx);
                         }
                     }
@@ -672,7 +885,7 @@ impl ShelluneView {
                             Tone::Danger,
                             copy::fill(
                                 ux.signal_failed,
-                                &[("pid", &pid.to_string()), ("reason", &error.to_string())],
+                                &[("pid", &pid_text), ("reason", &error.to_string())],
                             ),
                         ));
                     }
@@ -681,7 +894,7 @@ impl ShelluneView {
                             Tone::Danger,
                             copy::fill(
                                 ux.signal_failed,
-                                &[("pid", &pid.to_string()), ("reason", "channel closed")],
+                                &[("pid", &pid_text), ("reason", "channel closed")],
                             ),
                         ));
                     }
@@ -721,6 +934,58 @@ impl ShelluneView {
         self.monitor_execute_container_action(session_id, engine, privilege, action, id, name, cx);
     }
 
+    /// Runs one container command against the session's engine: over SSH with the
+    /// chosen privilege, or the local CLI as the current user (R2).
+    fn monitor_spawn_container_op(
+        &mut self,
+        session_id: SessionId,
+        engine: ContainerEngine,
+        privilege: ContainerPrivilege,
+        op: ContainerOp,
+        cx: &mut Context<Self>,
+    ) -> Option<oneshot::Receiver<Result<(), MonitorError>>> {
+        match self.monitor_source(session_id, cx)? {
+            MonitorSource::Ssh(transport) => Some(spawn_monitor_op(async move {
+                match op {
+                    ContainerOp::Action(action, id) => {
+                        run_container_action(
+                            &transport,
+                            engine,
+                            privilege,
+                            action,
+                            &id,
+                            DEFAULT_MONITOR_TIMEOUT,
+                            None,
+                        )
+                        .await
+                    }
+                    ContainerOp::RemoveImage(id) => {
+                        remove_container_image(
+                            &transport,
+                            engine,
+                            privilege,
+                            &id,
+                            DEFAULT_MONITOR_TIMEOUT,
+                            None,
+                        )
+                        .await
+                    }
+                }
+            })),
+            MonitorSource::Local(_) => Some(spawn_monitor_op(async move {
+                let cli = LocalContainerCli::detect(exact_engine(engine))?;
+                match op {
+                    ContainerOp::Action(action, id) => {
+                        cli.run_action(action, &id, DEFAULT_MONITOR_TIMEOUT).await
+                    }
+                    ContainerOp::RemoveImage(id) => {
+                        cli.remove_image(&id, DEFAULT_MONITOR_TIMEOUT).await
+                    }
+                }
+            })),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn monitor_execute_container_action(
         &mut self,
@@ -732,10 +997,13 @@ impl ShelluneView {
         name: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(transport) = self
-            .pane_for(session_id)
-            .and_then(|pane| pane.read(cx).shared_ssh_transport())
-        else {
+        let Some(rx) = self.monitor_spawn_container_op(
+            session_id,
+            engine,
+            privilege,
+            ContainerOp::Action(action, id.clone()),
+            cx,
+        ) else {
             return;
         };
         let state = self.monitor.ensure(session_id, &self.monitor_prefs);
@@ -743,19 +1011,6 @@ impl ShelluneView {
         state.container_notice = None;
         cx.notify();
 
-        let id_for_op = id.clone();
-        let rx = spawn_monitor_op(async move {
-            run_container_action(
-                &transport,
-                engine,
-                privilege,
-                action,
-                &id_for_op,
-                DEFAULT_MONITOR_TIMEOUT,
-                None,
-            )
-            .await
-        });
         cx.spawn(async move |this, cx| {
             let outcome = rx.await;
             let _ = this.update(cx, |view, cx| {
@@ -767,57 +1022,8 @@ impl ShelluneView {
                     ContainerAction::ForceStop => ux.action_force_stop,
                     ContainerAction::Remove => ux.action_remove,
                 };
-                let target = if name.is_empty() {
-                    id.as_str()
-                } else {
-                    name.as_str()
-                };
-                let Some(state) = view.monitor.get_mut(session_id) else {
-                    return;
-                };
-                state.container_action_busy = false;
-                match outcome {
-                    Ok(Ok(())) => {
-                        state.container_notice = Some((
-                            Tone::Positive,
-                            copy::fill(
-                                ux.action_done,
-                                &[("action", action_label), ("target", target)],
-                            ),
-                        ));
-                        let refresh = state.active_tab == MonitorTab::Containers;
-                        if refresh {
-                            view.monitor_dispatch_probe(session_id, cx);
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        state.container_notice = Some((
-                            Tone::Danger,
-                            copy::fill(
-                                ux.action_failed,
-                                &[
-                                    ("action", action_label),
-                                    ("target", target),
-                                    ("reason", &error.to_string()),
-                                ],
-                            ),
-                        ));
-                    }
-                    Err(_) => {
-                        state.container_notice = Some((
-                            Tone::Danger,
-                            copy::fill(
-                                ux.action_failed,
-                                &[
-                                    ("action", action_label),
-                                    ("target", target),
-                                    ("reason", "channel closed"),
-                                ],
-                            ),
-                        ));
-                    }
-                }
-                cx.notify();
+                let target = if name.is_empty() { id } else { name };
+                view.monitor_finish_container_op(session_id, action_label, &target, outcome, cx);
             });
         })
         .detach();
@@ -832,10 +1038,13 @@ impl ShelluneView {
         reference: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(transport) = self
-            .pane_for(session_id)
-            .and_then(|pane| pane.read(cx).shared_ssh_transport())
-        else {
+        let Some(rx) = self.monitor_spawn_container_op(
+            session_id,
+            engine,
+            privilege,
+            ContainerOp::RemoveImage(id),
+            cx,
+        ) else {
             return;
         };
         let state = self.monitor.ensure(session_id, &self.monitor_prefs);
@@ -843,71 +1052,146 @@ impl ShelluneView {
         state.container_notice = None;
         cx.notify();
 
-        let id_for_op = id.clone();
-        let rx = spawn_monitor_op(async move {
-            remove_container_image(
-                &transport,
-                engine,
-                privilege,
-                &id_for_op,
-                DEFAULT_MONITOR_TIMEOUT,
-                None,
-            )
-            .await
-        });
         cx.spawn(async move |this, cx| {
             let outcome = rx.await;
             let _ = this.update(cx, |view, cx| {
                 let ux = monitor_ux_for(view.workspace.locale());
-                let Some(state) = view.monitor.get_mut(session_id) else {
-                    return;
-                };
-                state.container_action_busy = false;
-                match outcome {
-                    Ok(Ok(())) => {
-                        state.container_notice = Some((
-                            Tone::Positive,
-                            copy::fill(
-                                ux.action_done,
-                                &[("action", ux.action_remove), ("target", &reference)],
-                            ),
-                        ));
-                        let refresh = state.active_tab == MonitorTab::Containers;
-                        if refresh {
-                            view.monitor_dispatch_probe(session_id, cx);
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        state.container_notice = Some((
-                            Tone::Danger,
-                            copy::fill(
-                                ux.action_failed,
-                                &[
-                                    ("action", ux.action_remove),
-                                    ("target", &reference),
-                                    ("reason", &error.to_string()),
-                                ],
-                            ),
-                        ));
-                    }
-                    Err(_) => {
-                        state.container_notice = Some((
-                            Tone::Danger,
-                            copy::fill(
-                                ux.action_failed,
-                                &[
-                                    ("action", ux.action_remove),
-                                    ("target", &reference),
-                                    ("reason", "channel closed"),
-                                ],
-                            ),
-                        ));
-                    }
-                }
-                cx.notify();
+                view.monitor_finish_container_op(
+                    session_id,
+                    ux.action_remove,
+                    &reference,
+                    outcome,
+                    cx,
+                );
             });
         })
         .detach();
+    }
+
+    fn monitor_finish_container_op(
+        &mut self,
+        session_id: SessionId,
+        action_label: &str,
+        target: &str,
+        outcome: Result<Result<(), MonitorError>, oneshot::Canceled>,
+        cx: &mut Context<Self>,
+    ) {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let Some(state) = self.monitor.get_mut(session_id) else {
+            return;
+        };
+        state.container_action_busy = false;
+        match outcome {
+            Ok(Ok(())) => {
+                state.container_notice = Some((
+                    Tone::Positive,
+                    copy::fill(
+                        ux.action_done,
+                        &[("action", action_label), ("target", target)],
+                    ),
+                ));
+                if state.active_tab == MonitorTab::Containers {
+                    self.monitor_dispatch_probe(session_id, cx);
+                }
+            }
+            Ok(Err(error)) => {
+                state.container_notice = Some((
+                    Tone::Danger,
+                    copy::fill(
+                        ux.action_failed,
+                        &[
+                            ("action", action_label),
+                            ("target", target),
+                            ("reason", &error.to_string()),
+                        ],
+                    ),
+                ));
+            }
+            Err(_) => {
+                state.container_notice = Some((
+                    Tone::Danger,
+                    copy::fill(
+                        ux.action_failed,
+                        &[
+                            ("action", action_label),
+                            ("target", target),
+                            ("reason", "channel closed"),
+                        ],
+                    ),
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Container logs or a shell: typed into the SSH terminal, or run in a new local
+    /// terminal tab for this machine (R2).
+    #[allow(clippy::too_many_arguments)]
+    fn monitor_open_container_command(
+        &mut self,
+        session_id: SessionId,
+        engine: ContainerEngine,
+        privilege: ContainerPrivilege,
+        container_id: &str,
+        container_name: &str,
+        logs: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.monitor_source_kind(session_id) {
+            Some(MonitorSourceKind::Ssh) => {
+                let command = if logs {
+                    container_logs_command(engine, privilege, container_id, 200, true)
+                } else {
+                    container_shell_command(engine, privilege, container_id, None)
+                };
+                if let Ok(command) = command {
+                    self.monitor_send_terminal_command(session_id, command, cx);
+                }
+            }
+            Some(MonitorSourceKind::Local) => {
+                let built = LocalContainerCli::detect(exact_engine(engine)).and_then(|cli| {
+                    if logs {
+                        cli.logs_command(container_id, 200, true)
+                    } else {
+                        cli.shell_command(container_id, None)
+                    }
+                });
+                let ux = monitor_ux_for(self.workspace.locale());
+                match built {
+                    Ok(command) => {
+                        let verb = if logs {
+                            ux.action_logs
+                        } else {
+                            ux.action_shell
+                        };
+                        let title = format!("{verb} · {container_name}");
+                        let shell = shellune_core::LocalShell::new(
+                            title,
+                            command.program.to_string_lossy().into_owned(),
+                        )
+                        .with_args(command.args);
+                        if let Some(state) = self.monitor.get_mut(session_id) {
+                            state.container_notice =
+                                Some((Tone::Positive, ux.opened_in_new_tab.to_owned()));
+                        }
+                        #[cfg(test)]
+                        {
+                            self.monitor.local_launches.push(shell);
+                            cx.notify();
+                        }
+                        #[cfg(not(test))]
+                        self.start_shell(shell, cx);
+                    }
+                    Err(error) => {
+                        if let Some(state) = self.monitor.get_mut(session_id) {
+                            state.container_notice = Some((Tone::Danger, error.to_string()));
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     fn monitor_send_terminal_command(
@@ -946,8 +1230,8 @@ impl ShelluneView {
             return;
         };
         match confirm {
-            MonitorConfirm::ProcessKill { pid, .. } => {
-                self.monitor_execute_process_signal(session_id, pid, ProcessSignal::Kill, cx);
+            MonitorConfirm::Process { pid, action, .. } => {
+                self.monitor_execute_process_action(session_id, pid, action, cx);
             }
             MonitorConfirm::ContainerAction {
                 engine,
@@ -975,6 +1259,41 @@ impl ShelluneView {
     // Rendering
     // -----------------------------------------------------------------------
 
+    /// Width the monitor panel is drawn at: docked beside the terminal, or the whole
+    /// window when it replaces the terminal in a narrow window (R3).
+    fn monitor_panel_width(&self) -> Pixels {
+        if self.side_panel_dock_capable() {
+            self.side_panel_width()
+        } else {
+            self.viewport_width
+        }
+    }
+
+    /// Whether the process table drops its secondary columns (R3).
+    fn monitor_is_narrow(&self, metrics: Metrics) -> bool {
+        self.monitor_panel_width() < metrics.scale(MONITOR_NARROW_WIDTH)
+    }
+
+    /// What the panel watches, in words: "This Mac"/"This PC"/"本机" or the SSH tab's
+    /// host name (R1).
+    fn monitor_target_label(&self, session_id: SessionId, kind: MonitorSourceKind) -> String {
+        let ux = monitor_ux_for(self.workspace.locale());
+        match kind {
+            MonitorSourceKind::Local => {
+                if cfg!(target_os = "macos") {
+                    ux.target_local_mac.to_owned()
+                } else {
+                    ux.target_local_pc.to_owned()
+                }
+            }
+            MonitorSourceKind::Ssh => self
+                .workspace
+                .session(session_id)
+                .map(|session| session.title().to_owned())
+                .unwrap_or_default(),
+        }
+    }
+
     /// Renders the docked or narrow-window Monitor side panel.
     pub(super) fn monitor_side_panel(&mut self, cx: &mut Context<Self>) -> Div {
         self.ensure_monitor_filter_fields(cx);
@@ -993,22 +1312,27 @@ impl ShelluneView {
             });
         }
 
-        let header = self.side_panel_header(SessionSidePanel::Monitor, cx);
-        let Some(session_id) = self.active.filter(|id| self.is_ssh_session(*id)) else {
-            return div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .bg(theme::swatch(palette::SURFACE))
-                .debug_selector(|| "monitor.side_panel".to_owned())
-                .child(header)
+        let panel = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme::swatch(palette::SURFACE))
+            .debug_selector(|| "monitor.side_panel".to_owned());
+
+        let Some((session_id, kind)) = self
+            .active
+            .and_then(|id| self.monitor_source_kind(id).map(|kind| (id, kind)))
+        else {
+            return panel
+                .child(self.monitor_panel_header(None, false, metrics, cx))
                 .child(
                     div()
                         .flex_1()
                         .p(metrics.scale(spacing::BASE))
+                        .whitespace_normal()
                         .text_size(metrics.label_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
                         .child(ux.ssh_only_hint),
@@ -1022,60 +1346,213 @@ impl ShelluneView {
         let active_tab = state.active_tab;
         let paused = state.paused;
         let in_flight = state.in_flight;
+        let stale = !connected || state.polling_stopped;
+        let interval_open = state.open_dropdown == Some(MonitorDropdown::Interval);
         let pending_confirm = state.pending_confirm.clone();
 
+        let header = self.monitor_panel_header(Some((session_id, kind)), connected, metrics, cx);
         let sub_bar = self.monitor_sub_tab_bar(
+            session_id,
             &enabled_tabs,
             active_tab,
             paused,
             in_flight,
             connected,
             interval_secs,
+            interval_open,
             metrics,
             cx,
         );
 
-        let body: gpui::AnyElement = match active_tab {
+        let body: AnyElement = match active_tab {
             MonitorTab::Resources => self
-                .monitor_resources_view(session_id, connected, metrics, cx)
+                .monitor_resources_view(session_id, kind, connected, metrics, cx)
                 .into_any_element(),
             MonitorTab::Processes => self
-                .monitor_processes_view(session_id, connected, metrics, cx)
+                .monitor_processes_view(session_id, kind, connected, metrics, cx)
                 .into_any_element(),
             MonitorTab::Containers => self
-                .monitor_containers_view(session_id, connected, metrics, cx)
+                .monitor_containers_view(session_id, kind, connected, metrics, cx)
                 .into_any_element(),
         };
 
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .bg(theme::swatch(palette::SURFACE))
-            .debug_selector(|| "monitor.side_panel".to_owned())
-            .child(header)
-            .child(sub_bar);
-
+        let mut panel = panel.child(header).child(sub_bar);
+        if interval_open {
+            panel = panel.child(
+                div()
+                    .px(metrics.scale(spacing::SNUG))
+                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .child(self.monitor_interval_menu(session_id, interval_secs, metrics, cx)),
+            );
+        }
         if let Some(confirm) = pending_confirm {
             panel =
                 panel.child(self.monitor_confirm_bar(session_id, &confirm, connected, metrics, cx));
         }
+        panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                // Data that is no longer refreshed stays readable but steps back (R3).
+                .when(stale, |body| body.opacity(0.72))
+                .child(body),
+        )
+    }
 
-        panel.child(body)
+    /// The panel's own head: "Monitor", what it watches, its refresh state and when it
+    /// last updated, and Close. No tabs to AI or Notes and no full screen (R1, R3).
+    fn monitor_panel_header(
+        &self,
+        target: Option<(SessionId, MonitorSourceKind)>,
+        connected: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = self.workspace.locale();
+        let ux = monitor_ux_for(locale);
+        let shared = copy::shared_for(locale);
+
+        let mut title_row = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(icons::icon(
+                Icon::Monitor,
+                metrics.small_icon_size(),
+                theme::swatch(palette::ACCENT),
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.label_size())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "monitor.header.title".to_owned())
+                    .child(ux.panel_title),
+            );
+        if let Some((session_id, kind)) = target {
+            let label = self.monitor_target_label(session_id, kind);
+            title_row = title_row.child(
+                div()
+                    .id("monitor.header.target")
+                    .debug_selector(|| "monitor.header.target".to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .tooltip(components::tooltip(format!("{}: {label}", ux.target_label)))
+                    .child(label),
+            );
+        }
+
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(title_row)
+            .child(
+                components::icon_only_button(Icon::Close, metrics)
+                    .flex_none()
+                    .id("monitor.side.close")
+                    .debug_selector(|| "monitor.side.close".to_owned())
+                    .tooltip(components::tooltip(shared.close_panel))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.close_side_panel(cx);
+                    })),
+            );
+
+        let mut header = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "monitor.header".to_owned())
+            .child(head);
+
+        if let Some((session_id, _)) = target
+            && let Some(state) = self.monitor.get(session_id)
+        {
+            let (tone, status) = monitor_status(state, connected, ux);
+            let updated = state.last_updated_ms.map_or_else(
+                || ux.never_updated.to_owned(),
+                |at| {
+                    copy::fill(
+                        ux.updated_ago,
+                        &[("age", &format_age(now_unix_ms(), at, locale))],
+                    )
+                },
+            );
+            let stale = (!connected || state.polling_stopped) && state.last_updated_ms.is_some();
+            let dot = match tone {
+                Tone::Positive => palette::POSITIVE,
+                Tone::Warning => palette::WARNING,
+                Tone::Danger => palette::DANGER,
+                _ => palette::TEXT_MUTED,
+            };
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(metrics.scale(STATUS_DOT_SIZE))
+                            .rounded_full()
+                            .bg(theme::swatch(dot)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(gpui::relative(0.6))
+                            .truncate()
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .debug_selector(|| "monitor.header.status".to_owned())
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .debug_selector(|| "monitor.header.updated".to_owned())
+                            .child(updated),
+                    )
+                    .when(stale, |row| {
+                        row.child(
+                            components::tag(ux.stale_badge, metrics)
+                                .debug_selector(|| "monitor.stale".to_owned()),
+                        )
+                    }),
+            );
+        }
+        header
     }
 
     #[allow(clippy::too_many_arguments)]
     fn monitor_sub_tab_bar(
         &self,
+        session_id: SessionId,
         enabled_tabs: &[MonitorTab],
         active_tab: MonitorTab,
         paused: bool,
         in_flight: bool,
         connected: bool,
         interval_secs: u16,
+        interval_open: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1099,7 +1576,9 @@ impl ShelluneView {
             let mut btn = div()
                 .id(SharedString::from(sel.clone()))
                 .debug_selector(move || sel.clone())
-                .flex_none()
+                .flex_shrink()
+                .min_w_0()
+                .truncate()
                 .px(metrics.scale(spacing::TIGHT))
                 .py(metrics.scale(spacing::HAIRLINE))
                 .rounded(px(radius::SMALL))
@@ -1129,19 +1608,29 @@ impl ShelluneView {
             ux.settings_interval_unit,
             &[("secs", &interval_secs.to_string())],
         );
-        let pause_btn =
-            components::icon_only_button(if paused { Icon::Play } else { Icon::Stop }, metrics)
-                .id("monitor.pause")
-                .debug_selector(|| "monitor.pause".to_owned())
-                .tooltip(components::tooltip(if paused {
-                    ux.resume
-                } else {
-                    ux.pause
-                }))
-                .when(!connected, |b| b.opacity(0.45).cursor_default())
-                .when(connected, |b| {
-                    b.on_click(cx.listener(|view, _, _, cx| view.monitor_toggle_pause(cx)))
-                });
+        let interval =
+            monitor_dropdown_trigger("monitor.interval", interval_text, interval_open, metrics)
+                .tooltip(components::tooltip(ux.settings_interval_label))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.monitor_toggle_dropdown(session_id, MonitorDropdown::Interval, cx);
+                }));
+
+        let pause_btn = if paused {
+            components::icon_only_button(Icon::Play, metrics)
+        } else {
+            monitor_pause_button(metrics)
+        }
+        .id("monitor.pause")
+        .debug_selector(|| "monitor.pause".to_owned())
+        .tooltip(components::tooltip(if paused {
+            ux.resume
+        } else {
+            ux.pause
+        }))
+        .when(!connected, |b| b.opacity(0.45).cursor_default())
+        .when(connected, |b| {
+            b.on_click(cx.listener(|view, _, _, cx| view.monitor_toggle_pause(cx)))
+        });
 
         let refresh_btn = components::icon_only_button(Icon::Refresh, metrics)
             .id("monitor.refresh")
@@ -1156,36 +1645,6 @@ impl ShelluneView {
                 b.on_click(cx.listener(|view, _, _, cx| view.monitor_refresh_now(cx)))
             });
 
-        let interval_badge: gpui::AnyElement = if paused {
-            div()
-                .px(metrics.scale(spacing::HAIRLINE))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(SharedString::from(ux.paused_badge))
-                .into_any_element()
-        } else {
-            let next_secs = next_monitor_interval_secs(interval_secs);
-            div()
-                .id("monitor.interval")
-                .debug_selector(|| "monitor.interval".to_owned())
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::SMALL))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .cursor_pointer()
-                .tooltip(components::tooltip(ux.settings_interval_label))
-                .hover(|s| {
-                    s.bg(theme::swatch(palette::SURFACE_HOVER))
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                })
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.set_monitor_interval_secs(next_secs, cx);
-                }))
-                .child(SharedString::from(interval_text))
-                .into_any_element()
-        };
-
         div()
             .flex()
             .flex_none()
@@ -1193,7 +1652,7 @@ impl ShelluneView {
             .justify_between()
             .gap(metrics.scale(spacing::TIGHT))
             .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::HAIRLINE))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
             .child(tabs)
@@ -1203,10 +1662,94 @@ impl ShelluneView {
                     .flex_none()
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
-                    .child(interval_badge)
+                    .child(interval)
                     .child(pause_btn)
                     .child(refresh_btn),
             )
+    }
+
+    fn monitor_interval_menu(
+        &self,
+        session_id: SessionId,
+        current: u16,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let items = MONITOR_INTERVAL_PRESETS
+            .iter()
+            .map(|&secs| {
+                let label = copy::fill(ux.settings_interval_unit, &[("secs", &secs.to_string())]);
+                let selector = format!("monitor.interval.option.{secs}");
+                let on_pick: MenuPick = Box::new(move |view, cx| {
+                    if let Some(state) = view.monitor.get_mut(session_id) {
+                        state.open_dropdown = None;
+                    }
+                    view.set_monitor_interval_secs(secs, cx);
+                });
+                (label, selector, secs == current, on_pick)
+            })
+            .collect();
+        self.monitor_dropdown_menu("monitor.interval.menu", items, metrics, cx)
+    }
+
+    /// The options of an open inline dropdown, one row each, the current one ticked (R3).
+    fn monitor_dropdown_menu(
+        &self,
+        selector: &'static str,
+        items: Vec<(String, String, bool, MenuPick)>,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut menu = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .p(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::MEDIUM))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::CANVAS))
+            .debug_selector(move || selector.to_owned());
+        for (label, item_selector, selected, on_pick) in items {
+            let tooltip_text = label.clone();
+            let debug_selector = item_selector.clone();
+            menu =
+                menu.child(
+                    div()
+                        .id(SharedString::from(item_selector))
+                        .debug_selector(move || debug_selector.clone())
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .min_w_0()
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HAIRLINE))
+                        .rounded(px(radius::SMALL))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(if selected {
+                            palette::TEXT_PRIMARY
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+                        .tooltip(components::tooltip(tooltip_text))
+                        .on_click(cx.listener(move |view, _, _, cx| on_pick(view, cx)))
+                        .child(div().flex_none().w(metrics.small_icon_size()).when(
+                            selected,
+                            |slot| {
+                                slot.child(icons::icon(
+                                    Icon::Check,
+                                    metrics.small_icon_size(),
+                                    theme::swatch(palette::ACCENT),
+                                ))
+                            },
+                        ))
+                        .child(div().flex_1().min_w_0().truncate().child(label)),
+                );
+        }
+        menu
     }
 
     fn monitor_confirm_bar(
@@ -1218,12 +1761,47 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
+        let name_or_id = |name: &str, id: &str| -> String {
+            if name.is_empty() {
+                id.to_owned()
+            } else {
+                name.to_owned()
+            }
+        };
+        let mut warning = None;
         let (title, body, action_label) = match confirm {
-            MonitorConfirm::ProcessKill { pid, command } => (
-                copy::fill(ux.confirm_kill_title, &[("pid", &pid.to_string())]),
-                copy::fill(ux.confirm_kill_body, &[("command", command.as_str())]),
-                ux.confirm_kill_action,
-            ),
+            MonitorConfirm::Process {
+                pid,
+                name,
+                command,
+                action,
+                sensitive,
+            } => {
+                if *sensitive {
+                    warning = Some(ux.sensitive_warning);
+                }
+                let pid = pid.to_string();
+                match action {
+                    ProcessAction::Signal(ProcessSignal::Kill) => (
+                        copy::fill(ux.confirm_kill_title, &[("pid", &pid), ("name", name)]),
+                        copy::fill(ux.confirm_kill_body, &[("command", command.as_str())]),
+                        ux.confirm_kill_action.to_owned(),
+                    ),
+                    ProcessAction::Signal(signal) => (
+                        copy::fill(
+                            ux.confirm_signal_title,
+                            &[("pid", &pid), ("name", name), ("signal", signal.name())],
+                        ),
+                        copy::fill(ux.confirm_signal_body, &[("command", command.as_str())]),
+                        copy::fill(ux.confirm_signal_action, &[("signal", signal.name())]),
+                    ),
+                    ProcessAction::Terminate => (
+                        copy::fill(ux.confirm_end_title, &[("pid", &pid), ("name", name)]),
+                        copy::fill(ux.confirm_end_body, &[("command", command.as_str())]),
+                        ux.end_process.to_owned(),
+                    ),
+                }
+            }
             MonitorConfirm::ContainerAction {
                 action: ContainerAction::ForceStop,
                 id,
@@ -1232,32 +1810,18 @@ impl ShelluneView {
             } => (
                 copy::fill(
                     ux.confirm_force_stop_title,
-                    &[(
-                        "name",
-                        if name.is_empty() {
-                            id.as_str()
-                        } else {
-                            name.as_str()
-                        },
-                    )],
+                    &[("name", &name_or_id(name, id))],
                 ),
                 copy::fill(ux.confirm_force_stop_body, &[("id", id.as_str())]),
-                ux.confirm_proceed,
+                ux.confirm_proceed.to_owned(),
             ),
             MonitorConfirm::ContainerAction { id, name, .. } => (
                 copy::fill(
                     ux.confirm_remove_container_title,
-                    &[(
-                        "name",
-                        if name.is_empty() {
-                            id.as_str()
-                        } else {
-                            name.as_str()
-                        },
-                    )],
+                    &[("name", &name_or_id(name, id))],
                 ),
                 copy::fill(ux.confirm_remove_container_body, &[("id", id.as_str())]),
-                ux.confirm_proceed,
+                ux.confirm_proceed.to_owned(),
             ),
             MonitorConfirm::ImageRemove { id, reference, .. } => (
                 copy::fill(
@@ -1265,7 +1829,7 @@ impl ShelluneView {
                     &[("name", reference.as_str())],
                 ),
                 copy::fill(ux.confirm_remove_image_body, &[("id", id.as_str())]),
-                ux.confirm_proceed,
+                ux.confirm_proceed.to_owned(),
             ),
         };
 
@@ -1284,9 +1848,11 @@ impl ShelluneView {
             .debug_selector(|| "monitor.confirm".to_owned())
             .child(
                 div()
+                    .whitespace_normal()
                     .text_size(metrics.label_size())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "monitor.confirm.title".to_owned())
                     .child(title),
             )
             .child(
@@ -1296,9 +1862,34 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .child(body),
             )
+            .when_some(warning, |bar, warning| {
+                bar.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .debug_selector(|| "monitor.confirm.sensitive".to_owned())
+                        .child(icons::icon(
+                            Icon::AlertTriangle,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::DANGER),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(metrics.caption_size())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(warning),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_end()
                     .gap(metrics.scale(spacing::TIGHT))
@@ -1327,23 +1918,34 @@ impl ShelluneView {
             )
     }
 
+    /// The one place a failed or stopped probe is explained, with Retry (R3): a temporary
+    /// failure says it is retrying, a stopped one says polling stopped and why.
+    #[allow(clippy::too_many_arguments)]
     fn monitor_error_card(
         &self,
         session_id: SessionId,
+        kind: MonitorSourceKind,
         failure: &MonitorFailure,
-        polling_stopped: bool,
+        state: &SessionMonitorState,
         connected: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
+        let local = kind == MonitorSourceKind::Local;
         let (title, detail, offer_sudo) = match failure {
             MonitorFailure::Unsupported(reason) => {
                 (ux.unsupported_title.to_owned(), reason.clone(), false)
             }
-            MonitorFailure::EngineNotFound(_) => {
-                (ux.container_engine_missing.to_owned(), String::new(), false)
-            }
+            MonitorFailure::EngineNotFound(_) => (
+                if local {
+                    ux.local_engine_missing.to_owned()
+                } else {
+                    ux.container_engine_missing.to_owned()
+                },
+                String::new(),
+                false,
+            ),
             MonitorFailure::PermissionDenied {
                 engine,
                 privilege,
@@ -1359,24 +1961,47 @@ impl ShelluneView {
                         &[("engine", engine.cli_name()), ("privilege", priv_label)],
                     ),
                     detail.clone(),
-                    *privilege == ContainerPrivilege::CurrentUser,
+                    !local && *privilege == ContainerPrivilege::CurrentUser,
                 )
             }
-            MonitorFailure::DaemonUnavailable { engine, detail } => (
-                copy::fill(
-                    ux.container_daemon_unavailable,
-                    &[("engine", engine.cli_name()), ("detail", detail.as_str())],
-                ),
-                String::new(),
-                false,
-            ),
+            MonitorFailure::DaemonUnavailable { engine, detail } => {
+                if local {
+                    (
+                        copy::fill(
+                            ux.local_daemon_unavailable,
+                            &[("engine", engine.cli_name())],
+                        ),
+                        detail.clone(),
+                        false,
+                    )
+                } else {
+                    (
+                        copy::fill(
+                            ux.container_daemon_unavailable,
+                            &[("engine", engine.cli_name()), ("detail", detail.as_str())],
+                        ),
+                        String::new(),
+                        false,
+                    )
+                }
+            }
             MonitorFailure::Transient(reason) => (
-                if polling_stopped {
+                if state.polling_stopped {
                     ux.polling_stopped_title.to_owned()
                 } else {
-                    ux.polling_stopped_hint.to_owned()
+                    copy::fill(
+                        ux.transient_error_title,
+                        &[
+                            ("count", &state.consecutive_failures.to_string()),
+                            ("max", &MAX_CONSECUTIVE_FAILURES.to_string()),
+                        ],
+                    )
                 },
-                reason.clone(),
+                if state.polling_stopped {
+                    format!("{reason}\n{}", ux.polling_stopped_hint)
+                } else {
+                    reason.clone()
+                },
                 false,
             ),
         };
@@ -1409,18 +2034,35 @@ impl ShelluneView {
             }
         }
 
+        let stopped = state.polling_stopped;
         div()
             .flex()
             .flex_col()
+            .flex_none()
             .gap(metrics.scale(spacing::HAIRLINE))
             .p(metrics.scale(spacing::SNUG))
             .rounded(px(radius::MEDIUM))
             .border_1()
-            .border_color(theme::swatch(palette::WARNING))
-            .bg(theme::swatch(palette::WARNING_TINT))
-            .debug_selector(|| "monitor.error".to_owned())
+            .border_color(theme::swatch(if stopped {
+                palette::DANGER
+            } else {
+                palette::WARNING
+            }))
+            .bg(theme::swatch(if stopped {
+                palette::DANGER_TINT
+            } else {
+                palette::WARNING_TINT
+            }))
+            .debug_selector(move || {
+                if stopped {
+                    "monitor.error.stopped".to_owned()
+                } else {
+                    "monitor.error.transient".to_owned()
+                }
+            })
             .child(
                 div()
+                    .debug_selector(|| "monitor.error".to_owned())
                     .whitespace_normal()
                     .text_size(metrics.caption_size())
                     .font_weight(FontWeight::MEDIUM)
@@ -1439,6 +2081,25 @@ impl ShelluneView {
             .child(actions)
     }
 
+    /// The single notice a sub-tab shows above its data: disconnected, or the last
+    /// failure (R3 "only one place").
+    fn monitor_problem(
+        &self,
+        session_id: SessionId,
+        kind: MonitorSourceKind,
+        connected: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let ux = monitor_ux_for(self.workspace.locale());
+        if !connected {
+            return Some(monitor_disconnected_card(ux, metrics));
+        }
+        let state = self.monitor.get(session_id)?;
+        let failure = state.last_error.as_ref()?;
+        Some(self.monitor_error_card(session_id, kind, failure, state, connected, metrics, cx))
+    }
+
     // -----------------------------------------------------------------------
     // Resources Tab (R1)
     // -----------------------------------------------------------------------
@@ -1446,14 +2107,33 @@ impl ShelluneView {
     fn monitor_resources_view(
         &self,
         session_id: SessionId,
+        kind: MonitorSourceKind,
         connected: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
+    ) -> Stateful<Div> {
         let locale = self.workspace.locale();
         let ux = monitor_ux_for(locale);
         let state = self.monitor.get(session_id);
         let mode = state.map(|s| s.resource_view).unwrap_or_default();
+
+        let span = state.and_then(|s| {
+            let history = s.sampler.history();
+            let count = history.len();
+            if count == 0 {
+                return None;
+            }
+            let first = history.front().map_or(0, |p| p.captured_at_ms);
+            let last = history.back().map_or(0, |p| p.captured_at_ms);
+            let span_secs = last.saturating_sub(first) / 1000;
+            Some(copy::fill(
+                ux.trend_span,
+                &[
+                    ("count", &count.to_string()),
+                    ("span", &format_span(span_secs, locale)),
+                ],
+            ))
+        });
 
         let mode_bar = div()
             .flex()
@@ -1464,6 +2144,7 @@ impl ShelluneView {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .p(metrics.scale(spacing::HAIRLINE))
@@ -1494,20 +2175,19 @@ impl ShelluneView {
                         },
                     )),
             )
-            .when_some(
-                state.map(|s| s.sampler.history().len()).filter(|n| *n > 0),
-                |bar, count| {
-                    bar.child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(copy::fill(
-                                ux.trend_samples,
-                                &[("count", &count.to_string())],
-                            )),
-                    )
-                },
-            );
+            .when_some(span, |bar, span| {
+                bar.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_right()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "monitor.resources.span".to_owned())
+                        .child(span),
+                )
+            });
 
         let mut content = div()
             .id("monitor.resources.scroll")
@@ -1522,38 +2202,36 @@ impl ShelluneView {
             .debug_selector(|| "monitor.resources".to_owned())
             .child(mode_bar);
 
-        if !connected {
-            content = content.child(monitor_disconnected_card(ux, metrics));
-        }
-
-        if let Some(st) = state
-            && let Some(failure) = st.last_error.as_ref()
-        {
-            content = content.child(self.monitor_error_card(
-                session_id,
-                failure,
-                st.polling_stopped,
-                connected,
-                metrics,
-                cx,
-            ));
+        if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
+            content = content.child(problem);
         }
 
         let Some(st) = state else {
-            return content;
+            return content.child(monitor_placeholders(3, metrics));
         };
+        let disk_open = st.open_dropdown == Some(MonitorDropdown::DiskMount);
+        let net_open = st.open_dropdown == Some(MonitorDropdown::NetIface);
 
         match mode {
             ResourceViewMode::Overview => {
                 if let Some(snap) = st.latest_resource.as_ref() {
+                    let load_not_applicable = kind == MonitorSourceKind::Local
+                        && !ProcessPlatform::current().has_load_average();
                     content = content
-                        .child(monitor_host_card(&snap.host, locale, ux, metrics))
+                        .child(monitor_host_card(
+                            &snap.host,
+                            load_not_applicable,
+                            locale,
+                            ux,
+                            metrics,
+                        ))
                         .child(monitor_cpu_card(snap.cpu_percent, ux, metrics))
                         .child(monitor_memory_card(snap.memory, snap.swap, ux, metrics))
                         .child(self.monitor_disk_card(
                             session_id,
                             &snap.disks,
                             st.selected_disk_mount.as_deref(),
+                            disk_open,
                             ux,
                             metrics,
                             cx,
@@ -1562,18 +2240,13 @@ impl ShelluneView {
                             session_id,
                             &snap.net,
                             st.selected_net_iface.as_deref(),
+                            net_open,
                             ux,
                             metrics,
                             cx,
                         ));
                 } else if connected && st.last_error.is_none() {
-                    content = content.child(
-                        div()
-                            .p(metrics.scale(spacing::SNUG))
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(ux.loading),
-                    );
+                    content = content.child(monitor_placeholders(3, metrics));
                 }
             }
             ResourceViewMode::Trend => {
@@ -1589,23 +2262,20 @@ impl ShelluneView {
                 } else {
                     let cpu_series = st.cpu_trend();
                     let mem_series = st.memory_trend();
-                    let cpu_cur = cpu_series
-                        .iter()
-                        .rev()
-                        .find_map(|v| *v)
-                        .map(|v| format!("{v:.1}%"))
-                        .unwrap_or_else(|| ux.metric_unavailable.to_owned());
-                    let mem_cur = mem_series
-                        .iter()
-                        .rev()
-                        .find_map(|v| *v)
-                        .map(|v| format!("{v:.1}%"))
-                        .unwrap_or_else(|| ux.metric_unavailable.to_owned());
+                    let cpu_cur = format_percent(
+                        cpu_series.iter().rev().find_map(|v| *v),
+                        ux.metric_unavailable,
+                    );
+                    let mem_cur = format_percent(
+                        mem_series.iter().rev().find_map(|v| *v),
+                        ux.metric_unavailable,
+                    );
 
                     content = content
                         .child(monitor_percent_trend_card(
                             ux.cpu_label,
                             cpu_cur,
+                            ux.trend_scale_percent,
                             cpu_series,
                             theme::swatch(palette::ACCENT),
                             metrics,
@@ -1613,6 +2283,7 @@ impl ShelluneView {
                         .child(monitor_percent_trend_card(
                             ux.memory_label,
                             mem_cur,
+                            ux.trend_scale_percent,
                             mem_series,
                             theme::swatch(palette::POSITIVE),
                             metrics,
@@ -1622,21 +2293,15 @@ impl ShelluneView {
                         && !snap.disks.is_empty()
                     {
                         let disk_series = st.selected_disk_trend();
-                        let disk_cur = disk_series
-                            .iter()
-                            .rev()
-                            .find_map(|v| *v)
-                            .map(|v| format!("{v:.1}%"))
-                            .unwrap_or_else(|| ux.metric_unavailable.to_owned());
-                        let disk_title = format!(
-                            "{} ({})",
-                            ux.disk_label,
-                            st.selected_disk_mount.as_deref().unwrap_or("/")
+                        let disk_cur = format_percent(
+                            disk_series.iter().rev().find_map(|v| *v),
+                            ux.metric_unavailable,
                         );
                         content = content.child(
                             monitor_percent_trend_card(
-                                &disk_title,
+                                ux.disk_label,
                                 disk_cur,
+                                ux.trend_scale_percent,
                                 disk_series,
                                 theme::swatch(palette::WARNING),
                                 metrics,
@@ -1645,6 +2310,7 @@ impl ShelluneView {
                                 session_id,
                                 &snap.disks,
                                 st.selected_disk_mount.as_deref(),
+                                disk_open,
                                 metrics,
                                 cx,
                             )),
@@ -1655,17 +2321,19 @@ impl ShelluneView {
                         && !snap.net.is_empty()
                     {
                         let (rx_series, tx_series) = st.selected_net_trends();
-                        let rx_cur = format_rate(rx_series.iter().rev().find_map(|v| *v));
-                        let tx_cur = format_rate(tx_series.iter().rev().find_map(|v| *v));
-                        let net_title = format!(
-                            "{} ({})",
-                            ux.network_label,
-                            st.selected_net_iface.as_deref().unwrap_or("")
+                        let rx_cur = rate_text(
+                            rx_series.iter().rev().find_map(|v| *v),
+                            ux.metric_unavailable,
+                        );
+                        let tx_cur = rate_text(
+                            tx_series.iter().rev().find_map(|v| *v),
+                            ux.metric_unavailable,
                         );
                         content = content.child(
                             monitor_net_trend_card(
-                                &net_title,
+                                ux.network_label,
                                 format!("{} {rx_cur} · {} {tx_cur}", ux.net_rx, ux.net_tx),
+                                ux,
                                 rx_series,
                                 tx_series,
                                 metrics,
@@ -1674,6 +2342,7 @@ impl ShelluneView {
                                 session_id,
                                 &snap.net,
                                 st.selected_net_iface.as_deref(),
+                                net_open,
                                 metrics,
                                 cx,
                             )),
@@ -1694,7 +2363,7 @@ impl ShelluneView {
         metrics: Metrics,
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> gpui::Stateful<Div> {
+    ) -> Stateful<Div> {
         let mut pill = div()
             .id(id)
             .debug_selector(move || id.to_owned())
@@ -1718,76 +2387,86 @@ impl ShelluneView {
         pill
     }
 
+    /// One dropdown for the mount point: system volumes left out, `/` first, long paths
+    /// truncated with the full path in a tooltip (R2, R3).
     fn monitor_disk_selector(
         &self,
         session_id: SessionId,
-        disks: &[shellune_ssh::monitor::DiskMountUsage],
+        disks: &[DiskMountUsage],
         selected: Option<&str>,
+        open: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut row = div()
+        let ux = monitor_ux_for(self.workspace.locale());
+        let ranked = ranked_disks(disks);
+        let current = selected
+            .map(str::to_owned)
+            .or_else(|| ranked.first().map(|d| d.mount_point.clone()))
+            .unwrap_or_default();
+        let trigger =
+            monitor_dropdown_trigger("monitor.disk.picker", current.clone(), open, metrics)
+                .tooltip(components::tooltip(format!(
+                    "{}: {current}",
+                    ux.disk_picker
+                )))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.monitor_toggle_dropdown(session_id, MonitorDropdown::DiskMount, cx);
+                }));
+        let mut column = div()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
-        for (idx, disk) in disks.iter().enumerate() {
-            let is_selected = selected == Some(disk.mount_point.as_str());
-            let mount = disk.mount_point.clone();
-            let sel = format!("monitor.disk.mount.{idx}");
-            row = row.child(
-                div()
-                    .id(SharedString::from(sel.clone()))
-                    .debug_selector(move || sel.clone())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
-                    .border_1()
-                    .border_color(theme::swatch(if is_selected {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    }))
-                    .bg(theme::swatch(if is_selected {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::CANVAS
-                    }))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(if is_selected {
-                        palette::ACCENT_ON_TINT
-                    } else {
-                        palette::TEXT_SECONDARY
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(trigger);
+        if open {
+            let items = ranked
+                .iter()
+                .enumerate()
+                .map(|(idx, disk)| {
+                    let mount = disk.mount_point.clone();
+                    let label = format!(
+                        "{} · {}",
+                        disk.mount_point,
+                        format_percent(Some(disk.usage_percent), ux.metric_unavailable)
+                    );
+                    let on_pick: MenuPick = Box::new(move |view, cx| {
                         let st = view.monitor.ensure(session_id, &view.monitor_prefs);
                         st.selected_disk_mount = Some(mount.clone());
+                        st.open_dropdown = None;
                         cx.notify();
-                    }))
-                    .child(disk.mount_point.clone()),
-            );
+                    });
+                    (
+                        label,
+                        format!("monitor.disk.mount.{idx}"),
+                        Some(disk.mount_point.as_str()) == selected,
+                        on_pick,
+                    )
+                })
+                .collect();
+            column =
+                column.child(self.monitor_dropdown_menu("monitor.disk.menu", items, metrics, cx));
         }
-        row
+        column
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn monitor_disk_card(
         &self,
         session_id: SessionId,
-        disks: &[shellune_ssh::monitor::DiskMountUsage],
+        disks: &[DiskMountUsage],
         selected: Option<&str>,
-        ux: &copy::monitor_ux::MonitorUxStrings,
+        open: bool,
+        ux: &MonitorUxStrings,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut card = monitor_card(metrics);
+        let ranked = ranked_disks(disks);
         let active = selected
             .and_then(|m| disks.iter().find(|d| d.mount_point == m))
-            .or_else(|| disks.first());
-        let value = active
-            .map(|d| format!("{:.1}%", d.usage_percent))
-            .unwrap_or_else(|| ux.metric_unavailable.to_owned());
-        card = card.child(monitor_card_header(ux.disk_label, value, metrics));
+            .or_else(|| ranked.first().copied());
+        let value = active.map(|d| d.usage_percent);
+        card = card.child(monitor_usage_header(ux.disk_label, value, ux, metrics));
         if disks.is_empty() {
             return card.child(
                 div()
@@ -1796,9 +2475,6 @@ impl ShelluneView {
                     .child(ux.no_disks),
             );
         }
-        if disks.len() > 1 {
-            card = card.child(self.monitor_disk_selector(session_id, disks, selected, metrics, cx));
-        }
         if let Some(d) = active {
             card = card
                 .child(monitor_progress_bar(
@@ -1806,17 +2482,20 @@ impl ShelluneView {
                     theme::swatch(palette::WARNING),
                     metrics,
                 ))
-                .child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(format!(
-                            "{} · {} / {}",
-                            d.mount_point,
-                            format_bytes(d.used_bytes),
-                            format_bytes(d.total_bytes)
-                        )),
-                );
+                .child(monitor_detail_line(
+                    format!(
+                        "{} / {}",
+                        format_bytes(d.used_bytes),
+                        format_bytes(d.total_bytes)
+                    ),
+                    metrics,
+                ));
+        }
+        if ranked.len() > 1 {
+            card = card
+                .child(self.monitor_disk_selector(session_id, disks, selected, open, metrics, cx));
+        } else if let Some(d) = active {
+            card = card.child(monitor_detail_line(d.mount_point.clone(), metrics));
         }
         card
     }
@@ -1824,62 +2503,62 @@ impl ShelluneView {
     fn monitor_net_selector(
         &self,
         session_id: SessionId,
-        ifaces: &[shellune_ssh::monitor::NetInterfaceRate],
+        ifaces: &[NetInterfaceRate],
         selected: Option<&str>,
+        open: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut row = div()
+        let ux = monitor_ux_for(self.workspace.locale());
+        let current = selected
+            .map(str::to_owned)
+            .or_else(|| ifaces.first().map(|n| n.name.clone()))
+            .unwrap_or_default();
+        let trigger =
+            monitor_dropdown_trigger("monitor.net.picker", current.clone(), open, metrics)
+                .tooltip(components::tooltip(format!("{}: {current}", ux.net_picker)))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.monitor_toggle_dropdown(session_id, MonitorDropdown::NetIface, cx);
+                }));
+        let mut column = div()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
-        for (idx, iface) in ifaces.iter().enumerate() {
-            let is_selected = selected == Some(iface.name.as_str());
-            let name = iface.name.clone();
-            let sel = format!("monitor.net.iface.{idx}");
-            row = row.child(
-                div()
-                    .id(SharedString::from(sel.clone()))
-                    .debug_selector(move || sel.clone())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
-                    .border_1()
-                    .border_color(theme::swatch(if is_selected {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    }))
-                    .bg(theme::swatch(if is_selected {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::CANVAS
-                    }))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(if is_selected {
-                        palette::ACCENT_ON_TINT
-                    } else {
-                        palette::TEXT_SECONDARY
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(trigger);
+        if open {
+            let items = ifaces
+                .iter()
+                .enumerate()
+                .map(|(idx, iface)| {
+                    let name = iface.name.clone();
+                    let on_pick: MenuPick = Box::new(move |view, cx| {
                         let st = view.monitor.ensure(session_id, &view.monitor_prefs);
                         st.selected_net_iface = Some(name.clone());
+                        st.open_dropdown = None;
                         cx.notify();
-                    }))
-                    .child(iface.name.clone()),
-            );
+                    });
+                    (
+                        iface.name.clone(),
+                        format!("monitor.net.iface.{idx}"),
+                        Some(iface.name.as_str()) == selected,
+                        on_pick,
+                    )
+                })
+                .collect();
+            column =
+                column.child(self.monitor_dropdown_menu("monitor.net.menu", items, metrics, cx));
         }
-        row
+        column
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn monitor_net_card(
         &self,
         session_id: SessionId,
-        ifaces: &[shellune_ssh::monitor::NetInterfaceRate],
+        ifaces: &[NetInterfaceRate],
         selected: Option<&str>,
-        ux: &copy::monitor_ux::MonitorUxStrings,
+        open: bool,
+        ux: &MonitorUxStrings,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1887,10 +2566,11 @@ impl ShelluneView {
         let active = selected
             .and_then(|n| ifaces.iter().find(|i| i.name == n))
             .or_else(|| ifaces.first());
-        let label_right = active
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| ux.metric_unavailable.to_owned());
-        card = card.child(monitor_card_header(ux.network_label, label_right, metrics));
+        card = card.child(monitor_card_header(
+            ux.network_label,
+            String::new(),
+            metrics,
+        ));
         if ifaces.is_empty() {
             return card.child(
                 div()
@@ -1899,51 +2579,31 @@ impl ShelluneView {
                     .child(ux.no_interfaces),
             );
         }
-        if ifaces.len() > 1 {
-            card = card.child(self.monitor_net_selector(session_id, ifaces, selected, metrics, cx));
-        }
         if let Some(net) = active {
             card = card
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(metrics.caption_size())
-                        .child(
-                            div()
-                                .text_color(theme::swatch(palette::ACCENT))
-                                .child(format!(
-                                    "{} {}",
-                                    ux.net_rx,
-                                    format_rate(net.rx_bytes_per_sec)
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme::swatch(palette::POSITIVE))
-                                .child(format!(
-                                    "{} {}",
-                                    ux.net_tx,
-                                    format_rate(net.tx_bytes_per_sec)
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(format!(
-                            "{}: {} {} · {} {}",
-                            ux.net_total,
-                            ux.net_rx,
-                            format_bytes(net.rx_bytes_total),
-                            ux.net_tx,
-                            format_bytes(net.tx_bytes_total)
-                        )),
-                );
+                .child(monitor_kv_row(
+                    ux.net_rx,
+                    rate_text(net.rx_bytes_per_sec, ux.metric_unavailable),
+                    metrics,
+                ))
+                .child(monitor_kv_row(
+                    ux.net_tx,
+                    rate_text(net.tx_bytes_per_sec, ux.metric_unavailable),
+                    metrics,
+                ))
+                .child(monitor_detail_line(
+                    format!(
+                        "{}: {} {} · {} {}",
+                        ux.net_total,
+                        ux.net_rx,
+                        format_bytes(net.rx_bytes_total),
+                        ux.net_tx,
+                        format_bytes(net.tx_bytes_total)
+                    ),
+                    metrics,
+                ));
         }
-        card
+        card.child(self.monitor_net_selector(session_id, ifaces, selected, open, metrics, cx))
     }
 
     // -----------------------------------------------------------------------
@@ -1953,6 +2613,7 @@ impl ShelluneView {
     fn monitor_processes_view(
         &self,
         session_id: SessionId,
+        kind: MonitorSourceKind,
         connected: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
@@ -1961,60 +2622,7 @@ impl ShelluneView {
         let state = self.monitor.get(session_id);
         let sort_key = state.map(|s| s.process_sort_key).unwrap_or_default();
         let sort_desc = state.is_none_or(|s| s.process_sort_desc);
-        let selected_pid = state.and_then(|s| s.selected_pid);
-        let action_busy = state.is_some_and(|s| s.process_action_busy);
-
-        let mut sort_bar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
-        for key in ProcessSortKey::ALL {
-            let active = key == sort_key;
-            let arrow = if active {
-                if sort_desc { " ↓" } else { " ↑" }
-            } else {
-                ""
-            };
-            let label = match key {
-                ProcessSortKey::Cpu => ux.sort_cpu,
-                ProcessSortKey::Mem => ux.sort_mem,
-                ProcessSortKey::Pid => ux.sort_pid,
-                ProcessSortKey::Name => ux.sort_name,
-            };
-            let sel = format!("monitor.processes.sort.{}", key.id());
-            sort_bar = sort_bar.child(
-                div()
-                    .id(SharedString::from(sel.clone()))
-                    .debug_selector(move || sel.clone())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
-                    .bg(theme::swatch(if active {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::CANVAS
-                    }))
-                    .text_size(metrics.caption_size())
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(theme::swatch(if active {
-                        palette::ACCENT_ON_TINT
-                    } else {
-                        palette::TEXT_SECONDARY
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                        st.toggle_process_sort(key);
-                        cx.notify();
-                    }))
-                    .child(format!("{label}{arrow}")),
-            );
-        }
+        let narrow = self.monitor_is_narrow(metrics);
 
         let mut root = div()
             .flex()
@@ -2035,275 +2643,481 @@ impl ShelluneView {
             );
         }
 
-        root = root.child(sort_bar);
-
-        if !connected {
-            root = root.child(monitor_disconnected_card(ux, metrics));
+        if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
+            root = root.child(problem);
         }
 
-        if let Some(st) = state {
-            if let Some(failure) = st.last_error.as_ref() {
-                root = root.child(self.monitor_error_card(
+        let Some(st) = state else {
+            return root.child(monitor_placeholders(6, metrics));
+        };
+        if let Some((tone, msg)) = st.process_notice.as_ref() {
+            root = root.child(monitor_notice_strip(*tone, msg, metrics));
+        }
+
+        let filtered = st.filtered_processes();
+        let total = st.processes.len();
+        let shown = filtered.len();
+        let capped = shown > MAX_PROCESS_ROWS;
+        let count_line = if capped {
+            copy::fill(
+                ux.process_cap,
+                &[
+                    ("shown", &MAX_PROCESS_ROWS.to_string()),
+                    ("total", &shown.to_string()),
+                ],
+            )
+        } else {
+            copy::fill(
+                ux.process_count,
+                &[("shown", &shown.to_string()), ("total", &total.to_string())],
+            )
+        };
+        root = root.child(
+            div()
+                .flex_none()
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .debug_selector(move || {
+                    if capped {
+                        "monitor.processes.cap".to_owned()
+                    } else {
+                        "monitor.processes.count".to_owned()
+                    }
+                })
+                .child(count_line),
+        );
+
+        root = root.child(
+            self.monitor_process_header(session_id, sort_key, sort_desc, narrow, metrics, cx),
+        );
+
+        let mut list = div()
+            .id("monitor.processes.list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .debug_selector(|| "monitor.processes.list".to_owned());
+
+        if filtered.is_empty() {
+            if total == 0 && st.last_error.is_none() && connected {
+                list = list.child(monitor_placeholders(6, metrics));
+            } else {
+                list = list.child(monitor_empty_row(ux.process_empty, metrics));
+            }
+        } else {
+            let selected_pid = st.selected_pid;
+            let actions_open = st.open_dropdown == Some(MonitorDropdown::ProcessActions);
+            let can_act = connected && !st.process_action_busy;
+            for proc in filtered.into_iter().take(MAX_PROCESS_ROWS) {
+                let is_selected = selected_pid == Some(proc.pid);
+                list = list.child(self.monitor_process_row(
                     session_id,
-                    failure,
-                    st.polling_stopped,
-                    connected,
+                    proc,
+                    is_selected,
+                    narrow,
+                    metrics,
+                    cx,
+                ));
+                if is_selected {
+                    list = list.child(self.monitor_process_details(
+                        session_id,
+                        kind,
+                        proc,
+                        can_act,
+                        actions_open,
+                        metrics,
+                        cx,
+                    ));
+                }
+            }
+        }
+
+        root.child(list)
+    }
+
+    fn monitor_process_header(
+        &self,
+        session_id: SessionId,
+        sort_key: ProcessSortKey,
+        sort_desc: bool,
+        narrow: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let column = |key: Option<ProcessSortKey>,
+                      label: &'static str,
+                      width: Option<f32>,
+                      right: bool|
+         -> AnyElement {
+            let active = key == Some(sort_key);
+            let arrow = if active {
+                if sort_desc { " ↓" } else { " ↑" }
+            } else {
+                ""
+            };
+            let mut cell = div()
+                .truncate()
+                .text_size(metrics.caption_size())
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(theme::swatch(if active {
+                    palette::TEXT_PRIMARY
+                } else {
+                    palette::TEXT_MUTED
+                }))
+                .child(format!("{label}{arrow}"));
+            cell = match width {
+                Some(w) => cell.flex_none().w(metrics.scale(w)),
+                None => cell.flex_1().min_w_0(),
+            };
+            if right {
+                cell = cell.text_right();
+            }
+            match key {
+                Some(key) => {
+                    let sel = format!("monitor.processes.sort.{}", key.id());
+                    cell.id(SharedString::from(sel.clone()))
+                        .debug_selector(move || sel.clone())
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::swatch(palette::TEXT_PRIMARY)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                            st.toggle_process_sort(key);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+                None => cell.into_any_element(),
+            }
+        };
+        let mut cells = vec![
+            column(
+                Some(ProcessSortKey::Pid),
+                ux.sort_pid,
+                Some(COL_PID_WIDTH),
+                true,
+            ),
+            column(Some(ProcessSortKey::Name), ux.sort_name, None, false),
+        ];
+        if !narrow {
+            cells.push(column(None, ux.sort_user, Some(COL_USER_WIDTH), false));
+        }
+        cells.push(column(
+            Some(ProcessSortKey::Cpu),
+            ux.sort_cpu,
+            Some(COL_PCT_WIDTH),
+            true,
+        ));
+        cells.push(column(
+            Some(ProcessSortKey::Mem),
+            ux.sort_mem,
+            Some(COL_PCT_WIDTH),
+            true,
+        ));
+        if !narrow {
+            cells.push(column(None, ux.sort_rss, Some(COL_RSS_WIDTH), true));
+        }
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::TIGHT))
+            .pb(metrics.scale(spacing::HAIRLINE))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "monitor.processes.header".to_owned())
+            .children(cells)
+    }
+
+    fn monitor_process_row(
+        &self,
+        session_id: SessionId,
+        proc: &ProcessEntry,
+        is_selected: bool,
+        narrow: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let pid = proc.pid;
+        let number = |text: String, width: f32| {
+            div()
+                .flex_none()
+                .w(metrics.scale(width))
+                .truncate()
+                .text_right()
+                .font_family(crate::app::terminal::monospace_family())
+                .child(text)
+        };
+        let user = if proc.user.trim().is_empty() {
+            ux.metric_unavailable.to_owned()
+        } else {
+            proc.user.clone()
+        };
+        let rss = proc.rss_kib.map_or_else(
+            || ux.metric_unavailable.to_owned(),
+            |kib| format_bytes(kib.saturating_mul(1024)),
+        );
+        let mut row = div()
+            .id(SharedString::from(format!("monitor.process.{pid}")))
+            .debug_selector(move || format!("monitor.process.{pid}"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::SMALL))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .cursor_pointer()
+            .when(is_selected, |row| {
+                row.bg(theme::swatch(palette::ACCENT_TINT))
+                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+            })
+            .when(!is_selected, |row| {
+                row.hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+            })
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                st.selected_pid = if st.selected_pid == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
+                if st.open_dropdown == Some(MonitorDropdown::ProcessActions) {
+                    st.open_dropdown = None;
+                }
+                cx.notify();
+            }))
+            .child(number(pid.to_string(), COL_PID_WIDTH))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::swatch(if is_selected {
+                        palette::ACCENT_ON_TINT
+                    } else {
+                        palette::TEXT_PRIMARY
+                    }))
+                    .child(proc.command.clone()),
+            );
+        if !narrow {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .w(metrics.scale(COL_USER_WIDTH))
+                    .truncate()
+                    .child(user),
+            );
+        }
+        row = row
+            .child(number(
+                format_percent(proc.cpu_percent, ux.metric_unavailable),
+                COL_PCT_WIDTH,
+            ))
+            .child(number(
+                format_percent(proc.mem_percent, ux.metric_unavailable),
+                COL_PCT_WIDTH,
+            ));
+        if !narrow {
+            row = row.child(number(rss, COL_RSS_WIDTH));
+        }
+        row
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn monitor_process_details(
+        &self,
+        session_id: SessionId,
+        kind: MonitorSourceKind,
+        proc: &ProcessEntry,
+        can_act: bool,
+        actions_open: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let pid = proc.pid;
+        let placeholder = ux.metric_unavailable;
+        let text_or = |value: &str| {
+            if value.trim().is_empty() {
+                placeholder.to_owned()
+            } else {
+                value.to_owned()
+            }
+        };
+        let pairs: Vec<(&str, String)> = vec![
+            (ux.process_pid, pid.to_string()),
+            (
+                ux.process_ppid,
+                proc.ppid
+                    .map_or_else(|| placeholder.to_owned(), |p| p.to_string()),
+            ),
+            (ux.process_user, text_or(&proc.user)),
+            (ux.process_state, text_or(&proc.state)),
+            (
+                ux.process_cpu,
+                format_percent(proc.cpu_percent, placeholder),
+            ),
+            (
+                ux.process_mem,
+                format_percent(proc.mem_percent, placeholder),
+            ),
+            (
+                ux.process_rss,
+                proc.rss_kib.map_or_else(
+                    || placeholder.to_owned(),
+                    |kib| format_bytes(kib.saturating_mul(1024)),
+                ),
+            ),
+            (
+                ux.process_elapsed,
+                proc.elapsed
+                    .clone()
+                    .unwrap_or_else(|| placeholder.to_owned()),
+            ),
+        ];
+        let mut grid = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .debug_selector(|| "monitor.process.details".to_owned());
+        for (key, value) in pairs {
+            grid = grid.child(monitor_kv_row(key, value, metrics));
+        }
+
+        let command_line = proc.command_line.clone();
+        let cmd_for_copy = command_line.clone();
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(
+                components::compact_button(ux.copy_pid, Variant::Secondary, metrics)
+                    .id(SharedString::from(format!(
+                        "monitor.process.copy_pid.{pid}"
+                    )))
+                    .debug_selector(|| "monitor.process.copy_pid".to_owned())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(pid.to_string()));
+                        view.mark_copied_feedback("monitor.pid", cx);
+                    })),
+            )
+            .child(
+                components::compact_button(ux.copy_command, Variant::Secondary, metrics)
+                    .id(SharedString::from(format!(
+                        "monitor.process.copy_cmd.{pid}"
+                    )))
+                    .debug_selector(|| "monitor.process.copy_cmd".to_owned())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cmd_for_copy.clone()));
+                        view.mark_copied_feedback("monitor.cmd", cx);
+                    })),
+            );
+
+        let available = process_actions_for(kind);
+        let mut menu = None;
+        if let [only] = available {
+            // A platform with a single action (Windows: End process) shows it directly.
+            let action = *only;
+            let selector = process_action_selector(action);
+            let entry = proc.clone();
+            let debug = selector.clone();
+            let button = components::compact_button(
+                process_action_label(action, ux),
+                Variant::Danger,
+                metrics,
+            )
+            .id(SharedString::from(format!("{selector}.{pid}")))
+            .debug_selector(move || debug.clone());
+            let button = if can_act {
+                button.on_click(cx.listener(move |view, _, _, cx| {
+                    view.monitor_request_process_action(session_id, &entry, action, cx);
+                }))
+            } else {
+                button.opacity(0.45).cursor_default()
+            };
+            actions = actions.child(button);
+        } else {
+            let trigger = monitor_dropdown_trigger(
+                "monitor.process.actions",
+                ux.send_signal.to_owned(),
+                actions_open,
+                metrics,
+            );
+            // The menu opens even while actions are unavailable, so the platform's signals
+            // stay discoverable; its rows only act on a live session (R2).
+            let trigger = trigger
+                .when(!can_act, |trigger| trigger.opacity(0.6))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.monitor_toggle_dropdown(session_id, MonitorDropdown::ProcessActions, cx);
+                }));
+            actions = actions.child(trigger);
+            if actions_open {
+                let items = available
+                    .iter()
+                    .map(|&action| {
+                        let entry = proc.clone();
+                        let on_pick: MenuPick = Box::new(move |view, cx| {
+                            view.monitor_request_process_action(session_id, &entry, action, cx);
+                        });
+                        (
+                            process_action_label(action, ux),
+                            process_action_selector(action),
+                            false,
+                            on_pick,
+                        )
+                    })
+                    .collect();
+                menu = Some(self.monitor_dropdown_menu(
+                    "monitor.process.actions.menu",
+                    items,
                     metrics,
                     cx,
                 ));
             }
-            if let Some((tone, msg)) = st.process_notice.as_ref() {
-                root = root.child(monitor_notice_strip(*tone, msg, metrics));
-            }
-
-            let filtered = st.filtered_processes();
-            let total = st.processes.len();
-            let shown = filtered.len();
-            root = root.child(
-                div()
-                    .flex_none()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(copy::fill(
-                        ux.process_count,
-                        &[("shown", &shown.to_string()), ("total", &total.to_string())],
-                    )),
-            );
-
-            let mut list = div()
-                .id("monitor.processes.list")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_y_scroll()
-                .gap(metrics.scale(spacing::HAIRLINE));
-
-            if filtered.is_empty() {
-                list = list.child(
-                    div()
-                        .py(metrics.scale(spacing::BASE))
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(if st.in_flight && total == 0 {
-                            ux.loading
-                        } else {
-                            ux.process_empty
-                        }),
-                );
-            } else {
-                for proc in filtered.into_iter().take(200) {
-                    let pid = proc.pid;
-                    let is_selected = selected_pid == Some(pid);
-                    let cpu_text = proc
-                        .cpu_percent
-                        .map(|v| format!("{v:.1}%"))
-                        .unwrap_or_else(|| "—".to_owned());
-                    let mem_text = proc
-                        .mem_percent
-                        .map(|v| format!("{v:.1}%"))
-                        .unwrap_or_else(|| "—".to_owned());
-                    let cmd_line = proc.command_line.clone();
-                    let cmd_for_copy = cmd_line.clone();
-                    let cmd_for_kill = cmd_line.clone();
-
-                    let mut card = div()
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .p(metrics.scale(spacing::TIGHT))
-                        .rounded(px(radius::SMALL))
-                        .border_1()
-                        .border_color(theme::swatch(if is_selected {
-                            palette::ACCENT
-                        } else {
-                            palette::BORDER
-                        }))
-                        .bg(theme::swatch(if is_selected {
-                            palette::ACCENT_TINT
-                        } else {
-                            palette::CANVAS
-                        }))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("monitor.process.{pid}")))
-                                .debug_selector(move || format!("monitor.process.{pid}"))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(metrics.scale(spacing::TIGHT))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                                    st.selected_pid = if st.selected_pid == Some(pid) {
-                                        None
-                                    } else {
-                                        Some(pid)
-                                    };
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap(metrics.scale(spacing::TIGHT))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(metrics.caption_size())
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                                .child(pid.to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(metrics.caption_size())
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                                .child(proc.command.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .gap(metrics.scale(spacing::TIGHT))
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                                        .child(cpu_text)
-                                        .child(mem_text),
-                                ),
-                        );
-
-                    if is_selected {
-                        let rss_text = proc
-                            .rss_kib
-                            .map(|kib| format_bytes(kib.saturating_mul(1024)))
-                            .unwrap_or_else(|| ux.metric_unavailable.to_owned());
-                        let meta = format!(
-                            "{}: {} · {}: {} · {}: {} · {}: {}",
-                            ux.process_user,
-                            proc.user,
-                            ux.process_state,
-                            proc.state,
-                            ux.process_rss,
-                            rss_text,
-                            ux.process_elapsed,
-                            proc.elapsed.as_deref().unwrap_or("—")
-                        );
-                        let can_act = connected && !action_busy;
-                        let mut signal_row = div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .child(
-                                components::compact_button(
-                                    ux.copy_pid,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id(SharedString::from(format!(
-                                    "monitor.process.copy_pid.{pid}"
-                                )))
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            pid.to_string(),
-                                        ));
-                                        view.mark_copied_feedback("monitor.pid", cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                components::compact_button(
-                                    ux.copy_command,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id(SharedString::from(format!(
-                                    "monitor.process.copy_cmd.{pid}"
-                                )))
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            cmd_for_copy.clone(),
-                                        ));
-                                        view.mark_copied_feedback("monitor.cmd", cx);
-                                    },
-                                )),
-                            );
-
-                        for sig in [
-                            ProcessSignal::Term,
-                            ProcessSignal::Hup,
-                            ProcessSignal::Stop,
-                            ProcessSignal::Cont,
-                            ProcessSignal::Kill,
-                        ] {
-                            let variant = if sig == ProcessSignal::Kill {
-                                Variant::Danger
-                            } else {
-                                Variant::Secondary
-                            };
-                            let cmd_clone = cmd_for_kill.clone();
-                            let sel =
-                                format!("monitor.process.sig.{}", sig.name().to_ascii_lowercase());
-                            let mut btn = components::compact_button(sig.name(), variant, metrics)
-                                .id(SharedString::from(format!("{sel}.{pid}")))
-                                .debug_selector(move || sel.clone());
-                            if can_act {
-                                btn = btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    view.monitor_request_process_signal(
-                                        session_id,
-                                        pid,
-                                        cmd_clone.clone(),
-                                        sig,
-                                        cx,
-                                    );
-                                }));
-                            } else {
-                                btn = btn.opacity(0.45).cursor_default();
-                            }
-                            signal_row = signal_row.child(btn);
-                        }
-
-                        card = card
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(meta),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .p(metrics.scale(spacing::HAIRLINE))
-                                    .rounded(px(radius::SMALL))
-                                    .bg(theme::swatch(palette::SURFACE))
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(cmd_line),
-                            )
-                            .child(signal_row);
-                    }
-
-                    list = list.child(card);
-                }
-            }
-
-            root = root.child(list);
         }
 
-        root
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(metrics.scale(spacing::TIGHT))
+            .mx(metrics.scale(spacing::HAIRLINE))
+            .mb(metrics.scale(spacing::HAIRLINE))
+            .p(metrics.scale(spacing::SNUG))
+            .rounded(px(radius::SMALL))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::CANVAS))
+            .child(grid)
+            .child(
+                div()
+                    .whitespace_normal()
+                    .p(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .bg(theme::swatch(palette::SURFACE))
+                    .text_size(metrics.caption_size())
+                    .font_family(crate::app::terminal::monospace_family())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "monitor.process.cmdline".to_owned())
+                    .child(command_line),
+            )
+            .child(actions)
+            .children(menu)
     }
 
     // -----------------------------------------------------------------------
@@ -2313,6 +3127,7 @@ impl ShelluneView {
     fn monitor_containers_view(
         &self,
         session_id: SessionId,
+        kind: MonitorSourceKind,
         connected: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
@@ -2323,8 +3138,9 @@ impl ShelluneView {
         let privilege = state.map(|s| s.privilege).unwrap_or_default();
         let sub_tab = state.map(|s| s.container_sub_tab).unwrap_or_default();
         let action_busy = state.is_some_and(|s| s.container_action_busy);
+        let local = kind == MonitorSourceKind::Local;
 
-        let engine_bar = div()
+        let mut engine_bar = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -2362,10 +3178,13 @@ impl ShelluneView {
                         metrics,
                         cx,
                     )),
-            )
-            .child(
+            );
+        // This machine always runs the engine as the current user: no sudo (R2).
+        if !local {
+            engine_bar = engine_bar.child(
                 div()
                     .id("monitor.containers.priv.group")
+                    .debug_selector(|| "monitor.containers.priv.group".to_owned())
                     .flex()
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
@@ -2389,6 +3208,7 @@ impl ShelluneView {
                         cx,
                     )),
             );
+        }
 
         let mut sub_bar = div()
             .flex()
@@ -2458,24 +3278,14 @@ impl ShelluneView {
             );
         }
 
-        if !connected {
-            root = root.child(monitor_disconnected_card(ux, metrics));
+        if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
+            root = root.child(problem);
         }
 
         let Some(st) = state else {
-            return root;
+            return root.child(monitor_placeholders(3, metrics));
         };
 
-        if let Some(failure) = st.last_error.as_ref() {
-            root = root.child(self.monitor_error_card(
-                session_id,
-                failure,
-                st.polling_stopped,
-                connected,
-                metrics,
-                cx,
-            ));
-        }
         if let Some((tone, msg)) = st.container_notice.as_ref() {
             root = root.child(monitor_notice_strip(*tone, msg, metrics));
         }
@@ -2492,13 +3302,7 @@ impl ShelluneView {
 
         let Some(overview) = st.container_overview.as_ref() else {
             if connected && st.last_error.is_none() {
-                list = list.child(
-                    div()
-                        .py(metrics.scale(spacing::BASE))
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(ux.loading),
-                );
+                list = list.child(monitor_placeholders(3, metrics));
             }
             return root.child(list);
         };
@@ -2512,268 +3316,210 @@ impl ShelluneView {
                 let items = st.filtered_containers();
                 if items.is_empty() {
                     list = list.child(monitor_empty_row(ux.container_empty, metrics));
-                } else {
-                    for item in items {
-                        let running = item.state == "running";
-                        let cid = item.id.clone();
-                        let cname = if item.name.is_empty() {
-                            item.id.clone()
-                        } else {
-                            item.name.clone()
-                        };
-                        let mut actions = div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(metrics.scale(spacing::HAIRLINE));
+                }
+                for item in items {
+                    let running = item.state == "running";
+                    let cid = item.id.clone();
+                    let cname = if item.name.is_empty() {
+                        item.id.clone()
+                    } else {
+                        item.name.clone()
+                    };
+                    let mut actions = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HAIRLINE));
 
-                        let logs_cid = cid.clone();
-                        let shell_cid = cid.clone();
+                    let mut terminal_actions = vec![(true, ux.action_logs, "logs")];
+                    if running {
+                        terminal_actions.push((false, ux.action_shell, "shell"));
+                    }
+                    for (logs, label, tag) in terminal_actions {
+                        let open_cid = cid.clone();
+                        let open_name = cname.clone();
                         actions = actions.child(
-                            components::compact_button(ux.action_logs, Variant::Secondary, metrics)
-                                .id(SharedString::from(format!("monitor.ctr.logs.{cid}")))
+                            components::compact_button(label, Variant::Secondary, metrics)
+                                .id(SharedString::from(format!("monitor.ctr.{tag}.{cid}")))
+                                .debug_selector(move || format!("monitor.ctr.{tag}"))
                                 .when(!connected, |b| b.opacity(0.45).cursor_default())
                                 .when(connected, |b| {
                                     b.on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Ok(cmd) = container_logs_command(
+                                        view.monitor_open_container_command(
+                                            session_id,
                                             engine,
                                             active_priv,
-                                            &logs_cid,
-                                            200,
-                                            true,
-                                        ) {
-                                            view.monitor_send_terminal_command(session_id, cmd, cx);
-                                        }
+                                            &open_cid,
+                                            &open_name,
+                                            logs,
+                                            cx,
+                                        );
                                     }))
                                 }),
-                        );
-                        if running {
-                            actions = actions.child(
-                                components::compact_button(
-                                    ux.action_shell,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id(SharedString::from(format!("monitor.ctr.shell.{cid}")))
-                                .when(!connected, |b| b.opacity(0.45).cursor_default())
-                                .when(connected, |b| {
-                                    b.on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Ok(cmd) = container_shell_command(
-                                            engine,
-                                            active_priv,
-                                            &shell_cid,
-                                            None,
-                                        ) {
-                                            view.monitor_send_terminal_command(session_id, cmd, cx);
-                                        }
-                                    }))
-                                }),
-                            );
-                        }
-
-                        let lifecycle: Vec<(ContainerAction, &'static str, Variant)> = if running {
-                            vec![
-                                (ContainerAction::Stop, ux.action_stop, Variant::Secondary),
-                                (
-                                    ContainerAction::Restart,
-                                    ux.action_restart,
-                                    Variant::Secondary,
-                                ),
-                                (
-                                    ContainerAction::ForceStop,
-                                    ux.action_force_stop,
-                                    Variant::Danger,
-                                ),
-                                (ContainerAction::Remove, ux.action_remove, Variant::Danger),
-                            ]
-                        } else {
-                            vec![
-                                (ContainerAction::Start, ux.action_start, Variant::Secondary),
-                                (ContainerAction::Remove, ux.action_remove, Variant::Danger),
-                            ]
-                        };
-
-                        for (act, label, variant) in lifecycle {
-                            let act_cid = cid.clone();
-                            let act_cname = cname.clone();
-                            let act_tag = format!("{act:?}").to_ascii_lowercase();
-                            let mut btn = components::compact_button(label, variant, metrics)
-                                .id(SharedString::from(format!("monitor.ctr.{act_tag}.{cid}")))
-                                .debug_selector(move || format!("monitor.ctr.{act_tag}"));
-                            if can_act {
-                                btn = btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    view.monitor_request_container_action(
-                                        session_id,
-                                        engine,
-                                        active_priv,
-                                        act,
-                                        act_cid.clone(),
-                                        act_cname.clone(),
-                                        cx,
-                                    );
-                                }));
-                            } else {
-                                btn = btn.opacity(0.45).cursor_default();
-                            }
-                            actions = actions.child(btn);
-                        }
-
-                        list = list.child(
-                            monitor_card(metrics)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(metrics.scale(spacing::TIGHT))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(metrics.caption_size())
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                                .child(cname),
-                                        )
-                                        .child(components::tag(item.state.clone(), metrics)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                                        .child(format!("{} · {}", item.image, item.status)),
-                                )
-                                .when(!item.ports.is_empty(), |card| {
-                                    card.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(metrics.caption_size())
-                                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                                            .child(item.ports.clone()),
-                                    )
-                                })
-                                .child(actions),
                         );
                     }
+
+                    let lifecycle: Vec<(ContainerAction, &'static str, Variant)> = if running {
+                        vec![
+                            (ContainerAction::Stop, ux.action_stop, Variant::Secondary),
+                            (
+                                ContainerAction::Restart,
+                                ux.action_restart,
+                                Variant::Secondary,
+                            ),
+                            (
+                                ContainerAction::ForceStop,
+                                ux.action_force_stop,
+                                Variant::Danger,
+                            ),
+                            (ContainerAction::Remove, ux.action_remove, Variant::Danger),
+                        ]
+                    } else {
+                        vec![
+                            (ContainerAction::Start, ux.action_start, Variant::Secondary),
+                            (ContainerAction::Remove, ux.action_remove, Variant::Danger),
+                        ]
+                    };
+
+                    for (act, label, variant) in lifecycle {
+                        let act_cid = cid.clone();
+                        let act_cname = cname.clone();
+                        let act_tag = format!("{act:?}").to_ascii_lowercase();
+                        let mut btn = components::compact_button(label, variant, metrics)
+                            .id(SharedString::from(format!("monitor.ctr.{act_tag}.{cid}")))
+                            .debug_selector(move || format!("monitor.ctr.{act_tag}"));
+                        if can_act {
+                            btn = btn.on_click(cx.listener(move |view, _, _, cx| {
+                                view.monitor_request_container_action(
+                                    session_id,
+                                    engine,
+                                    active_priv,
+                                    act,
+                                    act_cid.clone(),
+                                    act_cname.clone(),
+                                    cx,
+                                );
+                            }));
+                        } else {
+                            btn = btn.opacity(0.45).cursor_default();
+                        }
+                        actions = actions.child(btn);
+                    }
+
+                    list = list.child(
+                        monitor_card(metrics)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(metrics.caption_size())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                            .child(cname),
+                                    )
+                                    .child(components::tag(item.state.clone(), metrics)),
+                            )
+                            .child(monitor_detail_line(
+                                format!("{} · {}", item.image, item.status),
+                                metrics,
+                            ))
+                            .when(!item.ports.is_empty(), |card| {
+                                card.child(monitor_detail_line(item.ports.clone(), metrics))
+                            })
+                            .child(actions),
+                    );
                 }
             }
             ContainerSubTab::Images => {
                 let items = st.filtered_images();
                 if items.is_empty() {
                     list = list.child(monitor_empty_row(ux.container_empty, metrics));
-                } else {
-                    for img in items {
-                        let reference = format!("{}:{}", img.repository, img.tag);
-                        let img_id = img.id.clone();
-                        let ref_clone = reference.clone();
-                        let mut remove_btn =
-                            components::compact_button(ux.action_remove, Variant::Danger, metrics)
-                                .id(SharedString::from(format!("monitor.img.remove.{img_id}")));
-                        if can_act {
-                            remove_btn = remove_btn.on_click(cx.listener(move |view, _, _, cx| {
-                                let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                                st.pending_confirm = Some(MonitorConfirm::ImageRemove {
-                                    engine,
-                                    privilege: active_priv,
-                                    id: img_id.clone(),
-                                    reference: ref_clone.clone(),
-                                });
-                                cx.notify();
-                            }));
-                        } else {
-                            remove_btn = remove_btn.opacity(0.45).cursor_default();
-                        }
-                        list = list.child(
-                            monitor_card(metrics)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(metrics.scale(spacing::TIGHT))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(metrics.caption_size())
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                                .child(reference),
-                                        )
-                                        .child(remove_btn),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                                        .child(format!(
-                                            "{} · {} · {}",
-                                            img.id, img.size, img.created
-                                        )),
-                                ),
-                        );
+                }
+                for img in items {
+                    let reference = format!("{}:{}", img.repository, img.tag);
+                    let img_id = img.id.clone();
+                    let ref_clone = reference.clone();
+                    let mut remove_btn =
+                        components::compact_button(ux.action_remove, Variant::Danger, metrics)
+                            .id(SharedString::from(format!("monitor.img.remove.{img_id}")));
+                    if can_act {
+                        remove_btn = remove_btn.on_click(cx.listener(move |view, _, _, cx| {
+                            let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                            st.pending_confirm = Some(MonitorConfirm::ImageRemove {
+                                engine,
+                                privilege: active_priv,
+                                id: img_id.clone(),
+                                reference: ref_clone.clone(),
+                            });
+                            cx.notify();
+                        }));
+                    } else {
+                        remove_btn = remove_btn.opacity(0.45).cursor_default();
                     }
+                    list = list.child(
+                        monitor_card(metrics)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(metrics.caption_size())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                            .child(reference),
+                                    )
+                                    .child(remove_btn),
+                            )
+                            .child(monitor_detail_line(
+                                format!("{} · {} · {}", img.id, img.size, img.created),
+                                metrics,
+                            )),
+                    );
                 }
             }
             ContainerSubTab::Networks => {
                 let items = st.filtered_networks();
                 if items.is_empty() {
                     list = list.child(monitor_empty_row(ux.container_empty, metrics));
-                } else {
-                    for net in items {
-                        list = list.child(
-                            monitor_card(metrics)
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(metrics.caption_size())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                        .child(net.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                                        .child(format!(
-                                            "{} · {} · {}",
-                                            net.driver, net.scope, net.id
-                                        )),
-                                ),
-                        );
-                    }
+                }
+                for net in items {
+                    list = list.child(
+                        monitor_card(metrics)
+                            .child(monitor_title_line(net.name.clone(), metrics))
+                            .child(monitor_detail_line(
+                                format!("{} · {} · {}", net.driver, net.scope, net.id),
+                                metrics,
+                            )),
+                    );
                 }
             }
             ContainerSubTab::Volumes => {
                 let items = st.filtered_volumes();
                 if items.is_empty() {
                     list = list.child(monitor_empty_row(ux.container_empty, metrics));
-                } else {
-                    for vol in items {
-                        list = list.child(
-                            monitor_card(metrics)
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(metrics.caption_size())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                        .child(vol.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                                        .child(format!("{} · {}", vol.driver, vol.mountpoint)),
-                                ),
-                        );
-                    }
+                }
+                for vol in items {
+                    list = list.child(
+                        monitor_card(metrics)
+                            .child(monitor_title_line(vol.name.clone(), metrics))
+                            .child(monitor_detail_line(
+                                format!("{} · {}", vol.driver, vol.mountpoint),
+                                metrics,
+                            )),
+                    );
                 }
             }
         }
@@ -2791,32 +3537,9 @@ impl ShelluneView {
         selector: &'static str,
         metrics: Metrics,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        div()
-            .id(selector)
-            .debug_selector(move || selector.to_owned())
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HAIRLINE))
-            .rounded(px(radius::SMALL))
-            .border_1()
-            .border_color(theme::swatch(if active {
-                palette::ACCENT
-            } else {
-                palette::BORDER
-            }))
-            .bg(theme::swatch(if active {
-                palette::ACCENT_TINT
-            } else {
-                palette::CANVAS
-            }))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(if active {
-                palette::ACCENT_ON_TINT
-            } else {
-                palette::TEXT_SECONDARY
-            }))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _, _, cx| {
+    ) -> Stateful<Div> {
+        monitor_chip(selector, label, active, metrics).on_click(cx.listener(
+            move |view, _, _, cx| {
                 let st = view.monitor.ensure(session_id, &view.monitor_prefs);
                 if st.engine_pref != pref {
                     st.engine_pref = pref;
@@ -2824,8 +3547,8 @@ impl ShelluneView {
                     view.monitor_sync_polling(true, cx);
                     cx.notify();
                 }
-            }))
-            .child(label)
+            },
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2838,32 +3561,9 @@ impl ShelluneView {
         selector: &'static str,
         metrics: Metrics,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        div()
-            .id(selector)
-            .debug_selector(move || selector.to_owned())
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HAIRLINE))
-            .rounded(px(radius::SMALL))
-            .border_1()
-            .border_color(theme::swatch(if active {
-                palette::ACCENT
-            } else {
-                palette::BORDER
-            }))
-            .bg(theme::swatch(if active {
-                palette::ACCENT_TINT
-            } else {
-                palette::CANVAS
-            }))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(if active {
-                palette::ACCENT_ON_TINT
-            } else {
-                palette::TEXT_SECONDARY
-            }))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _, _, cx| {
+    ) -> Stateful<Div> {
+        monitor_chip(selector, label, active, metrics).on_click(cx.listener(
+            move |view, _, _, cx| {
                 let st = view.monitor.ensure(session_id, &view.monitor_prefs);
                 if st.privilege != privilege {
                     st.privilege = privilege;
@@ -2871,8 +3571,61 @@ impl ShelluneView {
                     view.monitor_sync_polling(true, cx);
                     cx.notify();
                 }
-            }))
-            .child(label)
+            },
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Capture fixtures (ui-capture)
+    // -----------------------------------------------------------------------
+
+    /// Opens the Monitor beside the active display-only terminal on `tab`, holding a fixed
+    /// resource snapshot and process list. Polling is frozen so nothing of this machine is
+    /// sampled into the shot (ADR-3).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_monitor_state(
+        &mut self,
+        tab: MonitorTab,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let id = self
+            .active
+            .ok_or_else(|| "no session is active for the monitor".to_owned())?;
+        self.monitor.frozen = true;
+        self.show_side_panel_tab(SessionSidePanel::Monitor, cx);
+        if self.session_side_panel != Some(SessionSidePanel::Monitor) {
+            return Err("the monitor panel did not open beside the terminal".to_owned());
+        }
+        let (snapshot, processes) = capture_monitor_fixture(now_unix_ms());
+        let state = self.monitor.ensure(id, &self.monitor_prefs);
+        state.select_tab(tab);
+        state.apply_resource_snapshot(snapshot);
+        state.apply_processes(processes);
+        state.selected_pid = Some(4242);
+        cx.notify();
+        Ok(())
+    }
+
+    /// The Monitor is drawn beside the terminal on `tab` with the fixture in it.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_monitor_ready(&self, tab: MonitorTab) -> Result<(), String> {
+        if !self.monitor_side_panel_drawn() {
+            return Err("the monitor panel is not drawn beside the terminal".to_owned());
+        }
+        let state = self
+            .active
+            .and_then(|id| self.monitor.get(id))
+            .ok_or_else(|| "the monitor has no state for the session".to_owned())?;
+        if state.active_tab != tab {
+            return Err(format!(
+                "the monitor shows {:?}, not {tab:?}",
+                state.active_tab
+            ));
+        }
+        if state.latest_resource.is_none() || state.processes.is_empty() {
+            return Err("the monitor fixture is not loaded".to_owned());
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -2897,6 +3650,16 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub fn monitor_process_action_count_for_test(&self) -> usize {
+        self.monitor.process_action_count
+    }
+
+    #[cfg(test)]
+    pub fn monitor_local_launches_for_test(&self) -> Vec<shellune_core::LocalShell> {
+        self.monitor.local_launches.clone()
+    }
+
+    #[cfg(test)]
     pub fn monitor_prefs_for_test(&self) -> &crate::app::monitor::MonitorPrefs {
         &self.monitor_prefs
     }
@@ -2910,6 +3673,11 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub fn monitor_state_for_test(&self, session_id: SessionId) -> Option<&SessionMonitorState> {
+        self.monitor.get(session_id)
+    }
+
+    #[cfg(test)]
     pub fn monitor_pending_confirm_for_test(&self, session_id: SessionId) -> bool {
         self.monitor
             .get(session_id)
@@ -2919,6 +3687,11 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn monitor_available_for_active_for_test(&self) -> bool {
         self.monitor_available_for_active()
+    }
+
+    #[cfg(test)]
+    pub fn monitor_source_kind_for_test(&self, id: SessionId) -> Option<MonitorSourceKind> {
+        self.monitor_source_kind(id)
     }
 
     #[cfg(test)]
@@ -2976,16 +3749,314 @@ impl ShelluneView {
     ) {
         self.monitor_confirm_proceed(session_id, cx);
     }
+
+    #[cfg(test)]
+    pub fn monitor_window_activation_for_test(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.monitor_on_window_activation(active, cx);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Pure rendering helpers
 // ---------------------------------------------------------------------------
 
+/// A fixed resource snapshot and process list for capture shots: a believable
+/// workstation, nothing read from the machine running the capture.
+#[cfg(feature = "ui-capture")]
+fn capture_monitor_fixture(
+    now_ms: u64,
+) -> (shellune_ssh::monitor::ResourceSnapshot, Vec<ProcessEntry>) {
+    let gib = 1024 * 1024 * 1024_u64;
+    let snapshot = shellune_ssh::monitor::ResourceSnapshot {
+        captured_at_ms: now_ms.saturating_sub(2_000),
+        host: HostSystemInfo {
+            hostname: Some("studio-workstation".to_owned()),
+            os_name: Some("macOS 15.2".to_owned()),
+            kernel: Some("Darwin 24.2.0".to_owned()),
+            arch: Some("arm64".to_owned()),
+            uptime_secs: Some(273_600),
+            load_avg: Some([2.14, 1.88, 1.65]),
+        },
+        cpu_percent: Some(23.4),
+        memory: Some(MemoryUsage {
+            total_bytes: 32 * gib,
+            used_bytes: 19 * gib,
+            available_bytes: 13 * gib,
+            usage_percent: 59.4,
+        }),
+        swap: Some(SwapUsage {
+            total_bytes: 4 * gib,
+            used_bytes: gib / 2,
+            usage_percent: 12.5,
+        }),
+        disks: vec![
+            DiskMountUsage {
+                filesystem: "/dev/disk3s1s1".to_owned(),
+                mount_point: "/".to_owned(),
+                total_bytes: 994 * gib,
+                used_bytes: 612 * gib,
+                available_bytes: 382 * gib,
+                usage_percent: 61.6,
+            },
+            DiskMountUsage {
+                filesystem: "/dev/disk5s1".to_owned(),
+                mount_point: "/Volumes/Backup".to_owned(),
+                total_bytes: 1863 * gib,
+                used_bytes: 1720 * gib,
+                available_bytes: 143 * gib,
+                usage_percent: 92.3,
+            },
+        ],
+        net: vec![NetInterfaceRate {
+            name: "en0".to_owned(),
+            rx_bytes_total: 48 * gib,
+            tx_bytes_total: 9 * gib,
+            rx_bytes_per_sec: Some(1_843_200.0),
+            tx_bytes_per_sec: Some(204_800.0),
+        }],
+    };
+    let process =
+        |pid: u32, user: &str, cpu: Option<f32>, mem: f32, rss: u64, name: &str, cmd: &str| {
+            ProcessEntry {
+                pid,
+                ppid: Some(1),
+                user: user.to_owned(),
+                state: "S".to_owned(),
+                cpu_percent: cpu,
+                mem_percent: Some(mem),
+                rss_kib: Some(rss),
+                elapsed: Some("02:14:33".to_owned()),
+                command: name.to_owned(),
+                command_line: cmd.to_owned(),
+            }
+        };
+    let processes = vec![
+        process(
+            4242,
+            "dev",
+            Some(38.2),
+            4.1,
+            1_380_000,
+            "cargo",
+            "cargo test --workspace --all-features",
+        ),
+        process(
+            812,
+            "dev",
+            Some(12.7),
+            6.3,
+            2_100_000,
+            "node",
+            "node /usr/local/bin/vite --host",
+        ),
+        process(
+            1337,
+            "dev",
+            Some(4.5),
+            1.2,
+            402_000,
+            "postgres",
+            "postgres -D /usr/local/var/postgres",
+        ),
+        process(1, "root", None, 0.1, 18_000, "launchd", "/sbin/launchd"),
+    ];
+    (snapshot, processes)
+}
+
+/// What a dropdown row does when picked.
+type MenuPick = Box<dyn Fn(&mut ShelluneView, &mut Context<ShelluneView>)>;
+
+/// One container command run against the session's engine.
+enum ContainerOp {
+    Action(ContainerAction, String),
+    RemoveImage(String),
+}
+
+/// The header's status: refreshing, paused, waiting, or stopped with the reason (R3).
+fn monitor_status(
+    state: &SessionMonitorState,
+    connected: bool,
+    ux: &MonitorUxStrings,
+) -> (Tone, String) {
+    let stopped = |reason: &str| copy::fill(ux.status_stopped, &[("reason", reason)]);
+    if !connected {
+        return (Tone::Danger, stopped(ux.reason_disconnected));
+    }
+    if state.paused {
+        return (Tone::Neutral, ux.status_paused.to_owned());
+    }
+    if state.polling_stopped {
+        let reason = match state.last_error.as_ref() {
+            Some(MonitorFailure::Unsupported(_)) => ux.reason_unsupported,
+            Some(MonitorFailure::EngineNotFound(_)) => ux.reason_engine_missing,
+            Some(MonitorFailure::DaemonUnavailable { .. }) => ux.reason_daemon,
+            Some(MonitorFailure::PermissionDenied { .. }) => ux.reason_permission,
+            Some(MonitorFailure::Transient(_)) | None => ux.reason_errors,
+        };
+        return (Tone::Warning, stopped(reason));
+    }
+    if state.last_updated_ms.is_none() {
+        return (Tone::Neutral, ux.status_waiting.to_owned());
+    }
+    (Tone::Positive, ux.status_live.to_owned())
+}
+
+/// A throughput with the panel's one missing-value placeholder (R3).
+fn rate_text(rate: Option<f64>, placeholder: &str) -> String {
+    if rate.is_some_and(|v| v.is_finite() && v >= 0.0) {
+        format_rate(rate)
+    } else {
+        placeholder.to_owned()
+    }
+}
+
+/// A trend's time span in the active locale, e.g. `3m 20s` / `3 分 20 秒`.
+fn format_span(secs: u64, locale: copy::Locale) -> String {
+    let mins = secs / 60;
+    let rest = secs % 60;
+    match locale {
+        copy::Locale::Chinese => {
+            if mins > 0 {
+                format!("{mins} 分 {rest} 秒")
+            } else {
+                format!("{rest} 秒")
+            }
+        }
+        copy::Locale::English => {
+            if mins > 0 {
+                format!("{mins}m {rest}s")
+            } else {
+                format!("{rest}s")
+            }
+        }
+    }
+}
+
+/// A compact dropdown trigger: the current value, truncated, and a chevron (R3).
+fn monitor_dropdown_trigger(
+    selector: &'static str,
+    label: String,
+    open: bool,
+    metrics: Metrics,
+) -> Stateful<Div> {
+    div()
+        .id(selector)
+        .debug_selector(move || selector.to_owned())
+        .flex()
+        .flex_none()
+        .items_center()
+        .max_w_full()
+        .min_w_0()
+        .gap(metrics.scale(spacing::HAIRLINE))
+        .h(metrics.hit_target())
+        .px(metrics.scale(spacing::TIGHT))
+        .rounded(px(radius::SMALL))
+        .border_1()
+        .border_color(theme::swatch(if open {
+            palette::ACCENT
+        } else {
+            palette::BORDER
+        }))
+        .bg(theme::swatch(palette::CANVAS))
+        .text_size(metrics.caption_size())
+        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+        .cursor_pointer()
+        .hover(|s| s.text_color(theme::swatch(palette::TEXT_PRIMARY)))
+        .child(div().min_w_0().truncate().child(label))
+        .child(icons::icon(
+            if open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            },
+            metrics.small_icon_size(),
+            theme::swatch(palette::TEXT_MUTED),
+        ))
+}
+
+/// The toolbar's pause button: two upright bars, the platform's pause glyph (R3).
+fn monitor_pause_button(metrics: Metrics) -> Div {
+    let size = metrics.hit_target();
+    let bar = || {
+        div()
+            .w(metrics.scale(PAUSE_BAR_WIDTH))
+            .h(metrics.scale(PAUSE_BAR_HEIGHT))
+            .rounded_full()
+            .bg(theme::swatch(palette::TEXT_SECONDARY))
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(metrics.scale(PAUSE_BAR_GAP))
+        .w(size)
+        .h(size)
+        .rounded(px(radius::MEDIUM))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+        .child(bar())
+        .child(bar())
+}
+
+fn monitor_chip(
+    selector: &'static str,
+    label: &'static str,
+    active: bool,
+    metrics: Metrics,
+) -> Stateful<Div> {
+    div()
+        .id(selector)
+        .debug_selector(move || selector.to_owned())
+        .px(metrics.scale(spacing::TIGHT))
+        .py(metrics.scale(spacing::HAIRLINE))
+        .rounded(px(radius::SMALL))
+        .border_1()
+        .border_color(theme::swatch(if active {
+            palette::ACCENT
+        } else {
+            palette::BORDER
+        }))
+        .bg(theme::swatch(if active {
+            palette::ACCENT_TINT
+        } else {
+            palette::CANVAS
+        }))
+        .text_size(metrics.caption_size())
+        .text_color(theme::swatch(if active {
+            palette::ACCENT_ON_TINT
+        } else {
+            palette::TEXT_SECONDARY
+        }))
+        .cursor_pointer()
+        .child(label)
+}
+
+/// Grey placeholder rows of a fixed height shown before the first sample (R3).
+fn monitor_placeholders(rows: usize, metrics: Metrics) -> Div {
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(metrics.scale(spacing::TIGHT))
+        .debug_selector(|| "monitor.placeholder".to_owned());
+    for _ in 0..rows {
+        column = column.child(
+            div()
+                .h(metrics.scale(PLACEHOLDER_ROW_HEIGHT))
+                .w_full()
+                .rounded(px(radius::SMALL))
+                .bg(theme::swatch(palette::SURFACE_HOVER)),
+        );
+    }
+    column
+}
+
 fn monitor_card(metrics: Metrics) -> Div {
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .gap(metrics.scale(spacing::HAIRLINE))
         .p(metrics.scale(spacing::SNUG))
         .rounded(px(radius::MEDIUM))
@@ -3002,6 +4073,7 @@ fn monitor_card_header(label: &str, value: String, metrics: Metrics) -> Div {
         .gap(metrics.scale(spacing::TIGHT))
         .child(
             div()
+                .flex_none()
                 .text_size(metrics.caption_size())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
@@ -3009,17 +4081,90 @@ fn monitor_card_header(label: &str, value: String, metrics: Metrics) -> Div {
         )
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(metrics.caption_size())
                 .font_weight(FontWeight::SEMIBOLD)
+                .font_family(crate::app::terminal::monospace_family())
                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
                 .child(value),
         )
+}
+
+/// A usage header whose value says "High" in words, not only in colour, at or above
+/// [`MONITOR_HIGH_USAGE_PERCENT`] (R3).
+fn monitor_usage_header(
+    label: &str,
+    percent: Option<f32>,
+    ux: &MonitorUxStrings,
+    metrics: Metrics,
+) -> Div {
+    let high = percent.is_some_and(|p| p >= MONITOR_HIGH_USAGE_PERCENT);
+    let value = format_percent(percent, ux.metric_unavailable);
+    let value = if high {
+        format!("▲ {} · {value}", ux.high_usage)
+    } else {
+        value
+    };
+    let header = monitor_card_header(label, value, metrics);
+    if high {
+        header.text_color(theme::swatch(palette::DANGER))
+    } else {
+        header
+    }
+}
+
+fn monitor_kv_row(key: &str, value: String, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(metrics.scale(spacing::TIGHT))
+        .text_size(metrics.caption_size())
+        .child(
+            div()
+                .flex_none()
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(key.to_owned()),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .child(value),
+        )
+}
+
+fn monitor_detail_line(text: String, metrics: Metrics) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(metrics.caption_size())
+        .text_color(theme::swatch(palette::TEXT_MUTED))
+        .child(text)
+}
+
+fn monitor_title_line(text: String, metrics: Metrics) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(metrics.caption_size())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+        .child(text)
 }
 
 const MONITOR_PROGRESS_BAR_HEIGHT: f32 = 6.0;
 
 fn monitor_progress_bar(percent: f32, fill: gpui::Rgba, metrics: Metrics) -> Div {
     let clamped = percent.clamp(0.0, 100.0);
+    let fill = if percent >= MONITOR_HIGH_USAGE_PERCENT {
+        theme::swatch(palette::DANGER)
+    } else {
+        fill
+    };
     div()
         .w_full()
         .h(metrics.scale(MONITOR_PROGRESS_BAR_HEIGHT))
@@ -3035,10 +4180,11 @@ fn monitor_progress_bar(percent: f32, fill: gpui::Rgba, metrics: Metrics) -> Div
         )
 }
 
-fn monitor_disconnected_card(ux: &copy::monitor_ux::MonitorUxStrings, metrics: Metrics) -> Div {
+fn monitor_disconnected_card(ux: &MonitorUxStrings, metrics: Metrics) -> Div {
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .gap(metrics.scale(spacing::HAIRLINE))
         .p(metrics.scale(spacing::SNUG))
         .rounded(px(radius::MEDIUM))
@@ -3092,109 +4238,104 @@ fn monitor_notice_strip(tone: Tone, text: &str, metrics: Metrics) -> Div {
         .whitespace_normal()
         .text_size(metrics.caption_size())
         .text_color(theme::swatch(palette::TEXT_PRIMARY))
+        .debug_selector(|| "monitor.notice".to_owned())
         .child(text.to_owned())
 }
 
 fn monitor_empty_row(text: &'static str, metrics: Metrics) -> Div {
     div()
         .py(metrics.scale(spacing::BASE))
+        .whitespace_normal()
         .text_size(metrics.caption_size())
         .text_color(theme::swatch(palette::TEXT_MUTED))
+        .debug_selector(|| "monitor.empty".to_owned())
         .child(text)
 }
 
+/// Host identity as a key-value grid; the load average is labelled 1/5/15 and, where the
+/// platform has none (Windows), says "Not applicable" instead of 0 (R2, R3).
 fn monitor_host_card(
-    host: &shellune_ssh::monitor::HostSystemInfo,
+    host: &HostSystemInfo,
+    load_not_applicable: bool,
     locale: copy::Locale,
-    ux: &copy::monitor_ux::MonitorUxStrings,
+    ux: &MonitorUxStrings,
     metrics: Metrics,
 ) -> Div {
-    let mut card = monitor_card(metrics).child(monitor_card_header(
-        ux.host_info,
-        host.hostname
-            .clone()
-            .unwrap_or_else(|| ux.metric_unavailable.to_owned()),
-        metrics,
-    ));
-    let mut pairs: Vec<(&str, String)> = Vec::new();
-    if let Some(os) = host.os_name.as_ref() {
-        pairs.push((ux.os_label, os.clone()));
-    }
-    if let Some(kernel) = host.kernel.as_ref() {
-        let val = match host.arch.as_ref() {
-            Some(arch) => format!("{kernel} ({arch})"),
-            None => kernel.clone(),
-        };
-        pairs.push((ux.kernel_label, val));
-    } else if let Some(arch) = host.arch.as_ref() {
-        pairs.push((ux.arch_label, arch.clone()));
-    }
-    if let Some(uptime) = host.uptime_secs {
-        pairs.push((ux.uptime_label, format_uptime(uptime, locale)));
-    }
-    if let Some(load) = host.load_avg {
-        pairs.push((
-            ux.load_label,
-            format!("{:.2}  {:.2}  {:.2}", load[0], load[1], load[2]),
+    let missing = || ux.metric_unavailable.to_owned();
+    let mut card = monitor_card(metrics)
+        .debug_selector(|| "monitor.host".to_owned())
+        .child(monitor_card_header(
+            ux.host_info,
+            host.hostname.clone().unwrap_or_else(missing),
+            metrics,
         ));
-    }
-    for (k, v) in pairs {
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(metrics.scale(spacing::TIGHT))
-                .text_size(metrics.caption_size())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(k.to_owned()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(v),
-                ),
-        );
+    let kernel = match (host.kernel.as_ref(), host.arch.as_ref()) {
+        (Some(kernel), Some(arch)) => format!("{kernel} ({arch})"),
+        (Some(kernel), None) => kernel.clone(),
+        (None, Some(arch)) => arch.clone(),
+        (None, None) => missing(),
+    };
+    let load = if load_not_applicable {
+        ux.load_not_applicable.to_owned()
+    } else {
+        host.load_avg.map_or_else(missing, |load| {
+            format!("{:.2} / {:.2} / {:.2}", load[0], load[1], load[2])
+        })
+    };
+    let pairs: [(&str, String); 4] = [
+        (ux.os_label, host.os_name.clone().unwrap_or_else(missing)),
+        (
+            if host.kernel.is_some() {
+                ux.kernel_label
+            } else {
+                ux.arch_label
+            },
+            kernel,
+        ),
+        (
+            ux.uptime_label,
+            host.uptime_secs
+                .map_or_else(missing, |secs| format_uptime(secs, locale)),
+        ),
+        (ux.load_label, load),
+    ];
+    for (key, value) in pairs {
+        card = card.child(monitor_kv_row(key, value, metrics));
     }
     card
 }
 
-fn monitor_cpu_card(
-    cpu_percent: Option<f32>,
-    ux: &copy::monitor_ux::MonitorUxStrings,
-    metrics: Metrics,
-) -> Div {
-    let label = cpu_percent
-        .map(|v| format!("{v:.1}%"))
-        .unwrap_or_else(|| ux.cpu_warming.to_owned());
-    let mut card = monitor_card(metrics).child(monitor_card_header(ux.cpu_label, label, metrics));
-    if let Some(pct) = cpu_percent {
-        card = card.child(monitor_progress_bar(
-            pct,
-            theme::swatch(palette::ACCENT),
+fn monitor_cpu_card(cpu_percent: Option<f32>, ux: &MonitorUxStrings, metrics: Metrics) -> Div {
+    let mut card = monitor_card(metrics);
+    card = match cpu_percent {
+        Some(pct) => card
+            .child(monitor_usage_header(ux.cpu_label, Some(pct), ux, metrics))
+            .child(monitor_progress_bar(
+                pct,
+                theme::swatch(palette::ACCENT),
+                metrics,
+            )),
+        None => card.child(monitor_card_header(
+            ux.cpu_label,
+            ux.cpu_warming.to_owned(),
             metrics,
-        ));
-    }
+        )),
+    };
     card
 }
 
 fn monitor_memory_card(
-    memory: Option<shellune_ssh::monitor::MemoryUsage>,
-    swap: Option<shellune_ssh::monitor::SwapUsage>,
-    ux: &copy::monitor_ux::MonitorUxStrings,
+    memory: Option<MemoryUsage>,
+    swap: Option<SwapUsage>,
+    ux: &MonitorUxStrings,
     metrics: Metrics,
 ) -> Div {
-    let mem_value = memory
-        .map(|m| format!("{:.1}%", m.usage_percent))
-        .unwrap_or_else(|| ux.metric_unavailable.to_owned());
-    let mut card =
-        monitor_card(metrics).child(monitor_card_header(ux.memory_label, mem_value, metrics));
+    let mut card = monitor_card(metrics).child(monitor_usage_header(
+        ux.memory_label,
+        memory.map(|m| m.usage_percent),
+        ux,
+        metrics,
+    ));
     if let Some(m) = memory {
         card = card
             .child(monitor_progress_bar(
@@ -3202,25 +4343,24 @@ fn monitor_memory_card(
                 theme::swatch(palette::POSITIVE),
                 metrics,
             ))
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(format!(
-                        "{} / {}",
-                        format_bytes(m.used_bytes),
-                        format_bytes(m.total_bytes)
-                    )),
-            );
+            .child(monitor_detail_line(
+                format!(
+                    "{} / {}",
+                    format_bytes(m.used_bytes),
+                    format_bytes(m.total_bytes)
+                ),
+                metrics,
+            ));
     }
     if let Some(s) = swap {
         card = card
             .child(
                 div()
                     .mt(metrics.scale(spacing::HAIRLINE))
-                    .child(monitor_card_header(
+                    .child(monitor_usage_header(
                         ux.swap_label,
-                        format!("{:.1}%", s.usage_percent),
+                        Some(s.usage_percent),
+                        ux,
                         metrics,
                     )),
             )
@@ -3229,23 +4369,23 @@ fn monitor_memory_card(
                 theme::swatch(palette::ACCENT),
                 metrics,
             ))
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(format!(
-                        "{} / {}",
-                        format_bytes(s.used_bytes),
-                        format_bytes(s.total_bytes)
-                    )),
-            );
+            .child(monitor_detail_line(
+                format!(
+                    "{} / {}",
+                    format_bytes(s.used_bytes),
+                    format_bytes(s.total_bytes)
+                ),
+                metrics,
+            ));
     }
     card
 }
 
+/// A trend card: title, current value, the series, and the chart's scale (R3).
 fn monitor_percent_trend_card(
     title: &str,
     current_label: String,
+    scale: &str,
     series: Vec<Option<f32>>,
     color: gpui::Rgba,
     metrics: Metrics,
@@ -3257,11 +4397,13 @@ fn monitor_percent_trend_card(
     monitor_card(metrics)
         .child(monitor_card_header(title, current_label, metrics))
         .child(monitor_sparkline(vec![(normalized, color)], metrics))
+        .child(monitor_detail_line(scale.to_owned(), metrics))
 }
 
 fn monitor_net_trend_card(
     title: &str,
     current_label: String,
+    ux: &MonitorUxStrings,
     rx: Vec<Option<f64>>,
     tx: Vec<Option<f64>>,
     metrics: Metrics,
@@ -3287,6 +4429,13 @@ fn monitor_net_trend_card(
                 (rx_norm, theme::swatch(palette::ACCENT)),
                 (tx_norm, theme::swatch(palette::POSITIVE)),
             ],
+            metrics,
+        ))
+        .child(monitor_detail_line(
+            copy::fill(
+                ux.trend_scale_rate,
+                &[("rate", &rate_text(Some(max_rate), ux.metric_unavailable))],
+            ),
             metrics,
         ))
 }

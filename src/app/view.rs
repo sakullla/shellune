@@ -4931,13 +4931,6 @@ impl ShelluneView {
             if self.session_side_panel == Some(SessionSidePanel::Monitor) {
                 self.session_side_panel = None;
             }
-            if self.last_side_panel == SessionSidePanel::Monitor {
-                self.last_side_panel = if self.ai_enabled {
-                    SessionSidePanel::Ai
-                } else {
-                    SessionSidePanel::Notes
-                };
-            }
             self.monitor.stop_all_polling();
         }
         self.ai_send_on_enter = saved.ai_send_on_enter.unwrap_or(false);
@@ -24634,7 +24627,11 @@ impl ShelluneView {
             self.markdown_selection.clear();
             self.drop_ai_pickers();
         }
-        self.last_side_panel = tab;
+        // The sidebar toggle reopens AI or Notes as they were left; Monitor is a tool
+        // of its own and never becomes the page it returns to (R1).
+        if tab != SessionSidePanel::Monitor {
+            self.last_side_panel = tab;
+        }
         self.session_side_panel = Some(tab);
         match tab {
             SessionSidePanel::Ai => {
@@ -24736,7 +24733,9 @@ impl ShelluneView {
         {
             self.toggle_files(session_id, cx);
         }
-        self.last_side_panel = tab;
+        if tab != SessionSidePanel::Monitor {
+            self.last_side_panel = tab;
+        }
         self.session_side_panel = Some(tab);
         match tab {
             SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
@@ -24752,9 +24751,10 @@ impl ShelluneView {
         self.select(Destination::LocalShells, window, cx);
     }
 
-    /// The side panel's header: the AI | Notes | Monitor tabs (a single title when only one
-    /// module is available), Expand to full screen (for AI/Notes), then Close. The tab shown
-    /// does nothing when clicked; another switches to its module as it was left (ADR-1).
+    /// The AI/Notes side panel's header: the AI | Notes tabs (a single title when only one
+    /// module is available), Expand to full screen, then Close. The tab shown does nothing
+    /// when clicked; another switches to its module as it was left (ADR-1). Monitor is not
+    /// a tab here: it has its own header (`monitor_panel_header`, R1).
     pub(super) fn side_panel_header(
         &self,
         active: SessionSidePanel,
@@ -24764,17 +24764,12 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let ai_strings = copy::ai_for(locale);
         let notes_strings = copy::notes_for(locale);
-        let monitor_strings = copy::monitor_ux::monitor_ux_for(locale);
         let shared = copy::shared_for(locale);
-        let monitor_available = self.monitor_available_for_active();
-        let tab_count = usize::from(self.ai_enabled)
-            + usize::from(self.notes_enabled)
-            + usize::from(monitor_available);
+        let tab_count = usize::from(self.ai_enabled) + usize::from(self.notes_enabled);
 
         let leading: gpui::AnyElement = if tab_count >= 2 {
             let ai_active = active == SessionSidePanel::Ai;
             let notes_active = active == SessionSidePanel::Notes;
-            let monitor_active = active == SessionSidePanel::Monitor;
 
             let mut track = div()
                 .flex()
@@ -24930,74 +24925,6 @@ impl ShelluneView {
                 track = track.child(seg);
             }
 
-            if monitor_available {
-                let mut seg = div()
-                    .id(if monitor_active {
-                        "side.segment.monitor"
-                    } else {
-                        "side.switch_monitor"
-                    })
-                    .debug_selector(move || {
-                        if monitor_active {
-                            "side.segment.monitor".to_owned()
-                        } else {
-                            "side.switch_monitor".to_owned()
-                        }
-                    })
-                    .flex()
-                    .flex_shrink()
-                    .min_w_0()
-                    .items_center()
-                    .justify_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
-                    .text_size(metrics.caption_size())
-                    .cursor_pointer()
-                    .child(
-                        icons::icon(
-                            Icon::Monitor,
-                            metrics.small_icon_size(),
-                            if monitor_active {
-                                theme::swatch(palette::ACCENT)
-                            } else {
-                                theme::swatch(palette::TEXT_MUTED)
-                            },
-                        )
-                        .flex_none(),
-                    )
-                    .tooltip(components::tooltip(monitor_strings.panel_title))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(monitor_strings.side_tab_monitor),
-                    );
-                if monitor_active {
-                    seg = seg
-                        .bg(theme::swatch(palette::SEGMENT_THUMB))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER_STRONG))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY));
-                } else {
-                    seg = seg
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .hover(|style| {
-                            style
-                                .bg(theme::swatch(palette::SURFACE_HOVER))
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        })
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.show_side_panel_tab(SessionSidePanel::Monitor, cx);
-                        }));
-                }
-                track = track.child(seg);
-            }
-
             div()
                 .flex()
                 .flex_1()
@@ -25021,7 +24948,7 @@ impl ShelluneView {
                 SessionSidePanel::Monitor => (
                     Icon::Monitor,
                     theme::swatch(palette::ACCENT),
-                    monitor_strings.panel_title,
+                    copy::monitor_ux::monitor_ux_for(locale).panel_title,
                 ),
             };
             div()
@@ -36179,6 +36106,8 @@ impl Render for ShelluneView {
             // user comes back to the window.
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
+                // The monitor samples only while the window is in front (R2).
+                this.monitor_on_window_activation(this.window_active, cx);
                 if this.window_active {
                     if let Some(wid) = this.window_id {
                         AppHub::note_window_active(wid, cx);
@@ -36915,6 +36844,15 @@ impl Render for ShelluneView {
                 }
                 this.ai_attach_active_selection(cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &keymap::MonitorTogglePanel, _window, cx| {
+                    if !this.monitor_available_for_active() || !this.side_panel_context() {
+                        cx.propagate();
+                        return;
+                    }
+                    this.toggle_side_panel_tab(SessionSidePanel::Monitor, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &NotesTogglePanel, window, cx| {
                 if !this.notes_enabled {
                     cx.propagate();

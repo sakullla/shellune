@@ -214,6 +214,7 @@ impl Scenario {
             // the largest text; the language comes from the run (ADR-6, R13).
             id if id.ends_with("-narrow")
                 && (id.starts_with("ai-")
+                    || id.starts_with("monitor-")
                     || id.starts_with("mcp-")
                     || id.starts_with("notes-")
                     || id.starts_with("settings-")) =>
@@ -2910,6 +2911,26 @@ fn show_ai_side(
 ) -> Result<(), String> {
     show_terminal(view, window, cx)?;
     view.capture_ai_state(crate::app::ai::AiCaptureState::Conversation, window, cx)
+}
+
+/// Shows the terminal with the Monitor beside it on its Resources tab (ADR-3).
+fn show_monitor_side(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_monitor_state(crate::app::monitor::MonitorTab::Resources, cx)
+}
+
+/// Shows the terminal with this machine's Monitor on its Processes tab, a row open (ADR-3).
+fn show_monitor_local(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_monitor_state(crate::app::monitor::MonitorTab::Processes, cx)
 }
 
 fn show_mcp_settings(
@@ -5856,6 +5877,39 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
+        id: "monitor-side",
+        title: "监控 · 终端侧栏（资源）",
+        category: Category::Terminal,
+        fixture: "one display-only local terminal with the Monitor docked beside it holding a fixed resource snapshot; polling frozen",
+        evidence: "shows the Monitor's own header (target, status, last update), the sub-tab bar with interval dropdown and the resource cards; nothing of this machine was sampled",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_monitor_side,
+        ready: |view, _cx| view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources),
+    },
+    Scenario {
+        id: "monitor-local",
+        title: "监控 · 本机进程",
+        category: Category::Terminal,
+        fixture: "one display-only local terminal with this machine's Monitor on Processes holding a fixed list with one row open; polling frozen",
+        evidence: "shows the sortable process table, fixed-width numeric columns, key-value details and the Send signal menu trigger; no process was signalled",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_monitor_local,
+        ready: |view, _cx| view.capture_monitor_ready(crate::app::monitor::MonitorTab::Processes),
+    },
+    Scenario {
+        id: "monitor-side-narrow",
+        title: "监控 · 终端侧栏（窄窗口大字号）",
+        category: Category::Terminal,
+        fixture: "the monitor-side fixture at 720×480 and 115% text",
+        evidence: "shows the Monitor replacing the terminal in the smallest window with its header and sub-tabs inside the window; polling frozen",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_monitor_side,
+        ready: |view, _cx| view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources),
+    },
+    Scenario {
         id: "mcp-configuration-narrow",
         title: "MCP · 设置（窄窗口大字号）",
         category: Category::Settings,
@@ -7422,6 +7476,8 @@ mod ai_mcp_notes_registry_tests {
             "mcp-approval-long",
             "notes-long-edit",
             "settings-terminal-fonts",
+            "monitor-side",
+            "monitor-local",
         ];
         for id in expected {
             let scenario = SCENARIOS
@@ -7447,6 +7503,7 @@ mod ai_mcp_notes_registry_tests {
             "notes-long-edit-narrow",
             "notes-side-narrow",
             "settings-narrow",
+            "monitor-side-narrow",
         ];
         for id in narrow {
             let scenario = SCENARIOS

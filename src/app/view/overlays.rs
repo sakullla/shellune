@@ -739,7 +739,7 @@ impl ShelluneView {
             }
         }
 
-        // R1, R2: Remote monitoring palette entry exists ONLY while enabled and on an SSH session.
+        // R1, R2: The monitor palette entry exists only while enabled and on an SSH or local terminal tab.
         if self.monitor_available_for_active() {
             let monitor = copy::monitor_ux::monitor_ux_for(locale);
             entries.push(Entry {

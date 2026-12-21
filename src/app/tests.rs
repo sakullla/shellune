@@ -68142,6 +68142,7 @@ mod inline_ai_ux;
 mod markdown_ux;
 mod mcp_redesign_ux;
 mod menus_redesign_ux;
+mod monitor_ux;
 mod session_logs;
 mod settings_panel_ux;
 mod sftp_ux;

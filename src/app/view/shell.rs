@@ -963,9 +963,9 @@ impl ShelluneView {
         if kinds.contains(&BarControl::Sidebar) {
             let (label, icon) = self.session_sidebar_label();
             let pending = self.sidebar_approval().is_some();
-            let active = self
-                .session_side_panel
-                .is_some_and(|tab| self.side_panel_tab_drawn(tab));
+            let active = self.session_side_panel.is_some_and(|tab| {
+                tab != super::SessionSidePanel::Monitor && self.side_panel_tab_drawn(tab)
+            });
             right.push(
                 self.bar_icon("session.sidebar", icon, label.to_owned(), active)
                     .size(metrics.hit_target())
@@ -1021,25 +1021,17 @@ impl ShelluneView {
         })
     }
 
+    /// The name and icon of the bar's sidebar toggle, which opens AI and Notes only;
+    /// Monitor is opened from the Tools menu, the palette or its shortcut (R1).
     pub(super) fn session_sidebar_label(&self) -> (&'static str, Icon) {
         let locale = self.workspace.locale();
-        let monitor = self.monitor_available_for_active();
-        match (self.ai_enabled, self.notes_enabled, monitor) {
-            (true, true, _) => (
-                if locale == copy::Locale::Chinese {
-                    "AI 助手与笔记"
-                } else {
-                    "AI assistant and notes"
-                },
+        match (self.ai_enabled, self.notes_enabled) {
+            (true, true) => (
+                copy::shared_for(locale).side_panel_ai_and_notes,
                 Icon::Sidebar,
             ),
-            (true, false, _) => (copy::ai_for(locale).panel_title, Icon::Sparkle),
-            (false, true, _) => (copy::notes_for(locale).title, Icon::File),
-            (false, false, true) => (
-                copy::monitor_ux::monitor_ux_for(locale).panel_title,
-                Icon::Monitor,
-            ),
-            (false, false, false) => (copy::notes_for(locale).title, Icon::File),
+            (true, false) => (copy::ai_for(locale).panel_title, Icon::Sparkle),
+            (false, _) => (copy::notes_for(locale).title, Icon::File),
         }
     }
 
@@ -1058,8 +1050,10 @@ impl ShelluneView {
             .cloned()
     }
 
+    /// The bar's sidebar toggle: closes AI or Notes when one is shown, otherwise opens
+    /// the one last used. With Monitor open it brings AI or Notes back in its place (R1).
     pub(super) fn toggle_session_sidebar(&mut self, cx: &mut Context<Self>) {
-        use super::SessionSidePanel::{Ai, Monitor, Notes};
+        use super::SessionSidePanel::{Ai, Notes};
         if let Some(id) = self.sidebar_approval()
             && (!self.side_panel_tab_drawn(Ai) || id != self.ai_conversation_id())
         {
@@ -1069,14 +1063,10 @@ impl ShelluneView {
         }
         if let Some(tab) = self
             .session_side_panel
-            .filter(|tab| self.side_panel_tab_drawn(*tab))
+            .filter(|tab| matches!(tab, Ai | Notes) && self.side_panel_tab_drawn(*tab))
         {
             self.last_side_panel = tab;
             self.close_side_panel(cx);
-        } else if self.monitor_available_for_active()
-            && (self.last_side_panel == Monitor || (!self.ai_enabled && !self.notes_enabled))
-        {
-            self.open_monitor_panel(cx);
         } else if self.notes_enabled && (!self.ai_enabled || self.last_side_panel == Notes) {
             self.toggle_notes_side_panel(cx);
         } else if self.ai_enabled {
@@ -1123,7 +1113,8 @@ impl ShelluneView {
         if browsable {
             controls.push(BarControl::Files);
         }
-        if self.ai_enabled || self.notes_enabled || self.monitor_available_for(id) {
+        // The sidebar toggle stands for AI and Notes only; Monitor lives in Tools (R1).
+        if self.ai_enabled || self.notes_enabled {
             controls.push(BarControl::Sidebar);
         }
         controls

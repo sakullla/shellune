@@ -1829,14 +1829,20 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     show_remote_terminal(vcx, &view, id);
     redraw(vcx);
 
-    // Open Monitor via session.more → Tools → Remote monitor.
+    // Open Monitor via session.more → Tools → Monitor. It has its own header: no AI/Notes
+    // segments, no full screen, the SSH host as its target (R1).
     click(vcx, "session.more");
     click(vcx, "session.more.tools");
     click(vcx, "session.more.monitor");
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
     assert!(vcx.debug_bounds("monitor.side_panel").is_some());
-    assert!(vcx.debug_bounds("side_panel.segmented").is_some());
+    assert!(vcx.debug_bounds("monitor.header").is_some());
+    assert!(vcx.debug_bounds("monitor.header.target").is_some());
+    assert!(vcx.debug_bounds("side_panel.segmented").is_none());
+    assert!(vcx.debug_bounds("side.segment.monitor").is_none());
+    assert!(vcx.debug_bounds("side.switch_monitor").is_none());
+    assert!(vcx.debug_bounds("monitor.side.expand").is_none());
 
     // Seed deterministic resource, process, and container snapshots into the monitor state.
     vcx.update(|_window, app| {
@@ -1972,10 +1978,39 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     );
     click(vcx, "monitor.resources.trends");
     redraw(vcx);
-    assert!(vcx.debug_bounds("monitor.disk.mount.1").is_some());
+    // Mount point and interface are single dropdowns (R3).
+    assert!(vcx.debug_bounds("monitor.disk.mount.1").is_none());
+    scroll_wholly_into_view(vcx, "monitor.resources", "monitor.disk.picker");
+    click(vcx, "monitor.disk.picker");
+    redraw(vcx);
+    scroll_wholly_into_view(vcx, "monitor.resources", "monitor.disk.mount.1");
     click(vcx, "monitor.disk.mount.1");
+    redraw(vcx);
+    let picked = vcx.update(|_window, app| {
+        let st = view
+            .read(app)
+            .monitor_state_for_test(id)
+            .expect("monitor state");
+        (st.selected_disk_mount.clone(), st.open_dropdown)
+    });
+    assert_eq!(
+        picked,
+        (Some("/data".to_owned()), None),
+        "picking closes the menu"
+    );
+    scroll_wholly_into_view(vcx, "monitor.resources", "monitor.net.picker");
+    click(vcx, "monitor.net.picker");
+    redraw(vcx);
+    scroll_wholly_into_view(vcx, "monitor.resources", "monitor.net.iface.1");
     click(vcx, "monitor.net.iface.1");
     redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view
+            .read(app)
+            .monitor_state_for_test(id)
+            .and_then(|st| st.selected_net_iface.clone())),
+        Some("ens3".to_owned())
+    );
 
     // Switch to Processes sub-tab, expand process row, and verify sort works.
     click(vcx, "monitor.tab.processes");
@@ -1987,6 +2022,10 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     click(vcx, "monitor.processes.sort.mem");
     click(vcx, "monitor.process.4242");
     redraw(vcx);
+    // Signals live in one "Send signal" menu (R3).
+    assert!(vcx.debug_bounds("monitor.process.sig.kill").is_none());
+    click(vcx, "monitor.process.actions");
+    redraw(vcx);
     assert!(vcx.debug_bounds("monitor.process.sig.kill").is_some());
 
     // Trigger destructive KILL confirmation (directly via state since test pane has no live SSH socket)
@@ -1994,9 +2033,14 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
             let st = v.monitor_state_mut_for_test(id);
-            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::ProcessKill {
+            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::Process {
                 pid: 4242,
+                name: "nginx".to_owned(),
                 command: "/usr/sbin/nginx -g daemon off;".to_owned(),
+                action: shellune_core::monitor::ProcessAction::Signal(
+                    shellune_core::monitor::ProcessSignal::Kill,
+                ),
+                sensitive: false,
             });
             cx.notify();
         });
@@ -2070,12 +2114,15 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
 
-    // Clicking the interval badge cycles the sampling interval (default 3s -> 5s).
+    // The interval is a dropdown: open it and pick 5s (default 3s).
     assert_eq!(
         vcx.update(|_window, app| view.read(app).monitor_prefs_for_test().interval_secs()),
         3
     );
     click(vcx, "monitor.interval");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.interval.menu").is_some());
+    click(vcx, "monitor.interval.option.5");
     redraw(vcx);
     assert_eq!(
         vcx.update(|_window, app| view.read(app).monitor_prefs_for_test().interval_secs()),
@@ -2182,9 +2229,14 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
             let st = v.monitor_state_mut_for_test(id_a);
-            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::ProcessKill {
+            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::Process {
                 pid: 4242,
+                name: "nginx".to_owned(),
                 command: "/usr/sbin/nginx".to_owned(),
+                action: shellune_core::monitor::ProcessAction::Signal(
+                    shellune_core::monitor::ProcessSignal::Kill,
+                ),
+                sensitive: false,
             });
             cx.notify();
         });
@@ -2207,9 +2259,14 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
             let st = v.monitor_state_mut_for_test(id_a);
-            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::ProcessKill {
+            st.pending_confirm = Some(crate::app::monitor::MonitorConfirm::Process {
                 pid: 4242,
+                name: "nginx".to_owned(),
                 command: "/usr/sbin/nginx".to_owned(),
+                action: shellune_core::monitor::ProcessAction::Signal(
+                    shellune_core::monitor::ProcessSignal::Kill,
+                ),
+                sensitive: false,
             });
             v.monitor_confirm_proceed_for_test(id_a, cx);
             assert!(

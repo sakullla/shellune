@@ -1,25 +1,25 @@
-//! Wording for SSH remote monitoring (R1, R2) and remote desktop audio controls (R8).
+//! Wording for SSH and local-machine monitoring (R1, R2, R3) and remote desktop audio controls (R8).
 
 use super::Locale;
 
 locale_table! {
-    /// Bilingual copy for the SSH remote monitor panel, settings switches, and desktop audio UI.
+    /// Bilingual copy for the monitor panel (SSH hosts and this machine), settings switches, and desktop audio UI.
     MonitorUxStrings, ENGLISH_MONITOR_UX, CHINESE_MONITOR_UX {
         // Side panel & navigation
         side_tab_monitor: "Monitor", "监控";
-        panel_title: "Remote monitor", "远程监控";
-        menu_open_monitor: "Remote monitor", "远程监控";
-        palette_open_monitor: "Toggle remote monitor", "打开/关闭远程监控";
-        palette_open_monitor_detail: "SSH resources, processes and containers", "SSH 资源、进程与容器监控";
+        panel_title: "Monitor", "监控";
+        menu_open_monitor: "Monitor", "监控";
+        palette_open_monitor: "Toggle monitor", "打开/关闭监控";
+        palette_open_monitor_detail: "Resources, processes and containers of this machine or the SSH host", "本机或 SSH 主机的资源、进程与容器";
         palette_open_monitor_keywords: "monitor resources cpu memory disk network process kill docker podman container", "监控 资源 进程 容器 负载 内存 磁盘 网卡";
 
         // Settings → Workspace → Modules
-        settings_module_label: "Remote monitor", "远程监控";
-        settings_module_hint: "On-demand SSH resources, processes, and containers panel.", "按需展开的 SSH 资源、进程与容器监控面板。";
+        settings_module_label: "Monitor", "监控";
+        settings_module_hint: "On-demand resources, processes, and containers panel for SSH and local terminal tabs.", "SSH 与本地终端标签按需展开的资源、进程与容器面板。";
         settings_resources_label: "Resources", "资源监控";
         settings_resources_hint: "CPU, memory, swap, disk, network, and trends.", "CPU、内存、Swap、磁盘、网卡与趋势视图。";
         settings_processes_label: "Processes", "进程管理";
-        settings_processes_hint: "Remote process list, filtering, sorting, and signals.", "远端进程列表、筛选、排序与信号发送。";
+        settings_processes_hint: "Process list, filtering, sorting, and signals.", "进程列表、筛选、排序与信号发送。";
         settings_containers_label: "Containers", "容器管理";
         settings_containers_hint: "Docker and Podman containers, images, networks, and volumes.", "Docker / Podman 容器、镜像、网络与数据卷。";
         settings_interval_label: "Refresh interval", "刷新间隔";
@@ -27,6 +27,53 @@ locale_table! {
         settings_interval_unit: "{secs}s", "{secs} 秒";
         settings_interval_less: "Decrease refresh interval", "缩短刷新间隔";
         settings_interval_more: "Increase refresh interval", "延长刷新间隔";
+
+        // Header, target & status (R1, R3)
+        target_local_mac: "This Mac", "本机";
+        target_local_pc: "This PC", "本机";
+        target_label: "Target", "监控目标";
+        status_live: "Refreshing", "刷新中";
+        status_paused: "Paused", "已暂停";
+        status_waiting: "Waiting for first sample", "等待首次采样";
+        status_stopped: "Stopped · {reason}", "已停止 · {reason}";
+        reason_disconnected: "disconnected", "连接已断开";
+        reason_errors: "repeated errors", "连续失败";
+        reason_unsupported: "not supported", "不支持";
+        reason_engine_missing: "no container engine", "未检测到容器引擎";
+        reason_daemon: "container engine not running", "容器服务未运行";
+        reason_permission: "permission denied", "权限不足";
+        updated_ago: "Updated {age}", "{age}更新";
+        never_updated: "Not updated yet", "尚未更新";
+        stale_badge: "Stale", "已过期";
+        transient_error_title: "Last refresh failed · retrying ({count}/{max})", "最近一次刷新失败 · 正在重试（{count}/{max}）";
+        load_not_applicable: "Not applicable", "不适用";
+        high_usage: "High", "偏高";
+        trend_scale_percent: "Scale 0–100%", "刻度 0–100%";
+        trend_scale_rate: "Peak {rate}", "峰值 {rate}";
+        trend_span: "{count} samples · {span}", "{count} 个样本 · {span}";
+        disk_picker: "Mount point", "挂载点";
+        net_picker: "Interface", "网卡";
+
+        // Process actions (R2, R3)
+        process_cap: "Showing first {shown} of {total} · filter to narrow", "显示前 {shown} / 共 {total}，可用筛选缩小";
+        process_name: "Name", "名称";
+        process_pid: "PID", "进程号";
+        process_cpu: "CPU", "CPU 占用";
+        process_mem: "Memory", "内存";
+        send_signal: "Send signal", "发送信号";
+        end_process: "End process", "结束进程";
+        process_ended: "Ended PID {pid}", "已结束 PID {pid}";
+        confirm_signal_title: "Send {signal} to {name} (PID {pid})?", "确认向 {name}（PID {pid}）发送 {signal}？";
+        confirm_signal_body: "Command: {command}", "命令：{command}";
+        confirm_signal_action: "Send {signal}", "发送 {signal}";
+        confirm_end_title: "End {name} (PID {pid})?", "确认结束 {name}（PID {pid}）？";
+        confirm_end_body: "The process ends immediately without cleanup: {command}", "进程将被立即结束且不做清理：{command}";
+        sensitive_warning: "Warning: this is Shellune itself or a system-critical process. Acting on it may close Shellune or destabilize the system.", "警告：这是 Shellune 自身或系统关键进程，操作可能导致 Shellune 退出或系统不稳定。";
+
+        // Local containers (R2)
+        local_engine_missing: "Docker or Podman isn't installed on this machine.", "本机未安装 Docker 或 Podman。";
+        local_daemon_unavailable: "{engine} isn't running. Start Docker Desktop or the Podman machine, then retry.", "{engine} 服务未运行。请启动 Docker Desktop 或 Podman 虚拟机后重试。";
+        opened_in_new_tab: "Opened in a new local terminal tab", "已在新的本地终端标签中打开";
 
         // Sub-tabs & view modes
         tab_resources: "Resources", "资源";
@@ -43,10 +90,10 @@ locale_table! {
         retry: "Retry", "重试";
         loading: "Sampling…", "采集中…";
         disconnected_title: "Session disconnected", "会话已断开";
-        disconnected_hint: "Polling is stopped and remote actions are disabled until this SSH session reconnects.", "轮询已停止，操作已禁用；重新连接 SSH 后恢复可用。";
-        ssh_only_hint: "Remote monitoring is available for active SSH sessions.", "远程监控仅适用于已连接的 SSH 会话。";
-        polling_stopped_title: "Polling paused after repeated errors", "连续失败已停止轮询";
-        polling_stopped_hint: "Check the host environment and click Retry when ready.", "请检查远端主机环境后点击重试。";
+        disconnected_hint: "Polling is stopped and actions are disabled until this session reconnects.", "轮询已停止，操作已禁用；会话重新连接后恢复可用。";
+        ssh_only_hint: "Monitoring is available for SSH and local terminal tabs.", "监控适用于 SSH 与本地终端标签。";
+        polling_stopped_title: "Polling stopped after repeated errors", "连续失败，已停止轮询";
+        polling_stopped_hint: "Check the target and click Retry when ready.", "请检查监控目标后点击重试。";
         unsupported_title: "Host does not support this probe", "当前主机不支持此探测";
 
         // Resource overview & trends
@@ -56,7 +103,7 @@ locale_table! {
         kernel_label: "Kernel", "内核";
         arch_label: "Arch", "架构";
         uptime_label: "Uptime", "运行时长";
-        load_label: "Load", "负载";
+        load_label: "Load (1/5/15)", "负载（1/5/15）";
         cpu_label: "CPU", "CPU 占用";
         cpu_warming: "Sampling…", "计算中…";
         memory_label: "Memory", "内存";
@@ -73,9 +120,11 @@ locale_table! {
         trend_samples: "{count} samples", "{count} 个样本";
 
         // Processes tab
-        process_filter_placeholder: "Filter PID, user, state, command…", "筛选 PID、用户、状态或命令…";
+        process_filter_placeholder: "Filter PID, user, name, command…", "筛选 PID、用户、名称或命令…";
         sort_cpu: "CPU%", "CPU 占比";
         sort_mem: "MEM%", "内存%";
+        sort_user: "User", "用户";
+        sort_rss: "RSS", "常驻";
         sort_pid: "PID", "进程号";
         sort_name: "Name", "名称";
         process_empty: "No matching processes", "无匹配进程";
@@ -91,7 +140,7 @@ locale_table! {
         copied: "Copied", "已复制";
         signal_sent: "Sent SIG{signal} to PID {pid}", "已向 PID {pid} 发送 SIG{signal}";
         signal_failed: "Failed to signal PID {pid}: {reason}", "向 PID {pid} 发送信号失败：{reason}";
-        confirm_kill_title: "Send SIGKILL to PID {pid}?", "确认向 PID {pid} 发送 KILL 信号？";
+        confirm_kill_title: "Send KILL to {name} (PID {pid})?", "确认向 {name}（PID {pid}）发送 KILL 信号？";
         confirm_kill_body: "This immediately terminates the process without cleanup: {command}", "此操作将强制立即终止进程且不做清理：{command}";
         confirm_kill_action: "Send KILL", "确认 KILL";
 

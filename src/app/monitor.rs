@@ -7,24 +7,39 @@
 //! rendering on top of this model.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use shellune_core::SessionId;
+use shellune_core::monitor::ProcessAction;
 use shellune_ssh::Cancel;
 use shellune_ssh::monitor::{
     ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerImage, ContainerInfo,
-    ContainerNetwork, ContainerOverview, ContainerPrivilege, ContainerVolume, MonitorError,
-    ProcessEntry, RawResourceSample, ResourceSampler, ResourceSnapshot,
+    ContainerNetwork, ContainerOverview, ContainerPrivilege, ContainerVolume, DiskMountUsage,
+    MonitorError, ProcessEntry, RawResourceSample, ResourceSampler, ResourceSnapshot,
 };
 use shellune_storage::{
     DEFAULT_MONITOR_INTERVAL_SECS, MAX_MONITOR_INTERVAL_SECS, MIN_MONITOR_INTERVAL_SECS,
     Preferences,
 };
+use shellune_terminal::LocalMonitor;
 
 use crate::app::copy::Locale;
 use crate::app::theme::Tone;
 
 /// Number of consecutive transient probe failures before polling stops automatically (R1).
 pub const MAX_CONSECUTIVE_FAILURES: u8 = 3;
+
+/// Most process rows the Processes tab draws at once; the rest are reachable by filtering (R3).
+pub const MAX_PROCESS_ROWS: usize = 200;
+
+/// Where a monitored session's samples come from (R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorSourceKind {
+    /// A remote host probed over the session's SSH transport.
+    Ssh,
+    /// The machine Shellune runs on, behind a local terminal tab.
+    Local,
+}
 
 /// Device-local SSH remote monitoring preferences (R1, R2).
 ///
@@ -181,9 +196,6 @@ pub enum ProcessSortKey {
 }
 
 impl ProcessSortKey {
-    /// All sortable columns in toolbar order.
-    pub const ALL: [Self; 4] = [Self::Cpu, Self::Mem, Self::Pid, Self::Name];
-
     /// Stable selector suffix.
     #[must_use]
     pub const fn id(self) -> &'static str {
@@ -230,8 +242,18 @@ impl ContainerSubTab {
 /// Destructive remote monitor operation waiting for explicit user confirmation (R2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MonitorConfirm {
-    /// Send `SIGKILL` to `pid`.
-    ProcessKill { pid: u32, command: String },
+    /// Apply a destructive or sensitive process action (`KILL`, End process, or any
+    /// action on Shellune itself or a system-critical process) to `pid` (R2).
+    Process {
+        pid: u32,
+        /// Short process name shown in the confirmation.
+        name: String,
+        /// Full command line shown in the confirmation.
+        command: String,
+        action: ProcessAction,
+        /// Whether the target is Shellune itself, PID 0/1, or a system-critical process.
+        sensitive: bool,
+    },
     /// Force-stop (`kill`) or remove (`rm -f`) a container.
     ContainerAction {
         engine: ContainerEngine,
@@ -303,9 +325,25 @@ impl MonitorFailure {
     pub fn stops_polling_immediately(&self) -> bool {
         matches!(
             self,
-            Self::Unsupported(_) | Self::EngineNotFound(_) | Self::PermissionDenied { .. }
+            Self::Unsupported(_)
+                | Self::EngineNotFound(_)
+                | Self::PermissionDenied { .. }
+                | Self::DaemonUnavailable { .. }
         )
     }
+}
+
+/// Which inline dropdown of the monitor panel is open (R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorDropdown {
+    /// The refresh interval picker in the toolbar.
+    Interval,
+    /// The disk mount picker on the Resources tab.
+    DiskMount,
+    /// The network interface picker on the Resources tab.
+    NetIface,
+    /// The "Send signal" / process action menu of the selected process row.
+    ProcessActions,
 }
 
 /// Per-SSH-session monitoring state (R1, R2).
@@ -327,6 +365,10 @@ pub struct SessionMonitorState {
     pub generation: u64,
     /// Cancellation token for the active in-flight probe, if any.
     pub cancel: Option<Cancel>,
+    /// Unix milliseconds of the last successful probe on any sub-tab (R3 "last updated").
+    pub last_updated_ms: Option<u64>,
+    /// Inline dropdown currently expanded, if any (R3).
+    pub open_dropdown: Option<MonitorDropdown>,
 
     // --- Resources (R1) ---
     pub resource_view: ResourceViewMode,
@@ -438,22 +480,36 @@ impl SessionMonitorState {
 
     /// Applies a successful resource probe sample and updates selected disk/interface defaults.
     pub fn apply_resource_sample(&mut self, sample: RawResourceSample) {
+        let snapshot = self.sampler.record_sample(sample);
+        self.adopt_resource_snapshot(snapshot);
+    }
+
+    /// Applies a resource snapshot whose rates the local collector already computed (R2),
+    /// sharing the same trend history and `None`-gap semantics as SSH samples.
+    pub fn apply_resource_snapshot(&mut self, snapshot: ResourceSnapshot) {
+        self.sampler.record_snapshot(&snapshot);
+        self.adopt_resource_snapshot(snapshot);
+    }
+
+    fn mark_success(&mut self, captured_at_ms: Option<u64>) {
         self.in_flight = false;
         self.cancel = None;
         self.consecutive_failures = 0;
         self.polling_stopped = false;
         self.last_error = None;
-        let snapshot = self.sampler.record_sample(sample);
+        self.last_updated_ms =
+            Some(captured_at_ms.unwrap_or_else(shellune_core::monitor::now_unix_ms));
+    }
+
+    fn adopt_resource_snapshot(&mut self, snapshot: ResourceSnapshot) {
+        self.mark_success(Some(snapshot.captured_at_ms));
         if self
             .selected_disk_mount
             .as_deref()
             .is_none_or(|mount| !snapshot.disks.iter().any(|d| d.mount_point == mount))
         {
-            self.selected_disk_mount = snapshot
-                .disks
-                .iter()
-                .find(|d| d.mount_point == "/")
-                .or_else(|| snapshot.disks.first())
+            self.selected_disk_mount = ranked_disks(&snapshot.disks)
+                .first()
                 .map(|d| d.mount_point.clone());
         }
         if self
@@ -464,7 +520,7 @@ impl SessionMonitorState {
             self.selected_net_iface = snapshot
                 .net
                 .iter()
-                .find(|n| n.name != "lo")
+                .find(|n| !is_loopback_iface(&n.name))
                 .or_else(|| snapshot.net.first())
                 .map(|n| n.name.clone());
         }
@@ -473,26 +529,21 @@ impl SessionMonitorState {
 
     /// Applies a successful process probe result.
     pub fn apply_processes(&mut self, processes: Vec<ProcessEntry>) {
-        self.in_flight = false;
-        self.cancel = None;
-        self.consecutive_failures = 0;
-        self.polling_stopped = false;
-        self.last_error = None;
+        self.mark_success(None);
         if let Some(pid) = self.selected_pid
             && !processes.iter().any(|p| p.pid == pid)
         {
             self.selected_pid = None;
+            if self.open_dropdown == Some(MonitorDropdown::ProcessActions) {
+                self.open_dropdown = None;
+            }
         }
         self.processes = processes;
     }
 
     /// Applies a successful container overview probe result.
     pub fn apply_containers(&mut self, overview: ContainerOverview) {
-        self.in_flight = false;
-        self.cancel = None;
-        self.consecutive_failures = 0;
-        self.polling_stopped = false;
-        self.last_error = None;
+        self.mark_success(None);
         self.container_overview = Some(overview);
     }
 
@@ -545,16 +596,26 @@ impl SessionMonitorState {
             })
             .collect();
         let desc = self.process_sort_desc;
+        // Unreadable values (`None`) always sort last, whichever the direction (R2, R3).
+        let by_optional = |a: Option<f32>, b: Option<f32>| match (a, b) {
+            (Some(a), Some(b)) => {
+                let ord = a.total_cmp(&b);
+                if desc { ord.reverse() } else { ord }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
         rows.sort_by(|a, b| {
             let ord = match self.process_sort_key {
-                ProcessSortKey::Cpu => a
-                    .cpu_percent
-                    .unwrap_or(-1.0)
-                    .total_cmp(&b.cpu_percent.unwrap_or(-1.0)),
-                ProcessSortKey::Mem => a
-                    .mem_percent
-                    .unwrap_or(-1.0)
-                    .total_cmp(&b.mem_percent.unwrap_or(-1.0)),
+                ProcessSortKey::Cpu => {
+                    return by_optional(a.cpu_percent, b.cpu_percent)
+                        .then_with(|| a.pid.cmp(&b.pid));
+                }
+                ProcessSortKey::Mem => {
+                    return by_optional(a.mem_percent, b.mem_percent)
+                        .then_with(|| a.pid.cmp(&b.pid));
+                }
                 ProcessSortKey::Pid => a.pid.cmp(&b.pid),
                 ProcessSortKey::Name => a
                     .command
@@ -715,12 +776,32 @@ pub struct MonitorCenter {
     pub poll_timer_session: Option<SessionId>,
     /// Prevents queueing duplicate render-time poll sync callbacks in one frame.
     pub poll_reconcile_pending: bool,
+    /// Whether the window is in the background; no probe runs until it comes back (R2).
+    pub window_inactive: bool,
+    /// Holds the shown data still: no probe is dispatched (capture fixtures only).
+    pub frozen: bool,
+    /// The collector of this machine, created the first time a local tab is monitored
+    /// and shared by every local session of the window (R2).
+    local: Option<Arc<LocalMonitor>>,
     /// Number of probe dispatches started by the view (verified by tests to assert zero probing).
     #[cfg(test)]
     pub probe_dispatch_count: usize,
+    /// Number of process actions (signals, End process) dispatched, for tests.
+    #[cfg(test)]
+    pub process_action_count: usize,
+    /// Local terminals a container's logs or shell would have opened, for tests.
+    #[cfg(test)]
+    pub local_launches: Vec<shellune_core::LocalShell>,
 }
 
 impl MonitorCenter {
+    /// The shared local-machine collector, created on first use (R2).
+    pub fn local_monitor(&mut self) -> Arc<LocalMonitor> {
+        self.local
+            .get_or_insert_with(|| Arc::new(LocalMonitor::new()))
+            .clone()
+    }
+
     /// Returns the state for `session`, if already initialized.
     #[must_use]
     pub fn get(&self, session: SessionId) -> Option<&SessionMonitorState> {
@@ -776,6 +857,98 @@ impl MonitorCenter {
         }
         for state in self.sessions.values_mut() {
             state.reconcile_tab(prefs);
+        }
+    }
+}
+
+/// Whether `name` is a loopback network interface (`lo`, `lo0`, Windows "Loopback …").
+#[must_use]
+pub fn is_loopback_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "lo" || lower.starts_with("lo0") || lower.contains("loopback")
+}
+
+/// Mount points that are implementation details of the OS rather than volumes a user
+/// thinks about: macOS APFS system volumes, the swap volume, and pseudo filesystems.
+fn is_system_mount(mount: &str) -> bool {
+    (mount.starts_with("/System/Volumes/") && mount != "/System/Volumes/Data")
+        || mount == "/private/var/vm"
+        || mount.starts_with("/dev")
+        || mount.starts_with("/run")
+        || mount.starts_with("/sys")
+        || mount.starts_with("/proc")
+        || mount.starts_with("/snap/")
+        || mount.starts_with("/Library/Developer/CoreSimulator/")
+}
+
+fn disk_rank(mount: &str) -> u8 {
+    if mount == "/" {
+        0
+    } else if mount == "/System/Volumes/Data" || mount == "/home" {
+        1
+    } else if mount.starts_with("/Volumes/")
+        || mount.starts_with("/mnt/")
+        || mount.starts_with("/media/")
+        || mount.len() <= 3 && mount.as_bytes().get(1) == Some(&b':')
+    {
+        2
+    } else {
+        3
+    }
+}
+
+/// Disks in the order the mount picker lists them, system volumes left out (R2, R3).
+///
+/// `/` first, then the macOS data volume or `/home`, then user-visible volumes and
+/// drive letters, then the rest; macOS APFS system volumes and pseudo filesystems are
+/// hidden unless nothing else is left.
+#[must_use]
+pub fn ranked_disks(disks: &[DiskMountUsage]) -> Vec<&DiskMountUsage> {
+    let mut visible: Vec<&DiskMountUsage> = disks
+        .iter()
+        .filter(|disk| !is_system_mount(&disk.mount_point))
+        .collect();
+    if visible.is_empty() {
+        visible = disks.iter().collect();
+    }
+    visible.sort_by(|a, b| {
+        disk_rank(&a.mount_point)
+            .cmp(&disk_rank(&b.mount_point))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+    visible
+}
+
+/// Formats an optional percentage with one decimal, or `placeholder` when unreadable.
+#[must_use]
+pub fn format_percent(value: Option<f32>, placeholder: &str) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map_or_else(|| placeholder.to_owned(), |v| format!("{v:.1}%"))
+}
+
+/// How long ago `then_ms` was, relative to `now_ms`, in the active locale (R3).
+#[must_use]
+pub fn format_age(now_ms: u64, then_ms: u64, locale: Locale) -> String {
+    let secs = now_ms.saturating_sub(then_ms) / 1000;
+    match locale {
+        Locale::Chinese => {
+            if secs < 60 {
+                format!("{secs} 秒前")
+            } else if secs < 3600 {
+                format!("{} 分钟前", secs / 60)
+            } else {
+                format!("{} 小时前", secs / 3600)
+            }
+        }
+        Locale::English => {
+            if secs < 60 {
+                format!("{secs}s ago")
+            } else if secs < 3600 {
+                format!("{}m ago", secs / 60)
+            } else {
+                format!("{}h ago", secs / 3600)
+            }
         }
     }
 }
@@ -1038,6 +1211,133 @@ mod tests {
         let filtered = state.filtered_processes();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].pid, 100);
+    }
+
+    #[test]
+    fn a_stopped_daemon_stops_polling_like_a_missing_engine() {
+        let mut state = SessionMonitorState::new(MonitorTab::Containers);
+        state.apply_failure(
+            MonitorFailure::DaemonUnavailable {
+                engine: ContainerEngine::Docker,
+                detail: "Cannot connect to the Docker daemon".to_owned(),
+            },
+            1_000,
+        );
+        assert!(state.polling_stopped);
+        assert!(!state.should_poll());
+    }
+
+    #[test]
+    fn unreadable_cpu_and_memory_sort_last_in_both_directions() {
+        let mut state = SessionMonitorState::new(MonitorTab::Processes);
+        let entry = |pid: u32, cpu: Option<f32>| ProcessEntry {
+            pid,
+            ppid: None,
+            user: String::new(),
+            state: String::new(),
+            cpu_percent: cpu,
+            mem_percent: cpu,
+            rss_kib: None,
+            elapsed: None,
+            command: format!("p{pid}"),
+            command_line: format!("p{pid}"),
+        };
+        state.apply_processes(vec![
+            entry(1, None),
+            entry(2, Some(5.0)),
+            entry(3, Some(1.0)),
+        ]);
+        let order = |state: &SessionMonitorState| {
+            state
+                .filtered_processes()
+                .iter()
+                .map(|p| p.pid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&state), vec![2, 3, 1]);
+        state.toggle_process_sort(ProcessSortKey::Cpu);
+        assert_eq!(order(&state), vec![3, 2, 1]);
+        state.toggle_process_sort(ProcessSortKey::Mem);
+        assert_eq!(order(&state), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn local_snapshots_share_the_trend_and_record_when_they_were_taken() {
+        let mut state = SessionMonitorState::new(MonitorTab::Resources);
+        let snapshot = ResourceSnapshot {
+            captured_at_ms: 5_000,
+            host: HostSystemInfo::default(),
+            cpu_percent: None,
+            memory: None,
+            swap: None,
+            disks: vec![
+                DiskMountUsage {
+                    filesystem: "a".to_owned(),
+                    mount_point: "/System/Volumes/Preboot".to_owned(),
+                    total_bytes: 1,
+                    used_bytes: 0,
+                    available_bytes: 1,
+                    usage_percent: 0.0,
+                },
+                DiskMountUsage {
+                    filesystem: "b".to_owned(),
+                    mount_point: "/System/Volumes/Data".to_owned(),
+                    total_bytes: 1,
+                    used_bytes: 0,
+                    available_bytes: 1,
+                    usage_percent: 0.0,
+                },
+            ],
+            net: Vec::new(),
+        };
+        state.apply_resource_snapshot(snapshot);
+        assert_eq!(state.last_updated_ms, Some(5_000));
+        assert_eq!(state.sampler.history().len(), 1);
+        assert_eq!(state.cpu_trend(), vec![None], "missing CPU stays a gap");
+        assert_eq!(
+            state.selected_disk_mount.as_deref(),
+            Some("/System/Volumes/Data"),
+            "APFS system volumes are not chosen"
+        );
+    }
+
+    #[test]
+    fn ranked_disks_put_root_first_and_hide_system_volumes() {
+        let disk = |mount: &str| DiskMountUsage {
+            filesystem: String::new(),
+            mount_point: mount.to_owned(),
+            total_bytes: 1,
+            used_bytes: 0,
+            available_bytes: 1,
+            usage_percent: 0.0,
+        };
+        let disks = vec![
+            disk("/System/Volumes/VM"),
+            disk("/Volumes/USB"),
+            disk("/System/Volumes/Data"),
+            disk("/"),
+            disk("/dev"),
+        ];
+        let order: Vec<&str> = ranked_disks(&disks)
+            .iter()
+            .map(|d| d.mount_point.as_str())
+            .collect();
+        assert_eq!(order, vec!["/", "/System/Volumes/Data", "/Volumes/USB"]);
+        let windows = vec![disk("D:\\"), disk("C:\\")];
+        assert_eq!(ranked_disks(&windows).len(), 2);
+        let only_system = vec![disk("/System/Volumes/VM")];
+        assert_eq!(ranked_disks(&only_system).len(), 1, "never an empty picker");
+        assert!(is_loopback_iface("lo0"));
+        assert!(is_loopback_iface("Loopback Pseudo-Interface 1"));
+        assert!(!is_loopback_iface("en0"));
+    }
+
+    #[test]
+    fn ages_and_percentages_read_the_same_everywhere() {
+        assert_eq!(format_age(10_000, 7_000, Locale::English), "3s ago");
+        assert_eq!(format_age(130_000, 10_000, Locale::Chinese), "2 分钟前");
+        assert_eq!(format_percent(None, "—"), "—");
+        assert_eq!(format_percent(Some(12.345), "—"), "12.3%");
     }
 
     #[test]

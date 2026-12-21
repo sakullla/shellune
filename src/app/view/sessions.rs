@@ -736,6 +736,13 @@ impl ShelluneView {
         }
     }
 
+    /// Whether the session's Tools submenu offers Monitor, for tests (R1).
+    #[cfg(test)]
+    pub fn session_more_tools_has_monitor_for_test(&self, id: SessionId) -> bool {
+        self.session_more_submenu_items(id, MoreSubmenu::Tools)
+            .contains(&MoreAction::Monitor)
+    }
+
     #[cfg(test)]
     pub fn run_session_more_monitor_for_test(
         &mut self,

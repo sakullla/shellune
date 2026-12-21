@@ -49,6 +49,7 @@ gpui::actions!(
         NotesNew,
         NotesTogglePreview,
         GoToNotes,
+        MonitorTogglePanel,
         McpApprovalFocus,
         McpApprovalFocusPrev,
         OpenTabsOverview,
@@ -695,6 +696,15 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "Toggle note editor preview",
         name_zh: "切换笔记编辑预览",
         defaults: &[DefaultKey::Modifier("shift-e")],
+    },
+    // Unbound by default: every free Shift-modifier letter is taken or read by a
+    // program, so the user picks one in the settings (R1).
+    ActionSpec {
+        id: "monitor.toggle_panel",
+        context: Context::Shell,
+        name_en: "Toggle monitor panel",
+        name_zh: "切换监控面板",
+        defaults: &[],
     },
     ActionSpec {
         id: "mcp.approval_focus",
@@ -1532,6 +1542,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "notes.toggle_panel" => KeyBinding::new(keystroke, NotesTogglePanel, context),
         "notes.new" => KeyBinding::new(keystroke, NotesNew, context),
         "notes.toggle_preview" => KeyBinding::new(keystroke, NotesTogglePreview, context),
+        "monitor.toggle_panel" => KeyBinding::new(keystroke, MonitorTogglePanel, context),
         "mcp.approval_focus" => KeyBinding::new(keystroke, McpApprovalFocus, context),
         "mcp.approval_focus_prev" => KeyBinding::new(keystroke, McpApprovalFocusPrev, context),
         "history.open" => KeyBinding::new(keystroke, OpenCommandHistory, context),
