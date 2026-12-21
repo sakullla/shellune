@@ -162,8 +162,9 @@ impl LocalMonitor {
 
     /// Lists every process this account can see, sorted by PID.
     ///
-    /// CPU percentages are `None` on the first sample; memory, user, and elapsed time
-    /// are `None` (or empty) for processes the system does not let this account read.
+    /// CPU percentages are `None` on the first sample; CPU, memory, user, and elapsed
+    /// time are `None` (or empty) for processes the system does not let this account
+    /// read, rather than the zeroes `sysinfo` substitutes.
     ///
     /// # Errors
     ///
@@ -215,7 +216,7 @@ impl LocalMonitor {
                 ppid: process.parent().map(Pid::as_u32),
                 user,
                 state: status_code(process.status()),
-                cpu_percent: if cpu_primed {
+                cpu_percent: if cpu_primed && cpu_is_readable(resident, process.start_time()) {
                     finite_percent(process.cpu_usage())
                 } else {
                     None
@@ -368,6 +369,21 @@ fn percent(part: u64, total: u64) -> Option<f32> {
         return None;
     }
     Some(((part as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+/// Whether `sysinfo` actually read this process's CPU times, or substituted zeroes.
+///
+/// On macOS and Windows, CPU times and resident memory come from the same task
+/// info or process handle. When the system denies it, both read as zero, so a
+/// missing resident size means the CPU figure is fabricated. On Linux, CPU times
+/// and the start time both come from `/proc/<pid>/stat`, and kernel threads have
+/// no resident memory but real CPU times.
+fn cpu_is_readable(resident: Option<u64>, start_time: u64) -> bool {
+    if cfg!(target_os = "linux") {
+        start_time > 0
+    } else {
+        resident.is_some() && start_time > 0
+    }
 }
 
 fn finite_percent(value: f32) -> Option<f32> {
@@ -953,6 +969,28 @@ mod tests {
             .find(|entry| entry.pid == own)
             .expect("own PID is listed");
         assert!(me.cpu_percent.is_some());
+        for entry in &second {
+            if entry.rss_kib.is_none() && entry.elapsed.is_none() {
+                assert_eq!(
+                    entry.cpu_percent, None,
+                    "unreadable process {} ({}) must not report a CPU figure",
+                    entry.pid, entry.command
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_is_only_reported_when_the_process_was_readable() {
+        assert!(!cpu_is_readable(None, 0));
+        assert!(!cpu_is_readable(Some(4096), 0));
+        assert!(cpu_is_readable(Some(4096), 1_700_000_000));
+        // A kernel thread on Linux has no resident memory but real CPU times;
+        // elsewhere an empty resident size means the task info was denied.
+        assert_eq!(
+            cpu_is_readable(None, 1_700_000_000),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
