@@ -9027,13 +9027,33 @@ impl ShelluneView {
             terminal::PaneRequest::InlineAiGenerate {
                 id: request,
                 prompt,
+                include_recent_output,
                 cancel,
             } => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
                     self.stop_inactive_line_senders(cx);
                 }
-                self.ai_inline_command(id, pane.clone(), request, prompt, cancel, cx);
+                self.ai_inline_command(
+                    id,
+                    pane.clone(),
+                    request,
+                    prompt,
+                    include_recent_output,
+                    cancel,
+                    cx,
+                );
+                return;
+            }
+            terminal::PaneRequest::InlineAiEscalate {
+                prompt,
+                include_recent_output,
+            } => {
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
+                }
+                self.ai_escalate_inline_prompt(id, prompt, include_recent_output, cx);
                 return;
             }
             terminal::PaneRequest::OpenAiSettings => {

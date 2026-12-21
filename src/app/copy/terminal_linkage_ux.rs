@@ -151,6 +151,14 @@ locale_table! {
         inline_risk_medium: "Medium risk", "中风险";
         /// Inline command overlay: risk chip, high.
         inline_risk_high: "High risk", "高风险";
+        /// Inline command overlay: opt-in toggle to attach redacted recent terminal output.
+        inline_include_output: "Recent output", "附带最近输出";
+        /// Tooltip of the recent-output toggle chip.
+        inline_include_output_hint:
+            "Attach redacted last 30 lines from this terminal so requests like \"fix that\" have context",
+            "附带当前终端最近 30 行脱敏输出，便于直接描述「修复刚才的报错」";
+        /// Inline command overlay: escalate the request into the full AI chat panel.
+        inline_open_chat: "Continue in AI", "在 AI 中继续";
     }
 }
 

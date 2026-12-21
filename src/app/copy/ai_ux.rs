@@ -65,6 +65,20 @@ locale_table! {
         failure_provider_settings: "Provider settings", "服务商设置";
         /// Tooltip and name of the find bar's close button.
         find_bar_close: "Close find", "关闭查找";
+        /// Tooltip of the find bar's previous-match button.
+        find_bar_prev: "Previous match (Shift+Enter)", "上一个匹配（Shift+Enter）";
+        /// Tooltip of the find bar's next-match button.
+        find_bar_next: "Next match (Enter)", "下一个匹配（Enter）";
+        /// Live status while the model is streaming arguments for a tool call.
+        tool_preparing: "Preparing {tool} ({size})…", "正在生成 {tool}（{size}）…";
+        /// Live step counter badge during multi-step assistant tool loops.
+        tool_step_badge: "Step {step}/{max}", "步骤 {step}/{max}";
+        /// Tooltip detail showing latest turn context size alongside cumulative session usage.
+        usage_latest_hint: "Latest turn context: {in_latest} in / {out_latest} out · Session cumulative: {detail}",
+            "最近一轮上下文：输入 {in_latest} / 输出 {out_latest} · 会话累计：{detail}";
+        /// Subtle divider shown in long threads where older messages are outside the sent context window.
+        history_cutoff_hint: "Earlier messages above stay local · Last {limit} messages are sent as context",
+            "以上更早消息仅保留在本地 · 发送时附带最近 {limit} 条作为上下文";
         /// Tooltip and name of the button that removes one attached context chip.
         chip_remove: "Remove {name}", "移除 {name}";
         /// Tooltip and name of the button that closes a chip's preview.

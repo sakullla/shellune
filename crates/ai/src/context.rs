@@ -135,6 +135,12 @@ pub struct ChatMessage {
     /// Whether a [`ChatRole::Tool`] result represents an error or user denial.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
+    /// Optional reasoning/thinking text emitted by an assistant turn (for Anthropic replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// Optional cryptographic signature paired with [`Self::thinking`] (Anthropic Messages API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_signature: Option<String>,
 }
 
 impl ChatMessage {
@@ -148,6 +154,8 @@ impl ChatMessage {
             tool_call_id: None,
             tool_name: None,
             is_error: false,
+            thinking: None,
+            thinking_signature: None,
         }
     }
 
@@ -161,6 +169,8 @@ impl ChatMessage {
             tool_call_id: None,
             tool_name: None,
             is_error: false,
+            thinking: None,
+            thinking_signature: None,
         }
     }
 
@@ -174,6 +184,8 @@ impl ChatMessage {
             tool_call_id: None,
             tool_name: None,
             is_error: false,
+            thinking: None,
+            thinking_signature: None,
         }
     }
 
@@ -190,7 +202,21 @@ impl ChatMessage {
             tool_call_id: None,
             tool_name: None,
             is_error: false,
+            thinking: None,
+            thinking_signature: None,
         }
+    }
+
+    /// Attaches signed thinking metadata (Anthropic Extended Thinking) to an assistant turn.
+    #[must_use]
+    pub fn with_thinking_signature(
+        mut self,
+        thinking: Option<String>,
+        signature: Option<String>,
+    ) -> Self {
+        self.thinking = thinking.filter(|s| !s.is_empty());
+        self.thinking_signature = signature.filter(|s| !s.is_empty());
+        self
     }
 
     /// Builds a tool execution result message correlated to `tool_call_id`.
@@ -208,6 +234,8 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             tool_name,
             is_error,
+            thinking: None,
+            thinking_signature: None,
         }
     }
 }

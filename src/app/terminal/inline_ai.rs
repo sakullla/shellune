@@ -72,6 +72,8 @@ pub(super) struct InlineAi {
     phase: InlineAiPhase,
     /// The request the current phase answers, as sent.
     asked: String,
+    /// Opt-in flag to include redacted last 30 lines of terminal output with the prompt.
+    include_recent_output: bool,
     /// The identifier of the request out or answered; a late answer to an older one
     /// is dropped.
     request: u64,
@@ -179,6 +181,7 @@ impl TerminalPane {
             field,
             phase: InlineAiPhase::Editing,
             asked: String::new(),
+            include_recent_output: false,
             request: 0,
             cancel: None,
         });
@@ -220,10 +223,12 @@ impl TerminalPane {
         inline.cancel = Some(Arc::clone(&cancel));
         inline.request = id;
         inline.asked = request.clone();
+        let include_recent_output = inline.include_recent_output;
         inline.phase = InlineAiPhase::Generating;
         cx.emit(PaneRequest::InlineAiGenerate {
             id,
             prompt: request,
+            include_recent_output,
             cancel,
         });
         cx.notify();
@@ -302,12 +307,43 @@ impl TerminalPane {
         let _ = self.stage_command_confirmed(&suggestion.command, true, true, cx);
     }
 
+    /// Escalates the current inline prompt (and optional recent output) into the AI chat panel.
+    fn escalate_inline_to_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inline) = &self.inline_ai else {
+            return;
+        };
+        let prompt = {
+            let typed = inline.field.read(cx).text().trim().to_owned();
+            if typed.is_empty() {
+                inline.asked.clone()
+            } else {
+                typed
+            }
+        };
+        let include_recent_output = inline.include_recent_output;
+        self.close_inline_ai(Some(window), cx);
+        cx.emit(PaneRequest::InlineAiEscalate {
+            prompt,
+            include_recent_output,
+        });
+    }
+
     /// The keys the card answers itself while its field has the keyboard: Escape
-    /// closes it. Everything else is the field's.
+    /// closes it, and Cmd/Ctrl+Enter runs the proposed command (confirmation-gated).
     fn inline_ai_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" && keystroke.modifiers.number_of_modifiers() == 0 {
             self.close_inline_ai(Some(window), cx);
+            cx.stop_propagation();
+        } else if keystroke.key == "enter"
+            && keystroke.modifiers.number_of_modifiers() == 1
+            && keystroke.modifiers.secondary()
+            && self
+                .inline_ai
+                .as_ref()
+                .is_some_and(|inline| matches!(inline.phase, InlineAiPhase::Result(_)))
+        {
+            self.run_inline_command(window, cx);
             cx.stop_propagation();
         }
     }
@@ -398,9 +434,44 @@ impl TerminalPane {
                     })),
             );
 
+        let include_output = inline.include_recent_output;
+        let output_toggle = components::compact_button(
+            strings.inline_include_output,
+            if include_output {
+                Variant::Secondary
+            } else {
+                Variant::Ghost
+            },
+            metrics,
+        )
+        .flex_none()
+        .id("terminal.inline_ai.include_output")
+        .debug_selector(|| "terminal.inline_ai.include_output".to_owned())
+        .tooltip(components::tooltip(strings.inline_include_output_hint))
+        .when(include_output, |btn| {
+            btn.bg(theme::swatch(shell_palette::ACCENT_TINT))
+                .text_color(theme::swatch(shell_palette::ACCENT_ON_TINT))
+        })
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            if let Some(inline) = &mut this.inline_ai {
+                inline.include_recent_output = !inline.include_recent_output;
+                cx.notify();
+            }
+        }));
+
         let body: AnyElement = match &inline.phase {
-            InlineAiPhase::Editing => caption(strings.inline_hint, metrics)
-                .debug_selector(|| "terminal.inline_ai.hint".to_owned())
+            InlineAiPhase::Editing => div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .min_w_0()
+                .child(
+                    caption(strings.inline_hint, metrics)
+                        .debug_selector(|| "terminal.inline_ai.hint".to_owned()),
+                )
+                .child(output_toggle)
                 .into_any_element(),
             InlineAiPhase::Generating => div()
                 .flex()
@@ -481,6 +552,14 @@ impl TerminalPane {
                     .debug_selector(|| "terminal.inline_ai.cancel".to_owned())
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.close_inline_ai(Some(window), cx);
+                    })),
+            )
+            .child(
+                components::compact_button(strings.inline_open_chat, Variant::Ghost, metrics)
+                    .id("terminal.inline_ai.open_chat")
+                    .debug_selector(|| "terminal.inline_ai.open_chat".to_owned())
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.escalate_inline_to_chat(window, cx);
                     })),
             )
             .child(
@@ -587,14 +666,23 @@ impl TerminalPane {
                     })),
             );
         } else {
-            buttons = buttons.child(
-                components::compact_button(strings.inline_retry, Variant::Primary, metrics)
-                    .id("terminal.inline_ai.retry")
-                    .debug_selector(|| "terminal.inline_ai.retry".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.regenerate_inline(cx);
-                    })),
-            );
+            buttons = buttons
+                .child(
+                    components::compact_button(strings.inline_open_chat, Variant::Ghost, metrics)
+                        .id("terminal.inline_ai.open_chat")
+                        .debug_selector(|| "terminal.inline_ai.open_chat".to_owned())
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.escalate_inline_to_chat(window, cx);
+                        })),
+                )
+                .child(
+                    components::compact_button(strings.inline_retry, Variant::Primary, metrics)
+                        .id("terminal.inline_ai.retry")
+                        .debug_selector(|| "terminal.inline_ai.retry".to_owned())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.regenerate_inline(cx);
+                        })),
+                );
         }
         div()
             .flex()

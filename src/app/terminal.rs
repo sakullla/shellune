@@ -1859,7 +1859,13 @@ pub enum PaneRequest {
     InlineAiGenerate {
         id: u64,
         prompt: String,
+        include_recent_output: bool,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// Escalate an inline command prompt into the AI chat panel (with optional recent output).
+    InlineAiEscalate {
+        prompt: String,
+        include_recent_output: bool,
     },
     /// Open the AI settings, where a provider is added (R3).
     OpenAiSettings,

@@ -2166,6 +2166,23 @@ impl ShelluneView {
         }
     }
 
+    /// Copies a ready-to-run shell command exporting `SHELLUNE_MCP_TOKEN` for EnvVar
+    /// client presets without echoing the secret into any toast.
+    fn mcp_copy_export_command(&mut self, cx: &mut Context<Self>) {
+        let Ok(token) = self.mcp_ensure_token() else {
+            return;
+        };
+        let cmd = if cfg!(windows) {
+            format!("$env:SHELLUNE_MCP_TOKEN=\"{}\"", token.expose())
+        } else {
+            format!("export SHELLUNE_MCP_TOKEN=\"{}\"", token.expose())
+        };
+        let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
+        if self.mcp_copy_verified(cmd, redesign.toast_export_copied, None, cx) {
+            self.mark_copied_feedback("settings.mcp.preset.copy_export", cx);
+        }
+    }
+
     /// Revokes one connected MCP client session immediately and cancels its pending approvals (R9).
     pub fn mcp_revoke_client_session(
         &mut self,
@@ -4502,6 +4519,7 @@ impl ShelluneView {
         let running = self.mcp_running();
         let pending = self.mcp.pending_approval_count();
         let error = self.mcp_visible_error();
+        let has_error = error.is_some();
 
         let (status_tone, status_label) = if pending > 0 {
             (Tone::Warning, strings.status_running)
@@ -4622,11 +4640,22 @@ impl ShelluneView {
         } else {
             Vec::new()
         };
+        let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
         if !active_clients.is_empty() {
             let count_label = copy::fill(
                 strings.clients_count,
                 &[("count", &active_clients.len().to_string())],
             );
+            let mut groups: Vec<(String, Vec<&_>)> = Vec::new();
+            for session in &active_clients {
+                let label = session.display_label();
+                if let Some((_, members)) = groups.iter_mut().find(|(name, _)| name == &label) {
+                    members.push(session);
+                } else {
+                    groups.push((label, vec![session]));
+                }
+            }
+            let total_groups = groups.len();
             let mut clients_box = div()
                 .flex()
                 .flex_col()
@@ -4644,10 +4673,15 @@ impl ShelluneView {
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .child(SharedString::from(count_label)),
                 );
-            for (idx, session) in active_clients.iter().take(4).enumerate() {
-                let label = session.display_label();
-                let revoke_sid = session.session_id.clone();
+            for (idx, (label, members)) in groups.into_iter().take(4).enumerate() {
+                let count = members.len();
+                let sids: Vec<String> = members.iter().map(|m| m.session_id.clone()).collect();
                 let revoke_label = label.clone();
+                let btn_label = if count > 1 {
+                    redesign.clients_revoke_all
+                } else {
+                    strings.clients_revoke
+                };
                 clients_box = clients_box.child(
                     div()
                         .flex()
@@ -4659,34 +4693,65 @@ impl ShelluneView {
                         .debug_selector(move || format!("mcp.popover.client.{idx}"))
                         .child(
                             div()
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(label)),
+                                .items_center()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .child(SharedString::from(label)),
+                                )
+                                .when(count > 1, |row| {
+                                    row.child(
+                                        components::settings_pill_badge(
+                                            format!("×{count}"),
+                                            Tone::Neutral,
+                                            metrics,
+                                        )
+                                        .flex_none(),
+                                    )
+                                }),
                         )
                         .child(
-                            components::compact_button(
-                                strings.clients_revoke,
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id(SharedString::from(format!(
-                                "mcp.popover.client.revoke.{idx}"
-                            )))
-                            .debug_selector(move || format!("mcp.popover.client.revoke.{idx}"))
-                            .flex_none()
-                            .on_click(cx.listener(
-                                move |view, _event, _window, cx| {
-                                    view.mcp_revoke_client_session(
-                                        revoke_sid.clone(),
-                                        revoke_label.clone(),
-                                        cx,
-                                    );
-                                },
-                            )),
+                            components::compact_button(btn_label, Variant::Ghost, metrics)
+                                .id(SharedString::from(format!(
+                                    "mcp.popover.client.revoke.{idx}"
+                                )))
+                                .debug_selector(move || format!("mcp.popover.client.revoke.{idx}"))
+                                .flex_none()
+                                .on_click(cx.listener(move |view, _event, _window, cx| {
+                                    if sids.len() == 1 {
+                                        view.mcp_revoke_client_session(
+                                            sids[0].clone(),
+                                            revoke_label.clone(),
+                                            cx,
+                                        );
+                                    } else {
+                                        view.mcp_revoke_client_group(
+                                            sids.clone(),
+                                            revoke_label.clone(),
+                                            cx,
+                                        );
+                                    }
+                                })),
                         ),
+                );
+            }
+            if total_groups > 4 {
+                clients_box = clients_box.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "mcp.popover.clients.more".to_owned())
+                        .child(copy::fill(
+                            redesign.popover_more_clients,
+                            &[("count", &(total_groups - 4).to_string())],
+                        )),
                 );
             }
             card = card.child(clients_box);
@@ -4735,18 +4800,53 @@ impl ShelluneView {
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER))
             .child(
-                components::compact_button(
-                    strings.popover_open_settings,
-                    Variant::Secondary,
-                    metrics,
-                )
-                .id("mcp.popover.open_settings")
-                .debug_selector(|| "mcp.popover.open_settings".to_owned())
-                .on_click(cx.listener(|view, _event, window, cx| {
-                    view.mcp.status_popover_open = false;
-                    view.open_mcp_settings(window, cx);
-                })),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(
+                        components::compact_button(
+                            strings.popover_open_settings,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("mcp.popover.open_settings")
+                        .debug_selector(|| "mcp.popover.open_settings".to_owned())
+                        .on_click(cx.listener(
+                            |view, _event, window, cx| {
+                                view.mcp.status_popover_open = false;
+                                view.open_mcp_settings(window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        components::compact_button(
+                            redesign.manage_permissions,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id("mcp.popover.permissions")
+                        .debug_selector(|| "mcp.popover.permissions".to_owned())
+                        .on_click(cx.listener(
+                            |view, _event, window, cx| {
+                                view.mcp.status_popover_open = false;
+                                view.open_tool_permissions(window, cx);
+                            },
+                        )),
+                    ),
             );
+        if has_error && self.mcp_enabled() && !running {
+            actions = actions.child(
+                components::compact_button(redesign.popover_retry, Variant::Secondary, metrics)
+                    .id("mcp.popover.retry")
+                    .debug_selector(|| "mcp.popover.retry".to_owned())
+                    .on_click(cx.listener(|view, _event, _window, cx| {
+                        view.mcp.status_popover_open = false;
+                        view.mcp_start_server(cx);
+                    })),
+            );
+        }
         if running || self.mcp_enabled() {
             actions = actions.child(
                 components::compact_button(strings.popover_stop_server, Variant::Danger, metrics)
@@ -6256,6 +6356,12 @@ impl ShelluneView {
                 ),
             );
         }
+        let content_label = match &effective_operation {
+            ApprovalOperation::SftpUploadFile { .. } => redesign.approval_sftp_upload_label,
+            ApprovalOperation::SftpDownloadFile { .. } => redesign.approval_sftp_download_label,
+            ApprovalOperation::SftpRenamePath { .. } => redesign.approval_sftp_rename_label,
+            _ => strings.approval_content,
+        };
         let content_head = div()
             .debug_selector(move || {
                 if editing {
@@ -6276,7 +6382,7 @@ impl ShelluneView {
                 div()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(strings.approval_content)),
+                    .child(SharedString::from(content_label)),
             )
             .child(content_actions);
 
@@ -7675,6 +7781,11 @@ impl ShelluneView {
 
         if running && let Some(body) = self.mcp_preset_preview(active_preset) {
             let copier = cx.entity().downgrade();
+            let preview_hint = if active_token_mode == TokenEmbedMode::EnvVar {
+                redesign.preview_hint_env
+            } else {
+                strings.preview_hint
+            };
             section = section
                 .child(
                     div()
@@ -7683,7 +7794,7 @@ impl ShelluneView {
                         .truncate()
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(SharedString::from(strings.preview_hint)),
+                        .child(SharedString::from(preview_hint)),
                 )
                 .child(components::readonly_code_block(
                     "settings.mcp.preset.preview",
@@ -7701,6 +7812,35 @@ impl ShelluneView {
                 ));
         }
 
+        let copy_export_button =
+            (running && active_token_mode == TokenEmbedMode::EnvVar).then(|| {
+                let copied = self.is_copied_feedback("settings.mcp.preset.copy_export");
+                let button = if copied {
+                    components::compact_button("", Variant::Secondary, metrics)
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .text_color(theme::swatch(palette::POSITIVE))
+                        .child(icons::icon(
+                            Icon::Check,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::POSITIVE),
+                        ))
+                        .child(copy::shared_for(locale).copied_short)
+                } else {
+                    components::compact_button(
+                        redesign.copy_export_cmd,
+                        Variant::Secondary,
+                        metrics,
+                    )
+                };
+                button
+                    .id("settings.mcp.preset.copy_export")
+                    .debug_selector(|| "settings.mcp.preset.copy_export".to_owned())
+                    .tooltip(components::tooltip(redesign.copy_export_cmd_tip))
+                    .on_click(cx.listener(|view, _event, _window, cx| {
+                        view.mcp_copy_export_command(cx);
+                    }))
+            });
+
         section = section
             .child(
                 div()
@@ -7710,6 +7850,7 @@ impl ShelluneView {
                     .min_w_0()
                     .gap(metrics.scale(spacing::TIGHT))
                     .child(copy_button)
+                    .children(copy_export_button)
                     .child(test_button)
                     .children(probe_ok_badge),
             )
@@ -8512,14 +8653,58 @@ impl ShelluneView {
         section
     }
 
-    /// The tools a client gets, folded under a one-line heading (ADR-3): those it may
-    /// call directly apart from those that ask in this window first. The list scrolls
-    /// inside a bounded box, so a long list never pushes the page's own controls away.
+    /// The tools a client gets, folded under a one-line heading (ADR-3): dynamically
+    /// reflects Runbook Notes availability and live [`ToolPolicy`] grants, plus surfaces
+    /// exposed Resources & Prompts and a direct link to AI action permissions.
     fn mcp_tools_section(&self, cx: &mut Context<Self>) -> Div {
-        let strings = copy::mcp_for(self.workspace.locale());
+        let locale = self.workspace.locale();
+        let strings = copy::mcp_for(locale);
+        let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(locale);
         let metrics = self.metrics();
-        let tool_row = |name: &'static str, gated: bool, first: bool| {
+        let policy = self.tool_policy();
+        let notes_enabled = self.notes_enabled;
+
+        let is_note_tool = |name: &str| {
+            matches!(
+                name,
+                "search_notes" | "get_note" | "create_note" | "update_note" | "append_note"
+            )
+        };
+        let active_tools: Vec<&'static str> = EXPOSED_TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| notes_enabled || !is_note_tool(name))
+            .collect();
+
+        let effective_grant = |name: &'static str| -> Option<shellune_core::tool_policy::Grant> {
+            shellune_core::tool_policy::Capability::for_tool(name).map(|cap| policy.grant(cap))
+        };
+
+        let tool_row = |name: &'static str, first: bool| {
             let desc = mcp_tool_description(strings, name);
+            let grant = effective_grant(name);
+            let badge = match grant {
+                Some(shellune_core::tool_policy::Grant::Never) => Some((
+                    redesign.tools_policy_blocked,
+                    Tone::Danger,
+                    format!("settings.mcp.tool.{name}.blocked"),
+                )),
+                Some(shellune_core::tool_policy::Grant::Ask) => Some((
+                    strings.tool_needs_approval,
+                    Tone::Warning,
+                    format!("settings.mcp.tool.{name}.approval"),
+                )),
+                Some(shellune_core::tool_policy::Grant::Always)
+                    if APPROVAL_GATED_TOOL_NAMES.contains(&name) =>
+                {
+                    Some((
+                        redesign.tools_policy_allowed,
+                        Tone::Positive,
+                        format!("settings.mcp.tool.{name}.allowed"),
+                    ))
+                }
+                _ => None,
+            };
             div()
                 .flex()
                 .items_start()
@@ -8550,15 +8735,11 @@ impl ShelluneView {
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .child(SharedString::from(desc)),
                 )
-                .when(gated, |row| {
+                .when_some(badge, |row, (label, tone, selector)| {
                     row.child(
-                        components::settings_pill_badge(
-                            strings.tool_needs_approval,
-                            Tone::Warning,
-                            metrics,
-                        )
-                        .flex_none()
-                        .debug_selector(move || format!("settings.mcp.tool.{name}.approval")),
+                        components::settings_pill_badge(label, tone, metrics)
+                            .flex_none()
+                            .debug_selector(move || selector.clone()),
                     )
                 })
         };
@@ -8594,9 +8775,9 @@ impl ShelluneView {
                 false,
             ));
         let mut first_direct = true;
-        for &name in EXPOSED_TOOL_NAMES {
+        for &name in &active_tools {
             if !APPROVAL_GATED_TOOL_NAMES.contains(&name) {
-                list = list.child(tool_row(name, false, first_direct));
+                list = list.child(tool_row(name, first_direct));
                 first_direct = false;
             }
         }
@@ -8606,27 +8787,99 @@ impl ShelluneView {
             true,
         ));
         let mut first_gated = true;
-        for &name in EXPOSED_TOOL_NAMES {
+        for &name in &active_tools {
             if APPROVAL_GATED_TOOL_NAMES.contains(&name) {
-                list = list.child(tool_row(name, true, first_gated));
+                list = list.child(tool_row(name, first_gated));
                 first_gated = false;
             }
         }
+        list = list
+            .child(group_label(
+                redesign.tools_resources_prompts,
+                "settings.mcp.tools.resources_prompts",
+                true,
+            ))
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(if notes_enabled {
+                        redesign.tools_resources_summary
+                    } else {
+                        redesign.tools_resources_summary_no_notes
+                    }),
+            )
+            .child(
+                div()
+                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(if notes_enabled {
+                        redesign.tools_prompts_summary
+                    } else {
+                        redesign.tools_prompts_summary_no_notes
+                    }),
+            );
+
         let open = self.mcp.tools_open;
+        let count_pill = copy::fill(
+            redesign.tools_count_badge,
+            &[("count", &active_tools.len().to_string())],
+        );
         Self::mcp_page_part("settings.mcp.tools", metrics)
             .child(
-                self.mcp_control(
-                    McpStop::Tools,
-                    components::disclosure(open, strings.tools_label, strings.tools_hint, metrics)
-                        .id("settings.mcp.tools.toggle")
-                        .debug_selector(|| "settings.mcp.tools.toggle".to_owned())
-                        .tooltip(components::tooltip(strings.tools_hint)),
-                    move |view, _by_key, _window, cx| {
-                        view.mcp.tools_open = !open;
-                        cx.notify();
-                    },
-                    cx,
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.mcp_control(
+                                McpStop::Tools,
+                                components::disclosure(
+                                    open,
+                                    strings.tools_label,
+                                    strings.tools_hint,
+                                    metrics,
+                                )
+                                .id("settings.mcp.tools.toggle")
+                                .debug_selector(|| "settings.mcp.tools.toggle".to_owned())
+                                .tooltip(components::tooltip(strings.tools_hint))
+                                .child(
+                                    components::settings_pill_badge(
+                                        count_pill,
+                                        Tone::Neutral,
+                                        metrics,
+                                    )
+                                    .flex_none(),
+                                ),
+                                move |view, _by_key, _window, cx| {
+                                    view.mcp.tools_open = !open;
+                                    cx.notify();
+                                },
+                                cx,
+                            ),
+                        ),
+                    )
+                    .child(
+                        components::compact_button(
+                            redesign.manage_permissions,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .flex_none()
+                        .id("settings.mcp.tools.permissions")
+                        .debug_selector(|| "settings.mcp.tools.permissions".to_owned())
+                        .on_click(cx.listener(
+                            |view, _event, window, cx| {
+                                view.open_tool_permissions(window, cx);
+                            },
+                        )),
+                    ),
             )
             .when(open, |part| part.child(list))
     }
@@ -8834,14 +9087,40 @@ impl ShelluneView {
                 .child(SharedString::from(strings.audit_empty))
                 .into_any_element()
         } else if filtered_count == 0 {
+            let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(locale);
             div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
                 .w_full()
                 .min_w_0()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .gap(metrics.scale(spacing::TIGHT))
                 .debug_selector(|| "settings.mcp.audit.no_matches".to_owned())
-                .child(SharedString::from(strings.audit_no_matches))
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(SharedString::from(strings.audit_no_matches)),
+                )
+                .child(
+                    components::compact_button(
+                        redesign.audit_reset_filters,
+                        Variant::Ghost,
+                        metrics,
+                    )
+                    .id("settings.mcp.audit.reset_filters")
+                    .debug_selector(|| "settings.mcp.audit.reset_filters".to_owned())
+                    .on_click(cx.listener(|view, _event, _window, cx| {
+                        view.mcp
+                            .audit_filter_field
+                            .update(cx, |field, cx| field.set_text("", cx));
+                        view.mcp.audit_outcome_filter = None;
+                        view.mcp.audit_high_risk_only = false;
+                        cx.notify();
+                    })),
+                )
                 .into_any_element()
         } else {
             let now = crate::app::remote::now_unix();

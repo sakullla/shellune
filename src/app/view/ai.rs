@@ -465,6 +465,7 @@ const MAX_HISTORY_TURNS_SENT: usize = 20;
 enum AiStreamMsg {
     ThinkingDelta(String),
     Delta(String),
+    ToolCallDelta { name: Option<String>, bytes: usize },
     Finished(Result<StreamResponse, AiError>),
 }
 
@@ -510,6 +511,22 @@ impl AiStreamQueue {
                         tail.push_str(&delta);
                     } else {
                         state.items.push_back(AiStreamMsg::Delta(delta));
+                    }
+                }
+                AiStreamMsg::ToolCallDelta { name, bytes } => {
+                    if let Some(AiStreamMsg::ToolCallDelta {
+                        name: tail_name,
+                        bytes: tail_bytes,
+                    }) = state.items.back_mut()
+                    {
+                        if name.is_some() {
+                            *tail_name = name;
+                        }
+                        *tail_bytes = tail_bytes.saturating_add(bytes);
+                    } else {
+                        state
+                            .items
+                            .push_back(AiStreamMsg::ToolCallDelta { name, bytes });
                     }
                 }
                 other => state.items.push_back(other),
@@ -794,12 +811,14 @@ impl ShelluneView {
     /// session's shell, operating system, working directory and - for a saved host -
     /// its desensitized metadata. The risk shown is the higher of the model's verdict
     /// and the local scanner's.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn ai_inline_command(
         &mut self,
         session: SessionId,
         pane: Entity<crate::app::terminal::TerminalPane>,
         request: u64,
         prompt: String,
+        include_recent_output: bool,
         cancel: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
@@ -841,7 +860,19 @@ impl ShelluneView {
         };
 
         let context = self.ai_inline_context(session, &pane, cx);
-        let mut chat = ChatRequest::new(prompt)
+        let full_prompt = if include_recent_output {
+            let tail = pane.read(cx).tail_text(30, 4_000);
+            let trimmed = tail.text.trim();
+            if trimmed.is_empty() {
+                prompt
+            } else {
+                let redacted = shellune_core::redact::redact_sensitive_text(trimmed, &[]).text;
+                format!("{prompt}\n\nRecent terminal output (redacted):\n```\n{redacted}\n```")
+            }
+        } else {
+            prompt
+        };
+        let mut chat = ChatRequest::new(full_prompt)
             .with_system_prompt(inline_command_system_prompt(&context))
             .with_model_override(resolved.model);
         if let Some(max_out) = provider.max_output_limit() {
@@ -893,6 +924,30 @@ impl ShelluneView {
             });
         })
         .detach();
+    }
+
+    /// Escalates a terminal inline-AI prompt into the docked AI chat panel without auto-sending.
+    pub(super) fn ai_escalate_inline_prompt(
+        &mut self,
+        session_id: SessionId,
+        prompt: String,
+        include_recent_output: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_enabled {
+            return;
+        }
+        self.open_ai_panel(cx);
+        if include_recent_output {
+            self.ai_attach_session_recent_output(session_id, cx);
+        }
+        self.ensure_ai_prompt_field(cx);
+        if let Some(area) = self.ai_panel.prompt.clone()
+            && !prompt.trim().is_empty()
+        {
+            area.update(cx, |area, cx| area.replace_all(&prompt, cx));
+        }
+        cx.notify();
     }
 
     /// What the model is told about the terminal an inline request comes from (R3):
@@ -1925,8 +1980,54 @@ impl ShelluneView {
     /// Closes the in-chat search bar and clears its highlight (R4).
     pub fn ai_close_in_chat_find(&mut self, cx: &mut Context<Self>) {
         self.ai_panel.in_chat_find_open = false;
+        self.ai_panel.in_chat_find_active = 0;
+        self.ai_panel.in_chat_find_last_query.clear();
         if let Some(field) = self.ai_panel.in_chat_find.as_ref() {
             field.update(cx, |f, cx| f.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    /// Steps the active in-chat find match by `delta` (`+1` next, `-1` prev) and scrolls
+    /// the transcript so the matched message is in view.
+    fn ai_step_in_chat_find(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(query) = self.ai_in_chat_find_query(cx) else {
+            return;
+        };
+        let conv_id = self.ai_conversation_id();
+        let counts: Vec<usize> = self
+            .ai_history
+            .get(&conv_id)
+            .map(|conv| {
+                conv.messages
+                    .iter()
+                    .map(|m| {
+                        let blocks = parse_markdown_cached(&m.content);
+                        count_markdown_find_matches(&blocks, &query)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total: usize = counts.iter().sum();
+        if total == 0 {
+            self.ai_panel.in_chat_find_active = 0;
+            return;
+        }
+        let current = self.ai_panel.in_chat_find_active % total;
+        let next = if delta >= 0 {
+            (current + (delta as usize)) % total
+        } else {
+            let back = delta.unsigned_abs() % total;
+            (current + total - back) % total
+        };
+        self.ai_panel.in_chat_find_active = next;
+        let mut cursor = next;
+        for (msg_idx, count) in counts.iter().enumerate() {
+            if cursor < *count {
+                self.ai_panel.scroll.scroll_to_top_of_item(msg_idx);
+                break;
+            }
+            cursor -= *count;
         }
         cx.notify();
     }
@@ -2093,7 +2194,7 @@ impl ShelluneView {
             .or_else(|| self.ai_providers.default_provider())
     }
 
-    fn ensure_ai_prompt_field(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_ai_prompt_field(&mut self, cx: &mut Context<Self>) {
         if self.ai_panel.prompt.is_some() {
             return;
         }
@@ -3333,7 +3434,19 @@ impl ShelluneView {
                     StreamEvent::TextDelta(delta) => {
                         worker_queue.push(AiStreamMsg::Delta(delta));
                     }
-                    StreamEvent::ToolCallDelta { .. } | StreamEvent::Done { .. } => {}
+                    StreamEvent::ToolCallDelta {
+                        name,
+                        arguments_delta,
+                        ..
+                    } => {
+                        if name.is_some() || !arguments_delta.is_empty() {
+                            worker_queue.push(AiStreamMsg::ToolCallDelta {
+                                name,
+                                bytes: arguments_delta.len(),
+                            });
+                        }
+                    }
+                    StreamEvent::Done { .. } => {}
                 },
             );
             worker_queue.push(AiStreamMsg::Finished(result));
@@ -3384,8 +3497,26 @@ impl ShelluneView {
                     if active.request_id != request_id {
                         return false;
                     }
+                    active.streaming_tool_name = None;
+                    active.streaming_tool_bytes = 0;
                     active.round_partial.push_str(&delta);
                     active.partial.push_str(&delta);
+                    saw_delta = true;
+                }
+                AiStreamMsg::ToolCallDelta { name, bytes } => {
+                    let Some(active) = self.ai_panel.streams.get_mut(conv_id) else {
+                        return false;
+                    };
+                    if active.request_id != request_id {
+                        return false;
+                    }
+                    if let Some(tool_name) = name.filter(|s| !s.trim().is_empty()) {
+                        active.streaming_tool_name = Some(tool_name);
+                        active.streaming_tool_bytes = bytes;
+                    } else {
+                        active.streaming_tool_bytes =
+                            active.streaming_tool_bytes.saturating_add(bytes);
+                    }
                     saw_delta = true;
                 }
                 AiStreamMsg::Finished(result) => {
@@ -3491,11 +3622,25 @@ impl ShelluneView {
                 true
             }
             AiStreamMsg::Delta(delta) => {
+                active.streaming_tool_name = None;
+                active.streaming_tool_bytes = 0;
                 active.round_partial.push_str(&delta);
                 active.partial.push_str(&delta);
                 if visible {
                     self.ai_panel.sync_transcript(&visible_conv, slack);
                     let _ = self.ai_panel.new_content();
+                    cx.notify();
+                }
+                true
+            }
+            AiStreamMsg::ToolCallDelta { name, bytes } => {
+                if let Some(tool_name) = name.filter(|s| !s.trim().is_empty()) {
+                    active.streaming_tool_name = Some(tool_name);
+                    active.streaming_tool_bytes = bytes;
+                } else {
+                    active.streaming_tool_bytes = active.streaming_tool_bytes.saturating_add(bytes);
+                }
+                if visible {
                     cx.notify();
                 }
                 true
@@ -3547,12 +3692,20 @@ impl ShelluneView {
                             self.ai_finalize_stream(conv_id, false, cx);
                             return false;
                         }
-                        active
-                            .wire_messages
-                            .push(ChatMessage::assistant_with_tool_calls(
+                        active.streaming_tool_name = None;
+                        active.streaming_tool_bytes = 0;
+                        let round_thinking =
+                            (!response.thinking.is_empty()).then(|| response.thinking.clone());
+                        active.wire_messages.push(
+                            ChatMessage::assistant_with_tool_calls(
                                 round_text,
                                 response.tool_calls.clone(),
-                            ));
+                            )
+                            .with_thinking_signature(
+                                round_thinking,
+                                response.thinking_signature.clone(),
+                            ),
+                        );
                         if !active.partial.is_empty() && !active.partial.ends_with('\n') {
                             active.partial.push_str("\n\n");
                         }
@@ -3611,6 +3764,9 @@ impl ShelluneView {
                     output_units: usage.output_tokens,
                     total_units: usage.total_tokens,
                 });
+            }
+            if !finished.thinking.trim().is_empty() {
+                msg = msg.with_thinking(finished.thinking.clone());
             }
             self.ai_history.push_message_in_scope(
                 finished.conversation_id.clone(),
@@ -6391,18 +6547,40 @@ impl ShelluneView {
         }
 
         let mut banners: Vec<Div> = Vec::new();
+        let mut find_msg_counts: Vec<usize> = Vec::new();
+        let mut find_active_global: Option<usize> = None;
         if self.ai_panel.in_chat_find_open {
+            let query_str = in_chat_find_query.as_deref().unwrap_or("");
+            if query_str != self.ai_panel.in_chat_find_last_query {
+                self.ai_panel.in_chat_find_last_query = query_str.to_owned();
+                self.ai_panel.in_chat_find_active = 0;
+            }
             let total_matches: usize = match in_chat_find_query.as_deref() {
-                Some(q) => messages
-                    .iter()
-                    .map(|m| {
-                        let blocks = parse_markdown_cached(&m.content);
-                        count_markdown_find_matches(&blocks, q)
-                    })
-                    .sum(),
+                Some(q) => {
+                    find_msg_counts = messages
+                        .iter()
+                        .map(|m| {
+                            let blocks = parse_markdown_cached(&m.content);
+                            count_markdown_find_matches(&blocks, q)
+                        })
+                        .collect();
+                    find_msg_counts.iter().sum()
+                }
                 None => 0,
             };
-            banners.push(self.ai_in_chat_find_bar(total_matches, in_chat_find_query.is_some(), cx));
+            if total_matches > 0 {
+                let active = self.ai_panel.in_chat_find_active % total_matches;
+                self.ai_panel.in_chat_find_active = active;
+                find_active_global = Some(active);
+            } else {
+                self.ai_panel.in_chat_find_active = 0;
+            }
+            banners.push(self.ai_in_chat_find_bar(
+                total_matches,
+                find_active_global,
+                in_chat_find_query.is_some(),
+                cx,
+            ));
         }
         if let Some((ref target_id, ref rename_field)) = self.ai_panel.renaming_thread
             && target_id == &conv_id
@@ -6723,7 +6901,10 @@ impl ShelluneView {
                 .rposition(|msg| msg.role == AiMessageRole::Assistant);
             let keyboard = self.ai_keyboard_reply();
             let times = ai_times_shown(messages, now_unix(), self.workspace.locale());
+            let cutoff_idx = (messages.len() > MAX_HISTORY_TURNS_SENT)
+                .then(|| messages.len().saturating_sub(MAX_HISTORY_TURNS_SENT));
             let mut rendered_messages: Vec<Div> = Vec::with_capacity(messages.len() + 2);
+            let mut match_offset = 0usize;
             for (idx, msg) in messages.iter().enumerate() {
                 let pinned = self.ai_reply_actions_pinned(idx, keyboard);
                 let msg_id = self
@@ -6731,7 +6912,13 @@ impl ShelluneView {
                     .get(&conv_id)
                     .and_then(|c| c.message_id_at(idx))
                     .unwrap_or(idx as u64);
-                rendered_messages.push(self.render_ai_message(
+                let msg_matches = find_msg_counts.get(idx).copied().unwrap_or(0);
+                let local_active = find_active_global.and_then(|global| {
+                    (global >= match_offset && global < match_offset + msg_matches)
+                        .then(|| global - match_offset)
+                });
+                match_offset = match_offset.saturating_add(msg_matches);
+                let mut item = self.render_ai_message(
                     idx,
                     msg_id,
                     msg,
@@ -6740,8 +6927,51 @@ impl ShelluneView {
                     last_reply == Some(idx),
                     times.get(idx).copied().unwrap_or(true),
                     in_chat_find_query.as_deref(),
+                    local_active,
                     cx,
-                ));
+                );
+                if cutoff_idx == Some(idx) {
+                    let cutoff_text = copy::fill(
+                        copy::ai_ux::ai_ux_for(self.workspace.locale()).history_cutoff_hint,
+                        &[("limit", &MAX_HISTORY_TURNS_SENT.to_string())],
+                    );
+                    item = div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .gap(metrics.scale(spacing::TIGHT))
+                                .debug_selector(|| "ai.history_cutoff".to_owned())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(components::HAIRLINE_WIDTH))
+                                        .bg(theme::swatch(palette::BORDER)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                                        .child(SharedString::from(cutoff_text)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(components::HAIRLINE_WIDTH))
+                                        .bg(theme::swatch(palette::BORDER)),
+                                ),
+                        )
+                        .child(item);
+                }
+                rendered_messages.push(item);
             }
             if let Some(stream) = self.ai_panel.streams.get(&conv_id) {
                 rendered_messages.push(self.ai_streaming_bubble(stream, cx));
@@ -7077,15 +7307,20 @@ impl ShelluneView {
     fn ai_in_chat_find_bar(
         &self,
         total_matches: usize,
+        active_match: Option<usize>,
         has_query: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let ux = copy::ai_ux::ai_ux_for(locale);
         let count_text = if !has_query {
             String::new()
         } else if total_matches == 0 {
             strings.in_chat_find_none.to_owned()
+        } else if let Some(active) = active_match {
+            format!("{} / {total_matches}", active + 1)
         } else {
             copy::fill(
                 strings.in_chat_find_matches,
@@ -7106,6 +7341,15 @@ impl ShelluneView {
             .border_color(theme::swatch(palette::BORDER))
             .bg(theme::swatch(palette::RAISED))
             .debug_selector(|| "ai.find_bar".to_owned())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if event.keystroke.key == "enter" {
+                    let m = &event.keystroke.modifiers;
+                    if !m.control && !m.alt && !m.platform {
+                        cx.stop_propagation();
+                        this.ai_step_in_chat_find(if m.shift { -1 } else { 1 }, cx);
+                    }
+                }
+            }))
             .child(icons::icon(
                 Icon::Search,
                 metrics.small_icon_size(),
@@ -7130,14 +7374,35 @@ impl ShelluneView {
                     .child(SharedString::from(count_text)),
             );
         }
+        if total_matches > 0 {
+            bar = bar
+                .child(
+                    components::icon_only_button(Icon::ChevronUp, metrics)
+                        .flex_none()
+                        .id("ai.find_bar.prev")
+                        .debug_selector(|| "ai.find_bar.prev".to_owned())
+                        .tooltip(components::tooltip(ux.find_bar_prev))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.ai_step_in_chat_find(-1, cx);
+                        })),
+                )
+                .child(
+                    components::icon_only_button(Icon::ChevronDown, metrics)
+                        .flex_none()
+                        .id("ai.find_bar.next")
+                        .debug_selector(|| "ai.find_bar.next".to_owned())
+                        .tooltip(components::tooltip(ux.find_bar_next))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.ai_step_in_chat_find(1, cx);
+                        })),
+                );
+        }
         bar.child(div().flex_1()).child(
             components::icon_only_button(Icon::Close, metrics)
                 .flex_none()
                 .id("ai.find_bar.close")
                 .debug_selector(|| "ai.find_bar.close".to_owned())
-                .tooltip(components::tooltip(
-                    copy::ai_ux::ai_ux_for(self.workspace.locale()).find_bar_close,
-                ))
+                .tooltip(components::tooltip(ux.find_bar_close))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.ai_close_in_chat_find(cx);
                 })),
@@ -7865,16 +8130,18 @@ impl ShelluneView {
         let mut reported_in = 0u64;
         let mut reported_out = 0u64;
         let mut reported_total = 0u64;
-        let mut has_reported = false;
+        let mut reported_turns = 0usize;
+        let mut latest_usage: Option<AiStoredUsage> = None;
         for m in &conv.messages {
             if let Some(u) = m.usage {
-                has_reported = true;
+                reported_turns += 1;
+                latest_usage = Some(u);
                 reported_in = reported_in.saturating_add(u.input_units);
                 reported_out = reported_out.saturating_add(u.output_units);
                 reported_total = reported_total.saturating_add(u.total_units);
             }
         }
-        if has_reported && reported_total > 0 {
+        if reported_turns > 0 && reported_total > 0 {
             let compact = format_compact_tokens(reported_total, false);
             let detail = copy::fill(
                 strings.usage_badge,
@@ -7884,10 +8151,21 @@ impl ShelluneView {
                     ("output", &reported_out.to_string()),
                 ],
             );
-            let detail = copy::fill(
-                copy::ai_ux::ai_ux_for(locale).usage_reported_hint,
-                &[("detail", &detail)],
-            );
+            let ux = copy::ai_ux::ai_ux_for(locale);
+            let detail = if reported_turns > 1
+                && let Some(last) = latest_usage
+            {
+                copy::fill(
+                    ux.usage_latest_hint,
+                    &[
+                        ("in_latest", &last.input_units.to_string()),
+                        ("out_latest", &last.output_units.to_string()),
+                        ("detail", &detail),
+                    ],
+                )
+            } else {
+                copy::fill(ux.usage_reported_hint, &[("detail", &detail)])
+            };
             Some((compact, detail))
         } else {
             let est: u64 = conv
@@ -9115,16 +9393,32 @@ impl ShelluneView {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
+        let ux = copy::ai_ux::ai_ux_for(locale);
         let thinking_only = !stream.thinking.trim().is_empty() && stream.partial.trim().is_empty();
         let status_label = if let Some(ref tool) = stream.running_tool {
             copy::fill(strings.tool_running, &[("tool", tool.as_str())])
         } else if stream.current_approval.is_some() {
             strings.approval_title.to_owned()
+        } else if let Some(ref tool) = stream.streaming_tool_name {
+            let size = crate::app::monitor::format_bytes(stream.streaming_tool_bytes as u64);
+            copy::fill(
+                ux.tool_preparing,
+                &[("tool", tool.as_str()), ("size", &size)],
+            )
         } else if thinking_only {
             strings.thinking_progress.to_owned()
         } else {
             strings.streaming.to_owned()
         };
+        let step_tag = (stream.step_count > 0).then(|| {
+            copy::fill(
+                ux.tool_step_badge,
+                &[
+                    ("step", &(stream.step_count + 1).to_string()),
+                    ("max", &AI_MAX_TOOL_STEPS.to_string()),
+                ],
+            )
+        });
         let mut bubble = ai_bubble(true, metrics)
             .debug_selector(|| "ai.streaming".to_owned())
             .child(
@@ -9141,6 +9435,12 @@ impl ShelluneView {
                             .child(SharedString::from(status_label)),
                     )
                     .child(components::tag(stream.model_name.clone(), metrics))
+                    .when_some(step_tag, |row, tag| {
+                        row.child(
+                            components::tag(tag, metrics)
+                                .debug_selector(|| "ai.streaming.step".to_owned()),
+                        )
+                    })
                     .when(stream.current_approval.is_none(), |row| {
                         row.child(components::loading_indicator(metrics))
                     }),
@@ -10330,9 +10630,9 @@ impl ShelluneView {
             let mut menu = div()
                 .id("ai.slash_menu")
                 .debug_selector(|| "ai.slash_menu".to_owned())
+                .track_scroll(&self.ai_panel.slash_scroll)
                 .flex()
                 .flex_col()
-                .flex_none()
                 .w_full()
                 .min_w_0()
                 .max_h(metrics.scale(AI_SLASH_MENU_MAX_HEIGHT))
@@ -10387,7 +10687,13 @@ impl ShelluneView {
                         ),
                 );
             }
-            menu
+            div()
+                .absolute()
+                .bottom_full()
+                .left_0()
+                .right_0()
+                .mb(metrics.scale(spacing::HALF))
+                .child(menu)
         });
 
         let streaming_here = self.ai_panel.is_streaming_conversation(conversation);
@@ -10502,6 +10808,9 @@ impl ShelluneView {
                             let last = matches.len().saturating_sub(1);
                             this.ai_panel.slash_highlight =
                                 (this.ai_panel.slash_highlight + 1).min(last);
+                            this.ai_panel
+                                .slash_scroll
+                                .scroll_to_item(this.ai_panel.slash_highlight);
                             cx.stop_propagation();
                             cx.notify();
                             return;
@@ -10509,6 +10818,9 @@ impl ShelluneView {
                         "up" => {
                             this.ai_panel.slash_highlight =
                                 this.ai_panel.slash_highlight.saturating_sub(1);
+                            this.ai_panel
+                                .slash_scroll
+                                .scroll_to_item(this.ai_panel.slash_highlight);
                             cx.stop_propagation();
                             cx.notify();
                             return;
@@ -10599,7 +10911,7 @@ impl ShelluneView {
                         .ai_providers
                         .providers()
                         .iter()
-                        .map(|provider| provider.models().len() + 1)
+                        .map(|provider| provider.all_models().len())
                         .sum();
                     if count > 0 {
                         this.toggle_picker(PickerKind::AiProvider, count, window, cx);
@@ -10676,6 +10988,7 @@ impl ShelluneView {
         is_last_reply: bool,
         show_time: bool,
         find_query: Option<&str>,
+        active_find_match: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -10872,8 +11185,8 @@ impl ShelluneView {
                 let mut user_md_opts = MarkdownOptions::new(format!("ai.msg.{idx}"), locale)
                     .with_selection(self.markdown_selection.clone());
                 if let Some(q) = find_query {
-                    user_md_opts =
-                        user_md_opts.with_find_query(Some(SharedString::from(q.to_owned())), None);
+                    user_md_opts = user_md_opts
+                        .with_find_query(Some(SharedString::from(q.to_owned())), active_find_match);
                 }
                 bubble = bubble.child(
                     div()
@@ -10903,6 +11216,7 @@ impl ShelluneView {
             .turn_thinking
             .get(&(conv_id.clone(), msg_id))
             .cloned()
+            .or_else(|| msg.thinking.clone())
         {
             let expanded = self
                 .ai_panel
@@ -11015,7 +11329,8 @@ impl ShelluneView {
             .with_actions(actions)
             .with_labeled_code_toolbar(toolbar);
         if let Some(q) = find_query {
-            options = options.with_find_query(Some(SharedString::from(q.to_owned())), None);
+            options =
+                options.with_find_query(Some(SharedString::from(q.to_owned())), active_find_match);
         }
         bubble = bubble.child(render_markdown(&blocks, &options, metrics));
 

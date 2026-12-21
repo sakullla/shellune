@@ -1028,6 +1028,10 @@ pub struct AiStreamState {
     pub current_approval: Option<AiPendingToolApproval>,
     /// Name of an async internal tool currently executing (e.g. SFTP, command wait, connect_host).
     pub running_tool: Option<String>,
+    /// Tool name currently streaming its JSON arguments from the model, if any.
+    pub streaming_tool_name: Option<String>,
+    /// Approximate argument bytes streamed so far for `streaming_tool_name`.
+    pub streaming_tool_bytes: usize,
     /// Summed token usage across all LLM rounds of this turn, when reported by the provider.
     pub accumulated_usage: Option<AiTokenUsage>,
     /// Most recent provider finish reason observed during this turn.
@@ -1085,6 +1089,8 @@ impl AiStreamState {
             pending_calls: VecDeque::new(),
             current_approval: None,
             running_tool: None,
+            streaming_tool_name: None,
+            streaming_tool_bytes: 0,
             accumulated_usage: None,
             last_finish_reason: None,
             partial: String::new(),
@@ -1356,6 +1362,10 @@ pub struct AiPanelState {
     pub in_chat_find_open: bool,
     /// In-chat find text field (R4).
     pub in_chat_find: Option<Entity<TextField>>,
+    /// Zero-based active match index inside the open in-chat find bar.
+    pub in_chat_find_active: usize,
+    /// Last query observed by the in-chat find bar (resets active index when query changes).
+    pub in_chat_find_last_query: String,
     /// Inline rename editor for a thread `(thread_id, input_field)` (R4).
     pub renaming_thread: Option<(String, Entity<TextField>)>,
     /// Thread id awaiting inline delete confirmation (R4).
@@ -1378,6 +1388,8 @@ pub struct AiPanelState {
     pub preview_chip: Option<usize>,
     /// Highlighted row inside the `/` slash command popover (R4).
     pub slash_highlight: usize,
+    /// Scroll handle for the `/` slash command popover list.
+    pub slash_scroll: ScrollHandle,
     /// Composer text for which the user explicitly dismissed the `/` slash menu with Escape.
     pub slash_dismissed_text: Option<String>,
     /// Highlighted row inside the `@` multi-context mention popover (R7).
@@ -1488,6 +1500,8 @@ impl AiPanelState {
             sidebar_scroll: ScrollHandle::new(),
             in_chat_find_open: false,
             in_chat_find: None,
+            in_chat_find_active: 0,
+            in_chat_find_last_query: String::new(),
             renaming_thread: None,
             pending_delete_thread: None,
             pending_clear_all: false,
@@ -1499,6 +1513,7 @@ impl AiPanelState {
             context: ExplicitContext::new(),
             preview_chip: None,
             slash_highlight: 0,
+            slash_scroll: ScrollHandle::new(),
             slash_dismissed_text: None,
             mention_highlight: 0,
             mention_dismissed_text: None,

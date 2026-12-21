@@ -147,7 +147,7 @@ impl LocalMonitor {
 
         let raw = RawResourceSample {
             captured_at_ms,
-            host: host_info(),
+            host: host_info(&state.system),
             cpu: None,
             memory: memory_usage(&state.system),
             swap: swap_usage(&state.system),
@@ -325,7 +325,7 @@ fn ensure_supported() -> Result<(), MonitorError> {
     }
 }
 
-fn host_info() -> HostSystemInfo {
+fn host_info(system: &System) -> HostSystemInfo {
     let os_name =
         System::long_os_version().or_else(|| match (System::name(), System::os_version()) {
             (Some(name), Some(version)) => Some(format!("{name} {version}")),
@@ -342,6 +342,9 @@ fn host_info() -> HostSystemInfo {
     } else {
         None
     };
+    let cpu_cores = u32::try_from(system.cpus().len())
+        .ok()
+        .filter(|&count| count > 0);
     HostSystemInfo {
         hostname: System::host_name().filter(|name| !name.is_empty()),
         os_name,
@@ -349,6 +352,7 @@ fn host_info() -> HostSystemInfo {
         arch,
         uptime_secs: (uptime > 0).then_some(uptime),
         load_avg,
+        cpu_cores,
     }
 }
 
@@ -401,6 +405,7 @@ fn memory_usage(system: &System) -> Option<MemoryUsage> {
         total_bytes: total,
         used_bytes: used,
         available_bytes: available,
+        cached_bytes: None,
         usage_percent: percent(used, total)?,
     })
 }

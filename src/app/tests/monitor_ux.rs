@@ -92,12 +92,15 @@ fn snapshot(at_ms: u64) -> ResourceSnapshot {
             } else {
                 Some([0.5, 0.4, 0.3])
             },
+            cpu_cores: Some(8),
         },
         cpu_percent: Some(12.5),
+        cpu_breakdown: None,
         memory: Some(MemoryUsage {
             total_bytes: 16 << 30,
             used_bytes: 8 << 30,
             available_bytes: 8 << 30,
+            cached_bytes: Some(2 << 30),
             usage_percent: 50.0,
         }),
         swap: None,

@@ -76,6 +76,8 @@ pub const RESOURCE_PROBE_COMMAND: &str = concat!(
     "cat /proc/uptime 2>/dev/null || true; ",
     "printf -- '---SL:LOADAVG---\\n'; ",
     "cat /proc/loadavg 2>/dev/null || true; ",
+    "printf -- '---SL:CPUS---\\n'; ",
+    "(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null) || true; ",
     "printf -- '---SL:STAT---\\n'; ",
     "(head -n 1 /proc/stat 2>/dev/null || sed -n '1p' /proc/stat 2>/dev/null) || true; ",
     "printf -- '---SL:MEMINFO---\\n'; ",
@@ -208,6 +210,8 @@ pub struct HostSystemInfo {
     pub uptime_secs: Option<u64>,
     /// 1-, 5-, and 15-minute load averages, when `/proc/loadavg` is available.
     pub load_avg: Option<[f32; 3]>,
+    /// Logical CPU core count, when available.
+    pub cpu_cores: Option<u32>,
 }
 
 impl HostSystemInfo {
@@ -218,6 +222,7 @@ impl HostSystemInfo {
             && self.arch.is_none()
             && self.uptime_secs.is_none()
             && self.load_avg.is_none()
+            && self.cpu_cores.is_none()
     }
 }
 
@@ -228,6 +233,37 @@ pub struct CpuCounter {
     pub total: u64,
     /// Idle + iowait jiffies.
     pub idle: u64,
+    /// User + nice jiffies, when available.
+    pub user: u64,
+    /// System + irq + softirq + steal jiffies, when available.
+    pub system: u64,
+    /// I/O wait jiffies, when available.
+    pub iowait: u64,
+}
+
+impl CpuCounter {
+    /// Constructs a counter with only aggregate total and idle jiffies.
+    #[must_use]
+    pub const fn new(total: u64, idle: u64) -> Self {
+        Self {
+            total,
+            idle,
+            user: 0,
+            system: 0,
+            iowait: 0,
+        }
+    }
+}
+
+/// Per-category CPU utilization breakdown computed from `/proc/stat` deltas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuBreakdown {
+    /// User-space (user + nice) CPU percentage (`0.0..=100.0`).
+    pub user_percent: f32,
+    /// Kernel-space (system + irq + softirq + steal) CPU percentage (`0.0..=100.0`).
+    pub system_percent: f32,
+    /// I/O wait CPU percentage (`0.0..=100.0`).
+    pub iowait_percent: f32,
 }
 
 /// Memory utilization snapshot computed from `/proc/meminfo`.
@@ -239,6 +275,8 @@ pub struct MemoryUsage {
     pub used_bytes: u64,
     /// Available memory in bytes.
     pub available_bytes: u64,
+    /// Reclaimable page cache and buffers in bytes (`Buffers + Cached + SReclaimable`), if reported.
+    pub cached_bytes: Option<u64>,
     /// Used memory percentage (`0.0..=100.0`).
     pub usage_percent: f32,
 }
@@ -325,6 +363,8 @@ pub struct ResourceSnapshot {
     pub host: HostSystemInfo,
     /// Aggregate CPU percentage (`0.0..=100.0`); `None` on first sample or missing `/proc/stat`.
     pub cpu_percent: Option<f32>,
+    /// User / system / I/O wait CPU breakdown when `/proc/stat` deltas are available.
+    pub cpu_breakdown: Option<CpuBreakdown>,
     /// Memory utilization, if available.
     pub memory: Option<MemoryUsage>,
     /// Swap utilization, if available and non-zero.
@@ -461,9 +501,12 @@ pub fn compute_resource_snapshot(
     previous: Option<&RawResourceSample>,
     current: &RawResourceSample,
 ) -> ResourceSnapshot {
-    let cpu_percent = match (previous.and_then(|p| p.cpu), current.cpu) {
-        (Some(prev), Some(curr)) => compute_cpu_percent(prev, curr),
-        _ => None,
+    let (cpu_percent, cpu_breakdown) = match (previous.and_then(|p| p.cpu), current.cpu) {
+        (Some(prev), Some(curr)) => (
+            compute_cpu_percent(prev, curr),
+            compute_cpu_breakdown(prev, curr),
+        ),
+        _ => (None, None),
     };
 
     let elapsed_secs = previous.and_then(|prev| {
@@ -509,6 +552,7 @@ pub fn compute_resource_snapshot(
         captured_at_ms: current.captured_at_ms,
         host: current.host.clone(),
         cpu_percent,
+        cpu_breakdown,
         memory: current.memory,
         swap: current.swap,
         disks: current.disks.clone(),
@@ -525,6 +569,28 @@ fn compute_cpu_percent(prev: CpuCounter, curr: CpuCounter) -> Option<f32> {
     let active = total_delta.saturating_sub(idle_delta);
     let pct = (active as f64 / total_delta as f64) * 100.0;
     Some(pct.clamp(0.0, 100.0) as f32)
+}
+
+fn compute_cpu_breakdown(prev: CpuCounter, curr: CpuCounter) -> Option<CpuBreakdown> {
+    let total_delta = curr.total.checked_sub(prev.total)?;
+    if total_delta == 0 {
+        return None;
+    }
+    let has_detail =
+        curr.user > 0 || curr.system > 0 || curr.iowait > 0 || prev.user > 0 || prev.system > 0;
+    if !has_detail {
+        return None;
+    }
+    let user_delta = curr.user.checked_sub(prev.user)?;
+    let system_delta = curr.system.checked_sub(prev.system)?;
+    let iowait_delta = curr.iowait.checked_sub(prev.iowait)?;
+    let to_pct =
+        |delta: u64| ((delta as f64 / total_delta as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    Some(CpuBreakdown {
+        user_percent: to_pct(user_delta),
+        system_percent: to_pct(system_delta),
+        iowait_percent: to_pct(iowait_delta),
+    })
 }
 
 /// Parses output produced by [`RESOURCE_PROBE_COMMAND`] into a [`RawResourceSample`].
@@ -559,6 +625,7 @@ pub fn parse_resource_sample(
     let os_name = sections.get("OS").and_then(|s| parse_os_release(s));
     let uptime_secs = sections.get("UPTIME").and_then(|s| parse_proc_uptime(s));
     let load_avg = sections.get("LOADAVG").and_then(|s| parse_proc_loadavg(s));
+    let cpu_cores = sections.get("CPUS").and_then(|s| parse_cpu_cores(s));
 
     let host = HostSystemInfo {
         hostname,
@@ -567,6 +634,7 @@ pub fn parse_resource_sample(
         arch,
         uptime_secs,
         load_avg,
+        cpu_cores,
     };
 
     let cpu = sections.get("STAT").and_then(|s| parse_proc_stat_cpu(s));
@@ -705,6 +773,15 @@ fn parse_proc_loadavg(text: &str) -> Option<[f32; 3]> {
     }
 }
 
+fn parse_cpu_cores(text: &str) -> Option<u32> {
+    first_non_empty_line(text)?
+        .split_whitespace()
+        .next()?
+        .parse::<u32>()
+        .ok()
+        .filter(|&count| count > 0)
+}
+
 fn parse_proc_stat_cpu(text: &str) -> Option<CpuCounter> {
     let line = text
         .lines()
@@ -730,12 +807,12 @@ fn parse_proc_stat_cpu(text: &str) -> Option<CpuCounter> {
     let steal = fields.get(7).copied().unwrap_or(0);
 
     let idle_all = idle.saturating_add(iowait);
-    let non_idle = user
-        .saturating_add(nice)
-        .saturating_add(system)
+    let user_all = user.saturating_add(nice);
+    let system_all = system
         .saturating_add(irq)
         .saturating_add(softirq)
         .saturating_add(steal);
+    let non_idle = user_all.saturating_add(system_all);
     let total = idle_all.saturating_add(non_idle);
     if total == 0 {
         return None;
@@ -743,6 +820,9 @@ fn parse_proc_stat_cpu(text: &str) -> Option<CpuCounter> {
     Some(CpuCounter {
         total,
         idle: idle_all,
+        user: user_all,
+        system: system_all,
+        iowait,
     })
 }
 
@@ -752,6 +832,7 @@ fn parse_proc_meminfo(text: &str) -> (Option<MemoryUsage>, Option<SwapUsage>) {
     let mut mem_free_kib: Option<u64> = None;
     let mut buffers_kib: u64 = 0;
     let mut cached_kib: u64 = 0;
+    let mut sreclaimable_kib: u64 = 0;
     let mut swap_total_kib: Option<u64> = None;
     let mut swap_free_kib: Option<u64> = None;
 
@@ -772,6 +853,7 @@ fn parse_proc_meminfo(text: &str) -> (Option<MemoryUsage>, Option<SwapUsage>) {
             "MemFree" => mem_free_kib = Some(value),
             "Buffers" => buffers_kib = value,
             "Cached" => cached_kib = value,
+            "SReclaimable" => sreclaimable_kib = value,
             "SwapTotal" => swap_total_kib = Some(value),
             "SwapFree" => swap_free_kib = Some(value),
             _ => {}
@@ -792,11 +874,17 @@ fn parse_proc_meminfo(text: &str) -> (Option<MemoryUsage>, Option<SwapUsage>) {
         let total_bytes = total_kib.saturating_mul(1024);
         let available_bytes = available_kib.saturating_mul(1024);
         let used_bytes = used_kib.saturating_mul(1024);
+        let cache_kib = buffers_kib
+            .saturating_add(cached_kib)
+            .saturating_add(sreclaimable_kib)
+            .min(total_kib);
+        let cached_bytes = (cache_kib > 0).then(|| cache_kib.saturating_mul(1024));
         let usage_percent = ((used_kib as f64 / total_kib as f64) * 100.0).clamp(0.0, 100.0) as f32;
         Some(MemoryUsage {
             total_bytes,
             used_bytes,
             available_bytes,
+            cached_bytes,
             usage_percent,
         })
     });
@@ -2716,6 +2804,7 @@ podman
             captured_at_ms: 2_000,
             host: HostSystemInfo::default(),
             cpu_percent: Some(12.5),
+            cpu_breakdown: None,
             memory: None,
             swap: None,
             disks: Vec::new(),
@@ -2889,5 +2978,44 @@ podman
             matches!(error, MonitorError::DaemonUnavailable { .. }),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn resource_probe_parses_cpu_cores_cpu_breakdown_and_memory_cache() {
+        let t1 = concat!(
+            "---SL:CPUS---\n8\n",
+            "---SL:STAT---\ncpu  1000 100 300 8000 200 50 50 0\n",
+            "---SL:MEMINFO---\n",
+            "MemTotal:       16384000 kB\n",
+            "MemAvailable:   10000000 kB\n",
+            "Buffers:         1000000 kB\n",
+            "Cached:          2000000 kB\n",
+            "SReclaimable:     500000 kB\n",
+            "---SL:END---\n",
+        );
+        let t2 = concat!(
+            "---SL:CPUS---\n8\n",
+            "---SL:STAT---\ncpu  1200 100 400 8600 300 50 50 0\n",
+            "---SL:MEMINFO---\n",
+            "MemTotal:       16384000 kB\n",
+            "MemAvailable:   10000000 kB\n",
+            "Buffers:         1000000 kB\n",
+            "Cached:          2000000 kB\n",
+            "SReclaimable:     500000 kB\n",
+            "---SL:END---\n",
+        );
+        let s1 = parse_resource_sample(t1, 1_000).expect("t1");
+        assert_eq!(s1.host.cpu_cores, Some(8));
+        assert_eq!(
+            s1.memory.and_then(|m| m.cached_bytes),
+            Some(3_500_000 * 1024)
+        );
+        let s2 = parse_resource_sample(t2, 2_000).expect("t2");
+        let snap = compute_resource_snapshot(Some(&s1), &s2);
+        // Delta total = 200 user + 100 sys + 600 idle + 100 iowait = 1000
+        let breakdown = snap.cpu_breakdown.expect("cpu breakdown");
+        assert!((breakdown.user_percent - 20.0).abs() < 0.1);
+        assert!((breakdown.system_percent - 10.0).abs() < 0.1);
+        assert!((breakdown.iowait_percent - 10.0).abs() < 0.1);
     }
 }

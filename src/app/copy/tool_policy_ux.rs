@@ -104,6 +104,63 @@ locale_table! {
             "读取终端内容已设为询问。批准后助手将读取此会话的输出。";
         /// Transcript: a tool call the policy refused.
         tool_status_policy_denied: "Blocked by policy", "已被策略拒绝";
+        /// Capability description: ReadTerminal.
+        desc_read_terminal: "read_terminal_output, read_command_blocks, and session output resources",
+            "read_terminal_output、read_command_blocks 与会话输出资源";
+        /// Capability description: ExecuteCommand.
+        desc_execute_command: "execute_terminal_command (subject to allow/deny lists and high-risk checks)",
+            "execute_terminal_command（受允许/拒绝列表与高风险检查约束）";
+        /// Capability description: TypeText.
+        desc_type_text: "insert_terminal_text into an active shell prompt",
+            "insert_terminal_text（向活动终端提示符键入文本）";
+        /// Capability description: WriteNotes.
+        desc_write_notes: "create_note, update_note, and append_note",
+            "create_note、update_note 与 append_note";
+        /// Capability description: SftpWrite.
+        desc_sftp_write: "sftp_write_file, upload, download, delete, and rename",
+            "sftp_write_file、上传、下载、删除与重命名";
+        /// Capability description: ConnectHost.
+        desc_connect_host: "connect_host to open a saved host via Shellune's local auth",
+            "connect_host（通过本机鉴权打开已保存主机）";
+        /// Cross-link card title on AI action permissions page.
+        mcp_link_title: "Local MCP Server", "本地 MCP 服务";
+        /// Cross-link status: running.
+        mcp_status_running: "Running", "运行中";
+        /// Cross-link status: stopped.
+        mcp_status_stopped: "Stopped", "未运行";
+        /// Cross-link button label.
+        open_mcp_settings: "Open MCP settings", "打开 MCP 设置";
+        /// Validation error when typing a non-plain allow-list rule.
+        allow_invalid_entry: "Only plain ASCII words separated by spaces can auto-run (no quotes, pipes, $, globs or redirects).",
+            "仅纯 ASCII 单词与空格组成的前缀可自动放行（不支持引号、管道、$、通配符或重定向）。";
+        /// Notice when adding a duplicate allow/deny entry.
+        list_duplicate_entry: "Already in this list.", "该条目已存在于列表中。";
+        /// Warning when an allow-list rule is shadowed by Blocked commands.
+        allow_shadowed_by_deny: "Note: \"{entry}\" is currently blocked by your Blocked commands list.",
+            "提示：「{entry}」当前会被「拒绝的命令」拦截。";
+        /// Warning when an allow-list rule is classified as high-risk.
+        allow_high_risk_note: "Note: \"{entry}\" is flagged high-risk and will still ask for confirmation.",
+            "提示：「{entry}」属于高风险命令，仍会弹出确认。";
+        /// Label before quick-add preset chips.
+        presets_label: "Quick add", "快速添加";
+        /// Live dry-run command tester card title.
+        tester_title: "Test a command", "测试命令策略";
+        /// Live dry-run command tester hint.
+        tester_hint: "Preview how current permissions, allow/deny lists, and high-risk checks treat a shell command.",
+            "实时预览当前权限、允许/拒绝列表与高风险规则会如何处理一条命令。";
+        /// Live dry-run command tester placeholder.
+        tester_placeholder: "e.g. git status, sudo systemctl restart nginx, rm -rf /tmp/demo",
+            "例如 git status、sudo systemctl restart nginx、rm -rf /tmp/demo";
+        /// Tester verdict: runs automatically.
+        tester_result_run: "Would allow without asking", "将自动放行（无需询问）";
+        /// Tester verdict: asks standard confirmation.
+        tester_result_ask: "Would ask for confirmation", "将弹出审批确认";
+        /// Tester verdict: asks because high-risk.
+        tester_result_ask_high_risk: "Would ask (High risk — always confirms)", "将弹出审批（高风险 — 始终确认）";
+        /// Tester verdict: blocked by deny list.
+        tester_result_deny_list: "Would block (matches \"{pattern}\")", "将被拒绝（命中「{pattern}」）";
+        /// Tester verdict: blocked by capability grant Never.
+        tester_result_deny_capability: "Would block (Run commands is set to Block)", "将被拒绝（「执行命令」已设为禁止）";
     }
 }
 

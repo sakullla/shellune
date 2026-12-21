@@ -320,6 +320,12 @@ impl ToolPolicy {
         PolicyDecision::Ask
     }
 
+    /// Returns the first matching deny-list entry for `command`, if any.
+    #[must_use]
+    pub fn matches_deny_list(&self, command: &str) -> Option<&str> {
+        self.deny_hit(command)
+    }
+
     fn deny_hit(&self, command: &str) -> Option<&str> {
         command_segments(command).find_map(|segment| {
             let words = normalized_invocation(segment);
@@ -338,6 +344,13 @@ impl ToolPolicy {
             .iter()
             .any(|pattern| prefix_matches(pattern, &words))
     }
+}
+
+/// Whether `entry` is a plain ASCII command prefix that [`ToolPolicy`] can match
+/// automatically in its allow list (no quotes, pipes, `$`, globs, redirects, or non-ASCII).
+#[must_use]
+pub fn is_valid_allow_entry(entry: &str) -> bool {
+    plain_command_words(entry).is_some()
 }
 
 /// The words of `command`, or `None` unless it is plain text every shell reads the
@@ -1010,5 +1023,23 @@ mod tests {
         let policy: ToolPolicy = serde_json::from_str(json).expect("decodes leniently");
         assert_eq!(policy.grant(Capability::TypeText), Grant::Ask);
         assert_eq!(policy.grant(Capability::SftpWrite), Grant::Never);
+    }
+
+    #[test]
+    fn allow_entry_validator_and_deny_matcher_match_runtime_policy() {
+        assert!(is_valid_allow_entry("git status"));
+        assert!(is_valid_allow_entry("df -h"));
+        assert!(!is_valid_allow_entry(""));
+        assert!(!is_valid_allow_entry("ls | head"));
+        assert!(!is_valid_allow_entry("echo \"$PATH\""));
+        assert!(!is_valid_allow_entry("cat *.log"));
+
+        let mut policy = ToolPolicy::default();
+        policy.deny.push("rm -rf".to_owned());
+        assert_eq!(
+            policy.matches_deny_list("sudo rm -fr /tmp/demo"),
+            Some("rm -rf")
+        );
+        assert_eq!(policy.matches_deny_list("git status"), None);
     }
 }

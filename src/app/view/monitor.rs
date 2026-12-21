@@ -17,7 +17,8 @@ use gpui::{
     Stateful, Window, canvas, div, point, px,
 };
 use shellune_core::monitor::{
-    ExecError, POSIX_PROCESS_ACTIONS, ProcessAction, ProcessPlatform, is_sensitive_process,
+    CpuBreakdown, ExecError, POSIX_PROCESS_ACTIONS, ProcessAction, ProcessPlatform,
+    is_sensitive_process,
 };
 use shellune_core::{SessionId, SessionKind, SessionState};
 use shellune_ssh::Cancel;
@@ -37,9 +38,10 @@ use crate::app::copy::{self, monitor_ux::MonitorUxStrings, monitor_ux::monitor_u
 use crate::app::icons::{self, Icon};
 use crate::app::monitor::{
     ContainerSubTab, MAX_CONSECUTIVE_FAILURES, MAX_PROCESS_ROWS, MonitorConfirm, MonitorDropdown,
-    MonitorFailure, MonitorSourceKind, MonitorTab, ProcessSortKey, ResourceViewMode,
-    SessionMonitorState, format_age, format_bytes, format_percent, format_rate, format_uptime,
-    ranked_disks,
+    MonitorFailure, MonitorSourceKind, MonitorTab, ProcessFilterPreset, ProcessSortKey,
+    ResourceViewMode, SessionMonitorState, format_age, format_bytes, format_host_monitor_summary,
+    format_percent, format_process_monitor_summary, format_rate, format_uptime, ranked_disks,
+    ranked_net_interfaces, visible_processes_from,
 };
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
@@ -128,11 +130,24 @@ fn now_unix_ms() -> u64 {
 /// Refresh intervals offered by the toolbar dropdown, in seconds (R3).
 pub(super) const MONITOR_INTERVAL_PRESETS: &[u16] = &[1, 2, 3, 5, 10, 15, 30, 60];
 
+/// `(rx_series, tx_series)` throughput trend points for one network interface.
+type NetTrendSeries = (Vec<Option<f64>>, Vec<Option<f64>>);
+
 /// Width below which the process table drops its secondary columns (R3).
 const MONITOR_NARROW_WIDTH: f32 = 380.0;
 
+/// CPU, memory, swap or disk usage at or above which a value is flagged as elevated.
+const MONITOR_WARNING_USAGE_PERCENT: f32 = 75.0;
+
 /// CPU, memory, swap or disk usage at or above which a value is flagged as high (R3).
 const MONITOR_HIGH_USAGE_PERCENT: f32 = 90.0;
+
+/// Mount usage threshold at which secondary mounts are flagged on the disk card.
+const MONITOR_OTHER_DISK_WARN_PERCENT: f32 = 85.0;
+
+/// Quick priming delay after the initial baseline sample so CPU% and network rates appear promptly.
+#[cfg(not(test))]
+const MONITOR_PRIMING_DELAY: Duration = Duration::from_millis(450);
 
 /// The header's status dot, before zoom scaling (R3).
 const STATUS_DOT_SIZE: f32 = 6.0;
@@ -650,12 +665,43 @@ impl ShelluneView {
                         );
                     }
                 }
+                let prime_gen = state.generation;
+                let needs_priming = tab == MonitorTab::Resources
+                    && state.should_poll()
+                    && !state.in_flight
+                    && state.sampler.history().len() == 1
+                    && state
+                        .latest_resource
+                        .as_ref()
+                        .is_some_and(|snap| snap.cpu_percent.is_none());
                 let stopped = !state.should_poll();
                 if stopped && view.monitor.poll_timer_session == Some(session_id) {
                     view.monitor.poll_timer_generation =
                         view.monitor.poll_timer_generation.wrapping_add(1);
                     view.monitor.poll_timer_session = None;
                 }
+                #[cfg(not(test))]
+                if needs_priming && view.monitor_prefs.interval_secs() > 1 {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(MONITOR_PRIMING_DELAY).await;
+                        let _ = this.update(cx, |view, cx| {
+                            let ready = view.monitor_may_poll()
+                                && view.active == Some(session_id)
+                                && view.monitor.get(session_id).is_some_and(|st| {
+                                    st.generation == prime_gen
+                                        && st.active_tab == MonitorTab::Resources
+                                        && st.should_poll()
+                                        && !st.in_flight
+                                });
+                            if ready {
+                                view.monitor_dispatch_probe(session_id, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                #[cfg(test)]
+                let _ = (needs_priming, prime_gen);
                 cx.notify();
             });
         })
@@ -1397,6 +1443,82 @@ impl ShelluneView {
         )
     }
 
+    /// Opens the AI side panel with a redacted host metrics + top-process diagnostic chip
+    /// attached to the composer (never auto-sent).
+    fn monitor_diagnose_host_with_ai(
+        &mut self,
+        session_id: SessionId,
+        kind: MonitorSourceKind,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_enabled {
+            return;
+        }
+        let target = self.monitor_target_label(session_id, kind);
+        let Some(summary) = self.monitor.get(session_id).and_then(|st| {
+            let snap = st.latest_resource.as_ref()?;
+            let top = st.filtered_processes();
+            Some(format_host_monitor_summary(&target, snap, &top))
+        }) else {
+            return;
+        };
+        let prompt = monitor_ux_for(self.workspace.locale())
+            .diagnose_host_prompt
+            .to_owned();
+        self.monitor_attach_summary_to_ai(format!("Monitor · {target}"), summary, prompt, cx);
+    }
+
+    /// Opens the AI side panel with one redacted process summary attached to the composer.
+    fn monitor_ask_ai_about_process(
+        &mut self,
+        session_id: SessionId,
+        kind: MonitorSourceKind,
+        proc: &ProcessEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_enabled {
+            return;
+        }
+        let target = self.monitor_target_label(session_id, kind);
+        let summary = format_process_monitor_summary(&target, proc);
+        let prompt = monitor_ux_for(self.workspace.locale())
+            .diagnose_process_prompt
+            .to_owned();
+        self.monitor_attach_summary_to_ai(
+            format!("PID {} · {}", proc.pid, proc.command),
+            summary,
+            prompt,
+            cx,
+        );
+    }
+
+    fn monitor_attach_summary_to_ai(
+        &mut self,
+        label: String,
+        text: String,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ai_panel(cx);
+        let conv_id = self.ai_conversation_id();
+        self.ai_sync_composer_draft(&conv_id, cx);
+        let lines = text.lines().count().max(1);
+        self.ai_panel
+            .push_context_chip_dedup(shellune_ai::ContextChip::RecentTerminalOutput {
+                label: Some(label),
+                lines,
+                text,
+                unredacted: false,
+            });
+        self.ensure_ai_prompt_field(cx);
+        if let Some(area) = self.ai_panel.prompt.clone()
+            && area.read(cx).text().trim().is_empty()
+        {
+            area.update(cx, |area, cx| area.replace_all(&prompt, cx));
+        }
+        cx.notify();
+    }
+
     /// The panel's own head: "Monitor", what it watches, its refresh state and when it
     /// last updated, and Close. No tabs to AI or Notes and no full screen (R1, R3).
     fn monitor_panel_header(
@@ -1446,11 +1568,31 @@ impl ShelluneView {
             );
         }
 
+        let diagnose_target = target.filter(|(session_id, _)| {
+            self.ai_enabled
+                && self
+                    .monitor
+                    .get(*session_id)
+                    .is_some_and(|st| st.latest_resource.is_some())
+        });
+
         let head = div()
             .flex()
             .items_center()
             .gap(metrics.scale(spacing::HAIRLINE))
             .child(title_row)
+            .when_some(diagnose_target, |row, (session_id, kind)| {
+                row.child(
+                    components::icon_only_button(Icon::Sparkle, metrics)
+                        .flex_none()
+                        .id("monitor.diagnose_ai")
+                        .debug_selector(|| "monitor.diagnose_ai".to_owned())
+                        .tooltip(components::tooltip(ux.diagnose_with_ai_hint))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.monitor_diagnose_host_with_ai(session_id, kind, cx);
+                        })),
+                )
+            })
             .child(
                 components::icon_only_button(Icon::Close, metrics)
                     .flex_none()
@@ -2212,6 +2354,10 @@ impl ShelluneView {
                 if let Some(snap) = st.latest_resource.as_ref() {
                     let load_not_applicable = kind == MonitorSourceKind::Local
                         && !ProcessPlatform::current().has_load_average();
+                    let has_inline_trend = st.sampler.history().len() >= 2;
+                    let cpu_series = has_inline_trend.then(|| st.cpu_trend());
+                    let mem_series = has_inline_trend.then(|| st.memory_trend());
+                    let net_series = has_inline_trend.then(|| st.selected_net_trends());
                     content = content
                         .child(monitor_host_card(
                             &snap.host,
@@ -2220,8 +2366,21 @@ impl ShelluneView {
                             ux,
                             metrics,
                         ))
-                        .child(monitor_cpu_card(snap.cpu_percent, ux, metrics))
-                        .child(monitor_memory_card(snap.memory, snap.swap, ux, metrics))
+                        .child(monitor_cpu_card(
+                            snap.cpu_percent,
+                            snap.cpu_breakdown,
+                            snap.host.cpu_cores,
+                            cpu_series,
+                            ux,
+                            metrics,
+                        ))
+                        .child(monitor_memory_card(
+                            snap.memory,
+                            snap.swap,
+                            mem_series,
+                            ux,
+                            metrics,
+                        ))
                         .child(self.monitor_disk_card(
                             session_id,
                             &snap.disks,
@@ -2236,6 +2395,7 @@ impl ShelluneView {
                             &snap.net,
                             st.selected_net_iface.as_deref(),
                             net_open,
+                            net_series,
                             ux,
                             metrics,
                             cx,
@@ -2487,6 +2647,25 @@ impl ShelluneView {
                 ));
         }
         if ranked.len() > 1 {
+            let other_high = ranked
+                .iter()
+                .filter(|d| {
+                    active.is_none_or(|cur| cur.mount_point != d.mount_point)
+                        && d.usage_percent >= MONITOR_OTHER_DISK_WARN_PERCENT
+                })
+                .count();
+            if other_high > 0 {
+                card = card.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::WARNING))
+                        .debug_selector(|| "monitor.disk.other_high".to_owned())
+                        .child(copy::fill(
+                            ux.disk_other_high,
+                            &[("count", &other_high.to_string())],
+                        )),
+                );
+            }
             card = card
                 .child(self.monitor_disk_selector(session_id, disks, selected, open, metrics, cx));
         } else if let Some(d) = active {
@@ -2505,9 +2684,10 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
+        let ranked = ranked_net_interfaces(ifaces);
         let current = selected
             .map(str::to_owned)
-            .or_else(|| ifaces.first().map(|n| n.name.clone()))
+            .or_else(|| ranked.first().map(|n| n.name.clone()))
             .unwrap_or_default();
         let trigger =
             monitor_dropdown_trigger("monitor.net.picker", current.clone(), open, metrics)
@@ -2521,7 +2701,7 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HAIRLINE))
             .child(trigger);
         if open {
-            let items = ifaces
+            let items = ranked
                 .iter()
                 .enumerate()
                 .map(|(idx, iface)| {
@@ -2553,14 +2733,16 @@ impl ShelluneView {
         ifaces: &[NetInterfaceRate],
         selected: Option<&str>,
         open: bool,
+        trend: Option<NetTrendSeries>,
         ux: &MonitorUxStrings,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut card = monitor_card(metrics);
+        let ranked = ranked_net_interfaces(ifaces);
         let active = selected
             .and_then(|n| ifaces.iter().find(|i| i.name == n))
-            .or_else(|| ifaces.first());
+            .or_else(|| ranked.first().copied());
         card = card.child(monitor_card_header(
             ux.network_label,
             String::new(),
@@ -2576,27 +2758,55 @@ impl ShelluneView {
         }
         if let Some(net) = active {
             card = card
-                .child(monitor_kv_row(
+                .child(monitor_legend_kv_row(
                     ux.net_rx,
                     rate_text(net.rx_bytes_per_sec, ux.metric_unavailable),
+                    theme::swatch(palette::ACCENT),
                     metrics,
                 ))
-                .child(monitor_kv_row(
+                .child(monitor_legend_kv_row(
                     ux.net_tx,
                     rate_text(net.tx_bytes_per_sec, ux.metric_unavailable),
-                    metrics,
-                ))
-                .child(monitor_detail_line(
-                    format!(
-                        "{}: {} {} · {} {}",
-                        ux.net_total,
-                        ux.net_rx,
-                        format_bytes(net.rx_bytes_total),
-                        ux.net_tx,
-                        format_bytes(net.tx_bytes_total)
-                    ),
+                    theme::swatch(palette::POSITIVE),
                     metrics,
                 ));
+            if let Some((rx, tx)) = trend
+                && rx.iter().chain(tx.iter()).any(Option::is_some)
+            {
+                let max_rate = rx
+                    .iter()
+                    .chain(tx.iter())
+                    .filter_map(|v| *v)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .fold(1024.0_f64, f64::max);
+                let rx_norm: Vec<Option<f32>> = rx
+                    .into_iter()
+                    .map(|v| v.map(|r| (r / max_rate).clamp(0.0, 1.0) as f32))
+                    .collect();
+                let tx_norm: Vec<Option<f32>> = tx
+                    .into_iter()
+                    .map(|v| v.map(|r| (r / max_rate).clamp(0.0, 1.0) as f32))
+                    .collect();
+                card = card.child(monitor_sparkline_sized(
+                    vec![
+                        (rx_norm, theme::swatch(palette::ACCENT)),
+                        (tx_norm, theme::swatch(palette::POSITIVE)),
+                    ],
+                    MONITOR_INLINE_SPARKLINE_HEIGHT,
+                    metrics,
+                ));
+            }
+            card = card.child(monitor_detail_line(
+                format!(
+                    "{}: {} {} · {} {}",
+                    ux.net_total,
+                    ux.net_rx,
+                    format_bytes(net.rx_bytes_total),
+                    ux.net_tx,
+                    format_bytes(net.tx_bytes_total)
+                ),
+                metrics,
+            ));
         }
         card.child(self.monitor_net_selector(session_id, ifaces, selected, open, metrics, cx))
     }
@@ -2650,12 +2860,14 @@ impl ShelluneView {
         }
 
         let filtered = st.filtered_processes();
+        let visible = visible_processes_from(&filtered, st.selected_pid);
         let total = st.processes.len();
         let shown = filtered.len();
         let capped = shown > MAX_PROCESS_ROWS;
-        let count_line = if capped {
+        let (running_count, zombie_count) = st.process_state_counts();
+        let mut count_line = if capped {
             // A selection pinned past the cap is drawn too, so it is counted too.
-            let drawn = st.visible_processes().len();
+            let drawn = visible.len();
             copy::fill(
                 ux.process_cap,
                 &[("shown", &drawn.to_string()), ("total", &shown.to_string())],
@@ -2666,7 +2878,67 @@ impl ShelluneView {
                 &[("shown", &shown.to_string()), ("total", &total.to_string())],
             )
         };
-        root = root.child(
+        if running_count > 0 {
+            count_line.push_str(" · ");
+            count_line.push_str(&copy::fill(
+                ux.process_running_count,
+                &[("count", &running_count.to_string())],
+            ));
+        }
+        if zombie_count > 0 {
+            count_line.push_str(" · ");
+            count_line.push_str(&copy::fill(
+                ux.process_zombie_count,
+                &[("count", &zombie_count.to_string())],
+            ));
+        }
+
+        let active_preset = st.process_filter_preset;
+        let mut preset_row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .debug_selector(|| "monitor.processes.presets".to_owned());
+        for preset in ProcessFilterPreset::ALL {
+            let label = match preset {
+                ProcessFilterPreset::All => ux.process_filter_all,
+                ProcessFilterPreset::Running => ux.process_filter_running,
+                ProcessFilterPreset::HighCpu => ux.process_filter_high_cpu,
+            };
+            let active = preset == active_preset;
+            let sel = format!("monitor.processes.preset.{}", preset.id());
+            let mut chip = div()
+                .id(SharedString::from(sel.clone()))
+                .debug_selector(move || sel.clone())
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .rounded(px(radius::SMALL))
+                .text_size(metrics.caption_size())
+                .cursor_pointer()
+                .child(label);
+            if active {
+                chip = chip
+                    .bg(theme::swatch(palette::ACCENT_TINT))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::ACCENT_ON_TINT));
+            } else {
+                chip = chip
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .hover(|s| {
+                        s.bg(theme::swatch(palette::SURFACE_HOVER))
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                        st.process_filter_preset = preset;
+                        cx.notify();
+                    }));
+            }
+            preset_row = preset_row.child(chip);
+        }
+
+        root = root.child(preset_row).child(
             div()
                 .flex_none()
                 .whitespace_normal()
@@ -2696,7 +2968,7 @@ impl ShelluneView {
             .overflow_y_scroll()
             .debug_selector(|| "monitor.processes.list".to_owned());
 
-        if filtered.is_empty() {
+        if visible.is_empty() {
             if total == 0 && st.last_error.is_none() && connected {
                 list = list.child(monitor_placeholders(6, metrics));
             } else {
@@ -2706,7 +2978,7 @@ impl ShelluneView {
             let selected_pid = st.selected_pid;
             let actions_open = st.open_dropdown == Some(MonitorDropdown::ProcessActions);
             let can_act = connected && !st.process_action_busy;
-            for proc in st.visible_processes() {
+            for proc in visible {
                 let is_selected = selected_pid == Some(proc.pid);
                 list = list.child(self.monitor_process_row(
                     session_id,
@@ -2802,7 +3074,12 @@ impl ShelluneView {
             column(Some(ProcessSortKey::Name), ux.sort_name, None, false),
         ];
         if !narrow {
-            cells.push(column(None, ux.sort_user, Some(COL_USER_WIDTH), false));
+            cells.push(column(
+                Some(ProcessSortKey::User),
+                ux.sort_user,
+                Some(COL_USER_WIDTH),
+                false,
+            ));
         }
         cells.push(column(
             Some(ProcessSortKey::Cpu),
@@ -2817,7 +3094,12 @@ impl ShelluneView {
             true,
         ));
         if !narrow {
-            cells.push(column(None, ux.sort_rss, Some(COL_RSS_WIDTH), true));
+            cells.push(column(
+                Some(ProcessSortKey::Rss),
+                ux.sort_rss,
+                Some(COL_RSS_WIDTH),
+                true,
+            ));
         }
         div()
             .flex()
@@ -3020,7 +3302,18 @@ impl ShelluneView {
                         cx.write_to_clipboard(ClipboardItem::new_string(cmd_for_copy.clone()));
                         view.mark_copied_feedback("monitor.cmd", cx);
                     })),
-            );
+            )
+            .when(self.ai_enabled, |row| {
+                let proc_for_ai = proc.clone();
+                row.child(
+                    components::compact_button(ux.ask_ai, Variant::Secondary, metrics)
+                        .id(SharedString::from(format!("monitor.process.ask_ai.{pid}")))
+                        .debug_selector(|| "monitor.process.ask_ai".to_owned())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.monitor_ask_ai_about_process(session_id, kind, &proc_for_ai, cx);
+                        })),
+                )
+            });
 
         let available = process_actions_for(kind);
         let mut menu = None;
@@ -3418,7 +3711,7 @@ impl ShelluneView {
                                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                                             .child(cname),
                                     )
-                                    .child(components::tag(item.state.clone(), metrics)),
+                                    .child(monitor_container_state_tag(&item.state, metrics)),
                             )
                             .child(monitor_detail_line(
                                 format!("{} · {}", item.image, item.status),
@@ -3770,12 +4063,15 @@ fn capture_monitor_fixture(
             arch: Some("arm64".to_owned()),
             uptime_secs: Some(273_600),
             load_avg: Some([2.14, 1.88, 1.65]),
+            cpu_cores: Some(12),
         },
         cpu_percent: Some(23.4),
+        cpu_breakdown: None,
         memory: Some(MemoryUsage {
             total_bytes: 32 * gib,
             used_bytes: 19 * gib,
             available_bytes: 13 * gib,
+            cached_bytes: Some(4 * gib),
             usage_percent: 59.4,
         }),
         swap: Some(SwapUsage {
@@ -4035,6 +4331,15 @@ fn monitor_card(metrics: Metrics) -> Div {
 }
 
 fn monitor_card_header(label: &str, value: String, metrics: Metrics) -> Div {
+    monitor_card_header_colored(label, value, theme::swatch(palette::TEXT_PRIMARY), metrics)
+}
+
+fn monitor_card_header_colored(
+    label: &str,
+    value: String,
+    value_color: gpui::Rgba,
+    metrics: Metrics,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -4055,13 +4360,14 @@ fn monitor_card_header(label: &str, value: String, metrics: Metrics) -> Div {
                 .text_size(metrics.caption_size())
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_family(crate::app::terminal::monospace_family())
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .text_color(value_color)
                 .child(value),
         )
 }
 
 /// A usage header whose value says "High" in words, not only in colour, at or above
-/// [`MONITOR_HIGH_USAGE_PERCENT`] (R3).
+/// [`MONITOR_HIGH_USAGE_PERCENT`] (R3), and tints amber at or above
+/// [`MONITOR_WARNING_USAGE_PERCENT`].
 fn monitor_usage_header(
     label: &str,
     percent: Option<f32>,
@@ -4069,18 +4375,81 @@ fn monitor_usage_header(
     metrics: Metrics,
 ) -> Div {
     let high = percent.is_some_and(|p| p >= MONITOR_HIGH_USAGE_PERCENT);
+    let elevated = !high && percent.is_some_and(|p| p >= MONITOR_WARNING_USAGE_PERCENT);
     let value = format_percent(percent, ux.metric_unavailable);
     let value = if high {
         format!("▲ {} · {value}", ux.high_usage)
     } else {
         value
     };
-    let header = monitor_card_header(label, value, metrics);
-    if high {
-        header.text_color(theme::swatch(palette::DANGER))
+    let color = if high {
+        theme::swatch(palette::DANGER)
+    } else if elevated {
+        theme::swatch(palette::WARNING)
     } else {
-        header
-    }
+        theme::swatch(palette::TEXT_PRIMARY)
+    };
+    monitor_card_header_colored(label, value, color, metrics)
+}
+
+fn monitor_legend_kv_row(key: &str, value: String, dot_color: gpui::Rgba, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(metrics.scale(spacing::TIGHT))
+        .text_size(metrics.caption_size())
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(metrics.scale(STATUS_DOT_SIZE))
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(key.to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .font_family(crate::app::terminal::monospace_family())
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .child(value),
+        )
+}
+
+fn monitor_container_state_tag(state: &str, metrics: Metrics) -> Div {
+    let lower = state.trim().to_ascii_lowercase();
+    let (bg, text) = if lower == "running" {
+        (palette::POSITIVE_TINT, palette::POSITIVE)
+    } else if lower == "paused" || lower == "restarting" || lower == "created" {
+        (palette::WARNING_TINT, palette::WARNING)
+    } else if lower == "dead" || lower == "removing" {
+        (palette::DANGER_TINT, palette::DANGER)
+    } else {
+        (palette::SURFACE_HOVER, palette::TEXT_MUTED)
+    };
+    div()
+        .flex_none()
+        .px(metrics.scale(spacing::TIGHT))
+        .py(metrics.scale(spacing::HAIRLINE))
+        .rounded(px(radius::SMALL))
+        .bg(theme::swatch(bg))
+        .text_size(metrics.caption_size())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::swatch(text))
+        .child(state.to_owned())
 }
 
 fn monitor_kv_row(key: &str, value: String, metrics: Metrics) -> Div {
@@ -4131,6 +4500,8 @@ fn monitor_progress_bar(percent: f32, fill: gpui::Rgba, metrics: Metrics) -> Div
     let clamped = percent.clamp(0.0, 100.0);
     let fill = if percent >= MONITOR_HIGH_USAGE_PERCENT {
         theme::swatch(palette::DANGER)
+    } else if percent >= MONITOR_WARNING_USAGE_PERCENT {
+        theme::swatch(palette::WARNING)
     } else {
         fill
     };
@@ -4147,6 +4518,39 @@ fn monitor_progress_bar(percent: f32, fill: gpui::Rgba, metrics: Metrics) -> Div
                 .rounded(px(radius::SMALL))
                 .bg(fill),
         )
+}
+
+fn monitor_memory_progress_bar(memory: MemoryUsage, metrics: Metrics) -> Div {
+    let used_pct = memory.usage_percent.clamp(0.0, 100.0);
+    let fill = if memory.usage_percent >= MONITOR_HIGH_USAGE_PERCENT {
+        theme::swatch(palette::DANGER)
+    } else if memory.usage_percent >= MONITOR_WARNING_USAGE_PERCENT {
+        theme::swatch(palette::WARNING)
+    } else {
+        theme::swatch(palette::POSITIVE)
+    };
+    let cached_pct = memory
+        .cached_bytes
+        .filter(|_| memory.total_bytes > 0)
+        .map(|cached| ((cached as f64 / memory.total_bytes as f64) * 100.0) as f32)
+        .unwrap_or(0.0)
+        .clamp(0.0, (100.0 - used_pct).max(0.0));
+    div()
+        .flex()
+        .w_full()
+        .h(metrics.scale(MONITOR_PROGRESS_BAR_HEIGHT))
+        .rounded(px(radius::SMALL))
+        .bg(theme::swatch(palette::SURFACE_HOVER))
+        .overflow_hidden()
+        .child(div().h_full().w(gpui::relative(used_pct / 100.0)).bg(fill))
+        .when(cached_pct > 0.5, |bar| {
+            bar.child(
+                div()
+                    .h_full()
+                    .w(gpui::relative(cached_pct / 100.0))
+                    .bg(theme::faded(theme::swatch(palette::ACCENT), 0.35)),
+            )
+        })
 }
 
 fn monitor_disconnected_card(ux: &MonitorUxStrings, metrics: Metrics) -> Div {
@@ -4248,7 +4652,14 @@ fn monitor_host_card(
         ux.load_not_applicable.to_owned()
     } else {
         host.load_avg.map_or_else(missing, |load| {
-            format!("{:.2} / {:.2} / {:.2}", load[0], load[1], load[2])
+            let base = format!("{:.2} / {:.2} / {:.2}", load[0], load[1], load[2]);
+            match host.cpu_cores {
+                Some(cores) => format!(
+                    "{base} · {}",
+                    copy::fill(ux.cores_unit, &[("count", &cores.to_string())])
+                ),
+                None => base,
+            }
         })
     };
     let pairs: [(&str, String); 4] = [
@@ -4274,28 +4685,70 @@ fn monitor_host_card(
     card
 }
 
-fn monitor_cpu_card(cpu_percent: Option<f32>, ux: &MonitorUxStrings, metrics: Metrics) -> Div {
+fn monitor_cpu_card(
+    cpu_percent: Option<f32>,
+    cpu_breakdown: Option<CpuBreakdown>,
+    cpu_cores: Option<u32>,
+    trend: Option<Vec<Option<f32>>>,
+    ux: &MonitorUxStrings,
+    metrics: Metrics,
+) -> Div {
     let mut card = monitor_card(metrics);
+    let title = match cpu_cores {
+        Some(cores) => format!(
+            "{} · {}",
+            ux.cpu_label,
+            copy::fill(ux.cores_unit, &[("count", &cores.to_string())])
+        ),
+        None => ux.cpu_label.to_owned(),
+    };
     card = match cpu_percent {
         Some(pct) => card
-            .child(monitor_usage_header(ux.cpu_label, Some(pct), ux, metrics))
+            .child(monitor_usage_header(&title, Some(pct), ux, metrics))
             .child(monitor_progress_bar(
                 pct,
                 theme::swatch(palette::ACCENT),
                 metrics,
             )),
         None => card.child(monitor_card_header(
-            ux.cpu_label,
+            &title,
             ux.cpu_warming.to_owned(),
             metrics,
         )),
     };
+    if let Some(breakdown) = cpu_breakdown {
+        card = card.child(monitor_detail_line(
+            copy::fill(
+                ux.cpu_breakdown,
+                &[
+                    ("user", &format!("{:.1}%", breakdown.user_percent)),
+                    ("sys", &format!("{:.1}%", breakdown.system_percent)),
+                    ("iowait", &format!("{:.1}%", breakdown.iowait_percent)),
+                ],
+            ),
+            metrics,
+        ));
+    }
+    if let Some(series) = trend
+        && series.iter().any(Option::is_some)
+    {
+        let normalized: Vec<Option<f32>> = series
+            .into_iter()
+            .map(|v| v.map(|p| (p / 100.0).clamp(0.0, 1.0)))
+            .collect();
+        card = card.child(monitor_sparkline_sized(
+            vec![(normalized, theme::swatch(palette::ACCENT))],
+            MONITOR_INLINE_SPARKLINE_HEIGHT,
+            metrics,
+        ));
+    }
     card
 }
 
 fn monitor_memory_card(
     memory: Option<MemoryUsage>,
     swap: Option<SwapUsage>,
+    trend: Option<Vec<Option<f32>>>,
     ux: &MonitorUxStrings,
     metrics: Metrics,
 ) -> Div {
@@ -4306,20 +4759,38 @@ fn monitor_memory_card(
         metrics,
     ));
     if let Some(m) = memory {
-        card = card
-            .child(monitor_progress_bar(
-                m.usage_percent,
-                theme::swatch(palette::POSITIVE),
-                metrics,
-            ))
-            .child(monitor_detail_line(
-                format!(
-                    "{} / {}",
-                    format_bytes(m.used_bytes),
-                    format_bytes(m.total_bytes)
-                ),
-                metrics,
+        let mut detail = format!(
+            "{} / {} · {}",
+            format_bytes(m.used_bytes),
+            format_bytes(m.total_bytes),
+            copy::fill(
+                ux.memory_available,
+                &[("avail", &format_bytes(m.available_bytes))],
+            )
+        );
+        if let Some(cached) = m.cached_bytes {
+            detail.push_str(" · ");
+            detail.push_str(&copy::fill(
+                ux.memory_cached,
+                &[("cache", &format_bytes(cached))],
             ));
+        }
+        card = card
+            .child(monitor_memory_progress_bar(m, metrics))
+            .child(monitor_detail_line(detail, metrics));
+    }
+    if let Some(series) = trend
+        && series.iter().any(Option::is_some)
+    {
+        let normalized: Vec<Option<f32>> = series
+            .into_iter()
+            .map(|v| v.map(|p| (p / 100.0).clamp(0.0, 1.0)))
+            .collect();
+        card = card.child(monitor_sparkline_sized(
+            vec![(normalized, theme::swatch(palette::POSITIVE))],
+            MONITOR_INLINE_SPARKLINE_HEIGHT,
+            metrics,
+        ));
     }
     if let Some(s) = swap {
         card = card
@@ -4400,16 +4871,55 @@ fn monitor_net_trend_card(
             ],
             metrics,
         ))
-        .child(monitor_detail_line(
-            copy::fill(
-                ux.trend_scale_rate,
-                &[("rate", &rate_text(Some(max_rate), ux.metric_unavailable))],
-            ),
-            metrics,
-        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .child(
+                                    div()
+                                        .size(metrics.scale(STATUS_DOT_SIZE))
+                                        .rounded_full()
+                                        .bg(theme::swatch(palette::ACCENT)),
+                                )
+                                .child(ux.net_rx),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .child(
+                                    div()
+                                        .size(metrics.scale(STATUS_DOT_SIZE))
+                                        .rounded_full()
+                                        .bg(theme::swatch(palette::POSITIVE)),
+                                )
+                                .child(ux.net_tx),
+                        ),
+                )
+                .child(copy::fill(
+                    ux.trend_scale_rate,
+                    &[("rate", &rate_text(Some(max_rate), ux.metric_unavailable))],
+                )),
+        )
 }
 
 const MONITOR_SPARKLINE_HEIGHT: f32 = 64.0;
+const MONITOR_INLINE_SPARKLINE_HEIGHT: f32 = 34.0;
 const MONITOR_SPARKLINE_GRID_STROKE: f32 = 1.0;
 const MONITOR_SPARKLINE_LINE_STROKE: f32 = 1.75;
 const MONITOR_SPARKLINE_DOT_STROKE: f32 = 2.5;
@@ -4417,10 +4927,18 @@ const MONITOR_SPARKLINE_DOT_HALF: f32 = 1.0;
 
 /// Renders one or more `0.0..=1.0` trend series on a canvas, breaking polylines at `None` gaps.
 fn monitor_sparkline(series: Vec<(Vec<Option<f32>>, gpui::Rgba)>, metrics: Metrics) -> Div {
+    monitor_sparkline_sized(series, MONITOR_SPARKLINE_HEIGHT, metrics)
+}
+
+fn monitor_sparkline_sized(
+    series: Vec<(Vec<Option<f32>>, gpui::Rgba)>,
+    height: f32,
+    metrics: Metrics,
+) -> Div {
     let grid_color = theme::faded(theme::swatch(palette::BORDER), 0.7);
     div()
         .w_full()
-        .h(metrics.scale(MONITOR_SPARKLINE_HEIGHT))
+        .h(metrics.scale(height))
         .rounded(px(radius::SMALL))
         .bg(theme::swatch(palette::SURFACE))
         .child(
@@ -4435,6 +4953,7 @@ fn monitor_sparkline(series: Vec<(Vec<Option<f32>>, gpui::Rgba)>, metrics: Metri
                     let pad = 4.0_f32;
                     let inner_w = (w - pad * 2.0).max(1.0);
                     let inner_h = (h - pad * 2.0).max(1.0);
+                    let baseline_y = bounds.origin.y + px(pad + inner_h);
 
                     // Subtle midpoint reference rule.
                     let mid_y = bounds.origin.y + px(pad + inner_h * 0.5);
@@ -4455,10 +4974,24 @@ fn monitor_sparkline(series: Vec<(Vec<Option<f32>>, gpui::Rgba)>, metrics: Metri
                         } else {
                             0.0
                         };
+                        let area_color = theme::faded(*color, 0.14);
                         let mut segment: Vec<gpui::Point<Pixels>> = Vec::new();
                         let flush = |segment: &mut Vec<gpui::Point<Pixels>>,
                                      window: &mut Window| {
                             if segment.len() >= 2 {
+                                let mut area = PathBuilder::fill();
+                                area.move_to(point(segment[0].x, baseline_y));
+                                for pt in segment.iter() {
+                                    area.line_to(*pt);
+                                }
+                                if let Some(last) = segment.last() {
+                                    area.line_to(point(last.x, baseline_y));
+                                }
+                                area.close();
+                                if let Ok(path) = area.build() {
+                                    window.paint_path(path, area_color);
+                                }
+
                                 let mut builder =
                                     PathBuilder::stroke(px(MONITOR_SPARKLINE_LINE_STROKE));
                                 builder.move_to(segment[0]);

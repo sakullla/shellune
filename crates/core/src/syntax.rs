@@ -51,6 +51,9 @@ enum Language {
     Rust,
     JsTs,
     Go,
+    Diff,
+    Ini,
+    Hcl,
 }
 
 fn resolve_language(lang: Option<&str>) -> Language {
@@ -71,6 +74,11 @@ fn resolve_language(lang: Option<&str>) -> Language {
         "rust" | "rs" => Language::Rust,
         "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx" | "mjs" | "cjs" => Language::JsTs,
         "go" | "golang" => Language::Go,
+        "diff" | "patch" => Language::Diff,
+        "ini" | "systemd" | "service" | "unit" | "cfg" | "env" | "dotenv" | "properties" => {
+            Language::Ini
+        }
+        "hcl" | "tf" | "terraform" => Language::Hcl,
         _ => Language::Plain,
     }
 }
@@ -106,6 +114,9 @@ pub fn highlight_code(lang: Option<&str>, code: &str) -> Vec<SyntaxSpan> {
         Language::Rust => tokenize_rust(code, &mut emitter),
         Language::JsTs => tokenize_jsts(code, &mut emitter),
         Language::Go => tokenize_go(code, &mut emitter),
+        Language::Diff => tokenize_diff(code, &mut emitter),
+        Language::Ini => tokenize_ini(code, &mut emitter),
+        Language::Hcl => tokenize_hcl(code, &mut emitter),
     }
     emitter.finish(code.len())
 }
@@ -1801,6 +1812,177 @@ fn tokenize_go(code: &str, emit: &mut Emitter) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Unified Diff / Patch
+// ---------------------------------------------------------------------------
+
+fn tokenize_diff(code: &str, emit: &mut Emitter) {
+    let mut offset = 0;
+    for raw_line in code.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let end = offset + line.len();
+        if line.starts_with("@@") {
+            emit.push(offset, end, SyntaxKind::Key);
+        } else if line.starts_with("diff ")
+            || line.starts_with("index ")
+            || line.starts_with("+++ ")
+            || line.starts_with("--- ")
+        {
+            emit.push(offset, end, SyntaxKind::Keyword);
+        } else if line.starts_with('+') {
+            emit.push(offset, end, SyntaxKind::String);
+        } else if line.starts_with('-') {
+            emit.push(offset, end, SyntaxKind::Flag);
+        } else if line.starts_with("\\ No newline") {
+            emit.push(offset, end, SyntaxKind::Comment);
+        }
+        offset += raw_line.len();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INI / systemd / dotenv
+// ---------------------------------------------------------------------------
+
+fn tokenize_ini(code: &str, emit: &mut Emitter) {
+    let mut offset = 0;
+    for raw_line in code.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if matches!(bytes[i], b'#' | b';') {
+                emit.push(offset + i, offset + line.len(), SyntaxKind::Comment);
+            } else if bytes[i] == b'[' {
+                if let Some(close) = line[i..].find(']') {
+                    emit.push(offset + i, offset + i + close + 1, SyntaxKind::Keyword);
+                }
+            } else if let Some(eq) = line[i..].find('=') {
+                let key_end = line[i..i + eq].trim_end().len();
+                if key_end > 0 {
+                    emit.push(offset + i, offset + i + key_end, SyntaxKind::Key);
+                }
+                let val_start = i + eq + 1;
+                let mut v = val_start;
+                while v < bytes.len() && matches!(bytes[v], b' ' | b'\t') {
+                    v += 1;
+                }
+                if v < bytes.len() {
+                    if matches!(bytes[v], b'"' | b'\'') {
+                        let end = scan_quoted(line, v, bytes[v], Some(b'\\'), false);
+                        emit.push(offset + v, offset + end, SyntaxKind::String);
+                    } else if matches!(
+                        line[v..].trim().to_ascii_lowercase().as_str(),
+                        "true" | "false" | "yes" | "no" | "on" | "off"
+                    ) {
+                        emit.push(
+                            offset + v,
+                            offset + line.trim_end().len(),
+                            SyntaxKind::Keyword,
+                        );
+                    } else if bytes[v].is_ascii_digit()
+                        && scan_number(line, v) == Some(line.trim_end().len())
+                    {
+                        emit.push(
+                            offset + v,
+                            offset + line.trim_end().len(),
+                            SyntaxKind::Number,
+                        );
+                    } else {
+                        emit.push(
+                            offset + v,
+                            offset + line.trim_end().len(),
+                            SyntaxKind::String,
+                        );
+                    }
+                }
+            }
+        }
+        offset += raw_line.len();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HCL / Terraform
+// ---------------------------------------------------------------------------
+
+const HCL_KEYWORDS: &[&str] = &[
+    "resource",
+    "data",
+    "variable",
+    "output",
+    "locals",
+    "module",
+    "provider",
+    "terraform",
+    "dynamic",
+    "for_each",
+    "for",
+    "in",
+    "if",
+    "true",
+    "false",
+    "null",
+];
+
+fn tokenize_hcl(code: &str, emit: &mut Emitter) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            let end = find_eol(code, i);
+            emit.push(i, end, SyntaxKind::Comment);
+            i = end;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let end = scan_c_block_comment(code, i, false);
+            emit.push(i, end, SyntaxKind::Comment);
+            i = end;
+            continue;
+        }
+        if b == b'"' {
+            let end = scan_quoted(code, i, b'"', Some(b'\\'), false);
+            emit.push(i, end, SyntaxKind::String);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_digit()
+            && is_word_boundary_before(bytes, i)
+            && let Some(end) = scan_number(code, i)
+        {
+            emit.push(i, end, SyntaxKind::Number);
+            i = end;
+            continue;
+        }
+        if is_ident_start(b) && is_word_boundary_before(bytes, i) {
+            let mut end = i + 1;
+            while end < bytes.len() && (is_ident_continue(bytes[end]) || bytes[end] == b'-') {
+                end += 1;
+            }
+            let word = &code[i..end];
+            if HCL_KEYWORDS.contains(&word) {
+                emit.push(i, end, SyntaxKind::Keyword);
+            } else {
+                let mut look = end;
+                while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
+                    look += 1;
+                }
+                if bytes.get(look) == Some(&b'=') && bytes.get(look + 1) != Some(&b'=') {
+                    emit.push(i, end, SyntaxKind::Key);
+                }
+            }
+            i = end;
+            continue;
+        }
+        i = advance_char(code, i);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2004,11 +2186,53 @@ mod tests {
             Some("rs"),
             Some("ts"),
             Some("go"),
+            Some("diff"),
+            Some("ini"),
+            Some("systemd"),
+            Some("hcl"),
             Some("unknown"),
         ] {
             for sample in escaped_utf8_cases {
                 let _ = assert_spans_cover_entire_input(lang, sample);
             }
         }
+    }
+
+    #[test]
+    fn highlights_diff_ini_systemd_and_hcl_ops_snippets() {
+        let diff = "diff --git a/nginx.conf b/nginx.conf\n@@ -1,2 +1,2 @@\n-worker_processes 1;\n+worker_processes auto;\n";
+        let spans = assert_spans_cover_entire_input(Some("diff"), diff);
+        assert!(has_token(diff, &spans, "@@ -1,2 +1,2 @@", SyntaxKind::Key));
+        assert!(has_token(
+            diff,
+            &spans,
+            "-worker_processes 1;",
+            SyntaxKind::Flag
+        ));
+        assert!(has_token(
+            diff,
+            &spans,
+            "+worker_processes auto;",
+            SyntaxKind::String
+        ));
+
+        let systemd = "[Service]\n# comment\nRestart=always\nLimitNOFILE=65535\n";
+        let spans = assert_spans_cover_entire_input(Some("systemd"), systemd);
+        assert!(has_token(systemd, &spans, "[Service]", SyntaxKind::Keyword));
+        assert!(has_token(systemd, &spans, "# comment", SyntaxKind::Comment));
+        assert!(has_token(systemd, &spans, "Restart", SyntaxKind::Key));
+        assert!(has_token(systemd, &spans, "65535", SyntaxKind::Number));
+
+        let hcl = "resource \"aws_instance\" \"web\" {\n  count = 2\n  # web nodes\n}\n";
+        let spans = assert_spans_cover_entire_input(Some("terraform"), hcl);
+        assert!(has_token(hcl, &spans, "resource", SyntaxKind::Keyword));
+        assert!(has_token(
+            hcl,
+            &spans,
+            "\"aws_instance\"",
+            SyntaxKind::String
+        ));
+        assert!(has_token(hcl, &spans, "count", SyntaxKind::Key));
+        assert!(has_token(hcl, &spans, "2", SyntaxKind::Number));
     }
 }

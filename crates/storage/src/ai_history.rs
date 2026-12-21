@@ -265,6 +265,9 @@ pub struct AiHistoryMessage {
     /// Redacted summaries of internal tool calls executed during this turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_records: Vec<AiStoredToolRecord>,
+    /// Bounded reasoning/thinking text captured for this assistant reply, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
 }
 
 impl AiHistoryMessage {
@@ -282,6 +285,7 @@ impl AiHistoryMessage {
             finish_reason: None,
             usage: None,
             tool_records: Vec::new(),
+            thinking: None,
         }
     }
 
@@ -341,6 +345,23 @@ impl AiHistoryMessage {
     #[must_use]
     pub fn with_tool_records(mut self, tool_records: Vec<AiStoredToolRecord>) -> Self {
         self.tool_records = tool_records;
+        self
+    }
+
+    /// Attaches bounded reasoning/thinking text to this assistant reply.
+    #[must_use]
+    pub fn with_thinking(mut self, thinking: impl Into<String>) -> Self {
+        const MAX_STORED_THINKING_CHARS: usize = 16_000;
+        let text = thinking.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.thinking = None;
+        } else if trimmed.chars().count() > MAX_STORED_THINKING_CHARS {
+            let bounded: String = trimmed.chars().take(MAX_STORED_THINKING_CHARS).collect();
+            self.thinking = Some(format!("{bounded}…"));
+        } else {
+            self.thinking = Some(trimmed.to_owned());
+        }
         self
     }
 }

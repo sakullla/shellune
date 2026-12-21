@@ -1857,12 +1857,14 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
                     arch: Some("x86_64".to_owned()),
                     uptime_secs: Some(92_400),
                     load_avg: Some([0.42, 0.35, 0.28]),
+                    cpu_cores: Some(4),
                 },
-                cpu: Some(CpuCounter { total, idle }),
+                cpu: Some(CpuCounter::new(total, idle)),
                 memory: Some(MemoryUsage {
                     total_bytes: 16 * 1024 * 1024 * 1024,
                     used_bytes: 6 * 1024 * 1024 * 1024,
                     available_bytes: 10 * 1024 * 1024 * 1024,
+                    cached_bytes: Some(2 * 1024 * 1024 * 1024),
                     usage_percent: 37.5,
                 }),
                 swap: Some(SwapUsage {

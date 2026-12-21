@@ -165,6 +165,8 @@ pub struct StreamResponse {
     pub content: String,
     /// Full concatenated reasoning/thinking text emitted by the model, if any.
     pub thinking: String,
+    /// Optional cryptographic signature for Anthropic thinking blocks (needed on tool-loop replay).
+    pub thinking_signature: Option<String>,
     /// Completed tool calls requested by the model during this turn, if any.
     pub tool_calls: Vec<AiToolCall>,
     /// Token usage counts reported by the provider, if any.
@@ -490,7 +492,17 @@ fn build_anthropic_messages(
             }
             ChatRole::Assistant => {
                 if !msg.tool_calls.is_empty() {
-                    let mut blocks = Vec::with_capacity(msg.tool_calls.len() + 1);
+                    let mut blocks = Vec::with_capacity(msg.tool_calls.len() + 2);
+                    if let (Some(thinking), Some(signature)) = (
+                        msg.thinking.as_deref().filter(|s| !s.is_empty()),
+                        msg.thinking_signature.as_deref().filter(|s| !s.is_empty()),
+                    ) {
+                        blocks.push(json!({
+                            "type": "thinking",
+                            "thinking": thinking,
+                            "signature": signature,
+                        }));
+                    }
                     if !msg.content.trim().is_empty() {
                         blocks.push(json!({ "type": "text", "text": msg.content }));
                     }
@@ -713,15 +725,26 @@ impl AiClient {
                 }
                 body.insert("messages".to_owned(), Value::Array(messages));
                 if !request.tools.is_empty() {
+                    let last_idx = request.tools.len() - 1;
                     let tools: Vec<Value> = request
                         .tools
                         .iter()
-                        .map(|tool| {
-                            json!({
+                        .enumerate()
+                        .map(|(idx, tool)| {
+                            let mut entry = json!({
                                 "name": tool.name,
                                 "description": tool.description,
                                 "input_schema": tool.input_schema,
-                            })
+                            });
+                            if idx == last_idx
+                                && let Some(obj) = entry.as_object_mut()
+                            {
+                                obj.insert(
+                                    "cache_control".to_owned(),
+                                    json!({ "type": "ephemeral" }),
+                                );
+                            }
+                            entry
                         })
                         .collect();
                     body.insert("tools".to_owned(), Value::Array(tools));
@@ -1096,12 +1119,23 @@ struct ToolCallSlot {
 struct StreamState {
     full_content: String,
     full_thinking: String,
+    thinking_signature: String,
     tool_calls: Vec<ToolCallSlot>,
     usage: Option<AiTokenUsage>,
     finish_reason: Option<FinishReason>,
     model: Option<String>,
     seen_protocol_event: bool,
     responses_completed: bool,
+}
+
+struct FinalizedStream {
+    content: String,
+    thinking: String,
+    thinking_signature: Option<String>,
+    tool_calls: Vec<AiToolCall>,
+    usage: Option<AiTokenUsage>,
+    finish_reason: Option<FinishReason>,
+    model: Option<String>,
 }
 
 impl StreamState {
@@ -1156,16 +1190,7 @@ impl StreamState {
         pos
     }
 
-    fn finalize_tool_calls(
-        self,
-    ) -> (
-        String,
-        String,
-        Vec<AiToolCall>,
-        Option<AiTokenUsage>,
-        Option<FinishReason>,
-        Option<String>,
-    ) {
+    fn finalize_tool_calls(self) -> FinalizedStream {
         let mut finalized = Vec::with_capacity(self.tool_calls.len());
         for (idx, slot) in self.tool_calls.into_iter().enumerate() {
             let name = slot.name.trim().to_owned();
@@ -1192,14 +1217,17 @@ impl StreamState {
             None if !finalized.is_empty() => Some(FinishReason::ToolCalls),
             other => other,
         };
-        (
-            self.full_content,
-            self.full_thinking,
-            finalized,
-            self.usage,
+        let thinking_signature =
+            (!self.thinking_signature.is_empty()).then_some(self.thinking_signature);
+        FinalizedStream {
+            content: self.full_content,
+            thinking: self.full_thinking,
+            thinking_signature,
+            tool_calls: finalized,
+            usage: self.usage,
             finish_reason,
-            self.model,
-        )
+            model: self.model,
+        }
     }
 }
 
@@ -1404,7 +1432,15 @@ where
 
     let seen_protocol_event = state.seen_protocol_event;
     let responses_completed = state.responses_completed;
-    let (content, thinking, tool_calls, usage, finish_reason, model) = state.finalize_tool_calls();
+    let FinalizedStream {
+        content,
+        thinking,
+        thinking_signature,
+        tool_calls,
+        usage,
+        finish_reason,
+        model,
+    } = state.finalize_tool_calls();
 
     if protocol == AiProtocol::OpenAiResponses {
         if !responses_completed {
@@ -1433,6 +1469,7 @@ where
     Ok(StreamResponse {
         content,
         thinking,
+        thinking_signature,
         tool_calls,
         usage,
         finish_reason,
@@ -2110,6 +2147,13 @@ where
                             on_event(StreamEvent::ThinkingDelta(thinking.to_owned()));
                         }
                     }
+                    Some("signature_delta") => {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                            && !sig.is_empty()
+                        {
+                            state.thinking_signature.push_str(sig);
+                        }
+                    }
                     Some("input_json_delta") => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
                             && !partial.is_empty()
@@ -2209,7 +2253,7 @@ where
         .and_then(Value::as_str)
         .map(str::to_owned);
     let usage = value.get("usage").and_then(parse_usage_object);
-    let (content, thinking, tool_calls, finish_reason) = match protocol {
+    let (content, thinking, thinking_signature, tool_calls, finish_reason) = match protocol {
         AiProtocol::OpenAiCompatible => {
             let choice = value
                 .get("choices")
@@ -2266,7 +2310,7 @@ where
                 .and_then(Value::as_str)
                 .map(FinishReason::parse)
                 .or_else(|| (!tool_calls.is_empty()).then_some(FinishReason::ToolCalls));
-            (text, thinking, tool_calls, reason)
+            (text, thinking, None, tool_calls, reason)
         }
         AiProtocol::OpenAiResponses => {
             let status = value.get("status").and_then(Value::as_str);
@@ -2276,6 +2320,7 @@ where
                     (
                         String::new(),
                         String::new(),
+                        None,
                         Vec::new(),
                         Some(FinishReason::Length),
                     )
@@ -2284,7 +2329,7 @@ where
                     && let Ok((text, thinking, tool_calls)) = responses_json_parts(&value)
                     && (!text.trim().is_empty() || !tool_calls.is_empty())
                 {
-                    (text, thinking, tool_calls, Some(mapped))
+                    (text, thinking, None, tool_calls, Some(mapped))
                 } else {
                     return Err(classify_responses_status(&value, "incomplete", api_key));
                 }
@@ -2300,7 +2345,7 @@ where
                 } else {
                     Some(FinishReason::Stop)
                 };
-                (text, thinking, tool_calls, reason)
+                (text, thinking, None, tool_calls, reason)
             }
         }
         AiProtocol::Anthropic => {
@@ -2312,6 +2357,7 @@ where
                 })?;
             let mut text = String::new();
             let mut thinking = String::new();
+            let mut thinking_signature = None;
             let mut tool_calls = Vec::new();
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
@@ -2323,6 +2369,11 @@ where
                     Some("thinking") => {
                         if let Some(piece) = block.get("thinking").and_then(Value::as_str) {
                             thinking.push_str(piece);
+                        }
+                        if let Some(sig) = block.get("signature").and_then(Value::as_str)
+                            && !sig.is_empty()
+                        {
+                            thinking_signature = Some(sig.to_owned());
                         }
                     }
                     Some("tool_use") => {
@@ -2353,7 +2404,7 @@ where
                 .and_then(Value::as_str)
                 .map(FinishReason::parse)
                 .or_else(|| (!tool_calls.is_empty()).then_some(FinishReason::ToolCalls));
-            (text, thinking, tool_calls, reason)
+            (text, thinking, thinking_signature, tool_calls, reason)
         }
     };
 
@@ -2388,6 +2439,7 @@ where
     Ok(StreamResponse {
         content,
         thinking,
+        thinking_signature,
         tool_calls,
         usage,
         finish_reason,

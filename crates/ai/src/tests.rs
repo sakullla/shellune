@@ -2899,3 +2899,81 @@ fn anthropic_parses_streaming_and_json_tool_use_usage_and_finish_reasons() {
         })
     );
 }
+
+#[test]
+fn anthropic_captures_thinking_signature_replays_it_in_tool_loops_and_marks_tool_cache() {
+    let server = MockAiServer::start();
+    let provider = AiProviderConfig::new(
+        "Anthropic Local",
+        AiProtocol::Anthropic,
+        server.base_url("/v1"),
+        "claude-sonnet-4-5",
+        false,
+        false,
+    )
+    .expect("provider");
+
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            ),
+            SseFrame::immediate(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting host.\"}}\n\n",
+            ),
+            SseFrame::immediate(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc123\"}}\n\n",
+            ),
+            SseFrame::immediate(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_sig_1\",\"name\":\"list_sessions\",\"input\":{}}}\n\n",
+            ),
+            SseFrame::immediate(
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            ),
+            SseFrame::immediate("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+
+    let client = AiClient::new();
+    let first = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Check").with_tools(sample_tools()),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("anthropic signed thinking SSE");
+    assert_eq!(first.thinking, "Inspecting host.");
+    assert_eq!(first.thinking_signature.as_deref(), Some("sig_abc123"));
+
+    let history = vec![
+        ChatMessage::user("Check"),
+        ChatMessage::assistant_with_tool_calls("", first.tool_calls.clone())
+            .with_thinking_signature(Some(first.thinking), first.thinking_signature),
+        ChatMessage::tool_result("toolu_sig_1", Some("list_sessions".to_owned()), "[]", false),
+    ];
+    let payload = AiClient::build_payload(
+        &provider,
+        &ChatRequest::new("")
+            .with_history(history)
+            .with_tools(sample_tools()),
+    )
+    .expect("round 2 payload");
+
+    let assistant_blocks = payload["messages"][1]["content"]
+        .as_array()
+        .expect("assistant content blocks");
+    assert_eq!(assistant_blocks[0]["type"], "thinking");
+    assert_eq!(assistant_blocks[0]["thinking"], "Inspecting host.");
+    assert_eq!(assistant_blocks[0]["signature"], "sig_abc123");
+    assert_eq!(assistant_blocks[1]["type"], "tool_use");
+
+    let tools = payload["tools"].as_array().expect("tools");
+    assert_eq!(
+        tools.last().expect("last tool")["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+}

@@ -8,7 +8,9 @@
 
 use gpui::prelude::*;
 use gpui::{Context, Div, Entity, SharedString, div};
-use shellune_core::tool_policy::{Capability, Grant, ToolPolicy};
+use shellune_core::tool_policy::{
+    Capability, DenyReason, Grant, PolicyDecision, ToolPolicy, is_valid_allow_entry,
+};
 
 use super::ShelluneView;
 use crate::app::components::{self, Variant};
@@ -16,6 +18,9 @@ use crate::app::copy::{self, Locale, tool_policy_ux::ToolPolicyStrings};
 use crate::app::icons::Icon;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, radius, spacing};
+
+const ALLOW_PRESETS: &[&str] = &["git status", "git diff", "ls", "pwd", "uptime", "df -h"];
+const DENY_PRESETS: &[&str] = &["rm -rf", "shutdown", "reboot", "mkfs", "dd"];
 
 /// The two command lists of the policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,18 +40,26 @@ impl PolicyList {
     }
 }
 
-/// The settings page's two entry fields, created once so typing keeps its caret.
+/// The settings page's entry and command-tester fields, created once so typing keeps its caret.
 pub(super) struct ToolPolicyFields {
     pub(super) allow: Entity<TextField>,
     pub(super) deny: Entity<TextField>,
+    pub(super) tester: Entity<TextField>,
+    pub(super) allow_feedback: Option<(Tone, String)>,
+    pub(super) deny_feedback: Option<(Tone, String)>,
 }
 
 impl ToolPolicyFields {
     pub(super) fn new(locale: Locale, cx: &mut Context<ShelluneView>) -> Self {
         let strings = copy::tool_policy_ux::tool_policy_for(locale);
+        let tester = cx.new(|cx| TextField::new(strings.tester_placeholder, cx));
+        cx.observe(&tester, |_, _, cx| cx.notify()).detach();
         Self {
             allow: cx.new(|cx| TextField::new(strings.allow_placeholder, cx)),
             deny: cx.new(|cx| TextField::new(strings.deny_placeholder, cx)),
+            tester,
+            allow_feedback: None,
+            deny_feedback: None,
         }
     }
 
@@ -54,6 +67,20 @@ impl ToolPolicyFields {
         match list {
             PolicyList::Allow => &self.allow,
             PolicyList::Deny => &self.deny,
+        }
+    }
+
+    fn feedback(&self, list: PolicyList) -> Option<&(Tone, String)> {
+        match list {
+            PolicyList::Allow => self.allow_feedback.as_ref(),
+            PolicyList::Deny => self.deny_feedback.as_ref(),
+        }
+    }
+
+    fn set_feedback(&mut self, list: PolicyList, feedback: Option<(Tone, String)>) {
+        match list {
+            PolicyList::Allow => self.allow_feedback = feedback,
+            PolicyList::Deny => self.deny_feedback = feedback,
         }
     }
 }
@@ -70,6 +97,17 @@ pub(super) fn capability_label(
         Capability::WriteNotes => strings.capability_write_notes,
         Capability::SftpWrite => strings.capability_sftp_write,
         Capability::ConnectHost => strings.capability_connect_host,
+    }
+}
+
+fn capability_description(strings: &ToolPolicyStrings, capability: Capability) -> &'static str {
+    match capability {
+        Capability::ReadTerminal => strings.desc_read_terminal,
+        Capability::ExecuteCommand => strings.desc_execute_command,
+        Capability::TypeText => strings.desc_type_text,
+        Capability::WriteNotes => strings.desc_write_notes,
+        Capability::SftpWrite => strings.desc_sftp_write,
+        Capability::ConnectHost => strings.desc_connect_host,
     }
 }
 
@@ -179,17 +217,60 @@ impl ShelluneView {
         raw: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        let strings = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
         let Some(entry) = normalize_entry(raw) else {
+            self.tool_policy_fields.set_feedback(list, None);
+            cx.notify();
             return false;
         };
+        if list == PolicyList::Allow && !is_valid_allow_entry(&entry) {
+            self.tool_policy_fields.set_feedback(
+                list,
+                Some((Tone::Danger, strings.allow_invalid_entry.to_owned())),
+            );
+            cx.notify();
+            return false;
+        }
         let mut policy = self.tool_policy();
         let entries = match list {
             PolicyList::Allow => &mut policy.allow,
             PolicyList::Deny => &mut policy.deny,
         };
-        if !entries.contains(&entry) {
-            entries.push(entry);
+        if entries.contains(&entry) {
+            self.tool_policy_fields.set_feedback(
+                list,
+                Some((Tone::Info, strings.list_duplicate_entry.to_owned())),
+            );
+            cx.notify();
+            return true;
         }
+        entries.push(entry.clone());
+        let warning = if list == PolicyList::Allow {
+            let high_risk = shellune_mcp::assess_approval_risk(
+                &shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+                    session_id: String::new(),
+                    session_label: String::new(),
+                    command: entry.clone(),
+                },
+            )
+            .is_high();
+            if policy.matches_deny_list(&entry).is_some() {
+                Some((
+                    Tone::Warning,
+                    copy::fill(strings.allow_shadowed_by_deny, &[("entry", &entry)]),
+                ))
+            } else if high_risk {
+                Some((
+                    Tone::Warning,
+                    copy::fill(strings.allow_high_risk_note, &[("entry", &entry)]),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.tool_policy_fields.set_feedback(list, warning);
         self.set_tool_policy(policy, cx);
         true
     }
@@ -208,6 +289,7 @@ impl ShelluneView {
         };
         if index < entries.len() {
             entries.remove(index);
+            self.tool_policy_fields.set_feedback(list, None);
             self.set_tool_policy(policy, cx);
         }
     }
@@ -236,15 +318,15 @@ impl ShelluneView {
         }
     }
 
-    /// Whether either list field has keyboard focus.
+    /// Whether any tool-policy text field has keyboard focus.
     pub(super) fn tool_policy_field_focused(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
-        [PolicyList::Allow, PolicyList::Deny].iter().any(|list| {
-            self.tool_policy_fields
-                .field(*list)
-                .read(cx)
-                .focus_handle()
-                .is_focused(window)
-        })
+        [
+            &self.tool_policy_fields.allow,
+            &self.tool_policy_fields.deny,
+            &self.tool_policy_fields.tester,
+        ]
+        .iter()
+        .any(|field| field.read(cx).focus_handle().is_focused(window))
     }
 
     /// The "AI action permissions" settings page (R4): one three-way control per
@@ -287,7 +369,7 @@ impl ShelluneView {
                 .settings_row(
                     capability.as_str(),
                     capability_label(strings, capability),
-                    "",
+                    capability_description(strings, capability),
                     control,
                 )
                 .when(index > 0, |row| {
@@ -340,6 +422,50 @@ impl ShelluneView {
             )
         });
 
+        let mcp_running = self.mcp_running();
+        let mcp_link = self
+            .settings_surface_card("tool-policy-mcp-link")
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "settings.tool_policy.mcp_link".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .text_size(metrics.body_size())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(strings.mcp_link_title),
+                    )
+                    .child(components::settings_pill_badge(
+                        if mcp_running {
+                            strings.mcp_status_running
+                        } else {
+                            strings.mcp_status_stopped
+                        },
+                        if mcp_running {
+                            Tone::Positive
+                        } else {
+                            Tone::Neutral
+                        },
+                        metrics,
+                    )),
+            )
+            .child(
+                components::compact_button(strings.open_mcp_settings, Variant::Secondary, metrics)
+                    .id("settings.tool_policy.open_mcp")
+                    .debug_selector(|| "settings.tool_policy.open_mcp".to_owned())
+                    .on_click(cx.listener(|view, _event, window, cx| {
+                        view.open_mcp_settings(window, cx);
+                    })),
+            );
+
         div()
             .flex()
             .flex_col()
@@ -347,10 +473,86 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
             .debug_selector(|| "settings.tool_policy".to_owned())
+            .child(mcp_link)
             .child(grants_card)
             .child(self.tool_policy_list_card(PolicyList::Allow, &policy.allow, cx))
             .child(self.tool_policy_list_card(PolicyList::Deny, &policy.deny, cx))
+            .child(self.tool_policy_tester_card(&policy, cx))
             .children(reset)
+    }
+
+    /// Live dry-run command evaluator against the current policy and high-risk scanner.
+    fn tool_policy_tester_card(&self, policy: &ToolPolicy, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
+        let sample = self
+            .tool_policy_fields
+            .tester
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        let verdict = (!sample.is_empty()).then(|| {
+            let risk = shellune_mcp::assess_approval_risk(
+                &shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+                    session_id: String::new(),
+                    session_label: String::new(),
+                    command: sample.clone(),
+                },
+            );
+            let decision = policy.decide("execute_terminal_command", Some(&sample), risk.is_high());
+            match decision {
+                PolicyDecision::Run => (Tone::Positive, strings.tester_result_run.to_owned()),
+                PolicyDecision::Ask if risk.is_high() => (
+                    Tone::Warning,
+                    strings.tester_result_ask_high_risk.to_owned(),
+                ),
+                PolicyDecision::Ask => (Tone::Info, strings.tester_result_ask.to_owned()),
+                PolicyDecision::Deny(DenyReason::DenyList { pattern }) => (
+                    Tone::Danger,
+                    copy::fill(strings.tester_result_deny_list, &[("pattern", &pattern)]),
+                ),
+                PolicyDecision::Deny(DenyReason::CapabilityNever(_)) => (
+                    Tone::Danger,
+                    strings.tester_result_deny_capability.to_owned(),
+                ),
+            }
+        });
+
+        self.settings_surface_card("tool-policy-tester")
+            .debug_selector(|| "settings.tool_policy.tester".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(
+                        div()
+                            .text_size(metrics.body_size())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(strings.tester_title),
+                    )
+                    .child(self.settings_hint_line(
+                        "settings.tool_policy.tester.hint".to_owned(),
+                        strings.tester_hint,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "settings.tool_policy.tester.input".to_owned())
+                    .child(self.tool_policy_fields.tester.clone()),
+            )
+            .when_some(verdict, |card, (tone, text)| {
+                card.child(
+                    components::chip(text, tone, metrics)
+                        .debug_selector(|| "settings.tool_policy.tester.result".to_owned()),
+                )
+            })
     }
 
     /// One command list: its title and sentence, an entry per row with a remove
@@ -450,6 +652,49 @@ impl ShelluneView {
                     })),
             );
 
+        let presets = match list {
+            PolicyList::Allow => ALLOW_PRESETS,
+            PolicyList::Deny => DENY_PRESETS,
+        };
+        let remaining_presets: Vec<&'static str> = presets
+            .iter()
+            .copied()
+            .filter(|preset| !entries.iter().any(|existing| existing == preset))
+            .collect();
+        let presets_row = (!remaining_presets.is_empty()).then(|| {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .debug_selector(move || format!("settings.tool_policy.{slug}.presets"))
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .mr(metrics.scale(spacing::HAIRLINE))
+                        .child(strings.presets_label),
+                );
+            for (pidx, preset) in remaining_presets.into_iter().enumerate() {
+                row = row.child(
+                    components::compact_button(format!("+ {preset}"), Variant::Ghost, metrics)
+                        .id(SharedString::from(format!(
+                            "settings.tool_policy.{slug}.preset.{pidx}"
+                        )))
+                        .debug_selector(move || {
+                            format!("settings.tool_policy.{slug}.preset.{pidx}")
+                        })
+                        .on_click(cx.listener(move |view, _event, _window, cx| {
+                            let _ = view.add_tool_policy_entry(list, preset, cx);
+                        })),
+                );
+            }
+            row
+        });
+        let feedback = self.tool_policy_fields.feedback(list).cloned();
+
         let card_id = match list {
             PolicyList::Allow => "tool-policy-allow",
             PolicyList::Deny => "tool-policy-deny",
@@ -475,6 +720,19 @@ impl ShelluneView {
             )
             .child(rows)
             .child(add_row)
+            .when_some(feedback, |card, (tone, msg)| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(tone.text())
+                        .debug_selector(move || format!("settings.tool_policy.{slug}.feedback"))
+                        .child(SharedString::from(msg)),
+                )
+            })
+            .children(presets_row)
     }
 }
 

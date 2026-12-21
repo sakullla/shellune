@@ -15,7 +15,8 @@ use shellune_ssh::Cancel;
 use shellune_ssh::monitor::{
     ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerImage, ContainerInfo,
     ContainerNetwork, ContainerOverview, ContainerPrivilege, ContainerVolume, DiskMountUsage,
-    MonitorError, ProcessEntry, RawResourceSample, ResourceSampler, ResourceSnapshot,
+    MonitorError, NetInterfaceRate, ProcessEntry, RawResourceSample, ResourceSampler,
+    ResourceSnapshot,
 };
 use shellune_storage::{
     DEFAULT_MONITOR_INTERVAL_SECS, MAX_MONITOR_INTERVAL_SECS, MIN_MONITOR_INTERVAL_SECS,
@@ -191,6 +192,8 @@ pub enum ProcessSortKey {
     #[default]
     Cpu,
     Mem,
+    Rss,
+    User,
     Pid,
     Name,
 }
@@ -202,8 +205,34 @@ impl ProcessSortKey {
         match self {
             Self::Cpu => "cpu",
             Self::Mem => "mem",
+            Self::Rss => "rss",
+            Self::User => "user",
             Self::Pid => "pid",
             Self::Name => "name",
+        }
+    }
+}
+
+/// Quick filter preset chips on the Processes tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessFilterPreset {
+    #[default]
+    All,
+    Running,
+    HighCpu,
+}
+
+impl ProcessFilterPreset {
+    /// All presets in display order.
+    pub const ALL: [Self; 3] = [Self::All, Self::Running, Self::HighCpu];
+
+    /// Stable selector suffix.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Running => "running",
+            Self::HighCpu => "high_cpu",
         }
     }
 }
@@ -380,6 +409,7 @@ pub struct SessionMonitorState {
     // --- Processes (R2) ---
     pub processes: Vec<ProcessEntry>,
     pub process_filter: String,
+    pub process_filter_preset: ProcessFilterPreset,
     pub process_sort_key: ProcessSortKey,
     pub process_sort_desc: bool,
     pub selected_pid: Option<u32>,
@@ -517,11 +547,8 @@ impl SessionMonitorState {
             .as_deref()
             .is_none_or(|iface| !snapshot.net.iter().any(|n| n.name == iface))
         {
-            self.selected_net_iface = snapshot
-                .net
-                .iter()
-                .find(|n| !is_loopback_iface(&n.name))
-                .or_else(|| snapshot.net.first())
+            self.selected_net_iface = ranked_net_interfaces(&snapshot.net)
+                .first()
                 .map(|n| n.name.clone());
         }
         self.latest_resource = Some(snapshot);
@@ -573,7 +600,10 @@ impl SessionMonitorState {
             self.process_sort_desc = !self.process_sort_desc;
         } else {
             self.process_sort_key = key;
-            self.process_sort_desc = matches!(key, ProcessSortKey::Cpu | ProcessSortKey::Mem);
+            self.process_sort_desc = matches!(
+                key,
+                ProcessSortKey::Cpu | ProcessSortKey::Mem | ProcessSortKey::Rss
+            );
         }
     }
 
@@ -581,31 +611,45 @@ impl SessionMonitorState {
     /// [`Self::filtered_processes`], plus the selected process appended after the cap when a
     /// refresh or re-sort moved it past row [`MAX_PROCESS_ROWS`], so the selection, its details
     /// and its actions never disappear (R3).
+    #[cfg(test)]
     #[must_use]
     pub fn visible_processes(&self) -> Vec<&ProcessEntry> {
-        let mut rows = self.filtered_processes();
-        if rows.len() > MAX_PROCESS_ROWS {
-            let selected = self.selected_pid.and_then(|pid| {
-                rows.iter()
-                    .skip(MAX_PROCESS_ROWS)
-                    .position(|entry| entry.pid == pid)
-                    .map(|offset| MAX_PROCESS_ROWS + offset)
-            });
-            let selected = selected.map(|index| rows[index]);
-            rows.truncate(MAX_PROCESS_ROWS);
-            rows.extend(selected);
+        let rows = self.filtered_processes();
+        visible_processes_from(&rows, self.selected_pid)
+    }
+
+    /// Counts running and zombie processes in the full snapshot.
+    #[must_use]
+    pub fn process_state_counts(&self) -> (usize, usize) {
+        let mut running = 0usize;
+        let mut zombie = 0usize;
+        for proc in &self.processes {
+            if is_running_state(&proc.state) {
+                running += 1;
+            } else if is_zombie_state(&proc.state) {
+                zombie += 1;
+            }
         }
-        rows
+        (running, zombie)
     }
 
     /// Processes filtered by `process_filter` and ordered by `(process_sort_key, process_sort_desc)`.
     #[must_use]
     pub fn filtered_processes(&self) -> Vec<&ProcessEntry> {
         let query = self.process_filter.trim().to_ascii_lowercase();
+        let preset = self.process_filter_preset;
         let mut rows: Vec<&ProcessEntry> = self
             .processes
             .iter()
             .filter(|entry| {
+                let preset_ok = match preset {
+                    ProcessFilterPreset::All => true,
+                    ProcessFilterPreset::Running => is_running_state(&entry.state),
+                    ProcessFilterPreset::HighCpu => entry.cpu_percent.is_some_and(|pct| pct >= 5.0),
+                };
+                if !preset_ok {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
@@ -618,9 +662,18 @@ impl SessionMonitorState {
             .collect();
         let desc = self.process_sort_desc;
         // Unreadable values (`None`) always sort last, whichever the direction (R2, R3).
-        let by_optional = |a: Option<f32>, b: Option<f32>| match (a, b) {
+        let by_optional_f32 = |a: Option<f32>, b: Option<f32>| match (a, b) {
             (Some(a), Some(b)) => {
                 let ord = a.total_cmp(&b);
+                if desc { ord.reverse() } else { ord }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        let by_optional_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => {
+                let ord = a.cmp(&b);
                 if desc { ord.reverse() } else { ord }
             }
             (Some(_), None) => std::cmp::Ordering::Less,
@@ -630,13 +683,20 @@ impl SessionMonitorState {
         rows.sort_by(|a, b| {
             let ord = match self.process_sort_key {
                 ProcessSortKey::Cpu => {
-                    return by_optional(a.cpu_percent, b.cpu_percent)
+                    return by_optional_f32(a.cpu_percent, b.cpu_percent)
                         .then_with(|| a.pid.cmp(&b.pid));
                 }
                 ProcessSortKey::Mem => {
-                    return by_optional(a.mem_percent, b.mem_percent)
+                    return by_optional_f32(a.mem_percent, b.mem_percent)
                         .then_with(|| a.pid.cmp(&b.pid));
                 }
+                ProcessSortKey::Rss => {
+                    return by_optional_u64(a.rss_kib, b.rss_kib).then_with(|| a.pid.cmp(&b.pid));
+                }
+                ProcessSortKey::User => a
+                    .user
+                    .to_ascii_lowercase()
+                    .cmp(&b.user.to_ascii_lowercase()),
                 ProcessSortKey::Pid => a.pid.cmp(&b.pid),
                 ProcessSortKey::Name => a
                     .command
@@ -882,6 +942,38 @@ impl MonitorCenter {
     }
 }
 
+/// Slices `filtered` to at most [`MAX_PROCESS_ROWS`], pinning `selected_pid` at the end
+/// when it fell past the cap.
+#[must_use]
+pub fn visible_processes_from<'a>(
+    filtered: &[&'a ProcessEntry],
+    selected_pid: Option<u32>,
+) -> Vec<&'a ProcessEntry> {
+    if filtered.len() <= MAX_PROCESS_ROWS {
+        return filtered.to_vec();
+    }
+    let mut rows = filtered[..MAX_PROCESS_ROWS].to_vec();
+    if let Some(pid) = selected_pid
+        && let Some(entry) = filtered[MAX_PROCESS_ROWS..]
+            .iter()
+            .copied()
+            .find(|entry| entry.pid == pid)
+    {
+        rows.push(entry);
+    }
+    rows
+}
+
+fn is_running_state(state: &str) -> bool {
+    let trimmed = state.trim();
+    trimmed.starts_with('R') || trimmed.eq_ignore_ascii_case("running")
+}
+
+fn is_zombie_state(state: &str) -> bool {
+    let trimmed = state.trim();
+    trimmed.starts_with('Z') || trimmed.eq_ignore_ascii_case("zombie")
+}
+
 /// Whether `name` is a loopback network interface (`lo`, `lo0`, Windows "Loopback …").
 #[must_use]
 pub fn is_loopback_iface(name: &str) -> bool {
@@ -889,9 +981,85 @@ pub fn is_loopback_iface(name: &str) -> bool {
     lower == "lo" || lower.starts_with("lo0") || lower.contains("loopback")
 }
 
+/// Whether `name` is a virtual, tunnel, container, or macOS peer-to-peer interface that
+/// should rank below primary physical interfaces when picking the default monitor target.
+#[must_use]
+pub fn is_virtual_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("anpi")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("ap")
+        || lower.starts_with("gif")
+        || lower.starts_with("stf")
+        || lower.starts_with("utun")
+        || lower.starts_with("bridge")
+        || lower.starts_with("veth")
+        || lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("cali")
+        || lower.starts_with("flannel")
+        || lower.starts_with("cni")
+        || lower.starts_with("virbr")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("wg")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("feth")
+        || lower.starts_with("pktap")
+        || lower.starts_with("ipsec")
+        || lower.starts_with("vmenet")
+}
+
+fn net_iface_rank(iface: &NetInterfaceRate) -> (u8, bool, u8) {
+    let name = iface.name.as_str();
+    let lower = name.to_ascii_lowercase();
+    let kind = if is_loopback_iface(name) {
+        3
+    } else if is_virtual_iface(name) {
+        2
+    } else if lower == "en0"
+        || lower == "eth0"
+        || lower.starts_with("en")
+        || lower.starts_with("eth")
+        || lower.starts_with("wl")
+        || lower.contains("wi-fi")
+        || lower.contains("ethernet")
+    {
+        0
+    } else {
+        1
+    };
+    let has_traffic = iface.rx_bytes_per_sec.unwrap_or(0.0) > 0.0
+        || iface.tx_bytes_per_sec.unwrap_or(0.0) > 0.0
+        || iface.rx_bytes_total > 0
+        || iface.tx_bytes_total > 0;
+    let exact_primary = u8::from(!(lower == "en0" || lower == "eth0"));
+    (kind, !has_traffic, exact_primary)
+}
+
+/// Network interfaces ordered with active physical interfaces first, virtual/container
+/// interfaces demoted, and loopback last.
+#[must_use]
+pub fn ranked_net_interfaces(ifaces: &[NetInterfaceRate]) -> Vec<&NetInterfaceRate> {
+    let mut ranked: Vec<&NetInterfaceRate> = ifaces.iter().collect();
+    ranked.sort_by(|a, b| {
+        net_iface_rank(a)
+            .cmp(&net_iface_rank(b))
+            .then_with(|| {
+                let a_total = a.rx_bytes_total.saturating_add(a.tx_bytes_total);
+                let b_total = b.rx_bytes_total.saturating_add(b.tx_bytes_total);
+                b_total.cmp(&a_total)
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    ranked
+}
+
 /// Mount points that are implementation details of the OS rather than volumes a user
-/// thinks about: macOS APFS system volumes, the swap volume, and pseudo filesystems.
-fn is_system_mount(mount: &str) -> bool {
+/// thinks about: macOS APFS system volumes, container layers, and pseudo filesystems.
+fn is_system_mount(mount: &str, filesystem: &str) -> bool {
+    let fs_lower = filesystem.to_ascii_lowercase();
     (mount.starts_with("/System/Volumes/") && mount != "/System/Volumes/Data")
         || mount == "/private/var/vm"
         || mount.starts_with("/dev")
@@ -900,6 +1068,17 @@ fn is_system_mount(mount: &str) -> bool {
         || mount.starts_with("/proc")
         || mount.starts_with("/snap/")
         || mount.starts_with("/Library/Developer/CoreSimulator/")
+        || mount.starts_with("/var/lib/docker/")
+        || mount.starts_with("/var/lib/containerd/")
+        || mount.starts_with("/var/lib/kubelet/")
+        || mount == "/boot/efi"
+        || mount == "/etc/hosts"
+        || mount == "/etc/resolv.conf"
+        || mount == "/etc/hostname"
+        || matches!(
+            fs_lower.as_str(),
+            "tmpfs" | "devtmpfs" | "overlay" | "squashfs" | "udev" | "shm" | "nsfs"
+        )
 }
 
 fn disk_rank(mount: &str) -> u8 {
@@ -927,7 +1106,7 @@ fn disk_rank(mount: &str) -> u8 {
 pub fn ranked_disks(disks: &[DiskMountUsage]) -> Vec<&DiskMountUsage> {
     let mut visible: Vec<&DiskMountUsage> = disks
         .iter()
-        .filter(|disk| !is_system_mount(&disk.mount_point))
+        .filter(|disk| !is_system_mount(&disk.mount_point, &disk.filesystem))
         .collect();
     if visible.is_empty() {
         visible = disks.iter().collect();
@@ -938,6 +1117,137 @@ pub fn ranked_disks(disks: &[DiskMountUsage]) -> Vec<&DiskMountUsage> {
             .then_with(|| a.mount_point.cmp(&b.mount_point))
     });
     visible
+}
+
+/// Builds a concise, redacted diagnostic summary of the current monitor snapshot for AI chat.
+#[must_use]
+pub fn format_host_monitor_summary(
+    target_label: &str,
+    snapshot: &ResourceSnapshot,
+    top_processes: &[&ProcessEntry],
+) -> String {
+    let mut lines = vec![format!("Target: {target_label}")];
+    if let Some(host) = snapshot.host.hostname.as_deref() {
+        lines.push(format!("Hostname: {host}"));
+    }
+    if let Some(os) = snapshot.host.os_name.as_deref() {
+        lines.push(format!("OS: {os}"));
+    }
+    if let Some(load) = snapshot.host.load_avg {
+        let cores = snapshot
+            .host
+            .cpu_cores
+            .map(|c| format!(" ({c} cores)"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Load (1/5/15): {:.2} / {:.2} / {:.2}{cores}",
+            load[0], load[1], load[2]
+        ));
+    }
+    if let Some(cpu) = snapshot.cpu_percent {
+        let breakdown = snapshot
+            .cpu_breakdown
+            .map(|b| {
+                format!(
+                    " (user {:.1}%, sys {:.1}%, iowait {:.1}%)",
+                    b.user_percent, b.system_percent, b.iowait_percent
+                )
+            })
+            .unwrap_or_default();
+        lines.push(format!("CPU: {cpu:.1}%{breakdown}"));
+    }
+    if let Some(mem) = snapshot.memory {
+        let cache = mem
+            .cached_bytes
+            .map(|c| format!(", cache {}", format_bytes(c)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Memory: {:.1}% ({} / {}, avail {}{cache})",
+            mem.usage_percent,
+            format_bytes(mem.used_bytes),
+            format_bytes(mem.total_bytes),
+            format_bytes(mem.available_bytes),
+        ));
+    }
+    if let Some(swap) = snapshot.swap {
+        lines.push(format!(
+            "Swap: {:.1}% ({} / {})",
+            swap.usage_percent,
+            format_bytes(swap.used_bytes),
+            format_bytes(swap.total_bytes),
+        ));
+    }
+    let disks = ranked_disks(&snapshot.disks);
+    if !disks.is_empty() {
+        lines.push("Disks:".to_owned());
+        for disk in disks.iter().take(5) {
+            lines.push(format!(
+                "  {} {:.1}% ({} / {})",
+                disk.mount_point,
+                disk.usage_percent,
+                format_bytes(disk.used_bytes),
+                format_bytes(disk.total_bytes),
+            ));
+        }
+    }
+    if let Some(net) = ranked_net_interfaces(&snapshot.net).first() {
+        lines.push(format!(
+            "Network ({}): RX {} (total {}), TX {} (total {})",
+            net.name,
+            format_rate(net.rx_bytes_per_sec),
+            format_bytes(net.rx_bytes_total),
+            format_rate(net.tx_bytes_per_sec),
+            format_bytes(net.tx_bytes_total),
+        ));
+    }
+    if !top_processes.is_empty() {
+        lines.push("Top processes:".to_owned());
+        for proc in top_processes.iter().take(5) {
+            let cpu = format_percent(proc.cpu_percent, "N/A");
+            let mem = format_percent(proc.mem_percent, "N/A");
+            let rss = proc.rss_kib.map_or_else(
+                || "N/A".to_owned(),
+                |k| format_bytes(k.saturating_mul(1024)),
+            );
+            lines.push(format!(
+                "  PID {} {} (user {}, CPU {}, MEM {}, RSS {}): {}",
+                proc.pid, proc.command, proc.user, cpu, mem, rss, proc.command_line
+            ));
+        }
+    }
+    shellune_core::redact::redact_sensitive_text(&lines.join("\n"), &[]).text
+}
+
+/// Builds a concise, redacted diagnostic summary of one process for AI chat.
+#[must_use]
+pub fn format_process_monitor_summary(target_label: &str, proc: &ProcessEntry) -> String {
+    let rss = proc.rss_kib.map_or_else(
+        || "N/A".to_owned(),
+        |k| format_bytes(k.saturating_mul(1024)),
+    );
+    let text = format!(
+        "Target: {target_label}\nPID: {} (PPID: {})\nName: {}\nUser: {}\nState: {}\nCPU: {}\nMemory: {} (RSS: {})\nElapsed: {}\nCommand: {}",
+        proc.pid,
+        proc.ppid
+            .map_or_else(|| "N/A".to_owned(), |p| p.to_string()),
+        proc.command,
+        if proc.user.trim().is_empty() {
+            "N/A"
+        } else {
+            &proc.user
+        },
+        if proc.state.trim().is_empty() {
+            "N/A"
+        } else {
+            &proc.state
+        },
+        format_percent(proc.cpu_percent, "N/A"),
+        format_percent(proc.mem_percent, "N/A"),
+        rss,
+        proc.elapsed.as_deref().unwrap_or("N/A"),
+        proc.command_line,
+    );
+    shellune_core::redact::redact_sensitive_text(&text, &[]).text
 }
 
 /// Formats an optional percentage with one decimal, or `placeholder` when unreadable.
@@ -1060,15 +1370,14 @@ mod tests {
                 arch: Some("x86_64".to_owned()),
                 uptime_secs: Some(90_000),
                 load_avg: Some([0.25, 0.30, 0.20]),
+                cpu_cores: Some(4),
             },
-            cpu: Some(CpuCounter {
-                total: cpu_total,
-                idle: cpu_idle,
-            }),
+            cpu: Some(CpuCounter::new(cpu_total, cpu_idle)),
             memory: Some(MemoryUsage {
                 total_bytes: 16 * 1024 * 1024 * 1024,
                 used_bytes: 8 * 1024 * 1024 * 1024,
                 available_bytes: 8 * 1024 * 1024 * 1024,
+                cached_bytes: Some(2 * 1024 * 1024 * 1024),
                 usage_percent: 50.0,
             }),
             swap: None,
@@ -1329,6 +1638,7 @@ mod tests {
             captured_at_ms: 5_000,
             host: HostSystemInfo::default(),
             cpu_percent: None,
+            cpu_breakdown: None,
             memory: None,
             swap: None,
             disks: vec![
@@ -1409,5 +1719,89 @@ mod tests {
         assert_eq!(format_rate(Some(2048.0)), "2.0 KiB/s");
         assert_eq!(format_uptime(90_060, Locale::English), "1d 1h 1m");
         assert_eq!(format_uptime(90_060, Locale::Chinese), "1 天 1 小时 1 分");
+    }
+
+    #[test]
+    fn ranked_net_interfaces_prefer_active_physical_over_virtual_and_loopback() {
+        let iface = |name: &str, rx: u64, tx: u64| NetInterfaceRate {
+            name: name.to_owned(),
+            rx_bytes_total: rx,
+            tx_bytes_total: tx,
+            rx_bytes_per_sec: (rx > 0).then_some(rx as f64),
+            tx_bytes_per_sec: (tx > 0).then_some(tx as f64),
+        };
+        let ifaces = vec![
+            iface("anpi0", 0, 0),
+            iface("awdl0", 500, 100),
+            iface("docker0", 10_000, 5_000),
+            iface("lo0", 99_999, 99_999),
+            iface("en0", 4_096, 2_048),
+        ];
+        let order: Vec<&str> = ranked_net_interfaces(&ifaces)
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(order[0], "en0");
+        assert_eq!(*order.last().expect("last"), "lo0");
+    }
+
+    #[test]
+    fn process_presets_rss_user_sort_and_ai_summary_redaction_work() {
+        let mut state = SessionMonitorState::new(MonitorTab::Processes);
+        state.apply_processes(vec![
+            ProcessEntry {
+                pid: 10,
+                ppid: Some(1),
+                user: "zoe".to_owned(),
+                state: "S".to_owned(),
+                cpu_percent: Some(1.0),
+                mem_percent: Some(1.0),
+                rss_kib: Some(1024),
+                elapsed: Some("00:10".to_owned()),
+                command: "idle".to_owned(),
+                command_line: "idle --token sk-secret1234567890abcdef".to_owned(),
+            },
+            ProcessEntry {
+                pid: 20,
+                ppid: Some(1),
+                user: "alice".to_owned(),
+                state: "R".to_owned(),
+                cpu_percent: Some(25.0),
+                mem_percent: Some(4.0),
+                rss_kib: Some(8192),
+                elapsed: Some("01:00".to_owned()),
+                command: "worker".to_owned(),
+                command_line: "worker --run".to_owned(),
+            },
+            ProcessEntry {
+                pid: 30,
+                ppid: Some(1),
+                user: "bob".to_owned(),
+                state: "Z".to_owned(),
+                cpu_percent: Some(0.0),
+                mem_percent: Some(0.0),
+                rss_kib: None,
+                elapsed: Some("00:05".to_owned()),
+                command: "defunct".to_owned(),
+                command_line: "defunct".to_owned(),
+            },
+        ]);
+        assert_eq!(state.process_state_counts(), (1, 1));
+
+        state.toggle_process_sort(ProcessSortKey::Rss);
+        let by_rss: Vec<u32> = state.filtered_processes().iter().map(|p| p.pid).collect();
+        assert_eq!(by_rss, vec![20, 10, 30]);
+
+        state.toggle_process_sort(ProcessSortKey::User);
+        let by_user: Vec<u32> = state.filtered_processes().iter().map(|p| p.pid).collect();
+        assert_eq!(by_user, vec![20, 30, 10]);
+
+        state.process_filter_preset = ProcessFilterPreset::Running;
+        assert_eq!(state.filtered_processes().len(), 1);
+        state.process_filter_preset = ProcessFilterPreset::HighCpu;
+        assert_eq!(state.filtered_processes().len(), 1);
+
+        let summary = format_process_monitor_summary("prod-1", &state.processes[0]);
+        assert!(!summary.contains("sk-secret1234567890abcdef"));
     }
 }
