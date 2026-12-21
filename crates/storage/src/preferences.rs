@@ -369,6 +369,19 @@ pub struct Preferences {
     /// Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_interval_secs: Option<u16>,
+    /// Whether device-local cross-session command history recording and the
+    /// command history overlay are enabled. Absent means on (`true`).
+    /// Local to this computer: excluded from `SharedPreferences` and sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_history_enabled: Option<bool>,
+    /// Whether inline ghost command history suggestions in terminals are
+    /// enabled. Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_history_suggestions_enabled: Option<bool>,
+    /// Whether async local/SFTP path completion popups and ghost suffixes in
+    /// terminals are enabled. Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_completion_enabled: Option<bool>,
     /// Minimum command length (in characters) eligible for inline history
     /// suggestions (`1..=64`, default `2`, R5). Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -568,6 +581,24 @@ impl Preferences {
             .clamp(MIN_MONITOR_INTERVAL_SECS, MAX_MONITOR_INTERVAL_SECS)
     }
 
+    /// Whether device-local cross-session command history recording and overlay are enabled (defaults to `true`).
+    #[must_use]
+    pub fn command_history_enabled(&self) -> bool {
+        self.command_history_enabled.unwrap_or(true)
+    }
+
+    /// Whether inline ghost command history suggestions in terminals are enabled (defaults to `true`).
+    #[must_use]
+    pub fn inline_history_suggestions_enabled(&self) -> bool {
+        self.inline_history_suggestions_enabled.unwrap_or(true)
+    }
+
+    /// Whether async local/SFTP path completion suggestions in terminals are enabled (defaults to `true`).
+    #[must_use]
+    pub fn path_completion_enabled(&self) -> bool {
+        self.path_completion_enabled.unwrap_or(true)
+    }
+
     /// Effective minimum command length for inline history suggestions (default `2`, R5).
     #[must_use]
     pub fn history_suggest_min_len(&self) -> u16 {
@@ -757,6 +788,9 @@ mod tests {
             monitor_processes_enabled: Some(false),
             monitor_containers_enabled: Some(false),
             monitor_interval_secs: Some(5),
+            command_history_enabled: Some(false),
+            inline_history_suggestions_enabled: Some(false),
+            path_completion_enabled: Some(false),
             history_suggest_min_len: Some(3),
             history_suggest_max_len: Some(120),
             custom_highlight_rules: Some(vec![
@@ -1206,6 +1240,9 @@ mod tests {
             defaults.monitor_interval_secs(),
             DEFAULT_MONITOR_INTERVAL_SECS
         );
+        assert!(defaults.command_history_enabled());
+        assert!(defaults.inline_history_suggestions_enabled());
+        assert!(defaults.path_completion_enabled());
         assert_eq!(
             defaults.history_suggest_min_len(),
             DEFAULT_HISTORY_SUGGEST_MIN_LEN
@@ -1271,6 +1308,9 @@ mod tests {
             monitor_processes_enabled: Some(true),
             monitor_containers_enabled: Some(false),
             monitor_interval_secs: Some(10),
+            command_history_enabled: Some(false),
+            inline_history_suggestions_enabled: Some(false),
+            path_completion_enabled: Some(false),
             history_suggest_min_len: Some(4),
             history_suggest_max_len: Some(128),
             custom_highlight_rules: Some(vec![rule.clone()]),
@@ -1283,6 +1323,9 @@ mod tests {
             monitor_processes_enabled: Some(false),
             monitor_containers_enabled: Some(true),
             monitor_interval_secs: Some(2),
+            command_history_enabled: Some(true),
+            inline_history_suggestions_enabled: Some(true),
+            path_completion_enabled: Some(true),
             history_suggest_min_len: Some(1),
             history_suggest_max_len: Some(512),
             custom_highlight_rules: Some(Vec::new()),
@@ -1297,6 +1340,9 @@ mod tests {
             "monitor_processes_enabled",
             "monitor_containers_enabled",
             "monitor_interval_secs",
+            "command_history_enabled",
+            "inline_history_suggestions_enabled",
+            "path_completion_enabled",
             "history_suggest_min_len",
             "history_suggest_max_len",
             "custom_highlight_rules",
@@ -1316,6 +1362,9 @@ mod tests {
             assert_eq!(applied.monitor_processes_enabled, Some(true));
             assert_eq!(applied.monitor_containers_enabled, Some(false));
             assert_eq!(applied.monitor_interval_secs, Some(10));
+            assert_eq!(applied.command_history_enabled, Some(false));
+            assert_eq!(applied.inline_history_suggestions_enabled, Some(false));
+            assert_eq!(applied.path_completion_enabled, Some(false));
             assert_eq!(applied.history_suggest_min_len, Some(4));
             assert_eq!(applied.history_suggest_max_len, Some(128));
             assert_eq!(

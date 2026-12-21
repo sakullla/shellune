@@ -67,10 +67,10 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                     "integration command blocks hooks osc 133 zsh bash fish powershell"
                 }
                 (Item::ExternalEditor, Locale::Chinese) => {
-                    "编辑器 打开 路径 文件 vscode code 历史补全 建议 长度 范围"
+                    "编辑器 打开 路径 文件 vscode code 跨会话 命令历史 浮层 历史补全 行内 幽灵 建议 异步 路径补全 提示 长度 范围 关闭 开关"
                 }
                 (Item::ExternalEditor, Locale::English) => {
-                    "editor open path file link vscode code history suggestion completion length min max"
+                    "editor open path file link vscode code cross-session command history modal overlay inline ghost suggestion async path completion popup hint length min max toggle disable"
                 }
                 (Item::Scheme, Locale::Chinese) => {
                     "主题 配色 catppuccin tokyo night dracula nord solarized gruvbox"

@@ -1371,6 +1371,12 @@ pub struct ShelluneView {
     command_history_read_problem: Option<String>,
     /// Active cross-session command history fuzzy search overlay (R5).
     command_history_modal: Option<CommandHistoryModal>,
+    /// Whether cross-session command history recording and overlay are enabled (device-local).
+    command_history_enabled: Option<bool>,
+    /// Whether inline ghost command history suggestions are enabled in terminals (device-local).
+    inline_history_suggestions_enabled: Option<bool>,
+    /// Whether async local/SFTP path completion hints are enabled in terminals (device-local).
+    path_completion_enabled: Option<bool>,
     /// Configured minimum command length for inline history suggestions (R5, device-local).
     history_suggest_min_len: Option<u16>,
     /// Configured maximum command length for inline history suggestions (R5, device-local).
@@ -4382,6 +4388,9 @@ impl ShelluneView {
             command_history,
             command_history_read_problem,
             command_history_modal: None,
+            command_history_enabled: None,
+            inline_history_suggestions_enabled: None,
+            path_completion_enabled: None,
             history_suggest_min_len: None,
             history_suggest_max_len: None,
             history_bounds_min_field,
@@ -4852,6 +4861,15 @@ impl ShelluneView {
         if let Some(on) = saved.highlight_output {
             self.highlight_output = on;
         }
+        self.command_history_enabled = saved.command_history_enabled;
+        self.inline_history_suggestions_enabled = saved.inline_history_suggestions_enabled;
+        self.path_completion_enabled = saved.path_completion_enabled;
+        let command_history_enabled = self.command_history_enabled();
+        let inline_history_suggestions_enabled = self.inline_history_suggestions_enabled();
+        let path_completion_enabled = self.path_completion_enabled();
+        if !command_history_enabled {
+            self.command_history_modal = None;
+        }
         self.history_suggest_min_len = saved.history_suggest_min_len;
         self.history_suggest_max_len = saved.history_suggest_max_len;
         let (min_len, max_len) = self.effective_history_suggest_bounds();
@@ -4872,6 +4890,9 @@ impl ShelluneView {
             let compiled = std::sync::Arc::clone(&compiled_highlights);
             pane.update(cx, |pane, cx| {
                 pane.set_global_custom_highlights(compiled, cx);
+                pane.set_command_history_enabled(command_history_enabled, cx);
+                pane.set_inline_history_suggestions_enabled(inline_history_suggestions_enabled, cx);
+                pane.set_path_completion_enabled(path_completion_enabled, cx);
                 pane.set_history_completion_bounds(min_len, max_len, cx);
             });
         }
@@ -5064,6 +5085,9 @@ impl ShelluneView {
             monitor_processes_enabled,
             monitor_containers_enabled,
             monitor_interval_secs,
+            command_history_enabled,
+            inline_history_suggestions_enabled,
+            path_completion_enabled,
             history_suggest_min_len,
             history_suggest_max_len,
             custom_highlight_rules,
@@ -5158,6 +5182,9 @@ impl ShelluneView {
             && *monitor_processes_enabled == self.monitor_prefs.processes_enabled
             && *monitor_containers_enabled == self.monitor_prefs.containers_enabled
             && *monitor_interval_secs == self.monitor_prefs.interval_secs
+            && *command_history_enabled == self.command_history_enabled
+            && *inline_history_suggestions_enabled == self.inline_history_suggestions_enabled
+            && *path_completion_enabled == self.path_completion_enabled
             && *history_suggest_min_len == self.history_suggest_min_len
             && *history_suggest_max_len == self.history_suggest_max_len
             && *custom_highlight_rules
@@ -5291,6 +5318,9 @@ impl ShelluneView {
             monitor_processes_enabled: self.monitor_prefs.processes_enabled,
             monitor_containers_enabled: self.monitor_prefs.containers_enabled,
             monitor_interval_secs: self.monitor_prefs.interval_secs,
+            command_history_enabled: self.command_history_enabled,
+            inline_history_suggestions_enabled: self.inline_history_suggestions_enabled,
+            path_completion_enabled: self.path_completion_enabled,
             history_suggest_min_len: self.history_suggest_min_len,
             history_suggest_max_len: self.history_suggest_max_len,
             custom_highlight_rules: (!self.custom_highlight_rules.is_empty())
@@ -7934,11 +7964,17 @@ impl ShelluneView {
         let style_config = self.terminal_style_config();
         let window_appearance = self.window_appearance_now(cx);
         let compiled_highlights = std::sync::Arc::clone(&self.compiled_global_highlights);
+        let command_history_enabled = self.command_history_enabled();
+        let inline_history_suggestions_enabled = self.inline_history_suggestions_enabled();
+        let path_completion_enabled = self.path_completion_enabled();
         let (history_min, history_max) = self.effective_history_suggest_bounds();
         pane.update(cx, |pane, cx| {
             pane.set_shortcuts(shortcuts, cx);
             pane.set_highlight(highlight, cx);
             pane.set_global_custom_highlights(compiled_highlights, cx);
+            pane.set_command_history_enabled(command_history_enabled, cx);
+            pane.set_inline_history_suggestions_enabled(inline_history_suggestions_enabled, cx);
+            pane.set_path_completion_enabled(path_completion_enabled, cx);
             pane.set_history_completion_bounds(history_min, history_max, cx);
             pane.set_focus_mode(focus_mode);
             pane.set_ai_enabled(ai_enabled, cx);
@@ -36773,7 +36809,7 @@ impl Render for ShelluneView {
                 cx.listener(|this, _: &keymap::OpenCommandHistory, _window, cx| {
                     if this.command_history_modal.is_some() {
                         this.close_command_history_modal(cx);
-                    } else {
+                    } else if this.command_history_enabled() {
                         this.open_command_history_modal(cx);
                     }
                 }),

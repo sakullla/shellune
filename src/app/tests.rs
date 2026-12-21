@@ -19012,7 +19012,7 @@ fn scroll_fully_into_view(
     container: &'static str,
     target: &'static str,
 ) {
-    for _ in 0..80 {
+    for _ in 0..160 {
         let outer = bounds_of(cx, container);
         let bounds = bounds_of(cx, target);
         let top = outer.origin.y - px(0.5);
@@ -19024,7 +19024,19 @@ fn scroll_fully_into_view(
             bounds.origin.y + bounds.size.height > top,
             "{target} scrolled past {container} without ever being inside it"
         );
-        wheel_down(cx, container);
+        let gap = bounds.origin.y + bounds.size.height - bottom;
+        if gap > outer.size.height * 0.5 {
+            let at = outer.center();
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Lines(point(0.0, -4.0)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        } else {
+            wheel_down(cx, container);
+        }
     }
     panic!("{target} never fit inside {container}");
 }
@@ -19039,7 +19051,7 @@ fn scroll_wholly_into_view(
     container: &'static str,
     target: &'static str,
 ) {
-    for _ in 0..80 {
+    for _ in 0..160 {
         let outer = bounds_of(cx, container);
         let bounds = bounds_of(cx, target);
         let top = outer.origin.y - px(0.5);
@@ -19053,11 +19065,21 @@ fn scroll_wholly_into_view(
         if !above && !below {
             return;
         }
+        let gap = if above {
+            top - bounds.origin.y
+        } else {
+            bounds.origin.y + bounds.size.height - bottom
+        };
+        let step = if gap > outer.size.height * 0.5 {
+            4.0
+        } else {
+            1.0
+        };
         let at = outer.center();
         cx.simulate_mouse_move(at, None, Modifiers::default());
         cx.simulate_event(gpui::ScrollWheelEvent {
             position: at,
-            delta: gpui::ScrollDelta::Lines(point(0.0, if above { 1.0 } else { -1.0 })),
+            delta: gpui::ScrollDelta::Lines(point(0.0, if above { step } else { -step })),
             ..Default::default()
         });
         cx.run_until_parked();

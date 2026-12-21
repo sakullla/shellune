@@ -1625,7 +1625,320 @@ fn future_version_command_history_file_is_preserved_byte_for_byte_and_recovers_o
 }
 
 // ---------------------------------------------------------------------------
-// 12. R9: Bilingual copy completeness
+// 12. Device-local toggles for command history, inline suggestions, and path completion
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn settings_command_history_toggle_disables_overlay_entries_and_recording_without_deleting_saved_history(
+    app_cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t8-toggle-cmd-history");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let host = stored_host("prod-web", "10.0.9.1", 22, "ops", None);
+    let host_id = host.id();
+    seed(&dir.store(), vec![host]);
+
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let session = live_remote(cx, &view);
+
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.record_command_history_for_test(
+                CommandHistoryEntry::new(
+                    "systemctl status nginx",
+                    Some(host_id),
+                    Some("prod-web".to_owned()),
+                    CommandHistorySource::Manual,
+                    1_700_000_001,
+                ),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|_w, app| {
+            view.read(app)
+                .palette_entries_for_test()
+                .iter()
+                .any(|e| matches!(e.command, crate::app::palette::Command::OpenCommandHistory))
+        }),
+        "command history must appear in palette while enabled"
+    );
+
+    // Toggle off from Terminal Settings.
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.open_fullscreen_destination(Destination::Settings, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.category.terminal");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.command_history");
+    click(cx, "settings.command_history");
+    cx.run_until_parked();
+
+    let written = cx.update(|_w, app| view.read(app).current_preferences_for_test());
+    assert_eq!(written.command_history_enabled, Some(false));
+    let pref_store = PreferencesStore::at(&dir.path);
+    pref_store.save(&written).expect("save preferences");
+    assert!(!pref_store.load().command_history_enabled());
+
+    // Palette no longer advertises Command History.
+    assert!(
+        !cx.update(|_w, app| {
+            view.read(app)
+                .palette_entries_for_test()
+                .iter()
+                .any(|e| matches!(e.command, crate::app::palette::Command::OpenCommandHistory))
+        }),
+        "command history must be hidden from palette when disabled"
+    );
+
+    // Return to live terminal: shortcut & direct modal open must be blocked,
+    // and neither manual OSC 133 nor reviewed AI/MCP commands may record.
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.open_fullscreen_destination(Destination::Sessions, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    #[cfg(target_os = "macos")]
+    cx.simulate_keystrokes("cmd-shift-h");
+    #[cfg(not(target_os = "macos"))]
+    cx.simulate_keystrokes("ctrl-shift-h");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("history.row.0").is_none(),
+        "command history shortcut must not open modal when disabled"
+    );
+    cx.update(|_w, app| view.update(app, |view, cx| view.open_command_history_for_test(cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("history.row.0").is_none(),
+        "opening command history modal directly must be ignored when disabled"
+    );
+
+    // Run both an OSC 133 finished block and a reviewed AI/MCP command while disabled.
+    let hidden_block = "\x1b]133;A\x07$ \x1b]133;B\x07echo hidden-while-off\r\n\x1b]133;C\x07hidden\r\n\x1b]133;D;0\x07";
+    let reviewed_block =
+        "\x1b]133;A\x07$ \x1b]133;B\x07uname -a\r\n\x1b]133;C\x07Linux\r\n\x1b]133;D;0\x07";
+    cx.update(|_w, app| {
+        let pane = view.read(app).pane_for_test(session).unwrap().clone();
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(hidden_block.as_bytes(), cx);
+            let _ = pane.submit_reviewed_command("uname -a", cx);
+            pane.feed_live_for_test(reviewed_block.as_bytes(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let entries_while_off = cx.update(|_w, app| view.read(app).command_history_entries_for_test());
+    assert_eq!(
+        entries_while_off.len(),
+        1,
+        "disabling command history must keep existing history and stop recording new entries"
+    );
+    assert_eq!(entries_while_off[0].command, "systemctl status nginx");
+
+    // Re-enable from Terminal Settings: previously suppressed block must NOT be harvested,
+    // while a brand-new block after re-enabling records normally.
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.open_fullscreen_destination(Destination::Settings, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.category.terminal");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.command_history");
+    click(cx, "settings.command_history");
+    cx.run_until_parked();
+
+    let after_block =
+        "\x1b]133;A\x07$ \x1b]133;B\x07echo after-reenable\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07";
+    cx.update(|_w, app| {
+        let pane = view.read(app).pane_for_test(session).unwrap().clone();
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(after_block.as_bytes(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let commands: Vec<String> = cx
+        .update(|_w, app| view.read(app).command_history_entries_for_test())
+        .into_iter()
+        .map(|entry| entry.command)
+        .collect();
+    assert!(
+        !commands.iter().any(|c| c == "echo hidden-while-off"),
+        "commands executed while history was disabled must not be retroactively harvested: {commands:?}"
+    );
+    assert!(
+        commands.iter().any(|c| c == "echo after-reenable"),
+        "commands executed after re-enabling history must record normally: {commands:?}"
+    );
+}
+
+#[gpui::test]
+fn settings_inline_history_suggestions_toggle_hides_ghost_and_bounds_controls(
+    app_cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t8-toggle-inline-history");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    click(cx, "settings.category.terminal");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.history_bounds.min");
+    assert!(cx.debug_bounds("settings.history_bounds.min").is_some());
+
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.inline_history_suggestions");
+    click(cx, "settings.inline_history_suggestions");
+    cx.run_until_parked();
+
+    let written = cx.update(|_w, app| view.read(app).current_preferences_for_test());
+    assert_eq!(written.inline_history_suggestions_enabled, Some(false));
+    let pref_store = PreferencesStore::at(&dir.path);
+    pref_store.save(&written).expect("save preferences");
+    let saved_prefs = pref_store.load();
+    assert!(!saved_prefs.inline_history_suggestions_enabled());
+
+    // Confirm on a fresh window with the saved preference that the length bounds controls
+    // are not rendered when inline history suggestions are disabled.
+    let (restarted, rcx) = sync_window(app_cx, &dir, &secrets, Destination::Settings);
+    rcx.simulate_resize(design_window());
+    rcx.update(|_w, app| {
+        restarted.update(app, |v, cx| {
+            v.use_saved_preferences_for_test(&saved_prefs, cx);
+        });
+    });
+    rcx.run_until_parked();
+    click(rcx, "settings.category.terminal");
+    scroll_fully_into_view(
+        rcx,
+        "settings.scroll",
+        "settings.inline_history_suggestions",
+    );
+    redraw(rcx);
+    assert!(
+        rcx.debug_bounds("settings.history_bounds.min").is_none()
+            && rcx.debug_bounds("settings.history_bounds.max").is_none(),
+        "turning off inline history suggestions must hide its length bounds controls"
+    );
+
+    // Direct pane verification: disabling hides ghost text and passes Right arrow to shell.
+    let (pane, vcx) = pane_with("", app_cx);
+    vcx.update(|window, app| {
+        window.focus(pane.read(app).focus_handle());
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(
+                b"\x1b]133;B\x07echo hello\x1b]133;C\x07\r\nhello\r\n\x1b]133;D;0\x07$ \x1b]133;B\x07ec",
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("terminal.history-completion").is_some(),
+        "inline history ghost should render while enabled"
+    );
+
+    vcx.update(|_w, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_inline_history_suggestions_enabled(false, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("terminal.history-completion").is_none(),
+        "inline history ghost must hide immediately when disabled"
+    );
+
+    let before = sent_bytes(&pane, vcx);
+    vcx.simulate_keystrokes("right");
+    vcx.run_until_parked();
+    let delta = &sent_bytes(&pane, vcx)[before.len()..];
+    assert_eq!(
+        delta, b"\x1b[C",
+        "Right arrow must pass through to shell instead of accepting hidden suggestion"
+    );
+}
+
+#[gpui::test]
+async fn settings_path_completion_toggle_persists_and_clears_active_popup(
+    app_cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t8-toggle-path-completion");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    click(cx, "settings.category.terminal");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.path_completion");
+    click(cx, "settings.path_completion");
+    cx.run_until_parked();
+
+    let written = cx.update(|_w, app| view.read(app).current_preferences_for_test());
+    assert_eq!(written.path_completion_enabled, Some(false));
+    let pref_store = PreferencesStore::at(&dir.path);
+    pref_store.save(&written).expect("save preferences");
+    assert!(!pref_store.load().path_completion_enabled());
+
+    #[cfg(unix)]
+    {
+        let temp = TempDir::new("t8-toggle-path-dir");
+        std::fs::create_dir(temp.path.join("alpha-dir")).expect("mkdir");
+        let (pane, vcx) = pane_with("", app_cx);
+
+        let osc7 = format!(
+            "\x1b]7;file://localhost{}\x07\x1b]133;A\x07$ \x1b]133;B\x07cd alp",
+            temp.path.display()
+        );
+        vcx.update(|_w, app| {
+            pane.update(app, |pane, cx| pane.feed_live_for_test(osc7.as_bytes(), cx));
+        });
+        vcx.run_until_parked();
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(160));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_w, app| pane.read(app).path_completion_candidates_for_test()),
+            vec!["alpha-dir".to_owned()]
+        );
+
+        vcx.update(|_w, app| {
+            pane.update(app, |pane, cx| pane.set_path_completion_enabled(false, cx));
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_w, app| pane.read(app).path_completion_candidates_for_test())
+                .is_empty(),
+            "disabling path completion must immediately clear active candidates"
+        );
+
+        // Typing further while disabled must not trigger new path completion candidates.
+        vcx.update(|_w, app| {
+            pane.update(app, |pane, cx| pane.feed_live_for_test(b"h", cx));
+        });
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(160));
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_w, app| pane.read(app).path_completion_candidates_for_test())
+                .is_empty(),
+            "path completion must stay suppressed while disabled"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. R9: Bilingual copy completeness
 // ---------------------------------------------------------------------------
 
 #[test]

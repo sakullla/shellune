@@ -2314,6 +2314,12 @@ pub struct TerminalPane {
     /// Reserved command block id for the most recent AI/MCP reviewed command so it
     /// is not duplicated as Manual when its OSC 133 block finishes (R5).
     last_reviewed_history_block: Option<CommandBlockId>,
+    /// Whether cross-session command history recording and menu entry are enabled on this pane.
+    command_history_enabled: bool,
+    /// Whether inline ghost command history suggestions are enabled on this pane.
+    inline_history_suggestions_enabled: bool,
+    /// Whether async local/SFTP path completion popups and ghost suffixes are enabled on this pane.
+    path_completion_enabled: bool,
     /// Whether this SSH pane has SFTP available for async path completion (R5).
     sftp_path_completion_enabled: bool,
     /// Debounced async path completion state (R5).
@@ -3669,6 +3675,9 @@ impl TerminalPane {
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
             last_reviewed_history_block: None,
+            command_history_enabled: true,
+            inline_history_suggestions_enabled: true,
+            path_completion_enabled: true,
             sftp_path_completion_enabled: true,
             path_completion: PathCompletionState::default(),
             broadcasting: false,
@@ -3843,6 +3852,9 @@ impl TerminalPane {
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
             last_reviewed_history_block: None,
+            command_history_enabled: true,
+            inline_history_suggestions_enabled: true,
+            path_completion_enabled: true,
             sftp_path_completion_enabled: true,
             path_completion: PathCompletionState::default(),
             broadcasting: false,
@@ -4017,6 +4029,9 @@ impl TerminalPane {
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
             last_reviewed_history_block: None,
+            command_history_enabled: true,
+            inline_history_suggestions_enabled: true,
+            path_completion_enabled: true,
             sftp_path_completion_enabled: true,
             path_completion: PathCompletionState::default(),
             broadcasting: false,
@@ -4188,6 +4203,9 @@ impl TerminalPane {
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
             last_reviewed_history_block: None,
+            command_history_enabled: true,
+            inline_history_suggestions_enabled: true,
+            path_completion_enabled: true,
             sftp_path_completion_enabled: true,
             path_completion: PathCompletionState::default(),
             broadcasting: false,
@@ -4394,6 +4412,9 @@ impl TerminalPane {
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
             last_reviewed_history_block: None,
+            command_history_enabled: true,
+            inline_history_suggestions_enabled: true,
+            path_completion_enabled: true,
             sftp_path_completion_enabled: true,
             path_completion: PathCompletionState::default(),
             broadcasting: false,
@@ -4660,6 +4681,9 @@ impl TerminalPane {
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
             last_reviewed_history_block: None,
+            command_history_enabled: true,
+            inline_history_suggestions_enabled: true,
+            path_completion_enabled: true,
             sftp_path_completion_enabled: true,
             path_completion: PathCompletionState::default(),
             broadcasting: false,
@@ -5245,6 +5269,9 @@ impl TerminalPane {
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
             last_reviewed_history_block: None,
+            command_history_enabled: true,
+            inline_history_suggestions_enabled: true,
+            path_completion_enabled: true,
             sftp_path_completion_enabled: true,
             path_completion: PathCompletionState::default(),
             broadcasting: false,
@@ -8216,8 +8243,8 @@ impl TerminalPane {
         }
         self.progress.input.uncertain = !certain;
         let reserved = self.progress.input.reserved.filter(|_| certain);
-        if !looks_like_secret_command(trimmed) {
-            self.last_reviewed_history_block = reserved;
+        self.last_reviewed_history_block = reserved;
+        if self.command_history_enabled && !looks_like_secret_command(trimmed) {
             cx.emit(PaneRequest::RecordCommandHistory {
                 command: trimmed.to_owned(),
                 automated: true,
@@ -8424,6 +8451,43 @@ impl TerminalPane {
         cx.notify();
     }
 
+    /// Enables or disables cross-session command history recording and menu entry on this pane.
+    pub fn set_command_history_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.command_history_enabled == enabled {
+            return;
+        }
+        self.command_history_enabled = enabled;
+        cx.notify();
+    }
+
+    /// Enables or disables inline ghost command history suggestions on this pane.
+    pub fn set_inline_history_suggestions_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_history_suggestions_enabled == enabled {
+            return;
+        }
+        self.inline_history_suggestions_enabled = enabled;
+        cx.notify();
+    }
+
+    /// Enables or disables async path completion popups and ghost suffixes on this pane.
+    pub fn set_path_completion_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.path_completion_enabled == enabled {
+            return;
+        }
+        self.path_completion_enabled = enabled;
+        if !enabled {
+            self.clear_path_completion();
+        } else {
+            self.path_completion.dismissed_key = None;
+            self.refresh_path_completion(cx);
+        }
+        cx.notify();
+    }
+
     /// Progress banner above the terminal grid while sending a multi-line snippet line by line (R6).
     fn line_sender_strip(&self, metrics: Metrics, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let (sent, total) = self.line_sender_progress()?;
@@ -8506,9 +8570,10 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         let limit = commands_finished.saturating_add(4).min(64);
-        if self.alternate_screen() || self.login_script_running() {
-            // Advance past finished blocks emitted during alternate-screen or login-script
-            // execution so suppressed commands cannot be harvested on a later drain.
+        if !self.command_history_enabled || self.alternate_screen() || self.login_script_running() {
+            // Advance past finished blocks emitted while command history is disabled or during
+            // alternate-screen / login-script execution so suppressed commands cannot be harvested
+            // on a later drain.
             let (_, blocks) = self.core.recent_command_blocks(limit);
             if let Some(newest) = blocks
                 .rev()
@@ -8556,7 +8621,8 @@ impl TerminalPane {
     }
 
     fn eligible_path_completion_token(&self) -> Option<shellune_terminal::PathCompletionToken> {
-        if !self.state.accepts_input()
+        if !self.path_completion_enabled
+            || !self.state.accepts_input()
             || self.alternate_screen()
             || self.search_open
             || self.pending_paste.is_some()
@@ -9303,7 +9369,9 @@ impl TerminalPane {
             rows.push((ContextCommand::LogStart, self.can_start_log()));
         }
         rows.push((ContextCommand::LogHistory, true));
-        rows.push((ContextCommand::CommandHistory, true));
+        if self.command_history_enabled {
+            rows.push((ContextCommand::CommandHistory, true));
+        }
         rows.push((ContextCommand::CustomHighlights, true));
         rows
     }
@@ -14282,7 +14350,8 @@ impl TerminalPane {
     }
 
     fn history_completion(&self) -> Option<&str> {
-        if !self.state.accepts_input()
+        if !self.inline_history_suggestions_enabled
+            || !self.state.accepts_input()
             || matches!(self.origin, PaneOrigin::Serial { .. })
             || self.marked.is_some()
             || self.search_open

@@ -2451,6 +2451,9 @@ fn command_history_and_monitor_highlight_preferences_never_enter_portable_export
     fixture.state.preferences.monitor_processes_enabled = Some(true);
     fixture.state.preferences.monitor_containers_enabled = Some(false);
     fixture.state.preferences.monitor_interval_secs = Some(12);
+    fixture.state.preferences.command_history_enabled = Some(false);
+    fixture.state.preferences.inline_history_suggestions_enabled = Some(false);
+    fixture.state.preferences.path_completion_enabled = Some(false);
     fixture.state.preferences.history_suggest_min_len = Some(4);
     fixture.state.preferences.history_suggest_max_len = Some(128);
     fixture.state.preferences.custom_highlight_rules = Some(vec![rule.clone()]);
@@ -2485,6 +2488,9 @@ fn command_history_and_monitor_highlight_preferences_never_enter_portable_export
         "monitor_processes_enabled",
         "monitor_containers_enabled",
         "monitor_interval_secs",
+        "command_history_enabled",
+        "inline_history_suggestions_enabled",
+        "path_completion_enabled",
         "history_suggest_min_len",
         "history_suggest_max_len",
         "custom_highlight_rules",
@@ -2520,6 +2526,12 @@ fn command_history_and_monitor_highlight_preferences_never_enter_portable_export
     assert_eq!(after.preferences.monitor_processes_enabled, Some(true));
     assert_eq!(after.preferences.monitor_containers_enabled, Some(false));
     assert_eq!(after.preferences.monitor_interval_secs, Some(12));
+    assert_eq!(after.preferences.command_history_enabled, Some(false));
+    assert_eq!(
+        after.preferences.inline_history_suggestions_enabled,
+        Some(false)
+    );
+    assert_eq!(after.preferences.path_completion_enabled, Some(false));
     assert_eq!(after.preferences.history_suggest_min_len, Some(4));
     assert_eq!(after.preferences.history_suggest_max_len, Some(128));
     assert_eq!(after.preferences.custom_highlight_rules(), &[rule]);

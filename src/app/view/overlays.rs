@@ -756,15 +756,17 @@ impl ShelluneView {
         // R5, R6: Cross-session command history, custom keyword highlights, and on-demand favorite snippets bar.
         {
             let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
-            entries.push(Entry {
-                command: Command::OpenCommandHistory,
-                group: Group::Actions,
-                title: ops.history_title.to_owned(),
-                detail: ops.history_subtitle.to_owned(),
-                shortcut: self.keymap.label("history.open"),
-                icon: Icon::Clock,
-                current: self.command_history_modal.is_some(),
-            });
+            if self.command_history_enabled() {
+                entries.push(Entry {
+                    command: Command::OpenCommandHistory,
+                    group: Group::Actions,
+                    title: ops.history_title.to_owned(),
+                    detail: ops.history_subtitle.to_owned(),
+                    shortcut: self.keymap.label("history.open"),
+                    icon: Icon::Clock,
+                    current: self.command_history_modal.is_some(),
+                });
+            }
             entries.push(Entry {
                 command: Command::CustomHighlights,
                 group: Group::Actions,
@@ -4568,6 +4570,75 @@ pub(super) struct CustomHighlightsModal {
 }
 
 impl ShelluneView {
+    /// Whether device-local cross-session command history recording and overlay are enabled.
+    pub(super) fn command_history_enabled(&self) -> bool {
+        self.command_history_enabled.unwrap_or(true)
+    }
+
+    /// Whether inline ghost command history suggestions in terminals are enabled.
+    pub(super) fn inline_history_suggestions_enabled(&self) -> bool {
+        self.inline_history_suggestions_enabled.unwrap_or(true)
+    }
+
+    /// Whether async local/SFTP path completion popups and ghost suffixes are enabled.
+    pub(super) fn path_completion_enabled(&self) -> bool {
+        self.path_completion_enabled.unwrap_or(true)
+    }
+
+    /// Turns cross-session command history recording and overlay on or off and persists locally.
+    pub(super) fn set_command_history_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.command_history_enabled() == on && self.command_history_enabled.is_some() {
+            return;
+        }
+        self.command_history_enabled = Some(on);
+        if !on {
+            self.close_command_history_modal(cx);
+        }
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            pane.update(cx, |pane, cx| {
+                pane.set_command_history_enabled(on, cx);
+            });
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Turns inline ghost command history suggestions on or off and persists locally.
+    pub(super) fn set_inline_history_suggestions_enabled(
+        &mut self,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_history_suggestions_enabled() == on
+            && self.inline_history_suggestions_enabled.is_some()
+        {
+            return;
+        }
+        self.inline_history_suggestions_enabled = Some(on);
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            pane.update(cx, |pane, cx| {
+                pane.set_inline_history_suggestions_enabled(on, cx);
+            });
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Turns async local/SFTP path completion hints on or off and persists locally.
+    pub(super) fn set_path_completion_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.path_completion_enabled() == on && self.path_completion_enabled.is_some() {
+            return;
+        }
+        self.path_completion_enabled = Some(on);
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            pane.update(cx, |pane, cx| {
+                pane.set_path_completion_enabled(on, cx);
+            });
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+
     /// Effective `(min_len, max_len)` character bounds for inline history suggestions (R5).
     pub(super) fn effective_history_suggest_bounds(&self) -> (usize, usize) {
         let min_len = self
@@ -4678,6 +4749,9 @@ impl ShelluneView {
         exit_code: Option<i32>,
         _cx: &mut Context<Self>,
     ) {
+        if !self.command_history_enabled() {
+            return;
+        }
         let (host_id, host_label) = self.history_identity_for_session(session_id);
         let source = if !automated {
             shellune_storage::CommandHistorySource::Manual
@@ -4734,6 +4808,9 @@ impl ShelluneView {
 
     /// Opens the device-local cross-session command history fuzzy search overlay (R5).
     pub(super) fn open_command_history_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.command_history_enabled() {
+            return;
+        }
         self.palette = None;
         self.tab_list_open = false;
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());

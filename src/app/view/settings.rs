@@ -2331,7 +2331,40 @@ impl ShelluneView {
                                 .child(self.external_editor_field.clone()),
                         ),
                     )
-                    .child(
+                    .child(self.settings_row(
+                        "command-history",
+                        ops.settings_command_history_title,
+                        ops.settings_command_history_desc,
+                        div().child(self.switch_control(
+                            "settings.command_history",
+                            self.command_history_enabled(),
+                            cx,
+                            |view, on, cx| view.set_command_history_enabled(on, cx),
+                        )),
+                    ))
+                    .child(self.settings_row(
+                        "inline-history-suggestions",
+                        ops.settings_inline_history_suggestions_title,
+                        ops.settings_inline_history_suggestions_desc,
+                        div().child(self.switch_control(
+                            "settings.inline_history_suggestions",
+                            self.inline_history_suggestions_enabled(),
+                            cx,
+                            |view, on, cx| view.set_inline_history_suggestions_enabled(on, cx),
+                        )),
+                    ))
+                    .child(self.settings_row(
+                        "path-completion",
+                        ops.settings_path_completion_title,
+                        ops.settings_path_completion_desc,
+                        div().child(self.switch_control(
+                            "settings.path_completion",
+                            self.path_completion_enabled(),
+                            cx,
+                            |view, on, cx| view.set_path_completion_enabled(on, cx),
+                        )),
+                    ))
+                    .children(self.inline_history_suggestions_enabled().then(|| {
                         self.settings_stacked_row(
                             "history-bounds",
                             ops.settings_history_bounds_title,
@@ -2414,8 +2447,8 @@ impl ShelluneView {
                                         })
                                         .child(SharedString::from(err.clone()))
                                 })),
-                        ),
-                    )
+                        )
+                    }))
             }
             Item::BellNotice => self.settings_row(
                 "bell-notice",

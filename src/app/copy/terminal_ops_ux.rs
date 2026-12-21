@@ -41,7 +41,13 @@ locale_table! {
         history_retry_ok: "Local command history reloaded.", "已重新读取本机命令历史。";
         history_retry_failed: "Still could not load command-history.json.", "仍无法读取 command-history.json。";
 
-        // History suggestion length bounds in Terminal Settings (R5)
+        // History & completion toggles + length bounds in Terminal Settings (R5)
+        settings_command_history_title: "Cross-session command history", "跨会话命令历史";
+        settings_command_history_desc: "Record completed commands locally and allow opening the cross-session command history search overlay. Existing local history is kept when turned off.", "在本地记录已执行命令，并启用跨会话命令历史检索浮层。关闭后会停止新记录并隐藏入口，已保存的本地历史不会被删除。";
+        settings_inline_history_suggestions_title: "Inline history suggestions", "终端行内历史建议";
+        settings_inline_history_suggestions_desc: "Show dim ghost suggestions after the cursor from recent commands in this session, accepted with →.", "在光标后以暗色幽灵文本提示当前会话的历史命令建议，按 → 采纳。";
+        settings_path_completion_title: "Async path completion hints", "异步路径补全提示浮层";
+        settings_path_completion_desc: "Suggest matching local or remote SFTP file and directory paths while typing commands.", "输入命令路径时自动弹出本地或远程 SFTP 文件与目录补全候选浮层。";
         settings_history_bounds_title: "Inline suggestion command length", "历史补全长度范围";
         settings_history_bounds_desc: "Only commands whose character length falls within this range are offered as inline suggestions. Local to this computer.", "仅将字符数落在此范围内的历史命令用于行内幽灵建议。仅保存在本机。";
         settings_history_min_label: "Minimum length", "最短字符数";
