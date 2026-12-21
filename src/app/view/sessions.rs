@@ -658,6 +658,54 @@ impl ShelluneView {
         }
     }
 
+    /// The binding in force for a command of the head's "more" menu, as a person reads
+    /// it, or `None` when the command has no shortcut or none is bound (R5). It names
+    /// the same key the window's own action answers, like the terminal's context menu.
+    fn session_more_shortcut(&self, action: MoreAction) -> Option<String> {
+        let id = match action {
+            MoreAction::Bar(BarControl::Reconnect) => "session.reconnect",
+            MoreAction::SplitRight => "pane.split-right",
+            MoreAction::SplitDown => "pane.split-down",
+            MoreAction::Monitor => "monitor.toggle_panel",
+            MoreAction::Close => "tab.close",
+            _ => return None,
+        };
+        self.keymap.label(id)
+    }
+
+    /// A row of the head's "more" menu or one of its submenus, with the shortcut of its
+    /// command at the far end when one is bound (R5).
+    fn session_more_entry(
+        &self,
+        id: SessionId,
+        action: MoreAction,
+        selected: bool,
+        metrics: crate::app::theme::Metrics,
+    ) -> gpui::Stateful<Div> {
+        let (label, selector, icon) = self.session_more_visual(id, action);
+        components::menu_entry_selected(label, selector, Some(icon), true, false, selected, metrics)
+            .when_some(self.session_more_shortcut(action), |entry, shortcut| {
+                entry.child(
+                    components::menu_shortcut(SharedString::from(shortcut), metrics)
+                        .debug_selector(move || format!("{selector}.shortcut")),
+                )
+            })
+    }
+
+    /// The shortcut the head's "more" menu shows beside the row `selector`, for a test.
+    #[cfg(test)]
+    pub fn session_more_shortcut_for_test(&self, selector: &str) -> Option<String> {
+        let action = match selector {
+            "session.more.split_right" => MoreAction::SplitRight,
+            "session.more.split_down" => MoreAction::SplitDown,
+            "session.more.monitor" => MoreAction::Monitor,
+            "session.more.close" => MoreAction::Close,
+            "session.reconnect" => MoreAction::Bar(BarControl::Reconnect),
+            _ => return None,
+        };
+        self.session_more_shortcut(action)
+    }
+
     /// The words, selector and icon of a submenu row of the head's "more" menu.
     fn session_more_submenu_visual(
         &self,
@@ -954,23 +1002,12 @@ impl ShelluneView {
                     }
                 }
                 MoreRow::Action(action) => {
-                    let (label, selector, icon) = self.session_more_visual(id, action);
                     menu = menu.child(
-                        components::menu_entry_selected(
-                            label,
-                            selector,
-                            Some(icon),
-                            true,
-                            false,
-                            cursor == Some(index),
-                            metrics,
-                        )
-                        .on_hover(self.session_more_hover(index, false, cx))
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
+                        self.session_more_entry(id, action, cursor == Some(index), metrics)
+                            .on_hover(self.session_more_hover(index, false, cx))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
                                 this.run_session_more(id, action, window, cx);
-                            },
-                        )),
+                            })),
                     );
                 }
                 MoreRow::Submenu(submenu) => {
@@ -1093,14 +1130,10 @@ impl ShelluneView {
             ) {
                 panel = panel.child(menu_divider(metrics));
             }
-            let (label, selector, icon) = self.session_more_visual(id, action);
             panel = panel.child(
-                components::menu_entry_selected(
-                    label,
-                    selector,
-                    Some(icon),
-                    true,
-                    false,
+                self.session_more_entry(
+                    id,
+                    action,
                     self.session_more_submenu.highlight() == Some(row),
                     metrics,
                 )

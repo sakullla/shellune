@@ -5310,8 +5310,8 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .px(metrics.scale(spacing::SNUG))
-                    .py(metrics.scale(spacing::TIGHT))
+                    // The same even inset as the AI and Monitor panel bodies (R5).
+                    .p(metrics.scale(spacing::SNUG))
                     .child(self.notes_body(true, None, None, false, cx)),
             )
     }

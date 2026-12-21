@@ -68152,6 +68152,7 @@ mod terminal_linkage_ux;
 mod terminal_ops_ux;
 mod terminal_pane_ux;
 mod tool_policy_ux;
+mod workspace_polish_ux;
 
 #[gpui::test]
 async fn batch_picker_searches_the_entire_library_and_edits_only_its_source_step(

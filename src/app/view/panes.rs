@@ -1256,26 +1256,34 @@ impl ShelluneView {
                 }
                 _ => None,
             };
+            // The terminal keeps one parent arrangement whether a side panel is open or
+            // not - a row with the terminal slot first, the same depth the docked files
+            // use - so opening or closing the panel only resizes the slot and never
+            // moves the terminal under a different parent (R5).
+            let workspace_row = |tree: gpui::AnyElement| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .debug_selector(|| "workspace.terminal_slot".to_owned())
+                            .child(tree),
+                    )
+            };
             if let Some(panel) = side {
                 if self.side_panel_dock_capable() {
-                    let mut split = div()
-                        .flex()
-                        .flex_row()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .size_full()
+                    let mut split = workspace_row(tree)
                         .debug_selector(|| "side_panel.split".to_owned())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .h_full()
-                                .child(tree),
-                        )
                         .child(self.side_panel_divider(cx))
                         .child(
                             div()
@@ -1306,7 +1314,7 @@ impl ShelluneView {
                     );
                 }
             } else {
-                column = column.child(tree);
+                column = column.child(workspace_row(tree));
             }
             if standalone {
                 column = column.children(self.standalone_session_bar(cx));
@@ -2076,16 +2084,16 @@ impl ShelluneView {
             .size_full()
             .overflow_hidden()
             .when(!solo, |frame| {
-                let framed = frame.rounded(px(radius::MEDIUM));
-                if active {
-                    framed
-                        .border_2()
-                        .border_color(theme::swatch(palette::ACCENT))
-                } else {
-                    framed
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                }
+                // Both states draw the same width and only the colour changes, so the
+                // pane's content keeps its origin when focus moves between panes.
+                frame
+                    .rounded(px(radius::MEDIUM))
+                    .border_2()
+                    .border_color(theme::swatch(if active {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    }))
             })
             .when(active, |frame| {
                 frame.debug_selector(|| "pane.active".to_owned())

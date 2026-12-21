@@ -24457,7 +24457,9 @@ impl ShelluneView {
         let total = f32::from(self.viewport_width);
         let min_panel = f32::from(self.metrics().scale(SIDE_PANEL_MIN_WIDTH));
         let min_terminal = f32::from(self.metrics().scale(SIDE_PANEL_MIN_TERMINAL_WIDTH));
-        let max_panel = (total - min_terminal - SIDE_PANEL_DIVIDER_HIT_WIDTH).max(min_panel);
+        // The divider is drawn at the scaled width, so the room it takes is scaled too.
+        let divider = f32::from(self.metrics().scale(SIDE_PANEL_DIVIDER_HIT_WIDTH));
+        let max_panel = (total - min_terminal - divider).max(min_panel);
         (min_panel, max_panel)
     }
 
@@ -24491,7 +24493,7 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(SIDE_PANEL_DIVIDER_HIT_WIDTH))
+            .w(self.metrics().scale(SIDE_PANEL_DIVIDER_HIT_WIDTH))
             .h_full()
             .cursor_col_resize()
             .tooltip(components::tooltip(

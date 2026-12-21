@@ -683,6 +683,22 @@ struct SelectionDrag {
 /// Height of the status line under the grid.
 pub const SHELL_BAR_HEIGHT: f32 = 28.0;
 
+/// The frame of the bar under a session: its height, insets, chrome and top rule.
+///
+/// The bar under a terminal and the session bar drawn on its own (file view, a
+/// session without a terminal) both use it, so the two never drift apart (R5). The
+/// height is a minimum: taller when the window's text is larger, so the session's
+/// controls are never cut off at their bottom.
+pub(crate) fn session_bar_style<E: Styled>(element: E, metrics: Metrics) -> E {
+    element
+        .min_h(metrics.hit_target().max(metrics.scale(SHELL_BAR_HEIGHT)))
+        .pl(metrics.scale(spacing::BASE - 2.0))
+        .pr(metrics.scale(spacing::HAIRLINE))
+        .bg(theme::swatch(shell_palette::CHROME))
+        .border_t_1()
+        .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
+}
+
 /// What the bar's last layout measured: its own width and the width of the session's
 /// middle group, which decides which of the session's controls give way.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -13187,13 +13203,16 @@ impl TerminalPane {
     }
     /// The status line under the grid, 28 high (R3, ADR-7).
     ///
+    /// Its frame is [`session_bar_style`], shared with the session bar drawn on its own
+    /// when no terminal is on screen.
+    ///
     /// The left group is where the session is: its mark and target and, once the
     /// program stopped, how it stopped; it is cut with an ellipsis before anything else
     /// gives way. The middle group is what the window hands in for the session - a
-    /// reconnect or a save that is waiting, the files switch, splitting - then search
-    /// and the session's menu. Every other tool of the pane - the grid size, the
-    /// presentation, copy and the font size - is in that menu, so the bar always reads
-    /// files, split, search, more. A pane that does not carry the session's half keeps
+    /// reconnect, a save or a close that is waiting, the files switch, the AI/Notes
+    /// sidebar toggle - then search and the session's menu. Splitting and every other
+    /// tool of the pane - the grid size, the presentation, copy and the font size - are
+    /// in that menu, so the bar always reads files, sidebar, search, more. A pane that does not carry the session's half keeps
     /// search and its own "more" menu at the right instead.
     ///
     /// A live process needs no badge: the session's half states the connection, so the
@@ -13218,7 +13237,6 @@ impl TerminalPane {
             }
         };
         let muted = theme::swatch(shell_palette::TEXT_MUTED);
-        let bar_height = metrics.hit_target().max(metrics.scale(SHELL_BAR_HEIGHT));
         // The bar's children are the three groups and, last, a box of the bar's own
         // size; the middle group holds the session's controls at their natural width,
         // search and the session's menu.
@@ -13425,7 +13443,7 @@ impl TerminalPane {
             .debug_selector(|| "terminal.bar.middle".to_owned())
             .children(controls)
             // Search stands between the session's controls and its menu, so the bar
-            // reads files, split, search, more (ADR-7); like the menu it never gives way.
+            // reads files, sidebar, search, more (ADR-7); like the menu it never gives way.
             .when(has_slot, |middle| {
                 middle.child(
                     div()
@@ -13462,7 +13480,7 @@ impl TerminalPane {
                     })
             });
 
-        div()
+        session_bar_style(div(), metrics)
             .on_children_prepainted(measure_bar)
             .id("terminal.bar")
             .debug_selector(|| "terminal.bar".to_owned())
@@ -13470,18 +13488,10 @@ impl TerminalPane {
             .flex()
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
-            // At least the bar's height; taller when the window's text is larger, so the
-            // session's half it carries is never cut off at its bottom.
-            .min_h(bar_height)
             .flex_none()
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .pl(metrics.scale(spacing::BASE - 2.0))
-            .pr(metrics.scale(spacing::HAIRLINE))
-            .bg(theme::swatch(shell_palette::CHROME))
-            .border_t_1()
-            .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
             .text_size(metrics.caption_size())
             .text_color(muted)
             .child(left)
@@ -13703,18 +13713,23 @@ impl TerminalPane {
         // The session menu only offers Copy with a selection. Keep the pane's
         // standalone menu stable, including its disabled copy row.
         if own || can_copy {
-            let copy = hint(
-                components::menu_entry_selected(
-                    strings.terminal_copy,
-                    "terminal.more.copy",
-                    Some(Icon::Copy),
-                    can_copy,
-                    false,
-                    selected(0),
+            // A shortcut reads the same here as in the context menu and the session's
+            // "more" menu (R5).
+            let copy = components::menu_entry_selected(
+                strings.terminal_copy,
+                "terminal.more.copy",
+                Some(Icon::Copy),
+                can_copy,
+                false,
+                selected(0),
+                metrics,
+            )
+            .when_some(self.shortcuts.copy.clone(), |entry, shortcut| {
+                entry.child(components::menu_shortcut(
+                    SharedString::from(shortcut),
                     metrics,
-                ),
-                self.shortcuts.copy.clone().unwrap_or_default(),
-            );
+                ))
+            });
             let close = closer.clone();
             entries.push(if can_copy {
                 copy.on_click(cx.listener(move |this, _event, window, cx| {

@@ -55,9 +55,6 @@ const NOTICE_BADGE_RIM: f32 = 1.5;
 /// The edge of the app's mark at the start of the top bar, before zoom.
 const BRAND_MARK_SIZE: f32 = 22.0;
 
-/// The height of the small actions on a session's card (save the host, close).
-const SESSION_ACTION_HEIGHT: f32 = 22.0;
-
 /// The edge of a square icon button of the top bar, before zoom.
 const BAR_ICON_SIZE: f32 = 30.0;
 
@@ -710,9 +707,10 @@ impl ShelluneView {
     /// The head above is the tabs and the application's own buttons, the same for a
     /// local shell and a server; the session lives at the bottom, beside the terminal
     /// tools, as in an editor's status line. The left half is where it is - the
-    /// target, and the state when it is news; the right half is what it does - files,
-    /// splitting, the reconnect or the save that is waiting, and the menu. The tab
-    /// closes the session, so there is no second Close here.
+    /// target, and the state when it is news; the right half is what it does - the
+    /// reconnect, the save or the close that is waiting, files, the AI/Notes sidebar
+    /// toggle, and the menu, which also holds splitting and Monitor. A Close shows here
+    /// only once the session ended for good; otherwise the tab closes the session.
     pub(super) fn session_bar_parts(&self, cx: &mut Context<Self>) -> Option<SessionBarParts> {
         let id = self.bar_session()?;
         let session = self.workspace.session(id)?;
@@ -762,9 +760,10 @@ impl ShelluneView {
                     .items_center()
                     .gap(metrics.scale(spacing::HALF))
                     .cursor_pointer()
-                    .rounded(px(radius::SMALL))
+                    // The same height and corner as every other control on the bar (R5).
+                    .rounded(px(radius::MEDIUM))
                     .px(metrics.scale(spacing::HALF))
-                    .h(metrics.compact_control_height())
+                    .h(metrics.hit_target())
                     .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
                     .tooltip(components::tooltip(SharedString::from(tip)))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -935,7 +934,7 @@ impl ShelluneView {
                     cx,
                     move |view, cx| view.save_quick_host(id, cx),
                 )
-                .h(metrics.scale(SESSION_ACTION_HEIGHT))
+                .h(metrics.hit_target())
                 .text_size(metrics.caption_size())
                 .into_any_element(),
             );
@@ -952,7 +951,7 @@ impl ShelluneView {
                     cx,
                     move |view, cx| view.request_close_session(id, cx),
                 )
-                .h(metrics.scale(SESSION_ACTION_HEIGHT))
+                .h(metrics.hit_target())
                 .text_size(metrics.caption_size())
                 .into_any_element(),
             );
@@ -1167,22 +1166,13 @@ impl ShelluneView {
         } = self.session_bar_parts(cx)?;
         let metrics = self.metrics();
         Some(
-            div()
+            // The same frame as the bar under a terminal (R5).
+            terminal::session_bar_style(div(), metrics)
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_between()
                 .gap(metrics.scale(spacing::TIGHT))
-                .min_h(
-                    metrics
-                        .hit_target()
-                        .max(metrics.scale(terminal::SHELL_BAR_HEIGHT)),
-                )
-                .pl(metrics.scale(spacing::BASE - 2.0))
-                .pr(metrics.scale(spacing::HAIRLINE))
-                .bg(theme::swatch(palette::CHROME))
-                .border_t_1()
-                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.8))
                 .debug_selector(|| "session.bar".to_owned())
                 .child(left.flex_1())
                 .child(
