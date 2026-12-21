@@ -19,6 +19,8 @@
 //! * [`session_log`] writes a terminal's output to a file while it runs, with the
 //!   session's secrets masked;
 //! * [`shell`] lists the shells that actually exist on this machine;
+//! * [`sysmon`] samples this machine's resources, processes and local containers
+//!   for the monitor panel;
 //! * [`shell_integration`] loads the command-block hooks into a local shell or an
 //!   SSH session without touching the user's own startup files.
 //!
@@ -39,6 +41,7 @@ pub mod session_log;
 pub mod shell;
 pub mod shell_integration;
 pub mod sixel;
+pub mod sysmon;
 
 pub use alacritty_terminal::index::Side;
 pub use alacritty_terminal::selection::SelectionType;
@@ -94,3 +97,4 @@ pub use shell::{
 pub use shell_integration::{
     HostOs, IntegratedShell, ShellIntegration, powershell_encoded_command, ssh_bootstrap_command,
 };
+pub use sysmon::{LocalContainerCli, LocalContainerCommand, LocalMonitor, probe_local_containers};

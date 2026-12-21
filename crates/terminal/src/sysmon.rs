@@ -1,0 +1,1188 @@
+//! Monitoring of the machine Shellune runs on (R2).
+//!
+//! [`LocalMonitor`] samples this machine's resources and processes through `sysinfo`
+//! and produces the same [`ResourceSnapshot`] and [`ProcessEntry`] types the SSH
+//! probes produce, so one monitor view serves both. [`LocalContainerCli`] runs the
+//! local `docker` or `podman` program directly (argv, never a shell, never `sudo`)
+//! and reuses the shared container parsers.
+//!
+//! Nothing here writes files or asks for elevation. Every [`LocalMonitor`] method
+//! blocks for a short, bounded time and is meant to run under `spawn_blocking`; the
+//! container functions are async and kill their child process when dropped, so a
+//! caller cancels one by dropping its future.
+//!
+//! Values the system does not let this process read are `None` (or empty text where
+//! the shared type has no `None`), never a fabricated zero.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use portable_pty::CommandBuilder;
+use shellune_core::monitor::{
+    ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerListing,
+    ContainerOverview, ContainerPrivilege, DEFAULT_ACTION_MAX_BYTES, DEFAULT_CONTAINER_MAX_BYTES,
+    DiskMountUsage, HostSystemInfo, MemoryUsage, MonitorError, NetInterfaceCounter, ProcessAction,
+    ProcessEntry, ProcessPlatform, RawResourceSample, ResourceSnapshot, SwapUsage,
+    classify_container_error, compute_resource_snapshot, container_action_args,
+    container_logs_args, container_overview_from_outputs, container_shell_args, image_remove_args,
+    is_sensitive_process, now_unix_ms, sanitize_diagnostic,
+};
+use sysinfo::{
+    Disks, MemoryRefreshKind, Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate,
+    System, UpdateKind, Users,
+};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// Samples this machine's resources and processes for the monitor panel (R2).
+///
+/// One instance keeps the long-lived `sysinfo` state that CPU and network rates are
+/// computed from, so a caller should keep it for as long as it polls and may share it
+/// (`Arc<LocalMonitor>`) between sessions; the state is behind a mutex.
+pub struct LocalMonitor {
+    state: Mutex<State>,
+}
+
+struct State {
+    system: System,
+    disks: Disks,
+    networks: Networks,
+    users: Users,
+    /// The previous resource sample's network counters, the baseline rates use.
+    previous_net: Option<RawResourceSample>,
+    /// Whether global CPU usage has a baseline (the first reading is meaningless).
+    cpu_primed: bool,
+    /// Whether per-process CPU usage has a baseline.
+    processes_primed: bool,
+}
+
+impl Default for LocalMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for LocalMonitor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalMonitor")
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalMonitor {
+    /// A monitor with no baseline yet: the first resource sample has no CPU or network
+    /// rates, and the first process sample has no CPU percentages.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                system: System::new(),
+                disks: Disks::new(),
+                networks: Networks::new(),
+                users: Users::new(),
+                previous_net: None,
+                cpu_primed: false,
+                processes_primed: false,
+            }),
+        }
+    }
+
+    /// The process-control family of this machine.
+    #[must_use]
+    pub const fn platform() -> ProcessPlatform {
+        ProcessPlatform::current()
+    }
+
+    /// The process actions this machine supports, in display order.
+    #[must_use]
+    pub const fn process_actions() -> &'static [ProcessAction] {
+        ProcessPlatform::current().process_actions()
+    }
+
+    /// Whether acting on `pid`/`name` deserves an extra warning: Shellune's own
+    /// process, PID 0 or 1, or a system-critical process.
+    #[must_use]
+    pub fn is_sensitive_process(pid: u32, name: &str) -> bool {
+        is_sensitive_process(pid, name, std::process::id())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A panic while sampling leaves nothing half-written that matters: every
+        // sample refreshes the state it reads.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Samples host identity, CPU, memory, swap, disks, and network rates.
+    ///
+    /// CPU percent and network rates are `None` on the first sample, and the load
+    /// average is `None` on Windows, which has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::Unsupported`] on a platform `sysinfo` cannot read.
+    pub fn sample_resources(&self) -> Result<ResourceSnapshot, MonitorError> {
+        ensure_supported()?;
+        let mut guard = self.lock();
+        let state = &mut *guard;
+
+        state.system.refresh_cpu_usage();
+        state
+            .system
+            .refresh_memory_specifics(MemoryRefreshKind::new().with_ram().with_swap());
+        state.disks.refresh_list();
+        state.networks.refresh_list();
+        let captured_at_ms = now_unix_ms();
+
+        let cpu_percent = if state.cpu_primed {
+            finite_percent(state.system.global_cpu_usage())
+        } else {
+            None
+        };
+        state.cpu_primed = true;
+
+        let raw = RawResourceSample {
+            captured_at_ms,
+            host: host_info(),
+            cpu: None,
+            memory: memory_usage(&state.system),
+            swap: swap_usage(&state.system),
+            disks: disk_usage(&state.disks),
+            net: net_counters(&state.networks),
+        };
+        let mut snapshot = compute_resource_snapshot(state.previous_net.as_ref(), &raw);
+        snapshot.cpu_percent = cpu_percent;
+        state.previous_net = Some(raw);
+        Ok(snapshot)
+    }
+
+    /// Lists every process this account can see, sorted by PID.
+    ///
+    /// CPU percentages are `None` on the first sample; memory, user, and elapsed time
+    /// are `None` (or empty) for processes the system does not let this account read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::Unsupported`] on a platform `sysinfo` cannot read.
+    pub fn sample_processes(&self) -> Result<Vec<ProcessEntry>, MonitorError> {
+        ensure_supported()?;
+        let mut guard = self.lock();
+        let state = &mut *guard;
+
+        state
+            .system
+            .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+        state.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            ProcessRefreshKind::new()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet)
+                .with_cmd(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet),
+        );
+        let cpu_primed = state.processes_primed;
+        state.processes_primed = true;
+
+        let total_memory = state.system.total_memory();
+        let mut users_refreshed = false;
+        let mut entries = Vec::with_capacity(state.system.processes().len());
+        for (pid, process) in state.system.processes() {
+            let user = match process.user_id() {
+                Some(uid) => {
+                    if state.users.get_user_by_id(uid).is_none() && !users_refreshed {
+                        state.users.refresh_list();
+                        users_refreshed = true;
+                    }
+                    state.users.get_user_by_id(uid).map_or_else(
+                        // The account has no name this process can resolve; `ps`
+                        // shows the numeric id in the same case.
+                        || std::ops::Deref::deref(uid).to_string(),
+                        |user| user.name().to_owned(),
+                    )
+                }
+                None => String::new(),
+            };
+            let name = process.name().to_string_lossy().into_owned();
+            let rss = process.memory();
+            let resident = (rss > 0).then_some(rss);
+            entries.push(ProcessEntry {
+                pid: pid.as_u32(),
+                ppid: process.parent().map(Pid::as_u32),
+                user,
+                state: status_code(process.status()),
+                cpu_percent: if cpu_primed {
+                    finite_percent(process.cpu_usage())
+                } else {
+                    None
+                },
+                mem_percent: resident.and_then(|bytes| percent(bytes, total_memory)),
+                rss_kib: resident.map(|bytes| bytes / 1024),
+                elapsed: (process.start_time() > 0).then(|| format_elapsed(process.run_time())),
+                command_line: command_line(process.cmd(), process.exe(), &name),
+                command: name,
+            });
+        }
+        entries.sort_by_key(|entry| entry.pid);
+        Ok(entries)
+    }
+
+    /// Applies `action` to the local process `pid`.
+    ///
+    /// POSIX sends the signal; Windows ends the process. An action the platform does
+    /// not offer (see [`Self::process_actions`]) is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::InvalidArgument`] for PID 0 or an action this platform
+    /// lacks, and [`MonitorError::CommandFailed`] when the process is gone or the
+    /// system refuses (for example another user's process).
+    pub fn send_process_action(&self, pid: u32, action: ProcessAction) -> Result<(), MonitorError> {
+        if pid == 0 {
+            return Err(MonitorError::InvalidArgument(
+                "PID must be a positive integer".to_owned(),
+            ));
+        }
+        if !Self::platform().supports(action) {
+            return Err(MonitorError::InvalidArgument(format!(
+                "{action:?} is not available on this platform"
+            )));
+        }
+        self.apply_action(pid, action)
+    }
+
+    #[cfg(unix)]
+    fn apply_action(&self, pid: u32, action: ProcessAction) -> Result<(), MonitorError> {
+        use shellune_core::monitor::ProcessSignal;
+
+        let ProcessAction::Signal(signal) = action else {
+            return Err(MonitorError::InvalidArgument(
+                "only signals are available on this platform".to_owned(),
+            ));
+        };
+        let raw_pid = libc::pid_t::try_from(pid)
+            .map_err(|_| MonitorError::InvalidArgument(format!("PID {pid} is out of range")))?;
+        let number = match signal {
+            ProcessSignal::Term => libc::SIGTERM,
+            ProcessSignal::Hup => libc::SIGHUP,
+            ProcessSignal::Stop => libc::SIGSTOP,
+            ProcessSignal::Cont => libc::SIGCONT,
+            ProcessSignal::Kill => libc::SIGKILL,
+        };
+        // SAFETY: `kill` takes plain integers and has no memory effects; `raw_pid` is
+        // positive, so it addresses exactly one process and never a process group.
+        let result = unsafe { libc::kill(raw_pid, number) };
+        if result == 0 {
+            Ok(())
+        } else {
+            let error = std::io::Error::last_os_error();
+            Err(MonitorError::CommandFailed {
+                detail: format!("kill -{} {pid} failed: {error}", signal.name()),
+            })
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn apply_action(&self, pid: u32, action: ProcessAction) -> Result<(), MonitorError> {
+        if action != ProcessAction::Terminate {
+            return Err(MonitorError::InvalidArgument(
+                "only ending a process is available on this platform".to_owned(),
+            ));
+        }
+        let target = Pid::from_u32(pid);
+        let mut guard = self.lock();
+        guard.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            ProcessRefreshKind::new(),
+        );
+        let Some(process) = guard.system.process(target) else {
+            return Err(MonitorError::CommandFailed {
+                detail: format!("process {pid} no longer exists"),
+            });
+        };
+        if process.kill() {
+            Ok(())
+        } else {
+            Err(MonitorError::CommandFailed {
+                detail: format!("ending process {pid} was refused"),
+            })
+        }
+    }
+}
+
+fn ensure_supported() -> Result<(), MonitorError> {
+    if sysinfo::IS_SUPPORTED_SYSTEM {
+        Ok(())
+    } else {
+        Err(MonitorError::Unsupported(
+            "this operating system does not expose system metrics".to_owned(),
+        ))
+    }
+}
+
+fn host_info() -> HostSystemInfo {
+    let os_name =
+        System::long_os_version().or_else(|| match (System::name(), System::os_version()) {
+            (Some(name), Some(version)) => Some(format!("{name} {version}")),
+            (name, _) => name,
+        });
+    let kernel = System::kernel_version().map(|version| format!("{} {version}", kernel_family()));
+    let arch = System::cpu_arch()
+        .filter(|arch| !arch.is_empty())
+        .or_else(|| Some(std::env::consts::ARCH.to_owned()));
+    let uptime = System::uptime();
+    let load_avg = if ProcessPlatform::current().has_load_average() {
+        let load = System::load_average();
+        Some([load.one as f32, load.five as f32, load.fifteen as f32])
+    } else {
+        None
+    };
+    HostSystemInfo {
+        hostname: System::host_name().filter(|name| !name.is_empty()),
+        os_name,
+        kernel,
+        arch,
+        uptime_secs: (uptime > 0).then_some(uptime),
+        load_avg,
+    }
+}
+
+const fn kernel_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Darwin"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else if cfg!(windows) {
+        "Windows NT"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+fn percent(part: u64, total: u64) -> Option<f32> {
+    if total == 0 {
+        return None;
+    }
+    Some(((part as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+fn finite_percent(value: f32) -> Option<f32> {
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+fn memory_usage(system: &System) -> Option<MemoryUsage> {
+    let total = system.total_memory();
+    if total == 0 {
+        return None;
+    }
+    let available = system.available_memory().min(total);
+    let used = total - available;
+    Some(MemoryUsage {
+        total_bytes: total,
+        used_bytes: used,
+        available_bytes: available,
+        usage_percent: percent(used, total)?,
+    })
+}
+
+fn swap_usage(system: &System) -> Option<SwapUsage> {
+    let total = system.total_swap();
+    if total == 0 {
+        return None;
+    }
+    let used = system.used_swap().min(total);
+    Some(SwapUsage {
+        total_bytes: total,
+        used_bytes: used,
+        usage_percent: percent(used, total)?,
+    })
+}
+
+fn disk_usage(disks: &Disks) -> Vec<DiskMountUsage> {
+    let mut seen = std::collections::HashSet::new();
+    let mut usages = Vec::new();
+    for disk in disks.list() {
+        let total = disk.total_space();
+        if total == 0 {
+            continue;
+        }
+        let mount_point = disk.mount_point().to_string_lossy().into_owned();
+        if !seen.insert(mount_point.clone()) {
+            continue;
+        }
+        let available = disk.available_space().min(total);
+        let used = total - available;
+        let name = disk.name().to_string_lossy().into_owned();
+        let filesystem = if name.is_empty() {
+            disk.file_system().to_string_lossy().into_owned()
+        } else {
+            name
+        };
+        usages.push(DiskMountUsage {
+            filesystem,
+            mount_point,
+            total_bytes: total,
+            used_bytes: used,
+            available_bytes: available,
+            usage_percent: percent(used, total).unwrap_or_default(),
+        });
+    }
+    usages.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+    usages
+}
+
+fn net_counters(networks: &Networks) -> Vec<NetInterfaceCounter> {
+    let mut counters: Vec<NetInterfaceCounter> = networks
+        .list()
+        .iter()
+        .map(|(name, data)| NetInterfaceCounter {
+            name: name.clone(),
+            rx_bytes: data.total_received(),
+            tx_bytes: data.total_transmitted(),
+        })
+        .collect();
+    counters.sort_by(|a, b| a.name.cmp(&b.name));
+    counters
+}
+
+/// The `ps`-style state code, so local and remote rows read alike.
+fn status_code(status: ProcessStatus) -> String {
+    if cfg!(windows) {
+        // Windows reports every process as running; showing that would be invented.
+        return String::new();
+    }
+    let code = match status {
+        ProcessStatus::Run => "R",
+        ProcessStatus::Sleep => "S",
+        ProcessStatus::Idle => "I",
+        ProcessStatus::Stop => "T",
+        ProcessStatus::Zombie => "Z",
+        ProcessStatus::Tracing => "t",
+        ProcessStatus::Dead => "X",
+        ProcessStatus::UninterruptibleDiskSleep => "D",
+        ProcessStatus::Wakekill => "K",
+        ProcessStatus::Waking => "W",
+        ProcessStatus::Parked => "P",
+        ProcessStatus::LockBlocked => "L",
+        ProcessStatus::Unknown(_) => "",
+    };
+    code.to_owned()
+}
+
+/// Formats seconds as `ps` `etime` does: `mm:ss`, `hh:mm:ss`, or `d-hh:mm:ss`.
+fn format_elapsed(total_secs: u64) -> String {
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let seconds = total_secs % 60;
+    if days > 0 {
+        format!("{days}-{hours:02}:{minutes:02}:{seconds:02}")
+    } else if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// The full command line, or the executable path, or the name when the system
+/// hides the arguments (another user's process, a kernel thread).
+fn command_line(cmd: &[OsString], exe: Option<&Path>, name: &str) -> String {
+    let joined = cmd
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let joined = joined.trim();
+    if !joined.is_empty() {
+        return joined.to_owned();
+    }
+    match exe {
+        Some(path) if !path.as_os_str().is_empty() => path.to_string_lossy().into_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local containers (Docker / Podman)
+// ---------------------------------------------------------------------------
+
+/// A container engine program on this machine, run directly with an argv (R2).
+///
+/// Always runs as the current user: no `sudo`, no elevation, no shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalContainerCli {
+    engine: ContainerEngine,
+    program: PathBuf,
+}
+
+/// A container command to run in a new local terminal tab (logs, shell).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalContainerCommand {
+    /// The engine program (resolved path).
+    pub program: PathBuf,
+    /// Arguments after the program.
+    pub args: Vec<String>,
+}
+
+impl LocalContainerCommand {
+    /// The command as a PTY command for [`crate::pty::LocalSession::spawn_command`].
+    #[must_use]
+    pub fn to_command_builder(&self) -> CommandBuilder {
+        let mut command = CommandBuilder::new(&self.program);
+        command.args(&self.args);
+        command
+    }
+
+    /// The program followed by its arguments.
+    #[must_use]
+    pub fn argv(&self) -> Vec<OsString> {
+        std::iter::once(self.program.clone().into_os_string())
+            .chain(self.args.iter().map(OsString::from))
+            .collect()
+    }
+}
+
+/// Directories a GUI-launched process may not have on `PATH` but where container CLIs
+/// are installed (Docker Desktop, Homebrew, the Podman installer).
+const EXTRA_CONTAINER_DIRS: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/Applications/Docker.app/Contents/Resources/bin",
+        "/opt/podman/bin",
+    ]
+} else if cfg!(unix) {
+    &["/usr/local/bin", "/usr/bin"]
+} else {
+    &[]
+};
+
+fn find_engine(engine: ContainerEngine) -> Option<PathBuf> {
+    let program = engine.cli_name();
+    crate::shell::search_path(program).or_else(|| {
+        EXTRA_CONTAINER_DIRS
+            .iter()
+            .map(|directory| Path::new(directory).join(program))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+impl LocalContainerCli {
+    /// Finds the engine `preference` asks for on this machine (`Auto`: Docker first,
+    /// then Podman).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::EngineNotFound`] when no matching program is installed.
+    pub fn detect(preference: ContainerEnginePreference) -> Result<Self, MonitorError> {
+        let candidates: &[ContainerEngine] = match preference {
+            ContainerEnginePreference::Auto => &[ContainerEngine::Docker, ContainerEngine::Podman],
+            ContainerEnginePreference::Docker => &[ContainerEngine::Docker],
+            ContainerEnginePreference::Podman => &[ContainerEngine::Podman],
+        };
+        candidates
+            .iter()
+            .find_map(|engine| {
+                find_engine(*engine).map(|program| Self {
+                    engine: *engine,
+                    program,
+                })
+            })
+            .ok_or(MonitorError::EngineNotFound { preference })
+    }
+
+    /// An engine at an explicit program path (or bare name looked up on `PATH`).
+    #[must_use]
+    pub fn with_program(engine: ContainerEngine, program: impl Into<PathBuf>) -> Self {
+        Self {
+            engine,
+            program: program.into(),
+        }
+    }
+
+    /// The engine.
+    #[must_use]
+    pub const fn engine(&self) -> ContainerEngine {
+        self.engine
+    }
+
+    /// The program run for the engine.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    const fn preference(&self) -> ContainerEnginePreference {
+        match self.engine {
+            ContainerEngine::Docker => ContainerEnginePreference::Docker,
+            ContainerEngine::Podman => ContainerEnginePreference::Podman,
+        }
+    }
+
+    /// Lists containers, images, networks, and volumes.
+    ///
+    /// The container listing decides the outcome; a failing image, network, or volume
+    /// listing leaves that list empty, as the remote probe does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::EngineNotFound`] when the program cannot be started,
+    /// [`MonitorError::DaemonUnavailable`] when the engine's daemon (Docker Desktop,
+    /// the Podman machine) is not running, [`MonitorError::PermissionDenied`] when the
+    /// account may not use it, or [`MonitorError::CommandFailed`] otherwise, including
+    /// a timeout.
+    pub async fn overview(&self, timeout: Duration) -> Result<ContainerOverview, MonitorError> {
+        let [containers, images, networks, volumes] = ContainerListing::ALL;
+        let (containers, images, networks, volumes) = tokio::join!(
+            self.run_listing(containers, timeout),
+            self.run_listing(images, timeout),
+            self.run_listing(networks, timeout),
+            self.run_listing(volumes, timeout),
+        );
+        let containers = containers?;
+        let optional = |output: Result<String, MonitorError>| output.ok();
+        container_overview_from_outputs(
+            self.engine,
+            ContainerPrivilege::CurrentUser,
+            &containers,
+            optional(images).as_deref(),
+            optional(networks).as_deref(),
+            optional(volumes).as_deref(),
+        )
+    }
+
+    async fn run_listing(
+        &self,
+        listing: ContainerListing,
+        timeout: Duration,
+    ) -> Result<String, MonitorError> {
+        let output = self
+            .run(listing.args(), timeout, DEFAULT_CONTAINER_MAX_BYTES)
+            .await?;
+        let mut stdout = output.stdout;
+        if output.stdout_truncated {
+            // One JSON record per line: a cut-off last record is dropped, not parsed.
+            let keep = stdout.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+            stdout.truncate(keep);
+        }
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    /// Starts, stops, restarts, kills, or removes a container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::InvalidArgument`] for an invalid identifier, or the
+    /// errors [`Self::overview`] documents.
+    pub async fn run_action(
+        &self,
+        action: ContainerAction,
+        container_id: &str,
+        timeout: Duration,
+    ) -> Result<(), MonitorError> {
+        let args = container_action_args(action, container_id)?;
+        self.run(&args, timeout, DEFAULT_ACTION_MAX_BYTES)
+            .await
+            .map(drop)
+    }
+
+    /// Removes an image (`rmi`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run_action`].
+    pub async fn remove_image(
+        &self,
+        image_id: &str,
+        timeout: Duration,
+    ) -> Result<(), MonitorError> {
+        let args = image_remove_args(image_id)?;
+        self.run(&args, timeout, DEFAULT_ACTION_MAX_BYTES)
+            .await
+            .map(drop)
+    }
+
+    /// The command that shows a container's logs in a new local terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::InvalidArgument`] for an invalid identifier.
+    pub fn logs_command(
+        &self,
+        container_id: &str,
+        tail: u32,
+        follow: bool,
+    ) -> Result<LocalContainerCommand, MonitorError> {
+        Ok(LocalContainerCommand {
+            program: self.program.clone(),
+            args: container_logs_args(container_id, tail, follow)?,
+        })
+    }
+
+    /// The command that opens a shell inside a container in a new local terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::InvalidArgument`] for an invalid identifier or shell.
+    pub fn shell_command(
+        &self,
+        container_id: &str,
+        shell: Option<&str>,
+    ) -> Result<LocalContainerCommand, MonitorError> {
+        Ok(LocalContainerCommand {
+            program: self.program.clone(),
+            args: container_shell_args(container_id, shell)?,
+        })
+    }
+
+    async fn run<S: AsRef<str>>(
+        &self,
+        args: &[S],
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<CapturedOutput, MonitorError> {
+        let label = format!(
+            "{} {}",
+            self.engine.cli_name(),
+            args.first().map_or("", AsRef::as_ref)
+        );
+        let mut command = tokio::process::Command::new(&self.program);
+        command
+            .args(args.iter().map(AsRef::as_ref))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW: a console program started from the GUI must not
+            // flash a console window.
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                MonitorError::EngineNotFound {
+                    preference: self.preference(),
+                }
+            } else {
+                MonitorError::CommandFailed {
+                    detail: format!("{label} could not start: {error}"),
+                }
+            }
+        })?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let run = async {
+            let ((stdout, stdout_truncated), (stderr, _)) = tokio::join!(
+                read_capped(stdout, max_bytes),
+                read_capped(stderr, max_bytes)
+            );
+            let status = child.wait().await;
+            (status, stdout, stdout_truncated, stderr)
+        };
+        let Ok((status, stdout, stdout_truncated, stderr)) =
+            tokio::time::timeout(timeout, run).await
+        else {
+            // Dropping `run` drops the child, which kills it (`kill_on_drop`).
+            return Err(MonitorError::CommandFailed {
+                detail: format!("{label} timed out after {} ms", timeout.as_millis()),
+            });
+        };
+        let status = status.map_err(|error| MonitorError::CommandFailed {
+            detail: format!("{label} failed: {error}"),
+        })?;
+        if status.success() {
+            return Ok(CapturedOutput {
+                stdout,
+                stdout_truncated,
+            });
+        }
+        let diagnostic = sanitize_diagnostic(
+            &String::from_utf8_lossy(&stderr),
+            &String::from_utf8_lossy(&stdout),
+        );
+        let diagnostic = if diagnostic.is_empty() {
+            format!("{label} exited with {status}")
+        } else {
+            diagnostic
+        };
+        Err(classify_container_error(
+            self.engine,
+            ContainerPrivilege::CurrentUser,
+            &diagnostic,
+        ))
+    }
+}
+
+/// Finds the local engine and lists its containers, images, networks, and volumes.
+///
+/// # Errors
+///
+/// As [`LocalContainerCli::detect`] and [`LocalContainerCli::overview`].
+pub async fn probe_local_containers(
+    preference: ContainerEnginePreference,
+    timeout: Duration,
+) -> Result<ContainerOverview, MonitorError> {
+    LocalContainerCli::detect(preference)?
+        .overview(timeout)
+        .await
+}
+
+struct CapturedOutput {
+    stdout: Vec<u8>,
+    stdout_truncated: bool,
+}
+
+/// Reads up to `max_bytes`, then keeps draining (discarding) so the child never
+/// blocks on a full pipe; the caller's timeout bounds the whole read.
+async fn read_capped<R: AsyncRead + Unpin>(reader: Option<R>, max_bytes: usize) -> (Vec<u8>, bool) {
+    let Some(mut reader) = reader else {
+        return (Vec::new(), false);
+    };
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let room = max_bytes.saturating_sub(kept.len());
+                if read > room {
+                    truncated = true;
+                }
+                kept.extend_from_slice(&chunk[..read.min(room)]);
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shellune_core::monitor::ProcessSignal;
+
+    #[test]
+    fn a_resource_sample_describes_this_machine_and_rates_start_on_the_second_sample() {
+        let monitor = LocalMonitor::new();
+        let first = monitor.sample_resources().expect("first sample");
+        assert!(
+            first
+                .host
+                .hostname
+                .as_deref()
+                .is_some_and(|name| !name.is_empty()),
+            "hostname: {:?}",
+            first.host.hostname
+        );
+        assert!(first.host.arch.is_some());
+        let memory = first.memory.expect("memory is readable");
+        assert!(memory.total_bytes > 0);
+        assert!(memory.used_bytes <= memory.total_bytes);
+        assert!((0.0..=100.0).contains(&memory.usage_percent));
+        assert_eq!(
+            first.cpu_percent, None,
+            "no CPU baseline on the first sample"
+        );
+        assert!(
+            first.net.iter().all(|rate| rate.rx_bytes_per_sec.is_none()),
+            "no network baseline on the first sample"
+        );
+        for disk in &first.disks {
+            assert!(disk.total_bytes > 0);
+            assert!((0.0..=100.0).contains(&disk.usage_percent));
+        }
+        if cfg!(windows) {
+            assert_eq!(first.host.load_avg, None, "Windows has no load average");
+        } else {
+            assert!(first.host.load_avg.is_some());
+        }
+
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(250)));
+        let second = monitor.sample_resources().expect("second sample");
+        let cpu = second.cpu_percent.expect("CPU has a baseline now");
+        assert!((0.0..=100.0).contains(&cpu), "cpu {cpu}");
+        assert!(second.captured_at_ms >= first.captured_at_ms);
+        for rate in &second.net {
+            if let Some(rx) = rate.rx_bytes_per_sec {
+                assert!(rx >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn local_snapshots_feed_the_shared_trend_history() {
+        let monitor = LocalMonitor::new();
+        let mut sampler = shellune_core::monitor::ResourceSampler::new(4);
+        let snapshot = monitor.sample_resources().expect("sample");
+        sampler.record_snapshot(&snapshot);
+        sampler.record_gap(snapshot.captured_at_ms + 1);
+        let history = sampler.history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].captured_at_ms, snapshot.captured_at_ms);
+        assert_eq!(history[0].cpu_percent, None);
+        assert!(history[0].memory_percent.is_some());
+        assert_eq!(history[1].memory_percent, None);
+    }
+
+    #[test]
+    fn the_process_list_contains_this_process_with_real_fields() {
+        let monitor = LocalMonitor::new();
+        let first = monitor.sample_processes().expect("processes");
+        assert!(first.windows(2).all(|pair| pair[0].pid < pair[1].pid));
+        let own = std::process::id();
+        let me = first
+            .iter()
+            .find(|entry| entry.pid == own)
+            .expect("own PID is listed");
+        assert!(!me.command.is_empty());
+        assert!(!me.command_line.is_empty());
+        assert!(me.rss_kib.is_some_and(|kib| kib > 0));
+        assert!(me.mem_percent.is_some());
+        assert!(me.ppid.is_some());
+        assert!(!me.user.is_empty());
+        assert_eq!(me.cpu_percent, None, "no per-process CPU baseline yet");
+
+        let second = monitor.sample_processes().expect("processes");
+        let me = second
+            .iter()
+            .find(|entry| entry.pid == own)
+            .expect("own PID is listed");
+        assert!(me.cpu_percent.is_some());
+    }
+
+    #[test]
+    fn process_actions_follow_the_platform() {
+        let actions = LocalMonitor::process_actions();
+        if cfg!(windows) {
+            assert_eq!(actions, [ProcessAction::Terminate]);
+        } else {
+            assert_eq!(actions.len(), 5);
+            assert!(actions.contains(&ProcessAction::Signal(ProcessSignal::Kill)));
+            assert!(!actions.contains(&ProcessAction::Terminate));
+        }
+        let unsupported = if cfg!(windows) {
+            ProcessAction::Signal(ProcessSignal::Term)
+        } else {
+            ProcessAction::Terminate
+        };
+        let monitor = LocalMonitor::new();
+        assert!(matches!(
+            monitor.send_process_action(u32::MAX, unsupported),
+            Err(MonitorError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            monitor.send_process_action(0, actions[0]),
+            Err(MonitorError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn shellune_itself_and_system_processes_are_sensitive() {
+        assert!(LocalMonitor::is_sensitive_process(std::process::id(), "x"));
+        assert!(LocalMonitor::is_sensitive_process(1, "anything"));
+        assert!(LocalMonitor::is_sensitive_process(4242, "launchd"));
+        assert!(LocalMonitor::is_sensitive_process(4242, "CSRSS.EXE"));
+        assert!(!LocalMonitor::is_sensitive_process(4242, "sleep"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_reach_only_a_child_this_test_started() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep starts");
+        let pid = child.id();
+        let monitor = LocalMonitor::new();
+        monitor
+            .send_process_action(pid, ProcessAction::Signal(ProcessSignal::Stop))
+            .expect("STOP");
+        monitor
+            .send_process_action(pid, ProcessAction::Signal(ProcessSignal::Cont))
+            .expect("CONT");
+        monitor
+            .send_process_action(pid, ProcessAction::Signal(ProcessSignal::Term))
+            .expect("TERM");
+        let status = child.wait().expect("child exits");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+        // The process is gone and reaped: a further signal is a reported failure.
+        assert!(matches!(
+            monitor.send_process_action(pid, ProcessAction::Signal(ProcessSignal::Kill)),
+            Err(MonitorError::CommandFailed { .. })
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminate_ends_only_a_child_this_test_started() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("ping starts");
+        let pid = child.id();
+        LocalMonitor::new()
+            .send_process_action(pid, ProcessAction::Terminate)
+            .expect("terminate");
+        let status = child.wait().expect("child exits");
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn elapsed_time_reads_like_ps() {
+        assert_eq!(format_elapsed(5), "00:05");
+        assert_eq!(format_elapsed(3_725), "01:02:05");
+        assert_eq!(format_elapsed(2 * 86_400 + 3_725), "2-01:02:05");
+    }
+
+    #[test]
+    fn a_hidden_command_line_falls_back_to_the_executable_then_the_name() {
+        assert_eq!(
+            command_line(&["a".into(), "b c".into()], None, "n"),
+            "a b c"
+        );
+        assert_eq!(
+            command_line(&[], Some(Path::new("/usr/bin/x")), "x"),
+            "/usr/bin/x"
+        );
+        assert_eq!(command_line(&[], None, "kworker"), "kworker");
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    #[test]
+    fn a_missing_container_cli_is_reported_as_not_found() {
+        let missing = std::env::temp_dir().join("shellune-no-such-docker-cli");
+        let cli = LocalContainerCli::with_program(ContainerEngine::Docker, &missing);
+        let result = runtime().block_on(cli.overview(Duration::from_secs(5)));
+        assert_eq!(
+            result,
+            Err(MonitorError::EngineNotFound {
+                preference: ContainerEnginePreference::Docker
+            })
+        );
+        let action = runtime().block_on(cli.run_action(
+            ContainerAction::Start,
+            "web",
+            Duration::from_secs(5),
+        ));
+        assert!(matches!(action, Err(MonitorError::EngineNotFound { .. })));
+    }
+
+    #[test]
+    fn container_terminal_commands_are_argv_without_a_shell_or_sudo() {
+        let cli =
+            LocalContainerCli::with_program(ContainerEngine::Podman, "/opt/podman/bin/podman");
+        let logs = cli.logs_command("web-1", 200, true).expect("logs");
+        assert_eq!(logs.program, PathBuf::from("/opt/podman/bin/podman"));
+        assert_eq!(logs.args, ["logs", "--tail", "200", "-f", "web-1"]);
+        let shell = cli.shell_command("web-1", None).expect("shell");
+        assert_eq!(shell.args[..3], ["exec", "-it", "web-1"]);
+        assert_eq!(shell.argv().len(), 1 + shell.args.len());
+        let builder = shell.to_command_builder();
+        assert_eq!(builder.get_argv().len(), 1 + shell.args.len());
+        assert!(!shell.args.iter().any(|arg| arg == "sudo"));
+        assert!(matches!(
+            cli.logs_command("web; rm -rf /", 10, false),
+            Err(MonitorError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cli.shell_command("web", Some("bash -i")),
+            Err(MonitorError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    fn fake_engine(name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory =
+            std::env::temp_dir().join(format!("shellune-sysmon-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_daemon_is_reported_as_unavailable() {
+        let program = fake_engine(
+            "daemon",
+            "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. \
+             Is the docker daemon running?' >&2; exit 1",
+        );
+        let cli = LocalContainerCli::with_program(ContainerEngine::Docker, &program);
+        let result = runtime().block_on(cli.overview(Duration::from_secs(5)));
+        assert!(
+            matches!(
+                result,
+                Err(MonitorError::DaemonUnavailable {
+                    engine: ContainerEngine::Docker,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        let _ = std::fs::remove_dir_all(program.parent().expect("dir"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_listings_are_parsed_and_a_slow_engine_times_out() {
+        let program = fake_engine(
+            "listing",
+            r#"case "$1" in
+ps) echo '{"ID":"abc123","Names":"web","Image":"nginx","State":"running","Status":"Up 1 hour","Ports":"80/tcp","RunningFor":"1 hour"}' ;;
+images) echo '{"ID":"sha1","Repository":"nginx","Tag":"latest","Size":"10MB","CreatedSince":"2 days"}' ;;
+network) echo 'not json' ;;
+volume) exit 3 ;;
+sleep) sleep 5 ;;
+esac"#,
+        );
+        let cli = LocalContainerCli::with_program(ContainerEngine::Docker, &program);
+        let overview = runtime()
+            .block_on(cli.overview(Duration::from_secs(5)))
+            .expect("overview");
+        assert_eq!(overview.engine, ContainerEngine::Docker);
+        assert_eq!(overview.privilege, ContainerPrivilege::CurrentUser);
+        assert_eq!(overview.containers.len(), 1);
+        assert_eq!(overview.containers[0].name, "web");
+        assert_eq!(overview.images.len(), 1);
+        assert!(overview.networks.is_empty());
+        assert!(overview.volumes.is_empty());
+
+        let slow = runtime().block_on(cli.run(&["sleep"], Duration::from_millis(200), 1024));
+        assert!(
+            matches!(&slow, Err(MonitorError::CommandFailed { detail }) if detail.contains("timed out")),
+            "{:?}",
+            slow.err()
+        );
+        let _ = std::fs::remove_dir_all(program.parent().expect("dir"));
+    }
+
+    #[test]
+    fn output_beyond_the_cap_is_cut_and_flagged() {
+        let data: &[u8] = b"0123456789";
+        let (kept, truncated) = runtime().block_on(read_capped(Some(data), 4));
+        assert_eq!(kept, b"0123");
+        assert!(truncated);
+        let (kept, truncated) = runtime().block_on(read_capped(Some(data), 64));
+        assert_eq!(kept, data);
+        assert!(!truncated);
+    }
+}

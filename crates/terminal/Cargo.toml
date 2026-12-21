@@ -15,13 +15,19 @@ regex = { workspace = true }
 smol_str = { version = "0.2.2", default-features = false }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+# `macros` for `tokio::join!`: the local container CLI reads stdout and stderr
+# together and runs its four listings at once (R2).
+tokio = { workspace = true, features = ["macros"] }
 # Kitty graphics (R10): the payload of an image command is base64, a PNG image is
 # decoded with the same png release the image crate already locks, and a payload
 # compressed with `o=z` is zlib, read with flate2's pure-Rust backend.
 base64 = "0.22.1"
 png = "0.18.1"
 flate2 = "1.1.10"
+# This-machine monitoring (R2): hostname, OS, CPU, memory, disks, network counters,
+# processes and users on macOS, Windows and Linux. The release is the one the
+# workspace already locks; only the parts the monitor reads are enabled.
+sysinfo = { version = "0.31.4", default-features = false, features = ["system", "disk", "network", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 # Shell discovery (R6) reads the WSL distributions under Lxss and Git for Windows'

@@ -756,35 +756,9 @@ impl ExecOutput {
     }
 }
 
-/// Failure returned by [`SharedSshTransport::exec_bounded`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExecError {
-    /// The underlying SSH transport was closed or dropped before completion.
-    ConnectionLost(String),
-    /// The server refused to open or execute the command channel.
-    Unavailable(String),
-    /// The command exceeded its timeout budget.
-    Timeout(Duration),
-    /// The caller cancelled the command before completion.
-    Cancelled,
-}
-
-impl std::fmt::Display for ExecError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ConnectionLost(reason) => write!(formatter, "SSH connection lost: {reason}"),
-            Self::Unavailable(reason) => write!(formatter, "remote exec unavailable: {reason}"),
-            Self::Timeout(duration) => write!(
-                formatter,
-                "remote command timed out after {} ms",
-                duration.as_millis()
-            ),
-            Self::Cancelled => write!(formatter, "remote command cancelled"),
-        }
-    }
-}
-
-impl std::error::Error for ExecError {}
+/// Failure returned by [`SharedSshTransport::exec_bounded`]; defined with the monitor
+/// domain types so local and SSH monitoring share one error vocabulary.
+pub use shellune_core::monitor::ExecError;
 
 /// Appends `data` into `target` while keeping `target.len() + other.len() <= max_bytes`.
 /// Returns `true` when `data` exceeded the remaining budget and had to be truncated.

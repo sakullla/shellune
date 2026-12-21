@@ -29,6 +29,7 @@ mod host;
 mod ids;
 pub mod io_budget;
 mod markdown;
+pub mod monitor;
 mod note;
 mod proxy;
 pub mod redact;
