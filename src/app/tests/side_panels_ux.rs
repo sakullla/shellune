@@ -518,6 +518,289 @@ async fn the_overwrite_question_is_answered_from_the_keyboard(cx: &mut TestAppCo
     }
 }
 
+/// Gives the keyboard to the editor's body.
+fn focus_body(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx);
+        });
+    });
+    redraw(vcx);
+}
+
+fn panel_drawn(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool {
+    vcx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test())
+}
+
+fn finding(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool {
+    vcx.update(|_window, app| view.read(app).notes_find_open_for_test())
+}
+
+fn dialog_open(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool {
+    vcx.update(|_window, app| view.read(app).tool_for_test().is_some())
+}
+
+fn leaving(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+) -> Option<crate::app::notes::LeaveEditor> {
+    redraw(vcx);
+    vcx.update(|_window, app| view.read(app).notes_leave_question_for_test())
+}
+
+fn list_has_keys(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool {
+    vcx.update(|window, app| view.read(app).notes_list_focused_for_test(window))
+}
+
+fn terminal_has_keys(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool {
+    vcx.update(|window, app| {
+        let view = view.read(app);
+        view.active_session()
+            .and_then(|id| view.pane_for_test(id))
+            .is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
+    })
+}
+
+/// The question before a draft is dropped, answered without a pointer beside the
+/// terminal, in full screen and in the notes dialog: it takes the keyboard on Keep
+/// editing, no key reaches the draft, and Discard goes on to the list, or from full
+/// screen to the terminal that Escape was leading to (R8, R9).
+#[gpui::test]
+async fn the_leave_question_is_answered_from_the_keyboard(cx: &mut TestAppContext) {
+    use crate::app::notes::LeaveEditor;
+
+    let dir = TempDir::new("side-notes-leave-keys");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let id = edit_first_note(vcx, &view);
+    for surface in ["side panel", "full screen", "dialog"] {
+        match surface {
+            "full screen" => {
+                click(vcx, "notes.detail.edit");
+                redraw(vcx);
+                click(vcx, "notes.side.expand");
+                redraw(vcx);
+                assert_eq!(destination_of(&view, vcx), Destination::Notes);
+            }
+            "dialog" => {
+                click(vcx, "nav.hosts");
+                vcx.update(|_window, app| {
+                    view.update(app, |view, cx| view.open_notes_dialog_for_test(cx));
+                });
+                vcx.run_until_parked();
+                redraw(vcx);
+                assert!(dialog_open(vcx, &view));
+                click(vcx, "notes.detail.edit");
+                redraw(vcx);
+            }
+            _ => {}
+        }
+        let to = if surface == "full screen" {
+            LeaveEditor::ToTerminal
+        } else {
+            LeaveEditor::ToList
+        };
+        type_body(vcx, &view, "mine");
+        focus_body(vcx, &view);
+
+        // Neither letters nor an Enter still held answer or reach the draft, and Tab
+        // stays on the two buttons.
+        stroke(vcx, "escape");
+        assert_eq!(leaving(vcx, &view), Some(to.clone()), "{surface}");
+        let enter = gpui::Keystroke::parse("enter").expect("a key");
+        vcx.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: true,
+        });
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+        for key in ["x", "backspace", "tab", "tab", "shift-tab", "shift-tab"] {
+            stroke(vcx, key);
+            assert_eq!(editing_field(vcx, &view), None, "{surface}: {key}");
+            assert_eq!(leaving(vcx, &view), Some(to.clone()), "{surface}: {key}");
+        }
+        for key in ["enter", "space", "escape"] {
+            if leaving(vcx, &view).is_none() {
+                stroke(vcx, "escape");
+            }
+            assert!(leaving(vcx, &view).is_some());
+            stroke(vcx, key);
+            assert_eq!(leaving(vcx, &view), None, "{surface}: {key} keeps");
+            assert_eq!(editing_field(vcx, &view), Some(2), "{surface}: {key}");
+            assert_eq!(editor_body(vcx, &view), "mine", "{surface}: {key}");
+        }
+
+        // With the find bar open the question is still what Escape answers first.
+        if surface != "dialog" {
+            press_key(vcx, "secondary-f");
+            redraw(vcx);
+            assert!(finding(vcx, &view), "{surface}");
+            click(vcx, "notes.editor.cancel");
+            assert_eq!(leaving(vcx, &view), Some(LeaveEditor::ToList));
+            assert_eq!(editing_field(vcx, &view), None);
+            stroke(vcx, "escape");
+            assert_eq!(leaving(vcx, &view), None, "{surface}");
+            assert!(finding(vcx, &view), "{surface}: still open");
+            assert_eq!(editing_field(vcx, &view), Some(2), "{surface}");
+            stroke(vcx, "escape");
+            assert!(!finding(vcx, &view), "{surface}");
+        }
+
+        stroke(vcx, "escape");
+        stroke(vcx, "tab");
+        stroke(vcx, "enter");
+        assert_eq!(editor_saved(vcx, &view), None, "{surface}: discarded");
+        assert_eq!(stored_body(&dir, id).as_deref(), Some("Run `uptime`."));
+        match surface {
+            "full screen" => {
+                assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+                assert!(panel_drawn(vcx, &view));
+                assert!(terminal_has_keys(vcx, &view));
+            }
+            _ => assert!(list_has_keys(vcx, &view), "{surface}"),
+        }
+        if surface == "dialog" {
+            stroke(vcx, "escape");
+            assert!(!dialog_open(vcx, &view), "then Escape closes the dialog");
+        }
+    }
+}
+
+/// The question asked by a way out that is not Escape - another tab, another page, a
+/// close button - and discarding from it, all without a pointer: the keyboard ends up
+/// where the person was going (R9).
+#[gpui::test]
+async fn switching_away_from_a_draft_is_answered_from_the_keyboard(cx: &mut TestAppContext) {
+    use crate::app::notes::LeaveEditor;
+
+    let dir = TempDir::new("side-notes-switch-keys");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let first = vcx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a session");
+    let second = vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"$ ", Some(window), cx)
+        })
+    });
+    vcx.run_until_parked();
+    show_remote_terminal(vcx, &view, first);
+    edit_first_note(vcx, &view);
+    type_body(vcx, &view, "mine");
+    focus_body(vcx, &view);
+    let active =
+        |vcx: &mut VisualTestContext| vcx.update(|_window, app| view.read(app).active_session());
+
+    let switch = |vcx: &mut VisualTestContext| {
+        vcx.dispatch_action(crate::app::actions::NextTab);
+        vcx.run_until_parked();
+        assert_eq!(
+            leaving(vcx, &view),
+            Some(LeaveEditor::ActivateSession(second))
+        );
+        assert_eq!(editing_field(vcx, &view), None, "off the draft");
+    };
+    switch(vcx);
+    stroke(vcx, "enter");
+    assert_eq!(leaving(vcx, &view), None);
+    assert_eq!(active(vcx), Some(first));
+    assert_eq!(editing_field(vcx, &view), Some(2));
+    assert_eq!(editor_body(vcx, &view), "mine");
+    switch(vcx);
+    stroke(vcx, "shift-tab");
+    stroke(vcx, "space");
+    assert_eq!(editor_saved(vcx, &view), None);
+    assert_eq!(active(vcx), Some(second));
+    assert!(terminal_has_keys(vcx, &view));
+
+    // Another page.
+    show_remote_terminal(vcx, &view, first);
+    if !panel_drawn(vcx, &view) {
+        open_notes(vcx);
+    }
+    click(vcx, "notes.detail.edit");
+    type_body(vcx, &view, "mine");
+    focus_body(vcx, &view);
+    for answer in ["escape", "discard"] {
+        vcx.dispatch_action(crate::app::actions::GoToHosts);
+        vcx.run_until_parked();
+        assert_eq!(
+            leaving(vcx, &view),
+            Some(LeaveEditor::Destination(Destination::Hosts))
+        );
+        if answer == "escape" {
+            stroke(vcx, "escape");
+            assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+            assert_eq!(editing_field(vcx, &view), Some(2));
+        } else {
+            stroke(vcx, "tab");
+            stroke(vcx, "enter");
+            assert_eq!(destination_of(&view, vcx), Destination::Hosts);
+            assert_eq!(editor_saved(vcx, &view), None);
+        }
+    }
+
+    // The shortcut that closes the panel, back to the terminal.
+    show_remote_terminal(vcx, &view, first);
+    if !panel_drawn(vcx, &view) {
+        open_notes(vcx);
+    }
+    click(vcx, "notes.detail.edit");
+    type_body(vcx, &view, "mine");
+    open_notes(vcx);
+    assert_eq!(leaving(vcx, &view), Some(LeaveEditor::CloseSidePanel));
+    assert_eq!(editing_field(vcx, &view), None);
+    stroke(vcx, "tab");
+    stroke(vcx, "enter");
+    assert!(!panel_drawn(vcx, &view));
+    assert!(terminal_has_keys(vcx, &view));
+}
+
+/// One question giving way to the other keeps the keyboard on Keep editing, and only
+/// the last one's answer gives it back; a draft left by a deletion elsewhere can be
+/// dropped from the keyboard too (R7, R9).
+#[gpui::test]
+async fn the_notes_questions_follow_each_other_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-two-questions");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let id = edit_first_note(vcx, &view);
+    type_body(vcx, &view, "mine");
+    append_from_ai(vcx, &view, id, "THEIRS");
+    focus_body(vcx, &view);
+    let overwriting = |vcx: &mut VisualTestContext| {
+        redraw(vcx);
+        vcx.update(|_window, app| view.read(app).notes_asks_overwrite_for_test())
+    };
+    // Save asks; the keyboard moves on to Keep mine; then leaving asks instead.
+    stroke(vcx, "secondary-s");
+    stroke(vcx, "tab");
+    assert!(overwriting(vcx));
+    vcx.dispatch_action(crate::app::actions::GoToHosts);
+    vcx.run_until_parked();
+    assert!(leaving(vcx, &view).is_some() && !overwriting(vcx));
+    assert_eq!(editing_field(vcx, &view), None);
+    // And the other way round: Save while leaving asks.
+    stroke(vcx, "tab");
+    stroke(vcx, "secondary-s");
+    assert!(leaving(vcx, &view).is_none() && overwriting(vcx));
+    assert_eq!(editing_field(vcx, &view), None);
+    stroke(vcx, "enter");
+    assert!(!overwriting(vcx), "Enter was on Keep editing");
+    assert_eq!(leaving(vcx, &view), None);
+    assert_eq!(editing_field(vcx, &view), Some(2));
+    assert_eq!(editor_body(vcx, &view), "mine");
+    assert!(stored_body(&dir, id).expect("stored").contains("THEIRS"));
+
+    change_elsewhere(vcx, &view, &dir, |book| {
+        book.remove(id).expect("removed");
+    });
+    stroke(vcx, "escape");
+    assert!(leaving(vcx, &view).is_some());
+    stroke(vcx, "tab");
+    stroke(vcx, "enter");
+    assert_eq!(editor_saved(vcx, &view), None, "dropped");
+    assert_eq!(stored_body(&dir, id), None);
+    assert!(list_has_keys(vcx, &view));
+}
+
 /// The editor's own keys, and the controls around it that can be reached: a note deleted
 /// elsewhere is saved again with the shortcut, Escape asks and takes the question back,
 /// and Shift+Tab from the title goes to the buttons above the editor (R9).
@@ -910,6 +1193,13 @@ async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut T
                 for selector in ["notes.editor.changed_elsewhere", "notes.editor.save"] {
                     fits(vcx, "notes.side_panel", &[selector], &what);
                 }
+                click(vcx, "notes.editor.cancel");
+                redraw(vcx);
+                for selector in ["notes.discard.confirm", "notes.discard.keep"] {
+                    fits(vcx, "notes.side_panel", &[selector], &what);
+                }
+                click(vcx, "notes.discard.keep");
+                redraw(vcx);
                 click(vcx, "notes.editor.save");
                 redraw(vcx);
                 for selector in [

@@ -25271,9 +25271,10 @@ impl ShelluneView {
     /// Gives the keyboard to the notes on the next frame: the editor's title, or the
     /// question it asks, while a note is edited, else the list.
     fn focus_notes_panel(&mut self) {
+        let asks = self.notes_question().is_some();
         if let Some(editor) = self.notes_panel.editor.as_mut() {
-            if editor.confirm_overwrite {
-                editor.overwrite_focus_pending = true;
+            if asks {
+                editor.focus_question();
             } else {
                 self.focus_note_title_pending = true;
             }

@@ -1199,12 +1199,15 @@ async fn escape_from_the_full_screen_notes_asks_about_an_unsaved_note(cx: &mut T
         assert_eq!(destination_of(&view, vcx), Destination::Notes);
         assert_eq!(editor(vcx).as_deref(), Some("Changed and not saved"));
     }
+    // Tab to Discard and Enter, pressed and let go: on to the terminal.
     escape(vcx);
-    click(vcx, "notes.discard.confirm");
+    press_key(vcx, "tab");
+    press_key(vcx, "enter");
+    let keystroke = gpui::Keystroke::parse("enter").expect("a key");
+    vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+    vcx.run_until_parked();
     redraw(vcx);
     assert_eq!(editor(vcx), None);
-    assert_eq!(destination_of(&view, vcx), Destination::Notes);
-    escape(vcx);
     assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
     assert!(vcx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
     assert!(terminal_has_keys(vcx, &view, id));

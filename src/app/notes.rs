@@ -908,6 +908,8 @@ impl EditorSnapshot {
 pub enum LeaveEditor {
     /// Back to the notes list and the note's detail.
     ToList,
+    /// Back to the terminal, as Escape on the full-screen notes asks.
+    ToTerminal,
     /// Close the notes dialog.
     CloseTool,
     /// Close the session's notes side panel.
@@ -956,6 +958,48 @@ pub enum NotesEntry {
     SidePanel,
 }
 
+/// What the note editor asks in its footer, one question at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteQuestion {
+    /// Whether to drop the unsaved draft on the way out.
+    Leave,
+    /// Which version to keep of a note that was changed elsewhere.
+    Overwrite,
+}
+
+impl NoteQuestion {
+    /// The answers in the order of their buttons.
+    #[must_use]
+    pub const fn answers(self) -> &'static [NoteAnswer] {
+        match self {
+            Self::Leave => &[NoteAnswer::Discard, NoteAnswer::KeepEditing],
+            Self::Overwrite => &[
+                NoteAnswer::KeepMine,
+                NoteAnswer::LoadLatest,
+                NoteAnswer::KeepEditing,
+            ],
+        }
+    }
+}
+
+/// A button of a [`NoteQuestion`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteAnswer {
+    /// Back to the draft: the answer of both questions that changes nothing.
+    KeepEditing,
+    /// Drop the draft and go where was asked.
+    Discard,
+    /// Save the draft over the other version.
+    KeepMine,
+    /// Replace the draft with the other version.
+    LoadLatest,
+}
+
+impl NoteAnswer {
+    /// How many answers there are, each with its own place in the keyboard's way.
+    pub const COUNT: usize = 4;
+}
+
 /// Draft editor state for creating or editing a Runbook note.
 pub struct NoteEditor {
     /// Note being edited, or `None` when creating a new note.
@@ -997,13 +1041,13 @@ pub struct NoteEditor {
     pub removed_elsewhere: bool,
     /// A save waits for a choice between this draft and a change made elsewhere.
     pub confirm_overwrite: bool,
-    /// The keyboard on that choice: "Keep mine", "Load latest" and "Keep editing".
-    pub overwrite_focus: [FocusHandle; 3],
-    /// The question was just asked and takes the keyboard on the next frame.
-    pub overwrite_focus_pending: bool,
+    /// The keyboard on the buttons of the editor's questions, by [`NoteAnswer`].
+    pub question_focus: [FocusHandle; NoteAnswer::COUNT],
+    /// A question was just asked and takes the keyboard on the next frame.
+    pub question_focus_pending: bool,
     /// The button of the question Enter or Space went down on. Its release answers; the
-    /// release of the Cmd/Ctrl+Enter that asked does not.
-    pub overwrite_pressed: Option<usize>,
+    /// release of the key that asked does not.
+    pub question_pressed: Option<NoteAnswer>,
     /// The field that last had the keyboard, which gets it back after the question.
     pub last_field: Option<FocusHandle>,
     /// True for pre-filled unsaved drafts (AI handoff, terminal capture, `.md` import)
@@ -1019,6 +1063,12 @@ pub struct NoteEditor {
 }
 
 impl NoteEditor {
+    /// Has the question that was just asked take the keyboard on the next frame.
+    pub fn focus_question(&mut self) {
+        self.question_focus_pending = true;
+        self.question_pressed = None;
+    }
+
     /// Effective tag list combining committed tag chips and any uncommitted text in the
     /// tag input box, preserving order and deduplicating case-insensitively.
     #[must_use]
