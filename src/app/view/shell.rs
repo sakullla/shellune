@@ -256,7 +256,9 @@ impl ShelluneView {
     /// Whether the hosts home is what the content area shows.
     pub(super) fn home_is_shown(&self) -> bool {
         match self.workspace.destination() {
-            Destination::Settings | Destination::Ai | Destination::Notes => false,
+            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor => {
+                false
+            }
             Destination::LocalShells => !self.shows_terminal(Destination::LocalShells),
             _ => true,
         }
@@ -269,7 +271,7 @@ impl ShelluneView {
         let destination = self.workspace.destination();
         !matches!(
             destination,
-            Destination::Settings | Destination::Ai | Destination::Notes
+            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor
         ) && !self.shows_terminal(destination)
     }
 
@@ -290,7 +292,7 @@ impl ShelluneView {
         let open_below = self.home_page_shown()
             || matches!(
                 destination,
-                Destination::Settings | Destination::Ai | Destination::Notes
+                Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor
             );
         div()
             .relative()

@@ -2920,7 +2920,27 @@ fn show_monitor_side(
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
     show_terminal(view, window, cx)?;
-    view.capture_monitor_state(crate::app::monitor::MonitorTab::Resources, cx)
+    view.capture_monitor_state(crate::app::monitor::MonitorTab::Resources, false, cx)
+}
+
+/// Shows the same Monitor expanded to the whole window (R8).
+fn show_monitor_fullscreen(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_monitor_state(crate::app::monitor::MonitorTab::Resources, true, cx)
+}
+
+/// Shows the expanded Monitor on its Processes tab, with the columns only it has (R8).
+fn show_monitor_fullscreen_processes(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_monitor_state(crate::app::monitor::MonitorTab::Processes, true, cx)
 }
 
 /// Shows the terminal with this machine's Monitor on its Processes tab, a row open (ADR-3).
@@ -2930,7 +2950,7 @@ fn show_monitor_local(
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
     show_terminal(view, window, cx)?;
-    view.capture_monitor_state(crate::app::monitor::MonitorTab::Processes, cx)
+    view.capture_monitor_state(crate::app::monitor::MonitorTab::Processes, false, cx)
 }
 
 fn show_mcp_settings(
@@ -5999,7 +6019,9 @@ pub const SCENARIOS: &[Scenario] = &[
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_monitor_side,
-        ready: |view, _cx| view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources),
+        ready: |view, _cx| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, false)
+        },
     },
     Scenario {
         id: "monitor-local",
@@ -6010,7 +6032,48 @@ pub const SCENARIOS: &[Scenario] = &[
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_monitor_local,
-        ready: |view, _cx| view.capture_monitor_ready(crate::app::monitor::MonitorTab::Processes),
+        ready: |view, _cx| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Processes, false)
+        },
+    },
+    Scenario {
+        id: "monitor-fullscreen",
+        title: "监控 · 全屏（资源）",
+        category: Category::Terminal,
+        fixture: "the monitor-side fixture expanded to the whole window; polling frozen",
+        evidence: "shows the resource cards in two columns, the folded host facts and the dock-back control; nothing of this machine was sampled",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_monitor_fullscreen,
+        ready: |view, _cx| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, true)
+        },
+    },
+    Scenario {
+        id: "monitor-fullscreen-processes",
+        title: "监控 · 全屏（进程）",
+        category: Category::Terminal,
+        fixture: "the monitor-local fixture expanded to the whole window; polling frozen",
+        evidence: "shows the process table with its command line, state and run time columns; no process was signalled",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_monitor_fullscreen_processes,
+        ready: |view, _cx| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Processes, true)
+        },
+    },
+    Scenario {
+        id: "monitor-fullscreen-narrow",
+        title: "监控 · 全屏（窄窗口大字号）",
+        category: Category::Terminal,
+        fixture: "the monitor-fullscreen fixture at 720×480 and 115% text",
+        evidence: "shows the full-screen Monitor in one column inside the smallest window; polling frozen",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_monitor_fullscreen,
+        ready: |view, _cx| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, true)
+        },
     },
     Scenario {
         id: "monitor-side-narrow",
@@ -6021,7 +6084,9 @@ pub const SCENARIOS: &[Scenario] = &[
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_monitor_side,
-        ready: |view, _cx| view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources),
+        ready: |view, _cx| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, false)
+        },
     },
     Scenario {
         id: "mcp-configuration-narrow",
@@ -7631,6 +7696,8 @@ mod ai_mcp_notes_registry_tests {
             "settings-terminal-fonts",
             "monitor-side",
             "monitor-local",
+            "monitor-fullscreen",
+            "monitor-fullscreen-processes",
         ];
         for id in expected {
             let scenario = SCENARIOS
@@ -7657,6 +7724,7 @@ mod ai_mcp_notes_registry_tests {
             "notes-side-narrow",
             "settings-narrow",
             "monitor-side-narrow",
+            "monitor-fullscreen-narrow",
         ];
         for id in narrow {
             let scenario = SCENARIOS

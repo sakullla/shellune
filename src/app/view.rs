@@ -13,8 +13,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render, SharedString,
-    Stateful, UniformListScrollHandle, Window, div, px,
+    Context, Div, Entity, EntityInputHandler, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    Render, SharedString, Stateful, UniformListScrollHandle, Window, div, px,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -9561,10 +9561,17 @@ impl ShelluneView {
         if matches!(why, ResourceEnd::Closed | ResourceEnd::Restarted) {
             self.notes_panel.clear_session_state(id);
             self.ai_on_session_closed(id, cx);
+        }
+        if why == ResourceEnd::Closed {
             self.monitor.remove(id);
         } else if let Some(state) = self.monitor.get_mut(id) {
+            // The last data stays readable while the session is away, and through a
+            // reconnect of the same tab, with the sub-page and filters it was left on.
             state.cancel_in_flight();
             state.pending_confirm = None;
+            if why == ResourceEnd::Restarted {
+                state.begin_restart(shellune_core::monitor::now_unix_ms());
+            }
         }
         if self.monitor.poll_timer_session == Some(id) {
             self.monitor.poll_timer_generation = self.monitor.poll_timer_generation.wrapping_add(1);
@@ -12347,6 +12354,7 @@ impl ShelluneView {
             }
             Destination::Ai if !self.ai_enabled => return,
             Destination::Notes if !self.notes_enabled => return,
+            Destination::Monitor if !self.monitor_can_fill_window() => return,
             Destination::Sessions => Destination::LocalShells,
             other => other,
         };
@@ -12360,14 +12368,20 @@ impl ShelluneView {
             self.focus_mode = false;
             self.sync_panes_focus_mode(cx);
         }
-        if matches!(destination, Destination::Ai | Destination::Notes) {
+        if matches!(
+            destination,
+            Destination::Ai | Destination::Notes | Destination::Monitor
+        ) {
             self.tool = None;
             self.remember_tool_focus_pending = false;
             self.drop_ai_pickers();
         }
         self.workspace.select(destination);
         self.stop_inactive_line_senders(cx);
-        self.monitor_sync_polling(true, cx);
+        if destination == Destination::Monitor {
+            self.monitor_enter_fullscreen(cx);
+        }
+        self.monitor_follow_surface(cx);
         self.workspace.set_context(match destination {
             Destination::Hosts => shellune_core::PanelSection::Hosts,
             Destination::Transfers => shellune_core::PanelSection::Transfers,
@@ -12417,6 +12431,7 @@ impl ShelluneView {
         match destination {
             Destination::Ai if !self.ai_enabled => return,
             Destination::Notes if !self.notes_enabled => return,
+            Destination::Monitor if !self.monitor_can_fill_window() => return,
             _ => {}
         }
         if self.workspace.destination() == Destination::Settings
@@ -12450,7 +12465,10 @@ impl ShelluneView {
         }
         self.workspace.select(destination);
         self.stop_inactive_line_senders(cx);
-        self.monitor_sync_polling(true, cx);
+        if destination == Destination::Monitor {
+            self.monitor_enter_fullscreen(cx);
+        }
+        self.monitor_follow_surface(cx);
         self.workspace
             .set_context(shellune_core::PanelSection::None);
         match destination {
@@ -20930,7 +20948,8 @@ impl ShelluneView {
             | Destination::Forwards
             | Destination::Settings
             | Destination::Ai
-            | Destination::Notes => self.workspace.item_count(destination),
+            | Destination::Notes
+            | Destination::Monitor => self.workspace.item_count(destination),
         }
     }
 
@@ -21998,6 +22017,11 @@ impl ShelluneView {
             self.mcp_leave_banner(window, cx);
             return true;
         }
+        if !self.shows_terminal(self.workspace.destination()) {
+            // No terminal is drawn, so its menus, find bars and banner are not layers
+            // Escape could be meant for.
+            return self.dismiss_window_overlay(window, cx) || self.dismiss_latest_toast(cx);
+        }
         self.dismiss_window_overlay(window, cx)
             || self.dismiss_pane_overlay(window, cx)
             || self.escape_inband(window, cx)
@@ -22355,6 +22379,9 @@ impl ShelluneView {
         {
             return true;
         }
+        if self.monitor_fullscreen_drawn() && self.monitor_handle_escape_layer(cx) {
+            return true;
+        }
         // Docked AI/Notes side-panel layers sit below floating session/tab menus:
         // cancel inline confirmations, step out of an editor draft, then close the panel
         // when keyboard focus is not in the terminal (or on narrow full-width fallback) (R2).
@@ -22392,11 +22419,7 @@ impl ShelluneView {
                     return true;
                 }
                 SessionSidePanel::Monitor if self.monitor_side_panel_drawn() => {
-                    if let Some(id) = self.active
-                        && let Some(state) = self.monitor.get_mut(id)
-                        && state.pending_confirm.take().is_some()
-                    {
-                        cx.notify();
+                    if self.monitor_handle_escape_layer(cx) {
                         return true;
                     }
                     self.close_side_panel(cx);
@@ -22407,7 +22430,8 @@ impl ShelluneView {
         }
         // A file view's question is inline rather than floating, so it is the last
         // thing Escape closes: the column it asked about takes the keys back (R4).
-        if self.files_dialog.is_some() {
+        let terminal_shown = self.shows_terminal(self.workspace.destination());
+        if terminal_shown && self.files_dialog.is_some() {
             self.files_cancel_change(cx);
             return true;
         }
@@ -22416,7 +22440,10 @@ impl ShelluneView {
         // touches the pointer would be left in it (R4).
         // A focused non-empty filter inside the file view clears its own phrase first
         // before Escape closes the whole file view.
-        if let Some(id) = self.active.filter(|id| self.files.is_open(*id)) {
+        if let Some(id) = self
+            .active
+            .filter(|id| terminal_shown && self.files.is_open(*id))
+        {
             if self.files.search(id).is_some()
                 && self
                     .files_keyboard_stop(window, cx)
@@ -23603,6 +23630,7 @@ impl ShelluneView {
                     Destination::Settings => copy::ux().settings_title,
                     Destination::Ai => copy::shared().nav_ai,
                     Destination::Notes => copy::shared().nav_notes,
+                    Destination::Monitor => destination.label(strings),
                 },
                 match destination {
                     Destination::LocalShells => strings.empty_local_body,
@@ -23613,6 +23641,7 @@ impl ShelluneView {
                     Destination::Settings => copy::ux().settings_summary,
                     Destination::Ai => copy::shared().nav_ai_summary,
                     Destination::Notes => copy::shared().nav_notes_summary,
+                    Destination::Monitor => destination.summary(strings),
                 },
                 None,
                 metrics,
@@ -23635,7 +23664,9 @@ impl ShelluneView {
             Destination::Sessions => self.session_rows(list, cx),
             Destination::Transfers => self.transfer_rows(list, cx),
             Destination::Forwards => self.forward_rows(list, cx),
-            Destination::Settings | Destination::Ai | Destination::Notes => list,
+            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor => {
+                list
+            }
         }
     }
 
@@ -23779,7 +23810,7 @@ impl ShelluneView {
     pub(super) fn home_shown(&self) -> bool {
         let destination = self.workspace.destination();
         match destination {
-            Destination::Settings => false,
+            Destination::Settings | Destination::Monitor => false,
             Destination::Ai if self.ai_enabled => false,
             Destination::Notes if self.notes_enabled => false,
             _ => !self.shows_terminal(destination),
@@ -23837,6 +23868,17 @@ impl ShelluneView {
                 .min_h_0()
                 .bg(theme::swatch(palette::CHROME))
                 .child(self.notes_fullscreen_page(window, cx));
+        }
+        if destination == Destination::Monitor {
+            return div()
+                .id("monitor.frame")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme::swatch(palette::CHROME))
+                .child(self.monitor_fullscreen_page(cx));
         }
         if self.shows_terminal(destination) {
             return div()
@@ -24678,8 +24720,8 @@ impl ShelluneView {
         self.active.is_some() && self.workspace.layout().active_tab().is_some()
     }
 
-    /// Expands the active terminal side panel (`Ai` or `Notes`) into its full-screen workspace
-    /// while preserving all live state, drafts, and chips zero-copy (R1).
+    /// Expands the active terminal side panel (`Ai`, `Notes` or `Monitor`) into its
+    /// full-screen workspace while preserving all live state, drafts, and chips zero-copy (R1).
     pub(super) fn expand_side_panel_to_fullscreen(
         &mut self,
         tab: SessionSidePanel,
@@ -24692,13 +24734,13 @@ impl ShelluneView {
                 Destination::Ai
             }
             SessionSidePanel::Notes => Destination::Notes,
-            SessionSidePanel::Monitor => return,
+            SessionSidePanel::Monitor => Destination::Monitor,
         };
         self.select(target, window, cx);
     }
 
-    /// Docks a full-screen AI or Notes workspace back into the active terminal's right side
-    /// panel, preserving live conversation/note/editor state zero-copy (R1).
+    /// Docks a full-screen AI, Notes or Monitor workspace back into the active terminal's
+    /// right side panel, preserving live conversation/note/editor state zero-copy (R1).
     pub(super) fn dock_fullscreen_to_side_panel(
         &mut self,
         tab: SessionSidePanel,
@@ -24734,15 +24776,78 @@ impl ShelluneView {
                     self.notes_panel.list_focus_pending = true;
                 }
             }
-            SessionSidePanel::Monitor => self.monitor_prepare_for_display(cx),
+            // The sampling goes on as it is: `select` follows the surface (R8).
+            SessionSidePanel::Monitor => self.monitor_prepare_fields(cx),
         }
         self.select(Destination::LocalShells, window, cx);
+    }
+
+    /// Escape on the full-screen AI, Notes or Monitor with nothing left to close: docks
+    /// the page back beside the terminal and gives the terminal the keyboard (R8).
+    ///
+    /// Stays when there is no session to go back to, while a dialog is up, and while an
+    /// input method is composing. A window too narrow to draw a panel beside the
+    /// terminal shows the terminal alone, or the panel would cover it.
+    fn escape_fullscreen_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let panel = match self.workspace.destination() {
+            Destination::Ai if self.ai_enabled => SessionSidePanel::Ai,
+            Destination::Notes if self.notes_enabled => SessionSidePanel::Notes,
+            Destination::Monitor => SessionSidePanel::Monitor,
+            _ => return false,
+        };
+        if !self.can_dock_to_side_panel()
+            || self.palette.is_some()
+            || self.has_blocking_modal(cx)
+            || self.fullscreen_input_composing(window, cx)
+        {
+            return false;
+        }
+        if panel == SessionSidePanel::Ai {
+            self.ai_keep_conversation_for_dock();
+        }
+        self.dock_fullscreen_to_side_panel(panel, window, cx);
+        if self.workspace.destination() != Destination::LocalShells {
+            return true;
+        }
+        if !self.side_panel_dock_capable() {
+            self.session_side_panel = None;
+            self.monitor_follow_surface(cx);
+        }
+        // Docking by its button leaves the keyboard in the panel; Escape goes back to
+        // the terminal.
+        self.focus_ai_prompt_pending = false;
+        self.notes_panel.list_focus_pending = false;
+        self.pane_focus_pending = self.active;
+        cx.notify();
+        true
+    }
+
+    /// Whether an input method is composing in a field of a full-screen page: Escape
+    /// then cancels the composition and must not leave the page (R8).
+    fn fullscreen_input_composing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let fields = [
+            self.ai_panel.sidebar_search.clone(),
+            self.notes_panel.search.clone(),
+            self.monitor_process_filter_field.clone(),
+            self.monitor_container_filter_field.clone(),
+        ];
+        fields.into_iter().flatten().any(|field| {
+            field.update(cx, |field, cx| {
+                field.focus_handle().is_focused(window)
+                    && field.marked_text_range(window, cx).is_some()
+            })
+        }) || self.ai_panel.prompt.clone().is_some_and(|area| {
+            area.update(cx, |area, cx| {
+                area.focus_handle().is_focused(window)
+                    && area.marked_text_range(window, cx).is_some()
+            })
+        })
     }
 
     /// The AI/Notes side panel's header: the AI | Notes tabs (a single title when only one
     /// module is available), Expand to full screen, then Close. The tab shown does nothing
     /// when clicked; another switches to its module as it was left (ADR-1). Monitor is not
-    /// a tab here: it has its own header (`monitor_panel_header`, R1).
+    /// a tab here: it fills the same row with its own title (`monitor_panel_header`, R1).
     pub(super) fn side_panel_header(
         &self,
         active: SessionSidePanel,
@@ -24755,7 +24860,7 @@ impl ShelluneView {
         let shared = copy::shared_for(locale);
         let tab_count = usize::from(self.ai_enabled) + usize::from(self.notes_enabled);
 
-        let leading: gpui::AnyElement = if tab_count >= 2 {
+        let leading: gpui::AnyElement = if active != SessionSidePanel::Monitor && tab_count >= 2 {
             let ai_active = active == SessionSidePanel::Ai;
             let notes_active = active == SessionSidePanel::Notes;
 
@@ -24959,11 +25064,26 @@ impl ShelluneView {
                 .into_any_element()
         };
 
+        self.side_panel_header_row(active, leading, None, cx)
+    }
+
+    /// The one row the AI, Notes and Monitor side panels share: what the panel is, its
+    /// own action when it has one, Expand to full screen, then Close (R7).
+    pub(super) fn side_panel_header_row(
+        &self,
+        active: SessionSidePanel,
+        leading: gpui::AnyElement,
+        action: Option<gpui::AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let shared = copy::shared_for(self.workspace.locale());
         let (expand_id, close_id) = match active {
-            SessionSidePanel::Ai => (Some("ai.side.expand"), "ai.side.close"),
-            SessionSidePanel::Notes => (Some("notes.side.expand"), "notes.side.close"),
-            SessionSidePanel::Monitor => (None, "monitor.side.close"),
+            SessionSidePanel::Ai => ("ai.side.expand", "ai.side.close"),
+            SessionSidePanel::Notes => ("notes.side.expand", "notes.side.close"),
+            SessionSidePanel::Monitor => ("monitor.side.expand", "monitor.side.close"),
         };
+        let by_keyboard = active == SessionSidePanel::Monitor;
 
         div()
             .flex()
@@ -24976,23 +25096,24 @@ impl ShelluneView {
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "side_panel.header".to_owned())
             .child(leading)
-            .when_some(expand_id, |header, expand_id| {
-                header.child(
-                    components::icon_only_button(Icon::Maximize, metrics)
-                        .flex_none()
-                        .id(expand_id)
-                        .debug_selector(move || expand_id.to_owned())
-                        .tooltip(components::tooltip(shared.expand_fullscreen))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.expand_side_panel_to_fullscreen(active, window, cx);
-                        })),
-                )
-            })
+            .children(action)
+            .child(
+                components::icon_only_button(Icon::Maximize, metrics)
+                    .flex_none()
+                    .id(expand_id)
+                    .debug_selector(move || expand_id.to_owned())
+                    .when(by_keyboard, |button| self.monitor_stop(button))
+                    .tooltip(components::tooltip(shared.expand_fullscreen))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.expand_side_panel_to_fullscreen(active, window, cx);
+                    })),
+            )
             .child(
                 components::icon_only_button(Icon::Close, metrics)
                     .flex_none()
                     .id(close_id)
                     .debug_selector(move || close_id.to_owned())
+                    .when(by_keyboard, |button| self.monitor_stop(button))
                     .tooltip(components::tooltip(shared.close_panel))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.close_side_panel(cx);
@@ -25490,7 +25611,7 @@ impl ShelluneView {
             }
             self.watch_files(cx);
         }
-        self.monitor_sync_polling(true, cx);
+        self.monitor_follow_surface(cx);
         cx.notify();
     }
 
@@ -34459,6 +34580,9 @@ impl ShelluneView {
             Destination::Notes if self.notes_enabled => {
                 Some(std::borrow::Cow::Borrowed(copy::notes_for(locale).title))
             }
+            Destination::Monitor => Some(std::borrow::Cow::Borrowed(
+                copy::monitor_ux::monitor_ux_for(locale).panel_title,
+            )),
             destination => self
                 .active
                 .filter(|_| self.shows_terminal(destination))
@@ -35982,6 +36106,7 @@ impl Render for ShelluneView {
         // this frame is laid out, so no key is spent on a control nobody sees.
         self.mcp_settle_banner_focus(window, cx);
         self.sync_preferences_on_render(cx);
+        self.monitor_settle_fullscreen(cx);
         self.monitor_reconcile_on_render(window, cx);
         if let Some(adjust) = self.transfer_scroll_tracker.pending_center_adjust.take() {
             let handle = self.transfer_inspection.center_scroll.clone();
@@ -36606,6 +36731,15 @@ impl Render for ShelluneView {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Nothing floating and no field wanted this Escape: a full-screen AI,
+                // Notes or Monitor page returns to its terminal (R8).
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers.number_of_modifiers() == 0
+                    && this.escape_fullscreen_page(window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 // Bubble-phase Cmd/Ctrl+C for the shared partial selection (R3, R4): runs
                 // ONLY when no focused TextField/TextArea consumed the shortcut (e.g. a
                 // field with its own selection or a masked password field), the selection
@@ -36726,6 +36860,15 @@ impl Render for ShelluneView {
                 if !this.dismiss_escape_layers(window, cx) {
                     this.workspace.dismiss_notice();
                     cx.notify();
+                    // On a full-screen page the key goes on: first to the focused
+                    // field, for its menu or selection, then to the page's way back
+                    // to the terminal (R8).
+                    if matches!(
+                        this.workspace.destination(),
+                        Destination::Ai | Destination::Notes | Destination::Monitor
+                    ) {
+                        cx.propagate();
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &NewLocalShell, window, cx| {
@@ -36858,12 +37001,10 @@ impl Render for ShelluneView {
                 this.ai_attach_active_selection(cx);
             }))
             .on_action(
-                cx.listener(|this, _: &keymap::MonitorTogglePanel, _window, cx| {
-                    if !this.monitor_available_for_active() || !this.side_panel_context() {
+                cx.listener(|this, _: &keymap::MonitorTogglePanel, window, cx| {
+                    if !this.toggle_monitor(window, cx) {
                         cx.propagate();
-                        return;
                     }
-                    this.toggle_side_panel_tab(SessionSidePanel::Monitor, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &NotesTogglePanel, window, cx| {
@@ -38457,6 +38598,7 @@ fn destination_icon(destination: Destination) -> Icon {
         Destination::Settings => Icon::Settings,
         Destination::Ai => Icon::Sparkle,
         Destination::Notes => Icon::File,
+        Destination::Monitor => Icon::Monitor,
     }
 }
 

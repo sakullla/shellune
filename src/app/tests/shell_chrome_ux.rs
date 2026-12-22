@@ -1814,7 +1814,7 @@ async fn forward_picker_keeps_twin_endpoints_readable_after_long_jumps(cx: &mut 
     assert!(bounds_of(cx, "forwards.preview.route").size.height > px(22.0));
 }
 
-/// On-demand SSH Monitor side panel: Resources (Overview + Trends with missing-sample gaps,
+/// On-demand SSH Monitor side panel: Resources (one page of cards with inline trends,
 /// disk & network selectors), Processes (sort + expand + KILL confirmation & cancel),
 /// Containers (engine/privilege switches + Remove confirmation & cancel), and hidden on
 /// non-SSH sessions across both regular and narrow windows (R1, R2, R9, R10).
@@ -1834,7 +1834,7 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     redraw(vcx);
 
     // Open Monitor from the bar. It has its own header: no AI/Notes
-    // segments, no full screen, the SSH host as its target (R1).
+    // segments, the SSH host as its target, and Expand and Close like theirs (R1, R7, R8).
     click(vcx, "session.monitor");
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
@@ -1844,7 +1844,8 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     assert!(vcx.debug_bounds("side_panel.segmented").is_none());
     assert!(vcx.debug_bounds("side.segment.monitor").is_none());
     assert!(vcx.debug_bounds("side.switch_monitor").is_none());
-    assert!(vcx.debug_bounds("monitor.side.expand").is_none());
+    assert!(vcx.debug_bounds("monitor.side.expand").is_some());
+    assert!(vcx.debug_bounds("monitor.side.close").is_some());
 
     // Seed deterministic resource, process, and container snapshots into the monitor state.
     vcx.update(|_window, app| {
@@ -1973,15 +1974,15 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     });
     redraw(vcx);
 
-    // Resources Overview -> switch to Trends -> switch disk mount and net interface.
+    // Resources is one page: switch the disk mount and the net interface on it (R7).
     let viewport = vcx.update(|window, _app| window.viewport_size());
     assert_fits_inside(
         bounds_of(vcx, "monitor.side_panel"),
         viewport,
         "monitor docked",
     );
-    click(vcx, "monitor.resources.trends");
-    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.resources.overview").is_none());
+    assert!(vcx.debug_bounds("monitor.resources.trends").is_none());
     // Mount point and interface are single dropdowns (R3).
     assert!(vcx.debug_bounds("monitor.disk.mount.1").is_none());
     scroll_wholly_into_view(vcx, "monitor.resources", "monitor.disk.picker");
@@ -2028,6 +2029,7 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     redraw(vcx);
     // Signals live in one "Send signal" menu (R3).
     assert!(vcx.debug_bounds("monitor.process.sig.kill").is_none());
+    scroll_wholly_into_view(vcx, "monitor.processes.list", "monitor.process.actions");
     click(vcx, "monitor.process.actions");
     redraw(vcx);
     assert!(vcx.debug_bounds("monitor.process.sig.kill").is_some());

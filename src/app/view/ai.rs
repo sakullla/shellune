@@ -16562,6 +16562,12 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// The composer itself, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_prompt_area_for_test(&self) -> Option<gpui::Entity<TextArea>> {
+        self.ai_panel.prompt.clone()
+    }
+
     /// What is typed in the composer, for a test.
     #[cfg(test)]
     pub(crate) fn ai_prompt_text_for_test(&self, cx: &gpui::App) -> Option<String> {

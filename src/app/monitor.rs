@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use gpui::{Pixels, Point, ScrollHandle};
 use shellune_core::SessionId;
 use shellune_core::monitor::ProcessAction;
 use shellune_ssh::Cancel;
@@ -176,14 +177,42 @@ impl MonitorTab {
     }
 }
 
-/// Sub-view switch inside the Resources tab (R1).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ResourceViewMode {
-    /// Live metric cards and host summary.
-    #[default]
-    Overview,
-    /// Historical line charts with explicit missing-sample gaps.
-    Trend,
+/// A scroll offset that differs by less than this has not been moved.
+const SCROLL_TOLERANCE: f32 = 0.5;
+
+/// How far one monitor list is scrolled, beside the terminal and in full screen (R8).
+///
+/// The full screen is wider and taller, so the same list can scroll less there and its
+/// offset is clamped. Each surface therefore has its own handle: going back without
+/// having scrolled returns to the exact place, and a scroll made in full screen is
+/// carried along.
+#[derive(Debug, Default)]
+pub struct MonitorScroll {
+    side: ScrollHandle,
+    full: ScrollHandle,
+    entered_at: Point<Pixels>,
+}
+
+impl MonitorScroll {
+    /// The handle of the surface being drawn.
+    #[must_use]
+    pub fn handle(&self, fullscreen: bool) -> &ScrollHandle {
+        if fullscreen { &self.full } else { &self.side }
+    }
+
+    fn enter_fullscreen(&mut self) {
+        self.entered_at = self.side.offset();
+        self.full.set_offset(self.entered_at);
+    }
+
+    fn leave_fullscreen(&mut self) {
+        let left_at = self.full.offset();
+        // Offsets grow downwards into the negative: this is where the clamp alone put it.
+        let clamped = self.entered_at.y.max(-self.full.max_offset().height);
+        if f32::from(left_at.y - clamped).abs() > SCROLL_TOLERANCE {
+            self.side.set_offset(left_at);
+        }
+    }
 }
 
 /// Sort column for the remote process table (R2).
@@ -400,7 +429,9 @@ pub struct SessionMonitorState {
     pub open_dropdown: Option<MonitorDropdown>,
 
     // --- Resources (R1) ---
-    pub resource_view: ResourceViewMode,
+    /// Whether the host facts at the end of the page are unfolded (R7).
+    pub host_expanded: bool,
+    pub resources_scroll: MonitorScroll,
     pub sampler: ResourceSampler,
     pub latest_resource: Option<ResourceSnapshot>,
     pub selected_disk_mount: Option<String>,
@@ -415,6 +446,7 @@ pub struct SessionMonitorState {
     pub selected_pid: Option<u32>,
     pub process_action_busy: bool,
     pub process_notice: Option<(Tone, String)>,
+    pub processes_scroll: MonitorScroll,
 
     // --- Containers (R2) ---
     pub container_sub_tab: ContainerSubTab,
@@ -424,6 +456,8 @@ pub struct SessionMonitorState {
     pub container_overview: Option<ContainerOverview>,
     pub container_action_busy: bool,
     pub container_notice: Option<(Tone, String)>,
+    /// One per container view, in [`ContainerSubTab::ALL`]'s order.
+    pub container_scrolls: [MonitorScroll; 4],
 
     // --- Destructive confirmation (R2) ---
     pub pending_confirm: Option<MonitorConfirm>,
@@ -492,6 +526,39 @@ impl SessionMonitorState {
         self.consecutive_failures = 0;
         self.polling_stopped = false;
         self.last_error = None;
+    }
+
+    /// The session is being started again in its own tab: what was shown stays, the
+    /// trend breaks where the connection did, and sampling may start afresh.
+    pub fn begin_restart(&mut self, now_ms: u64) {
+        self.retry();
+        self.process_action_busy = false;
+        self.container_action_busy = false;
+        self.open_dropdown = None;
+        if !self.sampler.history().is_empty() {
+            self.sampler.record_gap(now_ms);
+        }
+    }
+
+    /// Whether the CPU figure is missing only because its baseline was just taken: the
+    /// first sample, or the first one after a gap. Any other missing figure is one the
+    /// host did not report (R7).
+    #[must_use]
+    pub fn cpu_is_warming(&self) -> bool {
+        let mut newest = self.sampler.history().iter().rev();
+        newest.next();
+        newest.next().is_none_or(|before| {
+            before.cpu_percent.is_none()
+                && before.memory_percent.is_none()
+                && before.disk_percents.is_empty()
+                && before.net_rates.is_empty()
+        })
+    }
+
+    fn scrolls_mut(&mut self) -> impl Iterator<Item = &mut MonitorScroll> {
+        [&mut self.resources_scroll, &mut self.processes_scroll]
+            .into_iter()
+            .chain(self.container_scrolls.iter_mut())
     }
 
     /// Toggles pause; pausing immediately cancels any in-flight probe.
@@ -859,6 +926,8 @@ pub struct MonitorCenter {
     pub poll_reconcile_pending: bool,
     /// Whether the window is in the background; no probe runs until it comes back (R2).
     pub window_inactive: bool,
+    /// The session the full-screen page was opened for, while that page is open (R8).
+    pub fullscreen_session: Option<SessionId>,
     /// Holds the shown data still: no probe is dispatched (capture fixtures only).
     pub frozen: bool,
     /// The collector of this machine, created the first time a local tab is monitored
@@ -903,6 +972,32 @@ impl MonitorCenter {
             .or_insert_with(|| SessionMonitorState::new(initial));
         state.reconcile_tab(prefs);
         state
+    }
+
+    /// Records that the full-screen page now shows `session`, at the place its lists
+    /// were left beside the terminal.
+    pub fn enter_fullscreen(&mut self, session: SessionId) {
+        if self.fullscreen_session == Some(session) {
+            return;
+        }
+        self.leave_fullscreen();
+        self.fullscreen_session = Some(session);
+        if let Some(state) = self.sessions.get_mut(&session) {
+            state
+                .scrolls_mut()
+                .for_each(MonitorScroll::enter_fullscreen);
+        }
+    }
+
+    /// Records that the full-screen page is gone, carrying its scrolling back.
+    pub fn leave_fullscreen(&mut self) {
+        if let Some(session) = self.fullscreen_session.take()
+            && let Some(state) = self.sessions.get_mut(&session)
+        {
+            state
+                .scrolls_mut()
+                .for_each(MonitorScroll::leave_fullscreen);
+        }
     }
 
     /// Cancels every in-flight probe across all sessions and invalidates the poll timer.
@@ -1412,6 +1507,57 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn a_missing_cpu_figure_is_warming_only_right_after_a_baseline() {
+        let mut state = SessionMonitorState::new(MonitorTab::Resources);
+        state.apply_resource_sample(sample(1_000, 1000, 800));
+        assert!(state.cpu_is_warming(), "the first sample has no baseline");
+        state.apply_resource_sample(sample(2_000, 2000, 1400));
+        let mut unreadable = sample(3_000, 3000, 2000);
+        unreadable.cpu = None;
+        state.apply_resource_sample(unreadable);
+        assert_eq!(
+            state.latest_resource.as_ref().and_then(|s| s.cpu_percent),
+            None
+        );
+        assert!(
+            !state.cpu_is_warming(),
+            "the host did not report it, so it is missing rather than on its way"
+        );
+
+        // A reconnect keeps what was shown and starts a new baseline after a gap.
+        state.process_filter = "nginx".to_owned();
+        state.begin_restart(4_000);
+        assert!(state.latest_resource.is_some());
+        assert_eq!(state.process_filter, "nginx");
+        assert_eq!(state.cpu_trend().last(), Some(&None));
+        state.apply_resource_sample(sample(5_000, 100, 50));
+        assert!(state.cpu_is_warming());
+    }
+
+    #[test]
+    fn a_monitor_scroll_survives_a_full_screen_it_did_not_move_in() {
+        let at = |y: f32| gpui::point(Pixels::ZERO, gpui::px(y));
+        let scroll = MonitorScroll::default();
+        scroll.side.set_offset(at(-300.0));
+        let mut scroll = scroll;
+        scroll.enter_fullscreen();
+        assert_eq!(scroll.full.offset(), at(-300.0));
+        // Everything fits there, so the layout clamps the offset to the top.
+        scroll.full.set_offset(at(0.0));
+        scroll.leave_fullscreen();
+        assert_eq!(scroll.side.offset(), at(-300.0));
+
+        scroll.enter_fullscreen();
+        scroll.full.set_offset(at(-120.0));
+        scroll.leave_fullscreen();
+        assert_eq!(
+            scroll.side.offset(),
+            at(-120.0),
+            "a scroll made there counts"
+        );
     }
 
     #[test]

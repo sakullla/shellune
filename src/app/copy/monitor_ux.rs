@@ -11,13 +11,14 @@ locale_table! {
         menu_open_monitor: "Monitor", "监控";
         palette_open_monitor: "Toggle monitor", "打开/关闭监控";
         palette_open_monitor_detail: "Resources, processes and containers of this machine or the SSH host", "本机或 SSH 主机的资源、进程与容器";
+        palette_fullscreen: "Monitor in full screen", "全屏监控";
         palette_open_monitor_keywords: "monitor resources cpu memory disk network process kill docker podman container", "监控 资源 进程 容器 负载 内存 磁盘 网卡";
 
         // Settings → Workspace → Modules
         settings_module_label: "Monitor", "监控";
         settings_module_hint: "On-demand resources, processes, and containers panel for SSH and local terminal tabs.", "SSH 与本地终端标签按需展开的资源、进程与容器面板。";
         settings_resources_label: "Resources", "资源监控";
-        settings_resources_hint: "CPU, memory, swap, disk, network, and trends.", "CPU、内存、Swap、磁盘、网卡与趋势视图。";
+        settings_resources_hint: "CPU, memory, swap, disk, and network with their trends.", "CPU、内存、Swap、磁盘与网络及其趋势。";
         settings_processes_label: "Processes", "进程管理";
         settings_processes_hint: "Process list, filtering, sorting, and signals.", "进程列表、筛选、排序与信号发送。";
         settings_containers_label: "Containers", "容器管理";
@@ -63,9 +64,6 @@ locale_table! {
         process_filter_high_cpu: "High CPU", "高 CPU";
         process_running_count: "{count} running", "{count} 运行中";
         process_zombie_count: "{count} zombie", "{count} 僵尸";
-        trend_scale_percent: "Scale 0–100%", "刻度 0–100%";
-        trend_scale_rate: "Peak {rate}", "峰值 {rate}";
-        trend_span: "{count} samples · {span}", "{count} 个样本 · {span}";
         disk_picker: "Mount point", "挂载点";
         net_picker: "Interface", "网卡";
 
@@ -91,12 +89,10 @@ locale_table! {
         local_daemon_unavailable: "{engine} isn't running. Start Docker Desktop or the Podman machine, then retry.", "{engine} 服务未运行。请启动 Docker Desktop 或 Podman 虚拟机后重试。";
         opened_in_new_tab: "Opened in a new local terminal tab", "已在新的本地终端标签中打开";
 
-        // Sub-tabs & view modes
+        // Sub-tabs
         tab_resources: "Resources", "资源";
         tab_processes: "Processes", "进程";
         tab_containers: "Containers", "容器";
-        view_overview: "Overview", "概览";
-        view_trends: "Trends", "趋势";
 
         // Toolbar controls
         pause: "Pause", "暂停";
@@ -106,13 +102,13 @@ locale_table! {
         retry: "Retry", "重试";
         loading: "Sampling…", "采集中…";
         disconnected_title: "Session disconnected", "会话已断开";
-        disconnected_hint: "Polling is stopped and actions are disabled until this session reconnects.", "轮询已停止，操作已禁用；会话重新连接后恢复可用。";
+        disconnected_hint: "The last data is kept. Refreshing and actions resume once this session reconnects.", "已保留最后的数据；会话重新连接后恢复刷新与操作。";
         ssh_only_hint: "Monitoring is available for SSH and local terminal tabs.", "监控适用于 SSH 与本地终端标签。";
         polling_stopped_title: "Polling stopped after repeated errors", "连续失败，已停止轮询";
         polling_stopped_hint: "Check the target and click Retry when ready.", "请检查监控目标后点击重试。";
         unsupported_title: "Host does not support this probe", "当前主机不支持此探测";
 
-        // Resource overview & trends
+        // Resources
         host_info: "Host", "主机信息";
         hostname: "Host", "主机名";
         os_label: "OS", "系统";
@@ -132,8 +128,6 @@ locale_table! {
         metric_unavailable: "N/A", "无数据";
         no_disks: "No mounted disks reported", "未采集到磁盘挂载点";
         no_interfaces: "No network interfaces reported", "未采集到网卡数据";
-        trend_empty: "Collecting samples… Missing intervals leave a gap.", "正在采集样本… 缺失采样会在曲线中留出断点。";
-        trend_samples: "{count} samples", "{count} 个样本";
 
         // Processes tab
         process_filter_placeholder: "Filter PID, user, name, command…", "筛选 PID、用户、名称或命令…";

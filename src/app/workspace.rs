@@ -1378,7 +1378,9 @@ impl Workspace {
             },
             Destination::Transfers => self.transfers.state(),
             Destination::Forwards => self.forwards.state(),
-            Destination::Settings | Destination::Ai | Destination::Notes => SectionState::Populated,
+            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor => {
+                SectionState::Populated
+            }
         }
     }
 
@@ -1390,7 +1392,9 @@ impl Workspace {
             Destination::Sessions => self.sessions.count(),
             Destination::Transfers => self.transfers.count(),
             Destination::Forwards => self.forwards.count(),
-            Destination::Settings | Destination::Ai | Destination::Notes => 0,
+            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor => {
+                0
+            }
         }
     }
 
@@ -1401,7 +1405,9 @@ impl Workspace {
             Destination::Hosts => self.hosts.status(),
             Destination::Transfers => self.transfers.status(),
             Destination::Forwards => self.forwards.status(),
-            Destination::Settings | Destination::Ai | Destination::Notes => return None,
+            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor => {
+                return None;
+            }
         };
         match status {
             SectionStatus::Failed(failure) => Some(failure),

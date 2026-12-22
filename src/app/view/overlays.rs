@@ -753,8 +753,22 @@ impl ShelluneView {
                 detail: monitor.palette_open_monitor_detail.to_owned(),
                 shortcut: self.keymap.label("monitor.toggle_panel"),
                 icon: Icon::Monitor,
-                current: self.session_side_panel == Some(super::SessionSidePanel::Monitor),
+                current: self.monitor_drawn(),
             });
+            // The keyboard's way to the full-screen monitor: its panel's Expand button
+            // stands beside a terminal that keeps Tab for itself (R8, R9).
+            if self.workspace.destination() != Destination::Monitor && self.can_dock_to_side_panel()
+            {
+                entries.push(Entry {
+                    command: Command::GoTo(Destination::Monitor),
+                    group: Group::Actions,
+                    title: monitor.palette_fullscreen.to_owned(),
+                    detail: monitor.palette_open_monitor_detail.to_owned(),
+                    shortcut: None,
+                    icon: Icon::Maximize,
+                    current: false,
+                });
+            }
         }
 
         // R5, R6: Cross-session command history, custom keyword highlights, and on-demand favorite snippets bar.
@@ -1661,7 +1675,7 @@ impl ShelluneView {
             Command::NewNote => self.open_new_note_tool(cx),
             Command::ToggleNotesPanel => self.toggle_notes_side_panel(cx),
             Command::ToggleMonitorPanel => {
-                self.toggle_side_panel_tab(super::SessionSidePanel::Monitor, cx)
+                self.toggle_monitor(window, cx);
             }
             Command::OpenCommandHistory => self.open_command_history_modal(cx),
             Command::CustomHighlights => {

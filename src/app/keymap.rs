@@ -832,7 +832,10 @@ pub fn page_action(destination: Destination) -> Option<&'static ActionSpec> {
         Destination::Settings => "nav.settings",
         Destination::Ai => "nav.ai",
         Destination::Notes => "nav.notes",
-        Destination::Sessions | Destination::Transfers | Destination::Forwards => return None,
+        Destination::Sessions
+        | Destination::Transfers
+        | Destination::Forwards
+        | Destination::Monitor => return None,
     };
     action(id)
 }

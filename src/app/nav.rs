@@ -139,11 +139,14 @@ pub enum Destination {
     Ai,
     /// Full-screen Runbook notes knowledge workspace (R1, R5).
     Notes,
+    /// Full-screen monitor of the active session. Reached from its side panel, never
+    /// listed among the pages (R8).
+    Monitor,
 }
 
 impl Destination {
     /// Every destination. Each has its own focus handle.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::LocalShells,
         Self::Hosts,
         Self::Sessions,
@@ -152,6 +155,7 @@ impl Destination {
         Self::Settings,
         Self::Ai,
         Self::Notes,
+        Self::Monitor,
     ];
 
     /// The pages a user moves between: the hosts home (local shells and saved
@@ -202,6 +206,10 @@ impl Destination {
             Self::Settings => crate::app::copy::ux().settings_title,
             Self::Ai => crate::app::copy::shared().nav_ai,
             Self::Notes => crate::app::copy::shared().nav_notes,
+            Self::Monitor => {
+                crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::current())
+                    .panel_title
+            }
         }
     }
 
@@ -216,6 +224,10 @@ impl Destination {
             Self::Settings => crate::app::copy::ux().settings_summary,
             Self::Ai => crate::app::copy::shared().nav_ai_summary,
             Self::Notes => crate::app::copy::shared().nav_notes_summary,
+            Self::Monitor => {
+                crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::current())
+                    .palette_open_monitor_detail
+            }
         }
     }
 
@@ -231,6 +243,7 @@ impl Destination {
             Self::Settings => "nav.settings",
             Self::Ai => "nav.ai",
             Self::Notes => "nav.notes",
+            Self::Monitor => "nav.monitor",
         }
     }
 
@@ -295,6 +308,11 @@ mod tests {
         );
         assert_eq!(Destination::Ai.shortcut_digit(), 0);
         assert_eq!(Destination::Notes.shortcut_digit(), 0);
+        assert_eq!(Destination::Monitor.shortcut_digit(), 0);
+        assert!(
+            !Destination::visible_pages(true, true).contains(&Destination::Monitor),
+            "the monitor belongs to a session, so navigation never lists it"
+        );
     }
 
     #[test]

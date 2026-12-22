@@ -755,3 +755,696 @@ fn local_process_actions_follow_the_platform() {
         assert_eq!(actions.len(), 5);
     }
 }
+
+fn fullscreen(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool {
+    vcx.update(|_window, app| view.read(app).monitor_fullscreen_for_test())
+}
+
+fn probes(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> usize {
+    vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test())
+}
+
+/// Whether the terminal of session `id` has the keyboard.
+fn terminal_has_keys(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+) -> bool {
+    vcx.update(|window, app| {
+        view.read(app)
+            .pane_for_test(id)
+            .is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
+    })
+}
+
+fn escape(vcx: &mut VisualTestContext) {
+    press_key(vcx, "escape");
+    redraw(vcx);
+}
+
+/// Fills the monitor of `id` with two samples and `count` processes.
+fn seed_monitor(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    count: u32,
+) {
+    let now = shellune_core::monitor::now_unix_ms();
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id);
+            st.apply_resource_snapshot(snapshot(now - 3_000));
+            st.apply_resource_snapshot(snapshot(now));
+            st.apply_processes(
+                (1..=count)
+                    .map(|pid| process(pid, "worker", Some(pid as f32 / 10.0)))
+                    .collect(),
+            );
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+}
+
+/// Expanding and docking keep the sub-page, filter, sort, selection, scroll, pause and
+/// trend, on an SSH host and on this machine (R8).
+#[gpui::test]
+async fn expanding_and_docking_keep_the_monitor_as_it_was(cx: &mut TestAppContext) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let ssh = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, ssh);
+    let local = local_tab(vcx, &view);
+    for id in [ssh, local] {
+        show_remote_terminal(vcx, &view, id);
+        redraw(vcx);
+        if !monitor_open(vcx, &view) {
+            toggle_monitor_from_bar(vcx);
+        }
+        seed_monitor(vcx, &view, id, 120);
+        click(vcx, "monitor.tab.processes");
+        vcx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                v.monitor_set_filter_texts_for_test("work", "api", cx);
+                let st = v.monitor_state_mut_for_test(id);
+                st.toggle_process_sort(ProcessSortKey::Mem);
+                st.selected_pid = Some(3);
+                st.paused = true;
+                st.processes_scroll
+                    .handle(false)
+                    .set_offset(point(px(0.0), px(-200.0)));
+                cx.notify();
+            });
+        });
+        redraw(vcx);
+        let state = |vcx: &mut VisualTestContext| {
+            vcx.update(|_window, app| {
+                let v = view.read(app);
+                let st = v.monitor_state_for_test(id).expect("state");
+                (
+                    st.active_tab,
+                    v.monitor_filter_texts_for_test(app),
+                    (st.process_sort_key, st.process_sort_desc),
+                    st.selected_pid,
+                    st.paused,
+                    st.sampler.history().len(),
+                )
+            })
+        };
+        let scroll = |vcx: &mut VisualTestContext, full: bool| {
+            vcx.update(|_window, app| {
+                view.read(app)
+                    .monitor_state_for_test(id)
+                    .expect("state")
+                    .processes_scroll
+                    .handle(full)
+                    .offset()
+                    .y
+            })
+        };
+        let before = state(vcx);
+        assert_eq!(scroll(vcx, false), px(-200.0));
+
+        click(vcx, "monitor.side.expand");
+        redraw(vcx);
+        assert!(fullscreen(vcx, &view));
+        assert_eq!(destination_of(&view, vcx), Destination::Monitor);
+        assert!(!monitor_open(vcx, &view), "one surface at a time");
+        assert!(vcx.debug_bounds("monitor.fullscreen.sheet").is_some());
+        assert_eq!(state(vcx), before, "expanding keeps everything");
+        assert_eq!(scroll(vcx, true), px(-200.0), "and the place in the list");
+
+        click(vcx, "monitor.fullscreen.dock");
+        redraw(vcx);
+        assert!(!fullscreen(vcx, &view));
+        assert!(monitor_open(vcx, &view));
+        assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+        assert_eq!(state(vcx), before, "docking keeps everything");
+        assert_eq!(scroll(vcx, false), px(-200.0));
+    }
+}
+
+/// Moving the monitor neither samples again, nor restarts the timer, nor drops the
+/// probe in flight; leaving it, the background and the switch stop the sampling (R8).
+#[gpui::test]
+async fn moving_the_monitor_costs_no_sample_and_leaving_it_stops_them(cx: &mut TestAppContext) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let id = local_tab(vcx, &view);
+    toggle_monitor_from_bar(vcx);
+    let timer = |vcx: &mut VisualTestContext| {
+        vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test())
+    };
+    let second = std::time::Duration::from_secs(1);
+    let start = probes(vcx, &view);
+    let (generation, cancel) = vcx.update(|_window, app| {
+        view.update(app, |v, _cx| v.monitor_state_mut_for_test(id).begin_probe())
+    });
+    let in_flight = |vcx: &mut VisualTestContext| {
+        vcx.update(|_window, app| {
+            let st = view.read(app).monitor_state_for_test(id).expect("state");
+            st.in_flight && st.generation == generation
+        }) && !cancel.is_cancelled()
+    };
+
+    for _ in 0..3 {
+        click(vcx, "monitor.side.expand");
+        redraw(vcx);
+        assert!(fullscreen(vcx, &view));
+        click(vcx, "monitor.fullscreen.dock");
+        redraw(vcx);
+        assert!(monitor_open(vcx, &view));
+    }
+    click(vcx, "monitor.side.expand");
+    // Clicking the session's own tab is another way back.
+    show_remote_terminal(vcx, &view, id);
+    redraw(vcx);
+    assert!(monitor_open(vcx, &view));
+    assert_eq!(probes(vcx, &view), start, "no move sampled");
+    assert!(in_flight(vcx), "and none cancelled the probe in flight");
+
+    // The three-second timer runs on through a move instead of starting over.
+    vcx.update(|_window, app| {
+        view.update(app, |v, _cx| {
+            v.monitor_state_mut_for_test(id).in_flight = false;
+        })
+    });
+    vcx.executor().advance_clock(second * 2);
+    vcx.run_until_parked();
+    click(vcx, "monitor.side.expand");
+    redraw(vcx);
+    assert_eq!(probes(vcx, &view), start);
+    vcx.executor()
+        .advance_clock(second + std::time::Duration::from_millis(50));
+    vcx.run_until_parked();
+    assert_eq!(probes(vcx, &view), start + 1, "one sample per interval");
+
+    // The background stops it in full screen too.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| v.monitor_window_activation_for_test(false, cx));
+    });
+    redraw(vcx);
+    assert_eq!(timer(vcx), None);
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| v.monitor_window_activation_for_test(true, cx));
+    });
+    redraw(vcx);
+    assert_eq!(timer(vcx), Some(id));
+
+    // Another page: nothing runs behind it, and no page is left to come back to.
+    click(vcx, "nav.hosts");
+    redraw(vcx);
+    assert_eq!(timer(vcx), None);
+    let stopped = probes(vcx, &view);
+    vcx.executor().advance_clock(second * 30);
+    vcx.run_until_parked();
+    assert_eq!(probes(vcx, &view), stopped);
+
+    // Switched off while in full screen: back to the terminal, nothing sampled.
+    show_remote_terminal(vcx, &view, id);
+    redraw(vcx);
+    click(vcx, "monitor.side.expand");
+    redraw(vcx);
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| v.set_monitor_enabled_for_test(false, cx));
+    });
+    redraw(vcx);
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert!(!fullscreen(vcx, &view) && !monitor_open(vcx, &view));
+    assert_eq!(timer(vcx), None);
+}
+
+/// Escape in the full-screen monitor closes a question, then a dropdown, and only then
+/// goes back to the terminal, which gets the keyboard (R8).
+#[gpui::test]
+async fn escape_closes_the_monitors_layers_before_it_returns_to_the_terminal(
+    cx: &mut TestAppContext,
+) {
+    for window in [design_window(), narrow_window()] {
+        let (view, vcx) = monitor_window(cx, window, Locale::English, Zoom::Regular);
+        vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+        let id = local_tab(vcx, &view);
+        vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+        vcx.run_until_parked();
+        redraw(vcx);
+        seed_monitor(vcx, &view, id, 5);
+        click(vcx, "monitor.side.expand");
+        redraw(vcx);
+        assert!(fullscreen(vcx, &view));
+        click(vcx, "monitor.interval");
+        redraw(vcx);
+        vcx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                v.monitor_state_mut_for_test(id).pending_confirm =
+                    Some(crate::app::monitor::MonitorConfirm::Process {
+                        pid: 3,
+                        name: "worker".to_owned(),
+                        command: "worker".to_owned(),
+                        action: ProcessAction::Terminate,
+                        sensitive: false,
+                    });
+                cx.notify();
+            });
+        });
+        redraw(vcx);
+        let dropdown = |vcx: &mut VisualTestContext| {
+            vcx.update(|_window, app| {
+                view.read(app)
+                    .monitor_state_for_test(id)
+                    .and_then(|st| st.open_dropdown)
+            })
+        };
+        escape(vcx);
+        assert!(!vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id)));
+        assert_eq!(dropdown(vcx), Some(MonitorDropdown::Interval));
+        assert!(fullscreen(vcx, &view));
+        escape(vcx);
+        assert_eq!(dropdown(vcx), None);
+        assert!(fullscreen(vcx, &view));
+        escape(vcx);
+        assert!(!fullscreen(vcx, &view));
+        assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+        // Beside the terminal where both fit; in a narrow window the panel would cover
+        // the terminal, so the terminal is shown alone.
+        assert_eq!(monitor_open(vcx, &view), window == design_window());
+        assert!(terminal_has_keys(vcx, &view, id), "{window:?}");
+    }
+}
+
+/// Escape leaves the full-screen AI with its draft, and not while a composition, a field
+/// selection or no terminal stands in the way (R8).
+#[gpui::test]
+async fn escape_returns_from_the_full_screen_ai_with_its_draft(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+
+    // No session to go back to: Escape stays.
+    click(vcx, "nav.ai");
+    redraw(vcx);
+    escape(vcx);
+    assert_eq!(destination_of(&view, vcx), Destination::Ai);
+
+    let id = local_tab(vcx, &view);
+    vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    vcx.run_until_parked();
+    redraw(vcx);
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| v.set_ai_prompt_for_test("why is it slow", cx));
+    });
+    click(vcx, "ai.side.expand");
+    redraw(vcx);
+    let prompt = vcx
+        .update(|_window, app| view.read(app).ai_prompt_area_for_test())
+        .expect("the composer");
+    vcx.update(|window, app| {
+        window.focus(prompt.read(app).focus_handle());
+        prompt.update(app, |area, cx| {
+            area.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
+        });
+    });
+    escape(vcx);
+    assert_eq!(
+        destination_of(&view, vcx),
+        Destination::Ai,
+        "a composition is not abandoned"
+    );
+    vcx.update(|window, app| {
+        prompt.update(app, |area, cx| {
+            area.unmark_text(window, cx);
+        });
+    });
+    press_key(
+        vcx,
+        &format!("{}-a", Platform::current().keystroke_modifier()),
+    );
+    escape(vcx);
+    assert_eq!(
+        destination_of(&view, vcx),
+        Destination::Ai,
+        "the field drops its selection first"
+    );
+    escape(vcx);
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert!(vcx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert!(terminal_has_keys(vcx, &view, id));
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("why is it slow")
+    );
+}
+
+/// A reply being written goes on when Escape leaves the full-screen AI (R8).
+#[gpui::test]
+async fn escape_from_the_full_screen_ai_keeps_the_reply_coming(cx: &mut TestAppContext) {
+    let dir = TempDir::new("esc-ai-stream");
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, vcx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    vcx.simulate_resize(design_window());
+    vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "ai.side.expand");
+    redraw(vcx);
+
+    let mut frames: Vec<shellune_ai::testing::SseFrame> =
+        (0..10).map(|_| openai_chunk_frame("more. ")).collect();
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: [DONE]\n\n",
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::ZERO,
+        frames,
+        tail_delay: std::time::Duration::ZERO,
+    });
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| v.set_ai_prompt_for_test("what broke", cx));
+    });
+    vcx.run_until_parked();
+    click(vcx, "ai.send");
+    let conversation = vcx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    assert!(vcx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+    escape(vcx);
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert!(
+        vcx.update(|_window, app| view.read(app).ai_is_streaming_for_test()),
+        "the reply is still being written"
+    );
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        conversation,
+        "beside the terminal is the same conversation"
+    );
+    wait_for_ai_stream(vcx, &view);
+    let reply = vcx.update(|_window, app| {
+        view.read(app)
+            .ai_history_messages_for_test(&conversation)
+            .last()
+            .map(|message| message.content.clone())
+    });
+    assert_eq!(
+        reply.map(|text| text.matches("more.").count()),
+        Some(10),
+        "the whole reply arrived"
+    );
+}
+
+/// Escape in the full-screen notes asks about an unsaved note first; with nothing to
+/// lose it goes back to the terminal (R8).
+#[gpui::test]
+async fn escape_from_the_full_screen_notes_asks_about_an_unsaved_note(cx: &mut TestAppContext) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = local_tab(vcx, &view);
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let note = v
+                .notes_create_for_test(
+                    "Runbook",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "Check `uptime`.",
+                    cx,
+                )
+                .expect("note created");
+            v.toggle_notes_side_panel(cx);
+            v.notes_select_for_test(note, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "notes.detail.edit");
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.notes_set_editor_body_for_test("Changed and not saved", cx);
+        });
+    });
+    click(vcx, "notes.side.expand");
+    redraw(vcx);
+    let editor = |vcx: &mut VisualTestContext| {
+        vcx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+    };
+    // Asked, then answered "keep editing" by the next Escape: the draft is never lost.
+    for _ in 0..4 {
+        escape(vcx);
+        assert_eq!(destination_of(&view, vcx), Destination::Notes);
+        assert_eq!(editor(vcx).as_deref(), Some("Changed and not saved"));
+    }
+    escape(vcx);
+    click(vcx, "notes.discard.confirm");
+    redraw(vcx);
+    assert_eq!(editor(vcx), None);
+    assert_eq!(destination_of(&view, vcx), Destination::Notes);
+    escape(vcx);
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert!(vcx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
+    assert!(terminal_has_keys(vcx, &view, id));
+}
+
+/// A lost session keeps its last data on both surfaces and offers to reconnect (R7, R8).
+#[gpui::test]
+async fn a_lost_session_keeps_its_data_and_offers_to_reconnect(cx: &mut TestAppContext) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let ssh = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, ssh);
+    toggle_monitor_from_bar(vcx);
+    seed_monitor(vcx, &view, ssh, 3);
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| v.end_session_connection_lost_for_test(ssh, cx));
+    });
+    redraw(vcx);
+    assert!(monitor_open(vcx, &view));
+    for expand in [false, true] {
+        if expand {
+            click(vcx, "monitor.side.expand");
+            redraw(vcx);
+            assert!(fullscreen(vcx, &view), "a lost session can still be read");
+        }
+        for part in [
+            "monitor.disconnected",
+            "monitor.reconnect",
+            "monitor.stale",
+            "monitor.card.cpu",
+            "monitor.card.network",
+        ] {
+            assert!(vcx.debug_bounds(part).is_some(), "{part}, full: {expand}");
+        }
+    }
+
+    // Reconnecting goes to the session's tab, where the attempt reports and asks, and
+    // what the monitor held is still there.
+    click(vcx, "monitor.reconnect");
+    redraw(vcx);
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert!(
+        vcx.debug_bounds("remote.dialog").is_some(),
+        "the attempt asks for what it needs"
+    );
+    assert!(vcx.update(|_window, app| {
+        view.read(app)
+            .monitor_state_for_test(ssh)
+            .is_some_and(|st| st.latest_resource.is_some() && st.processes.len() == 3)
+    }));
+}
+
+/// Closing the session behind the full-screen page returns to a terminal that exists, or
+/// home after the last one, never to another session's monitor (R8).
+#[gpui::test]
+async fn a_closed_session_leaves_its_full_screen_page(cx: &mut TestAppContext) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let first = local_tab(vcx, &view);
+    let second = local_tab(vcx, &view);
+    toggle_monitor_from_bar(vcx);
+    for id in [second, first] {
+        click(vcx, "monitor.side.expand");
+        redraw(vcx);
+        assert!(fullscreen(vcx, &view));
+        vcx.update(|_window, app| view.update(app, |v, cx| v.close_session(id, cx)));
+        vcx.run_until_parked();
+        redraw(vcx);
+        assert!(!fullscreen(vcx, &view));
+        assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    }
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test()),
+        None
+    );
+}
+
+/// The full screen is reached and worked from the keyboard: the palette opens it, Tab
+/// walks its controls, Enter presses them, and the user's own shortcut goes back (R8, R9).
+#[gpui::test]
+async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let offered = |vcx: &mut VisualTestContext| {
+        vcx.update(|_window, app| {
+            view.read(app)
+                .palette_entries_for_test()
+                .iter()
+                .any(|entry| {
+                    entry.command == crate::app::palette::Command::GoTo(Destination::Monitor)
+                })
+        })
+    };
+    let (link, _device, _peer) = scripted_serial();
+    let serial = mount_scripted_serial(&view, vcx, "bench", "/dev/ttyFAKE0", false, link);
+    show_remote_terminal(vcx, &view, serial);
+    redraw(vcx);
+    assert!(!offered(vcx), "a serial line has no monitor");
+    let go = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.run_palette_for_test(
+                    crate::app::palette::Command::GoTo(Destination::Monitor),
+                    window,
+                    cx,
+                )
+            })
+        });
+        vcx.run_until_parked();
+        redraw(vcx);
+    };
+    go(vcx);
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+
+    let id = local_tab(vcx, &view);
+    assert!(offered(vcx));
+    go(vcx);
+    assert!(fullscreen(vcx, &view));
+    seed_monitor(vcx, &view, id, 5);
+
+    let enter = |vcx: &mut VisualTestContext| {
+        let keystroke = gpui::Keystroke::parse("enter").expect("a key");
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+        vcx.run_until_parked();
+        redraw(vcx);
+    };
+    let expanded = |vcx: &mut VisualTestContext| {
+        vcx.update(|_window, app| {
+            view.read(app)
+                .monitor_state_for_test(id)
+                .is_some_and(|st| st.host_expanded)
+        })
+    };
+    // The host facts are the last stop, so Shift+Tab from the page reaches them.
+    assert!(vcx.debug_bounds("monitor.host.details").is_none());
+    press_key(vcx, "shift-tab");
+    redraw(vcx);
+    enter(vcx);
+    assert!(expanded(vcx));
+    assert!(vcx.debug_bounds("monitor.host.details").is_some());
+
+    // Round to the first stops: ask the AI, then dock back.
+    press_key(vcx, "tab");
+    redraw(vcx);
+    press_key(vcx, "tab");
+    redraw(vcx);
+    enter(vcx);
+    assert!(!fullscreen(vcx, &view));
+    assert!(monitor_open(vcx, &view));
+
+    // The process list walks with the arrows.
+    go(vcx);
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id)
+                .select_tab(MonitorTab::Processes);
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    press_key(vcx, "down");
+    press_key(vcx, "down");
+    assert_eq!(
+        vcx.update(|_window, app| view
+            .read(app)
+            .monitor_state_for_test(id)
+            .and_then(|st| st.selected_pid)),
+        Some(4),
+        "the second by CPU"
+    );
+    vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(!fullscreen(vcx, &view));
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+}
+
+/// The full screen puts the cards in two columns and shows more of the process table
+/// where there is room, and fits the smallest window in one (R8, R9).
+#[gpui::test]
+async fn the_full_screen_monitor_uses_the_width_and_fits_every_window(cx: &mut TestAppContext) {
+    for window in [narrow_window(), size(px(1120.0), px(720.0))] {
+        for locale in [Locale::English, Locale::Chinese] {
+            for zoom in Zoom::ALL {
+                let (view, vcx) = monitor_window(cx, window, locale, zoom);
+                let id = local_tab(vcx, &view);
+                vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+                vcx.run_until_parked();
+                redraw(vcx);
+                seed_monitor(vcx, &view, id, 4);
+                click(vcx, "monitor.side.expand");
+                redraw(vcx);
+                let what = format!("{window:?} {locale:?} {zoom:?}");
+                let viewport = vcx.update(|window, _app| window.viewport_size());
+                let sheet = bounds_of(vcx, "monitor.fullscreen.sheet");
+                assert_fits_inside(sheet, viewport, &what);
+                let wide = window != narrow_window();
+                let cpu = bounds_of(vcx, "monitor.card.cpu");
+                let memory = bounds_of(vcx, "monitor.card.memory");
+                let disk = bounds_of(vcx, "monitor.card.disk");
+                let network = bounds_of(vcx, "monitor.card.network");
+                let host = bounds_of(vcx, "monitor.host");
+                if wide {
+                    assert_eq!(cpu.top(), memory.top(), "{what}");
+                    assert!(cpu.right() < memory.left(), "{what}");
+                    assert_eq!(disk.top(), network.top(), "{what}");
+                } else {
+                    assert!(cpu.bottom() <= memory.top(), "{what}");
+                    assert!(disk.bottom() <= network.top(), "{what}");
+                }
+                assert!(memory.bottom() <= disk.top(), "{what}");
+                assert!(
+                    network.bottom() <= host.top(),
+                    "{what}: the host comes last"
+                );
+                for (part, bounds) in [
+                    ("cpu", cpu),
+                    ("memory", memory),
+                    ("disk", disk),
+                    ("network", network),
+                    ("host", host),
+                    ("header", bounds_of(vcx, "monitor.header")),
+                    ("dock", bounds_of(vcx, "monitor.fullscreen.dock")),
+                    ("tabs", bounds_of(vcx, "monitor.tabs")),
+                    ("refresh", bounds_of(vcx, "monitor.refresh")),
+                ] {
+                    assert!(
+                        bounds.left() >= sheet.left() - px(0.5)
+                            && bounds.right() <= sheet.right() + px(0.5),
+                        "{what}: {part} {bounds:?} leaves {sheet:?}"
+                    );
+                }
+                click(vcx, "monitor.tab.processes");
+                redraw(vcx);
+                let row = bounds_of(vcx, "monitor.process.4");
+                assert!(row.right() <= sheet.right() + px(0.5), "{what}");
+                assert_eq!(
+                    vcx.debug_bounds("monitor.process.4.command").is_some(),
+                    wide,
+                    "{what}: the command line has a column only where there is room"
+                );
+            }
+        }
+    }
+}
