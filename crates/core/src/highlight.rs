@@ -294,6 +294,18 @@ impl CustomHighlightRule {
         })
     }
 
+    /// The name a rule gets when the user gives none: its pattern, cut to
+    /// [`MAX_CUSTOM_HIGHLIGHT_NAME_CHARS`].
+    #[must_use]
+    pub fn default_name(pattern: &str) -> String {
+        let cut: String = pattern
+            .trim()
+            .chars()
+            .take(MAX_CUSTOM_HIGHLIGHT_NAME_CHARS)
+            .collect();
+        cut.trim_end().to_owned()
+    }
+
     /// Validates this rule's name and pattern against all domain limits.
     ///
     /// # Errors
@@ -586,6 +598,17 @@ mod tests {
         )
         .expect("exact max lengths succeed");
         assert_eq!(boundary.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_rule_without_a_name_is_called_by_its_pattern_within_the_limit() {
+        assert_eq!(CustomHighlightRule::default_name("  ERROR "), "ERROR");
+        let long = CustomHighlightRule::default_name(&"错".repeat(200));
+        assert_eq!(long.chars().count(), MAX_CUSTOM_HIGHLIGHT_NAME_CHARS);
+        assert_eq!(check_rule_name(&long), Ok(()));
+        let spaced = format!("{} tail", "a".repeat(MAX_CUSTOM_HIGHLIGHT_NAME_CHARS - 1));
+        let spaced = CustomHighlightRule::default_name(&spaced);
+        assert_eq!(spaced, "a".repeat(MAX_CUSTOM_HIGHLIGHT_NAME_CHARS - 1));
     }
 
     #[test]

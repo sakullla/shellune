@@ -16,6 +16,7 @@ use crate::app::hosts::{
     QuickTarget, QuickTargetParse, QuickTargetRejectReason, parse_quick_target,
     parse_quick_target_detailed,
 };
+use crate::app::theme::ThemeChoice;
 use shellune_core::{
     CustomHighlightRule, Endpoint, ForwardBook, ForwardRule, GroupPath, HighlightColorSlot,
     HighlightScope, HostConfig, SnippetBook, SnippetSendMode, export_custom_highlight_rules_json,
@@ -54,6 +55,21 @@ fn replace_focused_text(cx: &mut VisualTestContext, text: &str) {
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_keystrokes("backspace");
     type_here(cx, text);
+}
+
+/// Clicks into `selector` and replaces what is written there.
+fn replace_focused_text_in(cx: &mut VisualTestContext, selector: &'static str, text: &str) {
+    click(cx, selector);
+    replace_focused_text(cx, text);
+}
+
+/// Presses and releases `key`: a focused control acts as the key comes up.
+fn tap(cx: &mut VisualTestContext, key: &str) {
+    press_key(cx, key);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key).expect("a key"),
+    });
+    cx.run_until_parked();
 }
 
 // ---------------------------------------------------------------------------
@@ -382,21 +398,14 @@ fn cross_session_command_history_filters_fills_without_running_and_persists_loca
         .expect("load command-history.json");
     assert_eq!(reloaded.len(), 3);
 
-    // Open overlay, filter by source, and click row (must insert WITHOUT submitting \r).
+    // Open overlay, filter by host, and click row (must insert WITHOUT submitting \r).
     cx.update(|_w, app| view.update(app, |view, cx| view.open_command_history_for_test(cx)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("history.row.0").is_some());
     assert!(cx.debug_bounds("history.row.2").is_some());
 
-    // Filter to Manual only -> only 1 row matches.
-    click(cx, "history.source.manual");
-    assert_eq!(
-        cx.update(|_w, app| view.read(app).command_history_visible_count_for_test(app)),
-        1
-    );
-
-    // Filter to AI & MCP -> 2 rows match.
-    click(cx, "history.source.automated");
+    // The current host has two of the three.
+    click(cx, "history.current_host");
     assert_eq!(
         cx.update(|_w, app| view.read(app).command_history_visible_count_for_test(app)),
         2
@@ -528,7 +537,7 @@ fn custom_highlight_rules_reject_bad_regex_broadcast_live_and_round_trip_json(
     );
     let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    let _session = live_remote(cx, &view);
+    let session = live_remote(cx, &view);
 
     cx.update(|_w, app| {
         view.update(app, |view, cx| {
@@ -537,17 +546,19 @@ fn custom_highlight_rules_reject_bad_regex_broadcast_live_and_round_trip_json(
     });
     cx.run_until_parked();
 
-    // Invalid regex is rejected at save time with inline error and zero saved rules.
-    click(cx, "highlights.field.name");
-    type_here(cx, "Bad Regex");
-    click(cx, "highlights.field.pattern");
+    // An invalid regex is named beside its field and cannot be saved.
+    click(cx, "highlights.add");
     type_here(cx, "[unclosed");
-    click(cx, "highlights.mode.regex");
-    click(cx, "highlights.save");
+    click(cx, "highlights.advanced");
+    click(cx, "highlights.field.name");
+    type_here(cx, "Crashes");
+    assert!(cx.debug_bounds("highlights.error").is_none());
+    click(cx, "highlights.regex");
     assert!(
         cx.debug_bounds("highlights.error").is_some(),
         "invalid regex must show inline error"
     );
+    click(cx, "highlights.save");
     assert!(
         cx.update(|_w, app| view.read(app).custom_highlight_rules_for_test().is_empty()),
         "invalid regex must not be saved"
@@ -558,13 +569,9 @@ fn custom_highlight_rules_reject_bad_regex_broadcast_live_and_round_trip_json(
     replace_focused_text(cx, "OOMKilled|CrashLoop");
     click(cx, "highlights.color.red");
     click(cx, "highlights.save");
-    assert!(
-        cx.update(|_w, app| view.read(app).custom_highlights_error_for_test().is_none()),
-        "valid regex must clear inline error"
-    );
     let saved = cx.update(|_w, app| view.read(app).custom_highlight_rules_for_test());
     assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].name, "Bad Regex");
+    assert_eq!(saved[0].name, "Crashes");
     assert_eq!(saved[0].color_slot, HighlightColorSlot::Red);
 
     let written = cx.update(|_w, app| view.read(app).current_preferences_for_test());
@@ -583,6 +590,7 @@ fn custom_highlight_rules_reject_bad_regex_broadcast_live_and_round_trip_json(
     );
 
     // Export JSON copies valid bundle to clipboard.
+    click(cx, "highlights.menu");
     click(cx, "highlights.export");
     let exported = cx
         .read_from_clipboard()
@@ -590,7 +598,7 @@ fn custom_highlight_rules_reject_bad_regex_broadcast_live_and_round_trip_json(
         .expect("exported JSON on clipboard");
     assert!(exported.contains("OOMKilled|CrashLoop"), "{exported}");
 
-    // Verify Session scope switch & JSON import form open without altering global rules.
+    // An import that would replace the rule asks first; Cancel and Escape change nothing.
     let rule = CustomHighlightRule::new(
         "Session Alert",
         "DEPLOY_FAIL",
@@ -600,12 +608,36 @@ fn custom_highlight_rules_reject_bad_regex_broadcast_live_and_round_trip_json(
     )
     .expect("valid rule");
     let bundle = export_custom_highlight_rules_json(&[rule]).expect("export");
-    click(cx, "highlights.scope.session");
-    click(cx, "highlights.import.toggle");
+    click(cx, "highlights.menu");
+    click(cx, "highlights.import.open");
     assert!(cx.debug_bounds("highlights.import.form").is_some());
-    cx.write_to_clipboard(ClipboardItem::new_string(bundle));
+    type_here(cx, "{not json");
+    click(cx, "highlights.import.apply");
+    assert!(cx.debug_bounds("highlights.problem").is_some());
+    replace_focused_text_in(cx, "highlights.import.form", &bundle);
+    let session_rules = |cx: &mut VisualTestContext| {
+        cx.update(|_w, app| {
+            let pane = view.read(app).pane_for_test(session).unwrap().read(app);
+            pane.session_custom_highlight_rules().len()
+        })
+    };
+    for cancel in ["button", "escape"] {
+        click(cx, "highlights.import.apply");
+        assert!(cx.debug_bounds("highlights.question").is_some());
+        if cancel == "button" {
+            click(cx, "highlights.question.cancel");
+        } else {
+            press_key(cx, "escape");
+        }
+        let rules = cx.update(|_w, app| view.read(app).custom_highlight_rules_for_test());
+        assert_eq!(rules, saved, "{cancel}");
+        assert_eq!(session_rules(cx), 0, "{cancel}");
+    }
+    click(cx, "highlights.import.apply");
+    click(cx, "highlights.question.confirm");
     let global_after = cx.update(|_w, app| view.read(app).custom_highlight_rules_for_test());
-    assert_eq!(global_after.len(), 1);
+    assert!(global_after.is_empty(), "the import replaced the rule");
+    assert_eq!(session_rules(cx), 1, "a session rule stays one");
 }
 
 // ---------------------------------------------------------------------------
@@ -1512,6 +1544,7 @@ fn assert_command_history_write_protected_and_recovers(
 
     // 4. Clicking Clear clears in-memory history ONLY and leaves disk byte-for-byte untouched.
     click(cx, "history.clear");
+    click(cx, "history.clear.confirm");
     assert_eq!(
         cx.update(|_w, app| view.read(app).command_history_entries_for_test().len()),
         0
@@ -1934,6 +1967,612 @@ async fn settings_path_completion_toggle_persists_and_clears_active_popup(
                 .is_empty(),
             "path completion must stay suppressed while disabled"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The simplified command history and keyword highlight dialogs (ADR-2, ADR-3)
+// ---------------------------------------------------------------------------
+
+/// One finished command as a shell with integration reports it.
+fn finished_block(command: &str, code: &str) -> String {
+    format!("\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07out\r\n\x1b]133;D{code}\x07")
+}
+
+fn feed(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, id: SessionId, output: &str) {
+    cx.update(|_w, app| {
+        let pane = view.read(app).pane_for_test(id).unwrap().clone();
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(output.as_bytes(), cx)
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn submit_reviewed(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    command: &str,
+) {
+    cx.update(|_w, app| {
+        let pane = view.read(app).pane_for_test(id).unwrap().clone();
+        pane.update(app, |pane, cx| pane.submit_reviewed_command(command, cx))
+            .expect("the terminal takes the command");
+    });
+    cx.run_until_parked();
+}
+
+fn history(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Vec<CommandHistoryEntry> {
+    cx.update(|_w, app| view.read(app).command_history_entries_for_test())
+}
+
+fn open_history(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
+    cx.update(|_w, app| view.update(app, |view, cx| view.open_command_history_for_test(cx)));
+    cx.run_until_parked();
+}
+
+fn remember(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, entry: CommandHistoryEntry) {
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.record_command_history_for_test(entry, cx)
+        })
+    });
+    cx.run_until_parked();
+}
+
+/// An automated command is recorded as it is sent and gets its exit code when its block
+/// ends, once, and never a second time as typed by hand (R2).
+#[gpui::test]
+fn an_automated_command_gets_its_result_when_its_block_ends(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-history-result");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.1.0.1", 22, "ops", None)],
+    );
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    let id = live_remote(cx, &view);
+
+    // Succeeded and failed.
+    for (command, code) in [("make ok", 0), ("make broken", 2)] {
+        submit_reviewed(cx, &view, id, command);
+        assert_eq!(
+            history(cx, &view)[0].exit_code,
+            None,
+            "{command} still runs"
+        );
+        feed(cx, &view, id, &finished_block(command, &format!(";{code}")));
+        let entries = history(cx, &view);
+        assert_eq!(entries[0].command, command);
+        assert_eq!(entries[0].exit_code, Some(code), "{command}");
+        assert_eq!(entries[0].count, 1, "{command}");
+        assert_eq!(entries[0].source, CommandHistorySource::Mcp);
+    }
+    assert_eq!(history(cx, &view).len(), 2, "no copies typed by hand");
+    let saved = CommandHistoryStore::at(&dir.path).load().expect("loads");
+    assert_eq!(saved.entries(), history(cx, &view));
+
+    // The shell gives no exit code: nothing is guessed.
+    submit_reviewed(cx, &view, id, "make silent");
+    feed(cx, &view, id, &finished_block("make silent", ""));
+    assert_eq!(history(cx, &view)[0].exit_code, None);
+
+    // Its block holds something else: whose result it is cannot be told.
+    submit_reviewed(cx, &view, id, "make expected");
+    feed(cx, &view, id, &finished_block("other thing", ";1"));
+    let entries = history(cx, &view);
+    assert_eq!(entries[0].command, "make expected");
+    assert_eq!(entries[0].exit_code, None);
+    assert_eq!(entries.len(), 4);
+
+    // Sent into a running program: it may never have reached the shell.
+    feed(
+        cx,
+        &view,
+        id,
+        "\x1b]133;A\x07$ \x1b]133;B\x07sleep 9\r\n\x1b]133;C\x07",
+    );
+    submit_reviewed(cx, &view, id, "make queued");
+    feed(cx, &view, id, "\x1b]133;D;0\x07");
+    feed(cx, &view, id, &finished_block("make queued", ";1"));
+    let queued: Vec<_> = history(cx, &view)
+        .into_iter()
+        .filter(|entry| entry.command == "make queued")
+        .collect();
+    assert_eq!(queued.len(), 1, "not recorded again by hand: {queued:?}");
+    assert_eq!(queued[0].source, CommandHistorySource::Mcp);
+    assert_eq!(queued[0].exit_code, None, "an uncertain result is unknown");
+
+    // The same text typed later is the user's own.
+    feed(cx, &view, id, &finished_block("make queued", ";0"));
+    let newest = &history(cx, &view)[0];
+    assert_eq!(newest.source, CommandHistorySource::Manual);
+    assert_eq!(newest.exit_code, Some(0));
+}
+
+/// Marks, the two switches, the chosen row's details and a row that keeps its layout
+/// (R2), in both languages and at the smallest window.
+#[gpui::test]
+fn the_command_history_shows_one_line_per_command_and_two_switches(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-history-rows");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let host = stored_host("web", "10.1.0.2", 22, "ops", None);
+    let host_id = host.id();
+    seed(&dir.store(), vec![host]);
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    let entry = |command: &str, host: Option<HostId>, label: &str, code| {
+        CommandHistoryEntry::new(
+            command,
+            host,
+            Some(label.to_owned()),
+            CommandHistorySource::Manual,
+            1_700_000_000,
+        )
+        .with_cwd(Some("/srv/app".to_owned()))
+        .with_exit_code(code)
+    };
+    let long = format!("grep {}", "needle ".repeat(60));
+    remember(cx, &view, entry("make all", Some(host_id), "web", Some(0)));
+    remember(cx, &view, entry("make test", None, "Local shell", Some(2)));
+    remember(cx, &view, entry(&long, Some(host_id), "web", Some(1)));
+    remember(cx, &view, entry("tail -f log", Some(host_id), "web", None));
+
+    open_history(cx, &view);
+    let marks = ["history.mark.ok.0", "history.mark.failed.0"];
+    assert!(marks.iter().all(|mark| cx.debug_bounds(mark).is_none()));
+    assert!(cx.debug_bounds("history.mark.failed.1").is_some());
+    assert!(cx.debug_bounds("history.mark.failed.2").is_some());
+    assert!(cx.debug_bounds("history.mark.ok.3").is_some());
+
+    let visible = |cx: &mut VisualTestContext| {
+        cx.update(|_w, app| view.read(app).command_history_visible_count_for_test(app))
+    };
+    click(cx, "history.failed_only");
+    assert_eq!(visible(cx), 2, "an unknown result is not a failure");
+    click(cx, "history.current_host");
+    assert_eq!(visible(cx), 1);
+    click(cx, "history.failed_only");
+    assert_eq!(visible(cx), 3);
+    click(cx, "history.current_host");
+    // The switches leave the keyboard in the search.
+    type_here(cx, "make te");
+    assert_eq!(visible(cx), 1);
+    press_key(cx, "escape");
+    assert!(!cx.update(|_w, app| view.read(app).has_blocking_modal(app)));
+
+    for locale in [Locale::English, Locale::Chinese] {
+        if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
+            cx.dispatch_action(ToggleLanguage);
+            cx.run_until_parked();
+        }
+        for window in [design_window(), size(px(720.0), px(480.0))] {
+            cx.simulate_resize(window);
+            for zoom in Zoom::ALL {
+                let what = format!("{locale:?} {window:?} {zoom:?}");
+                cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+                open_history(cx, &view);
+                redraw(cx);
+                let viewport = cx.update(|window, _app| window.viewport_size());
+                assert_fits_inside(bounds_of(cx, "command.history"), viewport, &what);
+                let body = bounds_of(cx, "command.history.body");
+                assert!(
+                    bounds_of(cx, "history.list").bottom() <= body.bottom() + px(0.5),
+                    "{what}: the list is on screen whole"
+                );
+                assert_inside_box(
+                    bounds_of(cx, "history.close"),
+                    bounds_of(cx, "command.history"),
+                    "history.close",
+                );
+                let line = |cx: &mut VisualTestContext| {
+                    [
+                        bounds_of(cx, "history.command.2"),
+                        bounds_of(cx, "history.host.2"),
+                        bounds_of(cx, "history.time.2"),
+                        bounds_of(cx, "history.actions.2"),
+                    ]
+                };
+                let resting = line(cx);
+                for pair in resting.windows(2) {
+                    assert!(
+                        pair[1].left() >= pair[0].right() - px(0.5),
+                        "{what}: {pair:?} overlap"
+                    );
+                }
+                assert!(resting[0].size.width > px(80.0), "{what}: {resting:?}");
+                press_key(cx, "down");
+                press_key(cx, "down");
+                let details = bounds_of(cx, "history.details");
+                let chosen = line(cx);
+                assert!(details.top() >= chosen[0].bottom() - px(0.5), "{what}");
+                for (before, after) in resting.iter().zip(&chosen) {
+                    assert!(
+                        (before.left() - after.left()).abs() < px(0.5)
+                            && (before.size.width - after.size.width).abs() < px(0.5),
+                        "{what}: choosing a row moves nothing sideways"
+                    );
+                }
+                press_key(cx, "escape");
+            }
+        }
+    }
+
+    // Shift+Enter runs, behind the confirmation every run of saved text has.
+    open_history(cx, &view);
+    type_here(cx, "make all");
+    let before = session_sent_bytes(cx, &view, id).len();
+    press_key(cx, "shift-enter");
+    assert_eq!(session_sent_bytes(cx, &view, id).len(), before);
+    assert!(cx.debug_bounds("terminal.paste.confirm").is_some());
+    click(cx, "terminal.paste.confirm");
+    let sent = session_sent_bytes(cx, &view, id)[before..].to_vec();
+    assert!(String::from_utf8_lossy(&sent).contains("make all\r"));
+
+    // Enter only fills.
+    open_history(cx, &view);
+    type_here(cx, "make all");
+    let before = session_sent_bytes(cx, &view, id).len();
+    press_key(cx, "enter");
+    let sent = session_sent_bytes(cx, &view, id)[before..].to_vec();
+    let sent = String::from_utf8_lossy(&sent).into_owned();
+    assert!(
+        sent.contains("make all") && !sent.contains('\r'),
+        "{sent:?}"
+    );
+}
+
+/// One entry goes for good, clearing asks first, and a window that wrote meanwhile
+/// loses nothing (R2).
+#[gpui::test]
+fn deleting_and_clearing_the_history_survive_a_restart(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-history-delete");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let store = CommandHistoryStore::at(&dir.path);
+    let entry = |command: &str, source| {
+        CommandHistoryEntry::new(command, None, Some("Local shell".to_owned()), source, 10)
+    };
+    let mut book = shellune_storage::CommandHistoryBook::new();
+    book.record(entry("uptime", CommandHistorySource::Ai));
+    book.record(entry("uptime", CommandHistorySource::Manual));
+    book.record(entry("whoami", CommandHistorySource::Manual));
+    store.save(&book).expect("saves");
+
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    // No terminal: the dialog opens, says so and still searches; Enter does nothing.
+    open_history(cx, &view);
+    assert!(cx.debug_bounds("history.no_terminal").is_some());
+    type_here(cx, "uptime");
+    press_key(cx, "enter");
+    let open =
+        |cx: &mut VisualTestContext| cx.update(|_w, app| view.read(app).has_blocking_modal(app));
+    assert!(open(cx), "the dialog and its search stay");
+    assert_eq!(
+        cx.update(|_w, app| view.read(app).command_history_visible_count_for_test(app)),
+        2
+    );
+
+    // Another window records a command, then this one deletes: both changes stay.
+    book.record(entry("from elsewhere", CommandHistorySource::Manual));
+    store.save(&book).expect("saves");
+    click(cx, "history.delete.0");
+    let commands = |book: &shellune_storage::CommandHistoryBook| {
+        book.entries()
+            .iter()
+            .map(|entry| (entry.command.clone(), entry.source))
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![
+        ("from elsewhere".to_owned(), CommandHistorySource::Manual),
+        ("whoami".to_owned(), CommandHistorySource::Manual),
+        ("uptime".to_owned(), CommandHistorySource::Ai),
+    ];
+    assert_eq!(commands(&store.load().expect("loads")), expected);
+
+    // Clearing: the pointer's Cancel, Escape, and the keyboard's Enter on Cancel.
+    for cancel in ["pointer", "escape", "enter"] {
+        click(cx, "history.clear");
+        assert!(cx.debug_bounds("history.clear.confirm_bar").is_some());
+        match cancel {
+            "pointer" => click(cx, "history.clear.cancel"),
+            key => tap(cx, key),
+        }
+        assert!(open(cx), "{cancel}: only the question went");
+        assert_eq!(
+            commands(&store.load().expect("loads")),
+            expected,
+            "{cancel}"
+        );
+        assert_eq!(history(cx, &view).len(), 3, "{cancel}");
+    }
+
+    let (again, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    assert_eq!(history(cx, &again).len(), 3, "the deleted entry stays gone");
+    open_history(cx, &again);
+    // Tab reaches the switch, the chosen row's delete, Clear and its question.
+    tap(cx, "tab");
+    tap(cx, "tab");
+    tap(cx, "enter");
+    assert_eq!(history(cx, &again).len(), 2);
+    tap(cx, "tab");
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("history.clear.confirm_bar").is_some());
+    tap(cx, "tab");
+    tap(cx, "enter");
+    assert!(history(cx, &again).is_empty());
+    assert!(store.load().expect("loads").is_empty());
+}
+
+fn rules(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Vec<CustomHighlightRule> {
+    cx.update(|_w, app| view.read(app).custom_highlight_rules_for_test())
+}
+
+/// Selecting a word, one colour and Save is all a new highlight takes, and the output
+/// shows it at once (R3).
+#[gpui::test]
+fn a_selection_becomes_a_highlight_from_the_right_click_menu(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-highlight-selection");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.1.0.3", 22, "ops", None)],
+    );
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    let id = live_remote(cx, &view);
+    let pane = cx.update(|_w, app| view.read(app).pane_for_test(id).unwrap().clone());
+    cx.update(|_w, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(
+                b"\x1b[2J\x1b[Hzebra stripes\r\nzebra again\r\n      \r\n",
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    let label = |cx: &mut VisualTestContext| {
+        let locale = cx.update(|_w, app| view.read(app).workspace().locale());
+        copy::terminal_ops_ux::terminal_ops_ux_for(locale).highlights_from_selection
+    };
+    let label = label(cx);
+    let menu = |cx: &mut VisualTestContext, selection: Option<((usize, usize), (usize, usize))>| {
+        cx.update(|_w, app| {
+            pane.update(app, |pane, cx| {
+                if let Some((from, to)) = selection {
+                    pane.select_for_test(from, to, cx);
+                }
+            })
+        });
+        let viewport = bounds_of(cx, "terminal.viewport");
+        let at = viewport.center();
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_w, app| {
+            pane.update(app, |pane, cx| {
+                pane.context_menu_labels_for_test(cx).contains(&label)
+            })
+        })
+    };
+    assert!(!menu(cx, None), "nothing is selected");
+    press_key(cx, "escape");
+    assert!(!menu(cx, Some(((0, 0), (1, 4)))), "two lines");
+    press_key(cx, "escape");
+    assert!(!menu(cx, Some(((2, 0), (2, 3)))), "blank");
+    press_key(cx, "escape");
+    assert!(menu(cx, Some(((0, 0), (0, 4)))), "one word");
+
+    click(cx, "terminal.menu.highlight");
+    assert!(cx.debug_bounds("highlights.preview").is_some());
+    click(cx, "highlights.color.magenta");
+    click(cx, "highlights.save");
+    let saved = rules(cx, &view);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].pattern, "zebra");
+    assert_eq!(saved[0].name, "zebra", "named by its match");
+    assert!(
+        !cx.update(|_w, app| view.read(app).has_blocking_modal(app)),
+        "saving goes back to the terminal"
+    );
+    let expected = shellune_terminal::custom_highlight_colour(HighlightColorSlot::Magenta);
+    let ink = cx
+        .update(|_w, app| pane.read(app).foreground_of_for_test("zebra"))
+        .expect("on screen");
+    assert!(ink.iter().all(|color| *color == expected), "{ink:?}");
+}
+
+/// The keyboard adds, switches, edits and deletes a rule; Escape steps back one layer
+/// at a time, and a cancelled question changes nothing (R3).
+#[gpui::test]
+fn the_highlight_dialog_works_from_the_keyboard(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-highlight-keys");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    let open = |cx: &mut VisualTestContext| {
+        cx.update(|_w, app| {
+            view.update(app, |view, cx| {
+                view.open_custom_highlights_for_test(HighlightScope::Global, cx)
+            })
+        });
+        cx.run_until_parked();
+    };
+    let shown =
+        |cx: &mut VisualTestContext| cx.update(|_w, app| view.read(app).highlight_view_for_test());
+    open(cx);
+    assert_eq!(shown(cx), Some("list"));
+
+    // Shift+Tab goes around to the last control, which adds a rule.
+    let long = "错误".repeat(40);
+    tap(cx, "shift-tab");
+    tap(cx, "enter");
+    assert_eq!(shown(cx), Some("edit"));
+    // An empty rule is not saved, and says why only then.
+    assert!(cx.debug_bounds("highlights.error").is_none());
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("highlights.error").is_some());
+    type_here(cx, &long);
+    tap(cx, "enter");
+    assert_eq!(shown(cx), Some("list"), "Enter saved it and opened nothing");
+    let saved = rules(cx, &view);
+    assert_eq!(saved[0].pattern, long);
+    assert_eq!(
+        saved[0].name.chars().count(),
+        shellune_core::MAX_CUSTOM_HIGHLIGHT_NAME_CHARS
+    );
+    click(cx, "highlights.add");
+    type_here(cx, "WARN");
+    tap(cx, "enter");
+    let saved = rules(cx, &view);
+    assert_eq!(saved.len(), 2);
+
+    // Down walks the rows; the next Tab is that row's switch.
+    tap(cx, "down");
+    tap(cx, "down");
+    tap(cx, "tab");
+    tap(cx, "space");
+    let switched = rules(cx, &view);
+    assert!(switched[0].enabled && !switched[1].enabled);
+    // Then its delete, whose question starts on Cancel.
+    for cancel in ["enter", "escape"] {
+        tap(cx, "tab");
+        if cancel == "escape" {
+            tap(cx, "down");
+            tap(cx, "down");
+            tap(cx, "tab");
+            tap(cx, "tab");
+        }
+        tap(cx, "enter");
+        assert!(cx.debug_bounds("highlights.question").is_some());
+        assert_eq!(shown(cx), Some("question"), "{cancel}");
+        tap(cx, cancel);
+        assert_eq!(shown(cx), Some("list"), "{cancel}");
+        assert_eq!(rules(cx, &view), switched, "{cancel}: rules and order stay");
+    }
+    click(cx, "highlights.delete.1");
+    tap(cx, "tab");
+    tap(cx, "enter");
+    assert_eq!(rules(cx, &view), switched[..1]);
+
+    // Enter on a row edits it; Escape goes back to the list, then closes.
+    tap(cx, "down");
+    tap(cx, "enter");
+    assert_eq!(shown(cx), Some("edit"));
+    type_here(cx, "thrown away");
+    tap(cx, "escape");
+    assert_eq!(shown(cx), Some("list"));
+    assert_eq!(rules(cx, &view), switched[..1]);
+    click(cx, "highlights.menu");
+    assert_eq!(shown(cx), Some("menu"));
+    tap(cx, "escape");
+    assert_eq!(shown(cx), Some("list"));
+    tap(cx, "escape");
+    assert_eq!(shown(cx), None);
+}
+
+/// Every view of the dialog fits the smallest window in both languages, themes and
+/// text sizes, and the rule is drawn in the colour the terminal uses (R3, R9).
+#[gpui::test]
+fn the_highlight_dialog_fits_and_shows_real_colours(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-highlight-fit");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    let bundle: Vec<_> = (0..12)
+        .map(|index| {
+            CustomHighlightRule::new(
+                format!("A named rule {index}"),
+                format!("(pattern|number){{1,2}} {index} {}", "long ".repeat(30)),
+                true,
+                HighlightColorSlot::ALL[index % 6],
+                HighlightScope::Global,
+            )
+            .expect("valid")
+        })
+        .collect();
+    let json = export_custom_highlight_rules_json(&bundle).expect("exports");
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.open_custom_highlights_for_test(HighlightScope::Global, cx)
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "highlights.menu");
+    click(cx, "highlights.import.open");
+    cx.write_to_clipboard(ClipboardItem::new_string(json));
+    press_key(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        },
+    );
+    click(cx, "highlights.import.apply");
+    assert_eq!(
+        rules(cx, &view),
+        bundle,
+        "nothing to replace, nothing to ask"
+    );
+
+    for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+        cx.update(|_w, app| view.update(app, |view, cx| view.set_theme_choice_for_test(theme, cx)));
+        for locale in [Locale::English, Locale::Chinese] {
+            if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
+                cx.dispatch_action(ToggleLanguage);
+                cx.run_until_parked();
+            }
+            for window in [design_window(), size(px(720.0), px(480.0))] {
+                cx.simulate_resize(window);
+                for zoom in Zoom::ALL {
+                    // The theme changes colours, not sizes: one size shows them.
+                    if theme == ThemeChoice::Light && zoom != Zoom::Regular {
+                        continue;
+                    }
+                    let what = format!("{theme:?} {locale:?} {window:?} {zoom:?}");
+                    cx.update(|_w, app| {
+                        view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx))
+                    });
+                    cx.run_until_parked();
+                    redraw(cx);
+                    let viewport = cx.update(|window, _app| window.viewport_size());
+                    let dialog = bounds_of(cx, "custom.highlights");
+                    assert_fits_inside(dialog, viewport, &what);
+                    let row = bounds_of(cx, "highlights.row.0");
+                    for part in [
+                        "highlights.toggle.0",
+                        "highlights.sample.0",
+                        "highlights.delete.0",
+                    ] {
+                        assert_inside_box(bounds_of(cx, part), row, part);
+                    }
+                    assert_inside_box(bounds_of(cx, "highlights.add"), dialog, "highlights.add");
+                    click(cx, "highlights.menu");
+                    assert_fits_inside(bounds_of(cx, "highlights.menu.card"), viewport, &what);
+                    press_key(cx, "escape");
+                    click(cx, "highlights.row.0");
+                    redraw(cx);
+                    let dialog = bounds_of(cx, "custom.highlights");
+                    assert_fits_inside(dialog, viewport, &what);
+                    assert_inside_box(bounds_of(cx, "highlights.save"), dialog, "highlights.save");
+                    let mut colors = Vec::new();
+                    for slot in HighlightColorSlot::ALL {
+                        let selector: &'static str =
+                            Box::leak(format!("highlights.color.{}", slot.as_str()).into());
+                        let swatch = bounds_of(cx, selector);
+                        assert!(
+                            swatch.left() >= dialog.left() && swatch.right() <= dialog.right(),
+                            "{what}: {selector}"
+                        );
+                        let (ink, canvas) = cx
+                            .update(|_w, _app| crate::app::terminal::highlight_sample_colors(slot));
+                        assert_ne!(ink, canvas, "{what}: {selector}");
+                        assert!(!colors.contains(&ink), "{what}: {selector}");
+                        colors.push(ink);
+                    }
+                    press_key(cx, "escape");
+                }
+            }
+        }
     }
 }
 

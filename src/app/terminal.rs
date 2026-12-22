@@ -1806,7 +1806,14 @@ pub enum PaneRequest {
         automated: bool,
         cwd: Option<String>,
         exit_code: Option<i32>,
+        /// Names an automated command, so [`Self::FinishCommandHistory`] can say how
+        /// this very submission ended.
+        run: Option<u64>,
     },
+    /// The shell reported how the automated command recorded as `run` ended.
+    FinishCommandHistory { run: u64, exit_code: i32 },
+    /// Highlight the selected text from now on: open the rule editor filled with it.
+    HighlightSelection(String),
     /// Reuse the completed command in a local draft without sending input.
     EditCommand(String),
     /// Send the current terminal selection to the built-in AI assistant (R1, R6).
@@ -2306,9 +2313,13 @@ pub struct TerminalPane {
     session_custom_rules: Vec<shellune_core::CustomHighlightRule>,
     /// Last command block recorded into local cross-session command history (R5).
     last_recorded_history_block: Option<CommandBlockId>,
-    /// Reserved command block id for the most recent AI/MCP reviewed command so it
-    /// is not duplicated as Manual when its OSC 133 block finishes (R5).
-    last_reviewed_history_block: Option<CommandBlockId>,
+    /// AI/MCP commands whose OSC 133 block has not finished: they are not recorded a
+    /// second time as Manual, and a certain one gets its exit code (R2).
+    reviewed_history: Vec<ReviewedHistory>,
+    /// The number of the next automated command recorded in the history.
+    next_history_run: u64,
+    /// The selected text the open right-click menu offers to highlight.
+    menu_highlight: Option<String>,
     /// Whether cross-session command history recording and menu entry are enabled on this pane.
     command_history_enabled: bool,
     /// Whether inline ghost command history suggestions are enabled on this pane.
@@ -2966,6 +2977,47 @@ pub(crate) fn clipboard_text_is_unreadable_sandbox_path(text: &str) -> bool {
     in_macos_container && std::fs::File::open(&path).is_err()
 }
 
+/// One command the assistant or MCP submitted, until the shell reports its end (R2).
+#[derive(Clone, Debug)]
+struct ReviewedHistory {
+    command: String,
+    /// The blocks the submission can be; the last one is its own when `certain`.
+    blocks: std::ops::RangeInclusive<u64>,
+    certain: bool,
+    /// The recorded entry waiting for its result, when there is one.
+    run: Option<u64>,
+}
+
+impl ReviewedHistory {
+    /// Whether the finished block `id`, which ran `command`, is this submission's.
+    fn owns(&self, id: CommandBlockId, command: &str) -> bool {
+        if self.certain {
+            return id.get() == *self.blocks.end();
+        }
+        self.blocks.contains(&id.get())
+            && (self.command == command || self.command.lines().any(|line| line.trim() == command))
+    }
+}
+
+/// The selected text a highlight rule can be made of: one line that is not blank and
+/// not longer than a rule's pattern may be (R3).
+fn highlightable_selection(text: &str) -> Option<String> {
+    let text = text.trim();
+    shellune_core::check_rule_pattern(text)
+        .is_ok()
+        .then(|| text.to_owned())
+}
+
+/// The ink a highlight rule's matches are drawn in on the terminal's own background,
+/// and that background, so a rule shows the colour the output will have (R3).
+pub(crate) fn highlight_sample_colors(
+    slot: shellune_core::HighlightColorSlot,
+) -> (gpui::Rgba, gpui::Rgba) {
+    let canvas = color_of(palette::BACKGROUND);
+    let foreground = color_of(shellune_terminal::custom_highlight_colour(slot));
+    (ink(foreground, canvas, false), canvas)
+}
+
 /// Conservative filter excluding obvious password/token-bearing commands from
 /// device-local cross-session command history (R5).
 pub(crate) fn looks_like_secret_command(command: &str) -> bool {
@@ -3440,6 +3492,7 @@ enum ContextCommand {
     Clear,
     AskAi,
     SaveToNote,
+    Highlight,
     SplitRight,
     SplitDown,
     /// Choose what opens in the split on the right.
@@ -3674,7 +3727,9 @@ impl TerminalPane {
             next_line_sender_id: 0,
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
-            last_reviewed_history_block: None,
+            reviewed_history: Vec::new(),
+            next_history_run: 0,
+            menu_highlight: None,
             command_history_enabled: true,
             inline_history_suggestions_enabled: true,
             path_completion_enabled: true,
@@ -3851,7 +3906,9 @@ impl TerminalPane {
             next_line_sender_id: 0,
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
-            last_reviewed_history_block: None,
+            reviewed_history: Vec::new(),
+            next_history_run: 0,
+            menu_highlight: None,
             command_history_enabled: true,
             inline_history_suggestions_enabled: true,
             path_completion_enabled: true,
@@ -4028,7 +4085,9 @@ impl TerminalPane {
             next_line_sender_id: 0,
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
-            last_reviewed_history_block: None,
+            reviewed_history: Vec::new(),
+            next_history_run: 0,
+            menu_highlight: None,
             command_history_enabled: true,
             inline_history_suggestions_enabled: true,
             path_completion_enabled: true,
@@ -4202,7 +4261,9 @@ impl TerminalPane {
             next_line_sender_id: 0,
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
-            last_reviewed_history_block: None,
+            reviewed_history: Vec::new(),
+            next_history_run: 0,
+            menu_highlight: None,
             command_history_enabled: true,
             inline_history_suggestions_enabled: true,
             path_completion_enabled: true,
@@ -4411,7 +4472,9 @@ impl TerminalPane {
             next_line_sender_id: 0,
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
-            last_reviewed_history_block: None,
+            reviewed_history: Vec::new(),
+            next_history_run: 0,
+            menu_highlight: None,
             command_history_enabled: true,
             inline_history_suggestions_enabled: true,
             path_completion_enabled: true,
@@ -4680,7 +4743,9 @@ impl TerminalPane {
             next_line_sender_id: 0,
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
-            last_reviewed_history_block: None,
+            reviewed_history: Vec::new(),
+            next_history_run: 0,
+            menu_highlight: None,
             command_history_enabled: true,
             inline_history_suggestions_enabled: true,
             path_completion_enabled: true,
@@ -5268,7 +5333,9 @@ impl TerminalPane {
             next_line_sender_id: 0,
             session_custom_rules: Vec::new(),
             last_recorded_history_block: None,
-            last_reviewed_history_block: None,
+            reviewed_history: Vec::new(),
+            next_history_run: 0,
+            menu_highlight: None,
             command_history_enabled: true,
             inline_history_suggestions_enabled: true,
             path_completion_enabled: true,
@@ -5559,6 +5626,7 @@ impl TerminalPane {
         self.menu_link = self.hit_test_link(position).map(|link| link.url);
         self.menu_submenu.close();
         self.menu = Some(position);
+        self.note_menu_highlight();
         cx.notify();
     }
 
@@ -8221,6 +8289,7 @@ impl TerminalPane {
             return Err(ReviewedInputError::Draft);
         }
         let trimmed = crate::app::snippets::body_for_terminal(text);
+        let first_block = self.core.submission_block_id(None).get();
         let input = &self.progress.input;
         let previous_input = input.last_unreviewed;
         let certain = !self.core.in_command_output()
@@ -8239,13 +8308,34 @@ impl TerminalPane {
         }
         self.progress.input.uncertain = !certain;
         let reserved = self.progress.input.reserved.filter(|_| certain);
-        self.last_reviewed_history_block = reserved;
-        if self.command_history_enabled && !looks_like_secret_command(trimmed) {
+        let run =
+            (self.command_history_enabled && !looks_like_secret_command(trimmed)).then(|| {
+                self.next_history_run = self.next_history_run.wrapping_add(1);
+                self.next_history_run
+            });
+        // Without shell integration no block ever ends; the list stays short anyway.
+        const MAX_REVIEWED_HISTORY: usize = 64;
+        if self.reviewed_history.len() >= MAX_REVIEWED_HISTORY {
+            self.reviewed_history.remove(0);
+        }
+        let last_block = self
+            .progress
+            .input
+            .reserved
+            .map_or(first_block, CommandBlockId::get);
+        self.reviewed_history.push(ReviewedHistory {
+            command: trimmed.trim().to_owned(),
+            blocks: first_block.min(last_block)..=last_block,
+            certain,
+            run,
+        });
+        if run.is_some() {
             cx.emit(PaneRequest::RecordCommandHistory {
                 command: trimmed.to_owned(),
                 automated: true,
                 cwd: self.core.directory().map(str::to_owned),
                 exit_code: None,
+                run,
             });
         }
         Ok(reserved)
@@ -8580,6 +8670,7 @@ impl TerminalPane {
             {
                 self.last_recorded_history_block = Some(newest.id);
             }
+            self.forget_finished_reviews();
             return;
         }
         let fallback_cwd = self.core.directory().map(str::to_owned);
@@ -8601,7 +8692,24 @@ impl TerminalPane {
         };
         for (id, cmd, cwd, exit_code) in pending {
             self.last_recorded_history_block = Some(id);
-            if self.last_reviewed_history_block == Some(id) {
+            if let Some(at) = self
+                .reviewed_history
+                .iter()
+                .position(|reviewed| reviewed.owns(id, &cmd))
+            {
+                let reviewed = &self.reviewed_history[at];
+                // Only the block reserved for the submission, holding its very text,
+                // says how it ended. Anything less certain stays unknown.
+                let result = (reviewed.certain && reviewed.command == cmd)
+                    .then_some(reviewed.run)
+                    .flatten()
+                    .zip(exit_code);
+                if reviewed.certain || !reviewed.command.contains('\n') {
+                    self.reviewed_history.remove(at);
+                }
+                if let Some((run, exit_code)) = result {
+                    cx.emit(PaneRequest::FinishCommandHistory { run, exit_code });
+                }
                 continue;
             }
             if cmd.is_empty() || looks_like_secret_command(&cmd) {
@@ -8612,7 +8720,17 @@ impl TerminalPane {
                 automated: false,
                 cwd,
                 exit_code,
+                run: None,
             });
+        }
+        self.forget_finished_reviews();
+    }
+
+    /// Drops the submissions whose blocks have all gone by.
+    fn forget_finished_reviews(&mut self) {
+        if let Some(last) = self.last_recorded_history_block {
+            self.reviewed_history
+                .retain(|reviewed| *reviewed.blocks.end() > last.get());
         }
     }
 
@@ -9289,6 +9407,16 @@ impl TerminalPane {
         }
     }
 
+    /// Notes, as the right-click menu opens, the selected text it can offer to
+    /// highlight. Read once: the selection can be the whole scrollback.
+    fn note_menu_highlight(&mut self) {
+        self.menu_highlight = self
+            .core
+            .selection_text()
+            .as_deref()
+            .and_then(highlightable_selection);
+    }
+
     /// The rows of the right-click menu as it would be drawn now: entries and
     /// dividers in order, each entry with whether it can be activated (ADR-5).
     fn context_menu_rows(&self, cx: &mut Context<Self>) -> Vec<MenuRow> {
@@ -9325,13 +9453,17 @@ impl TerminalPane {
         rows.push(MenuRow::Context(ContextCommand::Paste, can_paste));
         rows.push(MenuRow::Context(ContextCommand::SelectAll, true));
         // What needs a selection is offered only while there is one (ADR-1).
-        if selected && (self.ai_enabled || self.notes_enabled) {
+        let can_highlight = self.menu_highlight.is_some();
+        if selected && (self.ai_enabled || self.notes_enabled || can_highlight) {
             rows.push(MenuRow::Divider);
             if self.ai_enabled {
                 rows.push(MenuRow::Context(ContextCommand::AskAi, true));
             }
             if self.notes_enabled {
                 rows.push(MenuRow::Context(ContextCommand::SaveToNote, true));
+            }
+            if can_highlight {
+                rows.push(MenuRow::Context(ContextCommand::Highlight, true));
             }
         }
         rows.push(MenuRow::Divider);
@@ -9633,6 +9765,13 @@ impl TerminalPane {
                     cx.emit(PaneRequest::SaveSelectionToNote(text));
                 }
             }
+            ContextCommand::Highlight => {
+                let selected = self.menu_highlight.take();
+                self.close_menus(cx);
+                if let Some(text) = selected {
+                    cx.emit(PaneRequest::HighlightSelection(text));
+                }
+            }
             ContextCommand::SplitRight => {
                 self.close_menus(cx);
                 cx.emit(PaneRequest::Split(shellune_core::SplitAxis::LeftRight));
@@ -9701,6 +9840,7 @@ impl TerminalPane {
         self.menu_link = None;
         self.menu_submenu.close();
         self.menu = Some(position);
+        self.note_menu_highlight();
         let rows = self.context_menu_rows(cx);
         self.menu_cursor = rows
             .iter()
@@ -11771,6 +11911,7 @@ impl TerminalPane {
         self.menu_link = self.hit_test_link(event.position).map(|link| link.url);
         self.menu_submenu.close();
         self.menu = Some(event.position);
+        self.note_menu_highlight();
         self.menu_cursor = None;
         self.more_menu = None;
         cx.notify();
@@ -12181,6 +12322,13 @@ impl TerminalPane {
                 Icon::File,
                 None,
                 "terminal.menu.save_note",
+            ),
+            ContextCommand::Highlight => (
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale)
+                    .highlights_from_selection,
+                Icon::Pencil,
+                None,
+                "terminal.menu.highlight",
             ),
             ContextCommand::SplitRight => (
                 strings.pane_split_right,

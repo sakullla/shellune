@@ -84,9 +84,6 @@ pub enum CommandHistorySource {
 }
 
 impl CommandHistorySource {
-    /// Every source variant, in filter order.
-    pub const ALL: [Self; 3] = [Self::Manual, Self::Ai, Self::Mcp];
-
     /// Whether this command was initiated by AI or MCP automation.
     #[must_use]
     pub const fn is_automated(self) -> bool {
@@ -156,6 +153,23 @@ impl CommandHistoryEntry {
     pub fn with_exit_code(mut self, exit_code: Option<i32>) -> Self {
         self.exit_code = exit_code;
         self
+    }
+
+    /// Whether the shell reported a non-zero exit code. A command whose result is not
+    /// known did not fail.
+    #[must_use]
+    pub const fn failed(&self) -> bool {
+        matches!(self.exit_code, Some(code) if code != 0)
+    }
+
+    /// Whether both are the same `(command, host_id, source)` entry of the book. The
+    /// command is compared as [`CommandHistoryBook::record`] keeps it.
+    #[must_use]
+    pub fn same_key(&self, other: &Self) -> bool {
+        self.host_id == other.host_id
+            && self.source == other.source
+            && clamp_chars(self.command.trim(), MAX_COMMAND_HISTORY_CHARS)
+                == clamp_chars(other.command.trim(), MAX_COMMAND_HISTORY_CHARS)
     }
 }
 
@@ -229,11 +243,7 @@ impl CommandHistoryBook {
         entry.cwd = sanitize_optional_line(entry.cwd, MAX_COMMAND_HISTORY_CWD_CHARS);
         entry.count = entry.count.max(1);
 
-        if let Some(existing_idx) = self.entries.iter().position(|saved| {
-            saved.command == entry.command
-                && saved.host_id == entry.host_id
-                && saved.source == entry.source
-        }) {
+        if let Some(existing_idx) = self.position(&entry) {
             let previous = self.entries.remove(existing_idx);
             entry.count = previous.count.saturating_add(entry.count);
             if entry.host_label.is_none() {
@@ -254,8 +264,15 @@ impl CommandHistoryBook {
         true
     }
 
-    /// Filters entries by optional query tokens, optional host filter, and
-    /// optional source allow-list, keeping newest-first order.
+    fn position(&self, key: &CommandHistoryEntry) -> Option<usize> {
+        let command = clamp_chars(key.command.trim(), MAX_COMMAND_HISTORY_CHARS);
+        self.entries.iter().position(|saved| {
+            saved.host_id == key.host_id && saved.source == key.source && saved.command == command
+        })
+    }
+
+    /// Filters entries by optional query tokens, optional host filter, and, with
+    /// `failed_only`, a known non-zero exit code, keeping newest-first order.
     ///
     /// `host_filter`:
     /// - `None`: include entries from every host and local shell;
@@ -266,7 +283,7 @@ impl CommandHistoryBook {
         &self,
         phrase: &str,
         host_filter: Option<Option<HostId>>,
-        sources: Option<&[CommandHistorySource]>,
+        failed_only: bool,
     ) -> Vec<&CommandHistoryEntry> {
         let tokens: Vec<String> = phrase
             .split_whitespace()
@@ -281,9 +298,7 @@ impl CommandHistoryBook {
                 {
                     return false;
                 }
-                if let Some(allowed) = sources
-                    && !allowed.contains(&entry.source)
-                {
+                if failed_only && !entry.failed() {
                     return false;
                 }
                 if tokens.is_empty() {
@@ -302,13 +317,21 @@ impl CommandHistoryBook {
             .collect()
     }
 
-    /// Removes one entry by index.
-    pub fn remove(&mut self, index: usize) -> Option<CommandHistoryEntry> {
-        if index < self.entries.len() {
-            Some(self.entries.remove(index))
-        } else {
-            None
-        }
+    /// Removes the entry with the `(command, host_id, source)` of `key`.
+    pub fn remove(&mut self, key: &CommandHistoryEntry) -> Option<CommandHistoryEntry> {
+        self.position(key).map(|index| self.entries.remove(index))
+    }
+
+    /// Fills in how the latest run of the entry with the `(command, host_id, source)` of
+    /// `key` ended. Its count, time and place stay what they are.
+    ///
+    /// Returns `false` when the entry is gone: a result never brings one back.
+    pub fn set_exit_code(&mut self, key: &CommandHistoryEntry, exit_code: i32) -> bool {
+        let Some(index) = self.position(key) else {
+            return false;
+        };
+        self.entries[index].exit_code = Some(exit_code);
+        true
     }
 
     /// Clears all recorded entries.
@@ -502,19 +525,56 @@ mod tests {
         assert_eq!(loaded.entries()[2].cwd.as_deref(), Some("/var/log"));
         assert_eq!(loaded.entries()[2].exit_code, Some(0));
 
-        // Query filtering by host, source, and fuzzy multi-token phrase.
-        let host_a_only = loaded.query("", Some(Some(host_a)), None);
+        // Query filtering by host and multi-token phrase.
+        let host_a_only = loaded.query("", Some(Some(host_a)), false);
         assert_eq!(host_a_only.len(), 2);
-        let automated_only = loaded.query(
-            "",
-            None,
-            Some(&[CommandHistorySource::Ai, CommandHistorySource::Mcp]),
-        );
-        assert_eq!(automated_only.len(), 2);
-        let fuzzy = loaded.query("nginx 50", Some(Some(host_a)), None);
+        let fuzzy = loaded.query("nginx 50", Some(Some(host_a)), false);
         assert_eq!(fuzzy.len(), 1);
         assert_eq!(fuzzy[0].command, "journalctl -u nginx -n 50");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_result_is_filled_in_and_an_entry_removed_by_its_key() {
+        let dir = scratch("by-key");
+        let store = CommandHistoryStore::at(&dir);
+        let host = HostId::new();
+        let entry = |command: &str, source, at| {
+            CommandHistoryEntry::new(command, Some(host), Some("web".to_owned()), source, at)
+        };
+        let ai = entry("make test", CommandHistorySource::Ai, 10);
+        let manual = entry("make test", CommandHistorySource::Manual, 20);
+        let mut book = CommandHistoryBook::new();
+        book.record(ai.clone());
+        book.record(manual.clone().with_exit_code(Some(0)));
+        book.record(entry("uptime", CommandHistorySource::Mcp, 30));
+        assert!(
+            book.query("", None, true).is_empty(),
+            "an unknown result is not a failure"
+        );
+
+        assert!(book.set_exit_code(&ai, 2));
+        let failed = book.query("", None, true);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].source, CommandHistorySource::Ai);
+        assert_eq!((failed[0].count, failed[0].executed_unix), (1, 10));
+        assert_eq!(book.len(), 3);
+        assert_eq!(book.entries()[1].exit_code, Some(0), "the manual one stays");
+
+        // Running it again makes the result unknown until it ends.
+        book.record(entry("make test", CommandHistorySource::Ai, 40));
+        assert!(book.query("", None, true).is_empty());
+        assert_eq!(book.entries()[0].count, 2);
+
+        assert!(book.remove(&ai).is_some());
+        assert!(book.remove(&ai).is_none());
+        assert!(!book.set_exit_code(&ai, 1), "a result brings nothing back");
+        store.save(&book).expect("saves");
+        let loaded = store.load().expect("loads");
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.entries().iter().any(|saved| saved.same_key(&manual)));
+        assert!(!loaded.entries().iter().any(|saved| saved.same_key(&ai)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

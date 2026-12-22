@@ -4521,6 +4521,120 @@ fn show_session_more(
     )
 }
 
+/// Writes a few recorded commands: succeeded, failed, without a result, by hand and by
+/// the assistant, on two hosts and this computer.
+fn seed_command_history(root: &Path) -> Result<(), String> {
+    use shellune_storage::{CommandHistoryBook, CommandHistoryEntry, CommandHistorySource};
+    let now = crate::app::remote::now_unix();
+    let mut book = CommandHistoryBook::new();
+    for (command, host, source, code, age) in [
+        (
+            "df -h /var",
+            "db-01",
+            CommandHistorySource::Manual,
+            Some(0),
+            3 * 86_400,
+        ),
+        (
+            "git pull --rebase",
+            SHOT_SHELL,
+            CommandHistorySource::Manual,
+            Some(0),
+            90_000,
+        ),
+        (
+            "journalctl -u nginx -n 100",
+            "web-01",
+            CommandHistorySource::Ai,
+            None,
+            7_200,
+        ),
+        (
+            "systemctl restart nginx",
+            "web-01",
+            CommandHistorySource::Manual,
+            Some(1),
+            1_500,
+        ),
+        ("nginx -t", "web-01", CommandHistorySource::Ai, Some(0), 600),
+    ] {
+        book.record(
+            CommandHistoryEntry::new(command, None, Some(host.to_owned()), source, now - age)
+                .with_cwd(Some("/etc/nginx".to_owned()))
+                .with_exit_code(code),
+        );
+    }
+    shellune_storage::CommandHistoryStore::at(root)
+        .save(&book)
+        .map_err(|error| format!("the command history fixture could not be written: {error}"))
+}
+
+/// Writes one highlight rule per kind the list tells apart.
+fn seed_highlights(root: &Path) -> Result<(), String> {
+    use shellune_core::{CustomHighlightRule, HighlightColorSlot, HighlightScope};
+    let store = PreferencesStore::at(root);
+    let mut preferences = store.load();
+    let mut rules = Vec::new();
+    for (name, pattern, regex, color) in [
+        ("ERROR", "ERROR", false, HighlightColorSlot::Red),
+        (
+            "Pod crash",
+            "OOMKilled|CrashLoop",
+            true,
+            HighlightColorSlot::Yellow,
+        ),
+        ("deployed", "deployed", false, HighlightColorSlot::Green),
+        ("web-01", "web-01", false, HighlightColorSlot::Cyan),
+    ] {
+        rules.push(
+            CustomHighlightRule::new(name, pattern, regex, color, HighlightScope::Global)
+                .map_err(|error| format!("the highlight fixture is not valid: {error}"))?,
+        );
+    }
+    rules[2].enabled = false;
+    preferences.custom_highlight_rules = Some(rules);
+    store
+        .save(&preferences)
+        .map_err(|error| format!("the highlight fixture could not be written: {error}"))
+}
+
+fn show_command_history(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_open_command_history(cx);
+    Ok(())
+}
+
+fn show_highlights(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_open_highlights(false, cx);
+    Ok(())
+}
+
+fn show_highlight_editor(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_open_highlights(true, cx);
+    Ok(())
+}
+
+fn dialog_rows_ready(view: &ShelluneView, cx: &App, rows: usize) -> Result<(), String> {
+    match view.capture_dialog_rows(cx) {
+        Some(shown) if shown == rows => Ok(()),
+        shown => Err(format!("the dialog lists {shown:?} rows, not {rows}")),
+    }
+}
+
 fn session_more_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     terminal_ready(view, cx)?;
     if !view.session_more_open() {
@@ -6560,6 +6674,44 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: session_more_ready,
     },
     Scenario {
+        id: "command-history",
+        title: "弹窗 · 命令历史",
+        category: Category::Overlay,
+        fixture: "the local terminal under the command history, five commands written to an \
+                  isolated command-history.json with fixed results and ages",
+        evidence: "shows one line per command with its result, host and age, no mark where \
+                   the result is unknown, and the chosen failed command's details; no \
+                   command was run",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_history,
+        install: show_command_history,
+        ready: |view, cx| dialog_rows_ready(view, cx, 5),
+    },
+    Scenario {
+        id: "keyword-highlights",
+        title: "弹窗 · 关键词高亮列表",
+        category: Category::Overlay,
+        fixture: "the local terminal under the keyword highlights, four rules written to \
+                  isolated preferences, one of them off",
+        evidence: "shows each rule in the colour the terminal draws it in, with its switch",
+        start: || page(Destination::LocalShells),
+        prepare: seed_highlights,
+        install: show_highlights,
+        ready: |view, cx| dialog_rows_ready(view, cx, 4),
+    },
+    Scenario {
+        id: "keyword-highlight-edit",
+        title: "弹窗 · 编辑关键词高亮",
+        category: Category::Overlay,
+        fixture: "the keyword-highlights rules with the first one open in the editor",
+        evidence: "shows the match, its preview, the named colours and the folded Advanced \
+                   part; nothing was saved",
+        start: || page(Destination::LocalShells),
+        prepare: seed_highlights,
+        install: show_highlight_editor,
+        ready: |view, cx| dialog_rows_ready(view, cx, 4),
+    },
+    Scenario {
         id: "ai-table",
         title: "AI · 中文表格回复（3 列与 4 列）",
         category: Category::Overlay,
@@ -7556,6 +7708,9 @@ mod ai_mcp_notes_registry_tests {
             ("menu-session-more", Category::Overlay, false),
             ("menu-terminal", Category::Overlay, false),
             ("menu-shell", Category::Overlay, false),
+            ("command-history", Category::Overlay, false),
+            ("keyword-highlights", Category::Overlay, false),
+            ("keyword-highlight-edit", Category::Overlay, false),
             ("terminal-disconnected", Category::Terminal, false),
             ("terminal-banner-details", Category::Terminal, false),
             ("settings-workspace", Category::Settings, false),

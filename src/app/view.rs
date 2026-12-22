@@ -1369,7 +1369,13 @@ pub struct ShelluneView {
     /// or written by a newer build; while set, writes stay in memory only so disk is
     /// never silently overwritten (R5, R9).
     command_history_read_problem: Option<String>,
-    /// Active cross-session command history fuzzy search overlay (R5).
+    /// Whether the last write of the book failed, so what is in memory is newer than
+    /// the file and must not be replaced by it.
+    command_history_unsaved: bool,
+    /// Automated commands recorded and not finished yet, with the entry whose exit code
+    /// the shell will report (R2).
+    command_history_runs: Vec<overlays::HistoryRun>,
+    /// The open command history dialog (R2).
     command_history_modal: Option<CommandHistoryModal>,
     /// Whether cross-session command history recording and overlay are enabled (device-local).
     command_history_enabled: Option<bool>,
@@ -4394,6 +4400,8 @@ impl ShelluneView {
             command_history_store,
             command_history,
             command_history_read_problem,
+            command_history_unsaved: false,
+            command_history_runs: Vec::new(),
             command_history_modal: None,
             command_history_enabled: None,
             inline_history_suggestions_enabled: None,
@@ -9198,8 +9206,21 @@ impl ShelluneView {
                 automated,
                 cwd,
                 exit_code,
+                run,
             } => {
-                self.record_pane_command_history(id, command, automated, cwd, exit_code, cx);
+                self.record_pane_command_history(id, command, automated, cwd, exit_code, run, cx);
+                return;
+            }
+            terminal::PaneRequest::FinishCommandHistory { run, exit_code } => {
+                self.finish_pane_command_history(id, run, exit_code, cx);
+                return;
+            }
+            terminal::PaneRequest::HighlightSelection(text) => {
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                    self.stop_inactive_line_senders(cx);
+                }
+                self.open_highlight_editor_for_selection(&text, cx);
                 return;
             }
             terminal::PaneRequest::UnreadableDroppedPaths(paths) => {
@@ -21999,11 +22020,11 @@ impl ShelluneView {
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
         if self.command_history_modal.is_some() {
-            self.close_command_history_modal(cx);
+            self.step_back_command_history(cx);
             return true;
         }
         if self.custom_highlights_modal.is_some() {
-            self.close_custom_highlights_modal(cx);
+            self.step_back_custom_highlights(cx);
             return true;
         }
         if self.app_close_question_active() {

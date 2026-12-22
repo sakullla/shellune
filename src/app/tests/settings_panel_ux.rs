@@ -472,6 +472,9 @@ async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens
 fn the_redesign_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppContext) {
     for id in [
         "menu-session-more",
+        "command-history",
+        "keyword-highlights",
+        "keyword-highlight-edit",
         "ai-table",
         "ai-table-side",
         "settings-workspace",
@@ -486,6 +489,16 @@ fn the_redesign_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppCo
         let destination = (scenario.start)().destination();
         let secrets = Arc::new(shellune_storage::MemorySecrets::new());
         let (view, cx) = sync_window(cx, &dir, &secrets, destination);
+        // Tests do not read the preferences at the start, which the build being
+        // photographed does.
+        if id.starts_with("keyword-highlight") {
+            let saved = shellune_storage::PreferencesStore::at(dir.path()).load();
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.use_saved_preferences_for_test(&saved, cx);
+                });
+            });
+        }
         let variant = scenario.variant(crate::app::capture::scenarios::Variant::dark());
         cx.simulate_resize(size(px(variant.width), px(variant.height)));
         cx.run_until_parked();
@@ -506,6 +519,13 @@ fn the_redesign_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppCo
         match id {
             "menu-session-more" => {
                 assert_fits_inside(bounds_of(cx, "session.more.menu"), viewport, id);
+            }
+            "command-history" => {
+                assert!(cx.debug_bounds("history.details").is_some(), "{id}");
+                assert_fits_inside(bounds_of(cx, "command.history"), viewport, id);
+            }
+            "keyword-highlights" | "keyword-highlight-edit" => {
+                assert_fits_inside(bounds_of(cx, "custom.highlights"), viewport, id);
             }
             "settings-workspace" | "settings-workspace-narrow" => {
                 assert_within_width(bounds_of(cx, "settings.card.modules"), viewport, id);

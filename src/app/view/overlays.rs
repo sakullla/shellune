@@ -4,10 +4,14 @@
 //! holds state of its own beyond what is open and what is highlighted, so every action
 //! they run goes through the same methods as the buttons elsewhere.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    SharedString, Stateful, Window, div, px,
+    App, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
+    Point, SharedString, Stateful, Window, div, px,
 };
 use shellune_core::{
     HostConfig, HostId, MAX_TAB_NAME_CHARS, PaneTarget, SessionId, SessionKind, SplitAxis,
@@ -4622,52 +4626,250 @@ fn accent_selector(accent: TabAccent) -> &'static str {
 }
 
 // ===========================================================================
-// R5: Device-local Cross-Session Command History Overlay & History Bounds
+// Command history and keyword highlight dialogs (ADR-2, ADR-3)
 // ===========================================================================
 
-/// Host scope filter inside the cross-session command history overlay (R5).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum CommandHistoryHostFilter {
-    #[default]
-    All,
-    CurrentHost,
+/// The controls of a dialog that Tab walks, in the order they were drawn.
+///
+/// A control keeps its focus handle for as long as the dialog is open, by its name; the
+/// order is noted again on every draw, so what is not on screen is never stepped onto.
+/// Whatever covers the rest of the dialog - a question, a menu - is drawn last and calls
+/// [`Self::begin`] once more, which leaves only its own controls in the walk.
+#[derive(Clone, Default)]
+pub(super) struct DialogRing {
+    handles: Rc<RefCell<HashMap<SharedString, FocusHandle>>>,
+    order: Rc<RefCell<Vec<(SharedString, FocusHandle)>>>,
 }
 
-/// Source filter inside the cross-session command history overlay (R5).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum CommandHistorySourceFilter {
-    #[default]
-    All,
-    Manual,
-    Automated,
+impl DialogRing {
+    /// Starts noting the order of a new draw, or of the layer drawn over the rest.
+    fn begin(&self) {
+        self.order.borrow_mut().clear();
+    }
+
+    /// The handle of the control `name`, without adding it to the walk.
+    fn handle(&self, name: impl Into<SharedString>, cx: &App) -> FocusHandle {
+        self.handles
+            .borrow_mut()
+            .entry(name.into())
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    /// Adds a text field to the walk.
+    fn field(&self, name: impl Into<SharedString>, handle: FocusHandle) {
+        self.order.borrow_mut().push((name.into(), handle));
+    }
+
+    /// Adds `control` to the walk: it takes the keyboard, shows that it has it, and
+    /// Enter or Space press it like the pointer.
+    fn control(
+        &self,
+        name: impl Into<SharedString>,
+        control: Stateful<Div>,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let name = name.into();
+        let handle = self.handle(name.clone(), cx);
+        self.order.borrow_mut().push((name, handle.clone()));
+        control.track_focus(&handle).focus(super::files_focus_ring)
+    }
+
+    /// Moves the keyboard to the next control whose name starts with `prefix`, or the
+    /// previous one with `back`, around the end, and returns its name.
+    fn step(&self, prefix: &str, back: bool, window: &mut Window) -> Option<SharedString> {
+        let order = self.order.borrow();
+        let len = order.len();
+        let at = order
+            .iter()
+            .position(|(_, handle)| handle.is_focused(window));
+        let next = (1..=len)
+            .map(|offset| match (at, back) {
+                (Some(at), false) => (at + offset) % len,
+                (Some(at), true) => (at + len - offset) % len,
+                (None, false) => offset - 1,
+                (None, true) => len - offset,
+            })
+            .find(|index| order[*index].0.starts_with(prefix))?;
+        let (name, handle) = &order[next];
+        window.focus(handle);
+        Some(name.clone())
+    }
+
+    /// The name of the pressable control that has the keyboard.
+    fn focused_control(&self, window: &Window) -> Option<SharedString> {
+        self.handles
+            .borrow()
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(name, _)| name.clone())
+    }
 }
 
-/// Active state of the cross-session command history fuzzy search overlay (R5).
+/// Room for the ring a control without a border of its own shows with the keyboard, so
+/// nothing moves when it gets it.
+fn ring_room(control: Stateful<Div>) -> Stateful<Div> {
+    control.border_1().border_color(theme::clear())
+}
+
+/// The tallest the list of a dialog grows, before zoom.
+const DIALOG_LIST_MAX_HEIGHT: f32 = 340.0;
+/// What the dialog keeps for everything but its list, before zoom.
+const DIALOG_LIST_REST: f32 = 270.0;
+/// The least height of the list of a dialog in a short window, before zoom.
+const DIALOG_LIST_MIN_HEIGHT: f32 = 96.0;
+
+fn dialog_list_height(window: &Window, metrics: Metrics) -> Pixels {
+    (window.viewport_size().height - metrics.scale(DIALOG_LIST_REST))
+        .min(metrics.scale(DIALOG_LIST_MAX_HEIGHT))
+        .max(metrics.scale(DIALOG_LIST_MIN_HEIGHT))
+}
+
+/// One automated command in the history that has not finished yet (R2).
+pub(super) struct HistoryRun {
+    session: SessionId,
+    run: u64,
+    entry: shellune_storage::CommandHistoryEntry,
+}
+
+/// The open command history dialog (R2).
 pub(super) struct CommandHistoryModal {
     pub(super) search: gpui::Entity<TextField>,
-    pub(super) host_filter: CommandHistoryHostFilter,
-    pub(super) source_filter: CommandHistorySourceFilter,
-    pub(super) selected: usize,
-    pub(super) focus_pending: bool,
+    current_host_only: bool,
+    failed_only: bool,
+    selected: usize,
+    /// Whether "clear" waits for its confirmation.
+    confirm_clear: bool,
+    focus_pending: Option<FocusHandle>,
+    scroll: gpui::ScrollHandle,
+    ring: DialogRing,
 }
 
-// ===========================================================================
-// R5: Custom Keyword Highlight Rules Manager Modal
-// ===========================================================================
+/// What the keyword highlight dialog shows (R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HighlightView {
+    List,
+    Edit {
+        /// The rule being changed; `None` for a new one.
+        id: Option<shellune_core::HighlightRuleId>,
+        /// Opened from a selection in the terminal: saving goes back there.
+        from_selection: bool,
+    },
+    Import,
+}
 
-/// Active state of the custom keyword highlight rules manager modal (R5).
+/// A question of the keyword highlight dialog about something it would remove.
+enum HighlightQuestion {
+    Delete(shellune_core::HighlightRuleId),
+    /// Replace the rules there are with these.
+    Import(Vec<shellune_core::CustomHighlightRule>),
+}
+
+/// The open keyword highlight dialog (R3).
 pub(super) struct CustomHighlightsModal {
-    pub(super) scope: shellune_core::HighlightScope,
-    pub(super) editing_id: Option<shellune_core::HighlightRuleId>,
-    pub(super) name_field: gpui::Entity<TextField>,
-    pub(super) pattern_field: gpui::Entity<TextField>,
-    pub(super) is_regex: bool,
-    pub(super) case_sensitive: bool,
-    pub(super) color_slot: shellune_core::HighlightColorSlot,
-    pub(super) import_open: bool,
-    pub(super) import_field: gpui::Entity<crate::app::text_area::TextArea>,
-    pub(super) error: Option<String>,
-    pub(super) focus: gpui::FocusHandle,
+    /// The terminal whose session rules are listed with the ones for every terminal.
+    session: Option<SessionId>,
+    view: HighlightView,
+    question: Option<HighlightQuestion>,
+    menu_open: bool,
+    menu_button: Rc<Cell<gpui::Bounds<Pixels>>>,
+    name_field: gpui::Entity<TextField>,
+    pattern_field: gpui::Entity<TextField>,
+    is_regex: bool,
+    case_sensitive: bool,
+    session_only: bool,
+    /// Whether new rules start as rules of this session only.
+    new_session_only: bool,
+    advanced_open: bool,
+    color_slot: shellune_core::HighlightColorSlot,
+    /// Whether saving was tried, which is when an empty pattern is worth a word.
+    attempted: bool,
+    import_field: gpui::Entity<crate::app::text_area::TextArea>,
+    error: Option<String>,
+    pub(super) focus: FocusHandle,
+    focus_pending: Option<FocusHandle>,
+    scroll: gpui::ScrollHandle,
+    ring: DialogRing,
+}
+
+type OpsStrings = copy::terminal_ops_ux::TerminalOpsUxStrings;
+
+fn highlight_color_label(
+    slot: shellune_core::HighlightColorSlot,
+    ops: &'static OpsStrings,
+) -> &'static str {
+    use shellune_core::HighlightColorSlot;
+    match slot {
+        HighlightColorSlot::Red => ops.highlights_color_red,
+        HighlightColorSlot::Yellow => ops.highlights_color_yellow,
+        HighlightColorSlot::Green => ops.highlights_color_green,
+        HighlightColorSlot::Blue => ops.highlights_color_blue,
+        HighlightColorSlot::Magenta => ops.highlights_color_magenta,
+        HighlightColorSlot::Cyan => ops.highlights_color_cyan,
+    }
+}
+
+/// Why a rule or a file of rules was refused, in the language of the interface.
+fn highlight_rule_problem(
+    problem: &shellune_core::HighlightRuleProblem,
+    ops: &'static OpsStrings,
+) -> String {
+    use shellune_core::HighlightRuleProblem as Problem;
+    let max = |text: &str, max: usize| copy::fill(text, &[("max", &max.to_string())]);
+    match problem {
+        Problem::EmptyName | Problem::InvalidName => ops.highlights_problem_name.to_owned(),
+        Problem::NameTooLong { max: limit } => max(ops.highlights_problem_name_long, *limit),
+        Problem::EmptyPattern => ops.highlights_problem_empty.to_owned(),
+        Problem::InvalidPattern => ops.highlights_problem_control.to_owned(),
+        Problem::PatternTooLong { max: limit } => max(ops.highlights_problem_long, *limit),
+        Problem::TooManyRules { max: limit } => max(ops.highlights_problem_many, *limit),
+        Problem::DuplicateId { .. } => ops.highlights_problem_duplicate.to_owned(),
+        Problem::InvalidJson { .. } => ops.highlights_problem_json.to_owned(),
+        Problem::UnsupportedVersion { .. } => ops.highlights_problem_version.to_owned(),
+        Problem::ForbiddenField { field } => {
+            copy::fill(ops.highlights_problem_field, &[("field", field)])
+        }
+    }
+}
+
+/// Why a rule does not compile, in the language of the interface. The regex library
+/// explains itself in English only, so the common mistakes are named here.
+fn highlight_compile_problem(
+    problem: &shellune_terminal::CustomHighlightCompileError,
+    ops: &'static OpsStrings,
+) -> String {
+    use shellune_terminal::CustomHighlightCompileError as Problem;
+    match problem {
+        Problem::Rule(problem) => highlight_rule_problem(problem, ops),
+        Problem::PatternTooLarge { .. } => ops.highlights_problem_complex.to_owned(),
+        Problem::InvalidRegex { reason, .. } => {
+            let known = [
+                ("unclosed character class", ops.highlights_regex_class),
+                ("unclosed group", ops.highlights_regex_group),
+                ("unopened group", ops.highlights_regex_group),
+                ("repetition", ops.highlights_regex_repeat),
+                ("escape", ops.highlights_regex_escape),
+                ("look-around", ops.highlights_regex_unsupported),
+                ("backreference", ops.highlights_regex_unsupported),
+            ];
+            known
+                .iter()
+                .find(|(part, _)| reason.contains(part))
+                .map_or(ops.highlights_regex_invalid, |(_, text)| *text)
+                .to_owned()
+        }
+    }
+}
+
+/// The parts of `text` the search phrase names. A word that is not in this text - it
+/// matched the host, not the command - marks nothing here.
+fn history_hits(text: &str, phrase: &str) -> Vec<std::ops::Range<usize>> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = phrase
+        .split_whitespace()
+        .filter(|word| lower.contains(&word.to_lowercase()))
+        .collect();
+    palette::highlights(text, &words.join(" "))
 }
 
 impl ShelluneView {
@@ -4841,6 +5043,10 @@ impl ShelluneView {
     }
 
     /// Records one completed command from a terminal pane into local `command-history.json` (R5).
+    ///
+    /// `run` names an automated command that has only been submitted:
+    /// [`Self::finish_pane_command_history`] fills in how it ended.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_pane_command_history(
         &mut self,
         session_id: SessionId,
@@ -4848,7 +5054,8 @@ impl ShelluneView {
         automated: bool,
         cwd: Option<String>,
         exit_code: Option<i32>,
-        _cx: &mut Context<Self>,
+        run: Option<u64>,
+        cx: &mut Context<Self>,
     ) {
         if !self.command_history_enabled() {
             return;
@@ -4871,18 +5078,83 @@ impl ShelluneView {
         )
         .with_cwd(cwd)
         .with_exit_code(exit_code);
-        if self.command_history.record(entry) {
+        self.refresh_command_history();
+        if self.command_history.record(entry.clone()) {
+            // The entry now stands for this run; an earlier one of the same command can
+            // no longer say how it ended.
+            self.command_history_runs
+                .retain(|waiting| !waiting.entry.same_key(&entry));
+            if let Some(run) = run {
+                const MAX_WAITING_RUNS: usize = 256;
+                if self.command_history_runs.len() >= MAX_WAITING_RUNS {
+                    self.command_history_runs.remove(0);
+                }
+                self.command_history_runs.push(HistoryRun {
+                    session: session_id,
+                    run,
+                    entry,
+                });
+            }
             self.save_command_history_if_safe();
+            if self.command_history_modal.is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Fills in the exit code of an automated command recorded earlier (R2). Nothing is
+    /// counted again, and an entry deleted meanwhile stays deleted.
+    pub(super) fn finish_pane_command_history(
+        &mut self,
+        session_id: SessionId,
+        run: u64,
+        exit_code: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self
+            .command_history_runs
+            .iter()
+            .position(|waiting| waiting.session == session_id && waiting.run == run)
+        else {
+            return;
+        };
+        let entry = self.command_history_runs.remove(at).entry;
+        if !self.command_history_enabled() {
+            return;
+        }
+        self.refresh_command_history();
+        if self.command_history.set_exit_code(&entry, exit_code) {
+            self.save_command_history_if_safe();
+            if self.command_history_modal.is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Takes in what another window of the app wrote since, so a change made here
+    /// neither loses its commands nor brings back what it deleted.
+    ///
+    /// A file that can no longer be read is left alone from here on, as at the start.
+    fn refresh_command_history(&mut self) {
+        if self.command_history_read_problem.is_some() || self.command_history_unsaved {
+            return;
+        }
+        match self.command_history_store.load() {
+            Ok(book) => self.command_history = book,
+            Err(error) => self.command_history_read_problem = Some(error.to_string()),
         }
     }
 
     /// Persists `command_history` to `command-history.json` only when no read problem
     /// is active, so a corrupt or newer-version file on disk is never overwritten (R9).
-    pub(super) fn save_command_history_if_safe(&mut self) {
+    /// Returns whether the change is safe: written, or known to stay in memory only.
+    pub(super) fn save_command_history_if_safe(&mut self) -> bool {
         if self.command_history_read_problem.is_some() {
-            return;
+            return true;
         }
-        let _ = self.command_history_store.save(&self.command_history);
+        let saved = self.command_history_store.save(&self.command_history);
+        self.command_history_unsaved = saved.is_err();
+        saved.is_ok()
     }
 
     /// Retries reading `command-history.json` after a load failure. When the file
@@ -4894,6 +5166,7 @@ impl ShelluneView {
             Ok(book) => {
                 self.command_history = book;
                 self.command_history_read_problem = None;
+                self.command_history_unsaved = false;
                 if let Some(modal) = self.command_history_modal.as_mut() {
                     modal.selected = 0;
                 }
@@ -4907,13 +5180,14 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens the device-local cross-session command history fuzzy search overlay (R5).
+    /// Opens the command history dialog (R2).
     pub(super) fn open_command_history_modal(&mut self, cx: &mut Context<Self>) {
         if !self.command_history_enabled() {
             return;
         }
         self.palette = None;
         self.tab_list_open = false;
+        self.refresh_command_history();
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let search = cx.new(|cx| {
             let mut field = TextField::new(ops.history_search_placeholder, cx);
@@ -4922,24 +5196,35 @@ impl ShelluneView {
             field.set_bubbles_vertical_arrows(true);
             field
         });
-        cx.observe(&search, |view, _field, cx| {
-            if let Some(modal) = view.command_history_modal.as_mut() {
-                modal.selected = 0;
+        let mut phrase = String::new();
+        cx.observe(&search, move |view, field, cx| {
+            // The field also reports a moved caret, which keeps the chosen row.
+            let text = field.read(cx).text();
+            if phrase != text {
+                phrase = text.to_owned();
+                if let Some(modal) = view.command_history_modal.as_mut() {
+                    modal.selected = 0;
+                    modal.scroll.scroll_to_item(0);
+                }
             }
             cx.notify();
         })
         .detach();
+        let focus = search.read(cx).focus_handle().clone();
         self.command_history_modal = Some(CommandHistoryModal {
             search,
-            host_filter: CommandHistoryHostFilter::All,
-            source_filter: CommandHistorySourceFilter::All,
+            current_host_only: false,
+            failed_only: false,
             selected: 0,
-            focus_pending: true,
+            confirm_clear: false,
+            focus_pending: Some(focus),
+            scroll: gpui::ScrollHandle::new(),
+            ring: DialogRing::default(),
         });
         cx.notify();
     }
 
-    /// Closes the command history overlay and returns focus to the active terminal (R5).
+    /// Closes the command history dialog and returns focus to the active terminal (R5).
     pub(super) fn close_command_history_modal(&mut self, cx: &mut Context<Self>) {
         if self.command_history_modal.take().is_some() {
             if self.shows_terminal(self.workspace.destination()) {
@@ -4949,238 +5234,482 @@ impl ShelluneView {
         }
     }
 
+    /// Escape in the command history dialog: the question first, then the dialog.
+    pub(super) fn step_back_command_history(&mut self, cx: &mut Context<Self>) {
+        if self
+            .command_history_modal
+            .as_ref()
+            .is_some_and(|modal| modal.confirm_clear)
+        {
+            self.ask_clear_command_history(false, cx);
+        } else {
+            self.close_command_history_modal(cx);
+        }
+    }
+
+    /// Asks whether to clear the history, or drops the question.
+    fn ask_clear_command_history(&mut self, ask: bool, cx: &mut Context<Self>) {
+        if let Some(modal) = self.command_history_modal.as_mut() {
+            modal.confirm_clear = ask;
+            modal.focus_pending = Some(if ask {
+                modal.ring.handle("history.clear.cancel", cx)
+            } else {
+                modal.search.read(cx).focus_handle().clone()
+            });
+        }
+        cx.notify();
+    }
+
+    fn clear_command_history(&mut self, cx: &mut Context<Self>) {
+        self.refresh_command_history();
+        self.command_history.clear();
+        self.command_history_runs.clear();
+        let saved = self.save_command_history_if_safe();
+        self.ask_clear_command_history(false, cx);
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        if saved {
+            self.toast(Tone::Neutral, ops.history_cleared, None, cx);
+        } else {
+            self.toast(Tone::Warning, ops.history_save_failed, None, cx);
+        }
+    }
+
+    /// Removes one entry of the history, on disk too (R2).
+    fn delete_command_history_entry(
+        &mut self,
+        entry: &shellune_storage::CommandHistoryEntry,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_command_history();
+        if self.command_history.remove(entry).is_some() && !self.save_command_history_if_safe() {
+            let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+            self.toast(Tone::Warning, ops.history_save_failed, None, cx);
+        }
+        let len = self.command_history_matches(cx).len();
+        if let Some(modal) = self.command_history_modal.as_mut() {
+            modal.selected = modal.selected.min(len.saturating_sub(1));
+        }
+        cx.notify();
+    }
+
+    /// Whether `label` is how a local terminal is recorded, in either language.
+    fn is_local_history_label(label: &str) -> bool {
+        [copy::Locale::English, copy::Locale::Chinese]
+            .into_iter()
+            .any(|locale| {
+                copy::terminal_ops_ux::terminal_ops_ux_for(locale).history_local_shell == label
+            })
+    }
+
     fn command_history_matches(&self, cx: &App) -> Vec<shellune_storage::CommandHistoryEntry> {
         let Some(modal) = self.command_history_modal.as_ref() else {
             return Vec::new();
         };
-        let phrase = modal.search.read(cx).text().to_owned();
-        let host_filter = match modal.host_filter {
-            CommandHistoryHostFilter::All => None,
-            CommandHistoryHostFilter::CurrentHost => {
-                let current_host = self
-                    .active
-                    .map(|id| self.history_identity_for_session(id).0)
-                    .unwrap_or(None);
-                Some(current_host)
-            }
-        };
-        let sources: Option<&[shellune_storage::CommandHistorySource]> = match modal.source_filter {
-            CommandHistorySourceFilter::All => None,
-            CommandHistorySourceFilter::Manual => {
-                Some(&[shellune_storage::CommandHistorySource::Manual])
-            }
-            CommandHistorySourceFilter::Automated => Some(&[
-                shellune_storage::CommandHistorySource::Ai,
-                shellune_storage::CommandHistorySource::Mcp,
-            ]),
+        let phrase = modal.search.read(cx).text();
+        let host = self
+            .active
+            .filter(|_| modal.current_host_only)
+            .map(|id| self.history_identity_for_session(id));
+        // Local terminals and servers that were never saved all lack a host id; their
+        // label tells them apart.
+        let same_place = |entry: &shellune_storage::CommandHistoryEntry| match &host {
+            Some((None, label)) => match entry.host_label.as_deref() {
+                Some(saved) if Self::is_local_history_label(label) => {
+                    Self::is_local_history_label(saved)
+                }
+                Some(saved) => saved == label,
+                None => Self::is_local_history_label(label),
+            },
+            _ => true,
         };
         self.command_history
-            .query(&phrase, host_filter, sources)
+            .query(phrase, host.as_ref().map(|(id, _)| *id), modal.failed_only)
             .into_iter()
+            .filter(|entry| same_place(entry))
             .take(100)
             .cloned()
             .collect()
     }
 
+    /// The live terminal on screen a history entry can be put into.
+    fn history_target(&self, cx: &App) -> Option<gpui::Entity<crate::app::terminal::TerminalPane>> {
+        self.shows_terminal(self.workspace.destination())
+            .then(|| self.active_pane().cloned())
+            .flatten()
+            .filter(|pane| pane.read(cx).is_live())
+    }
+
     /// Inserts (or explicitly executes) one selected history command into the active terminal (R5).
     ///
     /// Default Enter passes `execute = false`, filling the input line without executing.
+    /// Without a live terminal nothing happens: the dialog says why and keeps the search.
     fn apply_command_history_entry(
         &mut self,
-        command: String,
+        command: &str,
         execute: bool,
         cx: &mut Context<Self>,
     ) {
-        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        self.command_history_modal = None;
-        let pane = self
-            .shows_terminal(self.workspace.destination())
-            .then(|| self.active_pane().cloned())
-            .flatten();
-        let Some(pane) = pane else {
-            self.toast(Tone::Warning, ops.history_no_terminal, None, cx);
+        let Some(pane) = self.history_target(cx) else {
             cx.notify();
             return;
         };
+        self.command_history_modal = None;
         self.pane_focus_pending = self.active;
-        let _ = pane.update(cx, |pane, cx| pane.stage_snippet(&command, execute, cx));
+        let _ = pane.update(cx, |pane, cx| pane.stage_snippet(command, execute, cx));
         cx.notify();
     }
 
-    fn command_history_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn command_history_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.command_history_modal.as_ref() else {
+            return;
+        };
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        let in_control = modal.ring.focused_control(window).is_some();
         match key {
             "escape" => {
-                self.close_command_history_modal(cx);
+                self.step_back_command_history(cx);
                 cx.stop_propagation();
             }
-            "up" if !mods.modified() => {
+            "tab" if !mods.control && !mods.alt && !mods.platform => {
+                modal.ring.step("", mods.shift, window);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "up" | "down" if !mods.modified() && !modal.confirm_clear => {
                 let len = self.command_history_matches(cx).len();
                 if let Some(modal) = self.command_history_modal.as_mut()
                     && len > 0
                 {
-                    modal.selected = if modal.selected == 0 {
-                        len - 1
-                    } else {
-                        modal.selected - 1
-                    };
+                    let selected = modal.selected.min(len - 1);
+                    modal.selected =
+                        palette::step(selected, if key == "down" { 1 } else { -1 }, len);
+                    modal.scroll.scroll_to_item(modal.selected);
                 }
                 cx.stop_propagation();
                 cx.notify();
             }
-            "down" if !mods.modified() => {
-                let len = self.command_history_matches(cx).len();
-                if let Some(modal) = self.command_history_modal.as_mut()
-                    && len > 0
-                {
-                    modal.selected = (modal.selected + 1) % len;
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }
+            // The focused control is pressed as the key comes up.
+            "enter" | "space" if in_control => cx.stop_propagation(),
             "enter" => {
                 let matches = self.command_history_matches(cx);
-                let selected = self
-                    .command_history_modal
-                    .as_ref()
-                    .map(|m| m.selected)
-                    .unwrap_or(0);
+                let selected = modal.selected.min(matches.len().saturating_sub(1));
                 if let Some(entry) = matches.get(selected) {
                     // Enter fills without executing; Shift+Enter / Cmd/Ctrl+Enter executes explicitly.
                     let execute = mods.shift || mods.platform || mods.control;
-                    self.apply_command_history_entry(entry.command.clone(), execute, cx);
-                    cx.stop_propagation();
+                    self.apply_command_history_entry(&entry.command, execute, cx);
                 }
+                cx.stop_propagation();
             }
             _ => {}
         }
     }
 
-    /// Renders the device-local cross-session command history search modal (R5).
+    /// One command of the history: its result, its text, where and when on one line; the
+    /// chosen one adds a line with the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn command_history_row(
+        &self,
+        index: usize,
+        entry: shellune_storage::CommandHistoryEntry,
+        selected: bool,
+        can_use: bool,
+        phrase: &str,
+        ring: &DialogRing,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
+        let mut mark = div()
+            .id(SharedString::from(format!("history.mark.{index}")))
+            .flex()
+            .flex_none()
+            .size(metrics.small_icon_size());
+        if let Some(code) = entry.exit_code {
+            let (icon, tone, name, words) = if code == 0 {
+                (Icon::Check, Tone::Positive, "ok", ops.history_ok.to_owned())
+            } else {
+                let words = copy::fill(ops.history_failed, &[("code", &code.to_string())]);
+                (Icon::Close, Tone::Danger, "failed", words)
+            };
+            mark = mark
+                .debug_selector(move || format!("history.mark.{name}.{index}"))
+                .tooltip(components::tooltip(words))
+                .child(icons::icon(icon, metrics.small_icon_size(), tone.text()));
+        }
+        let host = entry
+            .host_label
+            .clone()
+            .filter(|label| !Self::is_local_history_label(label))
+            .unwrap_or_else(|| ops.history_local_shell.to_owned());
+        const PREVIEW_CHARS: usize = 160;
+        let preview = body_preview(&entry.command, PREVIEW_CHARS);
+        let hits = history_hits(&preview, phrase);
+        let host_hits = history_hits(&host, phrase);
+        let muted = theme::swatch(colors::TEXT_MUTED);
+        const HOST_MAX_WIDTH: f32 = 130.0;
+        let command = entry.command.clone();
+        let run_command = entry.command.clone();
+        let key = entry.clone();
+
+        // Both actions keep their room on every row, so nothing moves as they appear on
+        // the chosen row and under the pointer.
+        let shown_on_hover = |button: Stateful<Div>| {
+            button.when(!selected, |button| {
+                button
+                    .opacity(0.0)
+                    .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
+            })
+        };
+        let run = components::icon_only_button_with_state(
+            Icon::Play,
+            if can_use {
+                components::ControlState::Resting
+            } else {
+                components::ControlState::Disabled
+            },
+            metrics,
+        )
+        .id(SharedString::from(format!("history.run.{index}")))
+        .debug_selector(move || format!("history.run.{index}"))
+        .tooltip(components::tooltip(ops.history_run))
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            cx.stop_propagation();
+            this.apply_command_history_entry(&run_command, true, cx);
+        }));
+        let delete = components::icon_only_button(Icon::Trash, metrics)
+            .id(SharedString::from(format!("history.delete.{index}")))
+            .debug_selector(move || format!("history.delete.{index}"))
+            .tooltip(components::tooltip(ops.history_delete))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.delete_command_history_entry(&key, cx);
+                    this.history_pointer_done(event, cx);
+                }),
+            );
+        // The keyboard reaches the actions of the chosen row. Their names there do not
+        // change with the row, so it stays on the action as the choice moves.
+        let (run, delete) = if selected {
+            (
+                if can_use {
+                    ring.control("history.run", ring_room(run), cx)
+                } else {
+                    ring_room(run)
+                },
+                ring.control("history.delete", ring_room(delete), cx),
+            )
+        } else {
+            (ring_room(run), ring_room(delete))
+        };
+        let line = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(mark)
+            .child(
+                div()
+                    .debug_selector(move || format!("history.command.{index}"))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(crate::app::terminal::monospace_family())
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(colors::TEXT_PRIMARY))
+                    .child(components::highlighted_text(preview, hits)),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("history.host.{index}"))
+                    .flex_shrink()
+                    .min_w_0()
+                    .max_w(metrics.scale(HOST_MAX_WIDTH))
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(muted)
+                    .child(components::highlighted_text(host, host_hits)),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("history.time.{index}"))
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(muted)
+                    .child(SharedString::from(copy::relative_time(
+                        entry.executed_unix,
+                        crate::app::remote::now_unix(),
+                        locale,
+                    ))),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("history.actions.{index}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(shown_on_hover(run))
+                    .child(shown_on_hover(delete)),
+            );
+        let details = selected.then(|| {
+            let source = match entry.source {
+                shellune_storage::CommandHistorySource::Manual => ops.history_source_manual,
+                shellune_storage::CommandHistorySource::Ai => ops.history_source_ai,
+                shellune_storage::CommandHistorySource::Mcp => ops.history_source_mcp,
+            };
+            let mut parts = Vec::new();
+            parts.extend(entry.cwd.clone());
+            parts.push(copy::fill(
+                ops.history_count,
+                &[("count", &entry.count.to_string())],
+            ));
+            parts.push(source.to_owned());
+            if entry.failed() {
+                let code = entry.exit_code.unwrap_or_default().to_string();
+                parts.push(copy::fill(ops.history_failed, &[("code", &code)]));
+            }
+            div()
+                .debug_selector(|| "history.details".to_owned())
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .pl(metrics.small_icon_size() + metrics.scale(spacing::TIGHT))
+                .pb(metrics.scale(spacing::HAIRLINE))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(colors::TEXT_SECONDARY))
+                .child(components::line_text(parts.join(" · ")))
+        });
+        components::compact_row_frame(
+            if selected {
+                components::ControlState::Selected
+            } else {
+                components::ControlState::Resting
+            },
+            false,
+            metrics,
+        )
+        .flex_col()
+        .items_start()
+        .gap(px(0.0))
+        .id(SharedString::from(format!("history.row.{index}")))
+        .debug_selector(move || format!("history.row.{index}"))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.apply_command_history_entry(&command, false, cx);
+        }))
+        .child(line)
+        .children(details)
+    }
+
+    /// A control pressed with the pointer hands the keyboard back to the search, where
+    /// Enter and the arrows work the list.
+    fn history_pointer_done(&mut self, event: &gpui::ClickEvent, cx: &mut Context<Self>) {
+        if event.mouse_position().is_some()
+            && let Some(modal) = self.command_history_modal.as_mut()
+        {
+            modal.focus_pending = Some(modal.search.read(cx).focus_handle().clone());
+        }
+        cx.notify();
+    }
+
+    /// Renders the command history dialog (R2).
     pub(super) fn command_history_overlay(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let (search_field, host_filter, source_filter, selected, focus_pending) = {
-            let modal = self.command_history_modal.as_mut()?;
-            let focus_pending = std::mem::take(&mut modal.focus_pending);
-            (
-                modal.search.clone(),
-                modal.host_filter,
-                modal.source_filter,
-                modal.selected,
-                focus_pending,
-            )
-        };
-        if focus_pending {
-            let handle = search_field.read(cx).focus_handle().clone();
+        let modal = self.command_history_modal.as_mut()?;
+        if let Some(handle) = modal.focus_pending.take() {
             window.focus(&handle);
         }
+        let search_field = modal.search.clone();
+        let phrase = search_field.read(cx).text().to_owned();
+        let (current_host_only, failed_only) = (modal.current_host_only, modal.failed_only);
+        let (selected, confirm_clear) = (modal.selected, modal.confirm_clear);
+        let (scroll, ring) = (modal.scroll.clone(), modal.ring.clone());
         let metrics = self.metrics();
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let matches = self.command_history_matches(cx);
-        let clamped_selected = if matches.is_empty() {
-            0
-        } else {
-            selected.min(matches.len() - 1)
-        };
+        let selected = selected.min(matches.len().saturating_sub(1));
+        let can_use = self.history_target(cx).is_some();
 
-        let host_filters = components::segmented(metrics)
-            .child(
-                components::segment(
-                    ops.history_scope_all,
-                    host_filter == CommandHistoryHostFilter::All,
-                    metrics,
+        let (header, subtitle) = self.modal_header(
+            Some(Icon::Clock),
+            ops.history_title.to_owned(),
+            Some(ops.history_subtitle.to_owned()),
+            "history.close_x",
+            cx,
+            |view, cx| view.close_command_history_modal(cx),
+        );
+        ring.begin();
+        ring.field(
+            "history.search",
+            search_field.read(cx).focus_handle().clone(),
+        );
+        let has_host = self.active.is_some();
+        let toggles = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::BASE))
+            .when(has_host, |row| {
+                row.child(
+                    ring.control(
+                        "history.current_host",
+                        ring_room(components::checkbox(
+                            "history.current_host",
+                            ops.history_current_host,
+                            current_host_only,
+                            metrics,
+                        )),
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, event, _window, cx| {
+                        if let Some(modal) = this.command_history_modal.as_mut() {
+                            modal.current_host_only = !modal.current_host_only;
+                            modal.selected = 0;
+                        }
+                        this.history_pointer_done(event, cx);
+                    })),
                 )
-                .id("history.scope.all")
-                .debug_selector(|| "history.scope.all".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
+            })
+            .child(
+                ring.control(
+                    "history.failed_only",
+                    ring_room(components::checkbox(
+                        "history.failed_only",
+                        ops.history_failed_only,
+                        failed_only,
+                        metrics,
+                    )),
+                    cx,
+                )
+                .on_click(cx.listener(|this, event, _window, cx| {
                     if let Some(modal) = this.command_history_modal.as_mut() {
-                        modal.host_filter = CommandHistoryHostFilter::All;
+                        modal.failed_only = !modal.failed_only;
                         modal.selected = 0;
                     }
-                    cx.notify();
-                })),
-            )
-            .child(
-                components::segment(
-                    ops.history_scope_current,
-                    host_filter == CommandHistoryHostFilter::CurrentHost,
-                    metrics,
-                )
-                .id("history.scope.current")
-                .debug_selector(|| "history.scope.current".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(modal) = this.command_history_modal.as_mut() {
-                        modal.host_filter = CommandHistoryHostFilter::CurrentHost;
-                        modal.selected = 0;
-                    }
-                    cx.notify();
+                    this.history_pointer_done(event, cx);
                 })),
             );
 
-        let source_filters = components::segmented(metrics)
-            .child(
-                components::segment(
-                    ops.history_source_all,
-                    source_filter == CommandHistorySourceFilter::All,
-                    metrics,
-                )
-                .id("history.source.all")
-                .debug_selector(|| "history.source.all".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(modal) = this.command_history_modal.as_mut() {
-                        modal.source_filter = CommandHistorySourceFilter::All;
-                        modal.selected = 0;
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                components::segment(
-                    ops.history_source_manual,
-                    source_filter == CommandHistorySourceFilter::Manual,
-                    metrics,
-                )
-                .id("history.source.manual")
-                .debug_selector(|| "history.source.manual".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(modal) = this.command_history_modal.as_mut() {
-                        modal.source_filter = CommandHistorySourceFilter::Manual;
-                        modal.selected = 0;
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                components::segment(
-                    ops.history_source_automated,
-                    source_filter == CommandHistorySourceFilter::Automated,
-                    metrics,
-                )
-                .id("history.source.automated")
-                .debug_selector(|| "history.source.automated".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(modal) = this.command_history_modal.as_mut() {
-                        modal.source_filter = CommandHistorySourceFilter::Automated;
-                        modal.selected = 0;
-                    }
-                    cx.notify();
-                })),
-            );
-
-        const COMMAND_HISTORY_LIST_MAX_HEIGHT: f32 = 320.0;
         let mut list = div()
             .id("history.list")
             .debug_selector(|| "history.list".to_owned())
             .flex()
             .flex_col()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .max_h(metrics.scale(COMMAND_HISTORY_LIST_MAX_HEIGHT))
+            .max_h(dialog_list_height(window, metrics))
+            .track_scroll(&scroll)
             .overflow_y_scroll();
-
         if matches.is_empty() {
             list = list.child(
                 div()
@@ -5194,81 +5723,17 @@ impl ShelluneView {
                         ops.history_no_match
                     }),
             );
-        } else {
-            for (idx, entry) in matches.into_iter().enumerate() {
-                let is_selected = idx == clamped_selected;
-                let source_label = match entry.source {
-                    shellune_storage::CommandHistorySource::Manual => ops.history_source_manual,
-                    shellune_storage::CommandHistorySource::Ai => ops.history_source_ai,
-                    shellune_storage::CommandHistorySource::Mcp => ops.history_source_mcp,
-                };
-                let host_label = entry
-                    .host_label
-                    .clone()
-                    .unwrap_or_else(|| ops.history_local_shell.to_owned());
-                let cmd_insert = entry.command.clone();
-                let cmd_run = entry.command.clone();
-                let preview = body_preview(&entry.command, 96);
-                list = list.child(
-                    components::list_row_frame(
-                        if is_selected {
-                            components::ControlState::Selected
-                        } else {
-                            components::ControlState::Resting
-                        },
-                        metrics,
-                    )
-                    .id(SharedString::from(format!("history.row.{idx}")))
-                    .debug_selector(move || format!("history.row.{idx}"))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.apply_command_history_entry(cmd_insert.clone(), false, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(crate::app::terminal::monospace_family())
-                                    .text_size(metrics.label_size())
-                                    .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                                    .child(SharedString::from(preview)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(metrics.scale(spacing::TIGHT))
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                                    .child(SharedString::from(host_label))
-                                    .child(components::chip(
-                                        source_label,
-                                        if entry.source.is_automated() {
-                                            Tone::Accent
-                                        } else {
-                                            Tone::Neutral
-                                        },
-                                        metrics,
-                                    )),
-                            ),
-                    )
-                    .child(
-                        components::compact_button(ops.history_run, Variant::Ghost, metrics)
-                            .id(SharedString::from(format!("history.run.{idx}")))
-                            .debug_selector(move || format!("history.run.{idx}"))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.apply_command_history_entry(cmd_run.clone(), true, cx);
-                            })),
-                    ),
-                );
-            }
+        }
+        for (index, entry) in matches.into_iter().enumerate() {
+            list = list.child(self.command_history_row(
+                index,
+                entry,
+                index == selected,
+                can_use,
+                &phrase,
+                &ring,
+                cx,
+            ));
         }
 
         let read_problem_banner = self.command_history_read_problem.as_deref().map(|reason| {
@@ -5291,118 +5756,175 @@ impl ShelluneView {
                         .child(SharedString::from(text)),
                 )
                 .child(
-                    components::compact_button(ops.history_retry_read, Variant::Secondary, metrics)
-                        .id("history.read_problem.retry")
-                        .debug_selector(|| "history.read_problem.retry".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.retry_command_history_read(cx);
-                        })),
+                    ring.control(
+                        "history.read_problem.retry",
+                        components::compact_button(
+                            ops.history_retry_read,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("history.read_problem.retry"),
+                        cx,
+                    )
+                    .debug_selector(|| "history.read_problem.retry".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.retry_command_history_read(cx);
+                    })),
                 )
+        });
+        let no_terminal = (!can_use).then(|| {
+            components::callout_frame(Tone::Info, "history.no_terminal", metrics).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .child(components::line_text(ops.history_no_terminal)),
+            )
         });
 
         let body = div()
             .flex()
             .flex_col()
             .gap(metrics.scale(spacing::TIGHT))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                this.command_history_key(event, cx);
-            }))
+            .px(metrics.scale(spacing::LOOSE))
+            .pb(metrics.scale(spacing::SNUG))
             .children(read_problem_banner)
+            .children(no_terminal)
             .child(
                 div()
                     .debug_selector(|| "history.search".to_owned())
                     .child(search_field),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(host_filters)
-                    .child(source_filters),
-            )
+            .child(toggles)
             .child(list);
 
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .child(ops.history_hints),
+        let footer = if confirm_clear {
+            ring.begin();
+            self.dialog_question(
+                "history.clear.confirm_bar",
+                ops.history_clear_prompt.to_owned(),
+                ("history.clear.confirm", ops.history_clear),
+                "history.clear.cancel",
+                &ring,
+                cx,
+                |this, cx| this.clear_command_history(cx),
+                |this, cx| this.ask_clear_command_history(false, cx),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .when(!self.command_history.is_empty(), |row| {
-                        row.child(
-                            components::compact_button(ops.history_clear, Variant::Ghost, metrics)
-                                .id("history.clear")
-                                .debug_selector(|| "history.clear".to_owned())
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.command_history.clear();
-                                    this.save_command_history_if_safe();
-                                    let ops = copy::terminal_ops_ux::terminal_ops_ux_for(
-                                        this.workspace.locale(),
-                                    );
-                                    this.toast(Tone::Neutral, ops.history_cleared, None, cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
+        } else {
+            let mut actions = div();
+            if !self.command_history.is_empty() {
+                actions = actions.child(
+                    ring.control(
+                        "history.clear",
+                        components::compact_button(ops.history_clear_ask, Variant::Ghost, metrics)
+                            .id("history.clear"),
+                        cx,
+                    )
+                    .debug_selector(|| "history.clear".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.ask_clear_command_history(true, cx);
+                    })),
+                );
+            }
+            components::modal_footer_noted(
+                div().child(ops.history_hints),
+                actions.child(
+                    ring.control(
+                        "history.close",
                         components::compact_button(
-                            self.strings().files_cancel,
+                            copy::ux().tool_close,
                             Variant::Secondary,
                             metrics,
                         )
-                        .id("history.close")
-                        .debug_selector(|| "history.close".to_owned())
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.close_command_history_modal(cx);
-                            },
-                        )),
-                    ),
-            );
+                        .id("history.close"),
+                        cx,
+                    )
+                    .debug_selector(|| "history.close".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.close_command_history_modal(cx);
+                    })),
+                ),
+                metrics,
+            )
+        };
 
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Clock),
-            ops.history_title.to_owned(),
-            Some(ops.history_subtitle.to_owned()),
-            "history.close_x",
-            cx,
-            |view, cx| view.close_command_history_modal(cx),
-        );
-        Some(self.modal(
-            window,
-            "command.history",
-            660.0,
-            ModalContent {
-                header,
-                subtitle,
-                body: body.into_any_element(),
-                footer: Some(footer),
-            },
-        ))
+        Some(
+            self.modal(
+                window,
+                "command.history",
+                680.0,
+                ModalContent {
+                    header,
+                    subtitle,
+                    body: body.into_any_element(),
+                    footer: Some(footer),
+                },
+            )
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.command_history_key(event, window, cx);
+            })),
+        )
     }
 
-    /// Opens the custom keyword highlight rules manager modal (R5).
+    /// A question about something that cannot be undone, in the place of a dialog's
+    /// footer: it is on screen whatever the body is scrolled to.
+    #[allow(clippy::too_many_arguments)]
+    fn dialog_question(
+        &self,
+        selector: &'static str,
+        text: String,
+        confirm: (&'static str, &'static str),
+        cancel: &'static str,
+        ring: &DialogRing,
+        cx: &mut Context<Self>,
+        on_confirm: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on_cancel: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Div {
+        let metrics = self.metrics();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let (confirm, label) = confirm;
+        let cancel_button = ring
+            .control(
+                cancel,
+                components::compact_button(ops.highlights_cancel, Variant::Secondary, metrics)
+                    .id(cancel),
+                cx,
+            )
+            .debug_selector(move || cancel.to_owned())
+            .on_click(cx.listener(move |this, _event, _window, cx| on_cancel(this, cx)));
+        let confirm_button = ring
+            .control(
+                confirm,
+                components::compact_button(label, Variant::Danger, metrics).id(confirm),
+                cx,
+            )
+            .debug_selector(move || confirm.to_owned())
+            .on_click(cx.listener(move |this, _event, _window, cx| on_confirm(this, cx)));
+        components::modal_footer(metrics).child(
+            components::callout_frame(Tone::Danger, selector, metrics)
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(metrics.scale(components::FOOTER_NOTE_MIN_WIDTH))
+                        .whitespace_normal()
+                        .child(components::line_text(text)),
+                )
+                .child(cancel_button)
+                .child(confirm_button),
+        )
+    }
+
+    /// Opens the keyword highlight dialog on its list of rules (R3). `scope` is where
+    /// new rules go unless the user says otherwise.
     pub(super) fn open_custom_highlights_modal(
         &mut self,
         scope: shellune_core::HighlightScope,
         cx: &mut Context<Self>,
     ) {
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        let name_field = cx.new(|cx| TextField::new(ops.highlights_name_placeholder, cx));
+        let name_field = cx.new(|cx| TextField::new("", cx));
         let pattern_field = cx.new(|cx| TextField::new(ops.highlights_pattern_placeholder, cx));
         const HIGHLIGHTS_IMPORT_AREA_HEIGHT: f32 = 120.0;
         let import_field = cx.new(|cx| {
@@ -5412,27 +5934,71 @@ impl ShelluneView {
             area.set_monospace(true, cx);
             area
         });
-        cx.observe(&name_field, |_v, _f, cx| cx.notify()).detach();
-        cx.observe(&pattern_field, |_v, _f, cx| cx.notify())
+        for field in [&name_field, &pattern_field] {
+            cx.observe(field, |_view, _field, cx| cx.notify()).detach();
+            // Enter in either field saves. The field is still being updated while it
+            // reports the key, so the form reads it once that is over.
+            let view = cx.entity().downgrade();
+            field.update(cx, |field, _cx| {
+                field.on_submit(move |_text, _window, app| {
+                    let view = view.clone();
+                    app.defer(move |app| {
+                        let _ = view.update(app, |view, cx| view.save_highlight_rule(cx));
+                    });
+                    false
+                });
+            });
+        }
+        cx.observe(&import_field, |_view, _field, cx| cx.notify())
             .detach();
-        cx.observe(&import_field, |_v, _f, cx| cx.notify()).detach();
+        let session = self.active.filter(|id| self.pane_for(*id).is_some());
+        let focus = cx.focus_handle();
+        self.palette = None;
         self.custom_highlights_modal = Some(CustomHighlightsModal {
-            scope,
-            editing_id: None,
+            session,
+            view: HighlightView::List,
+            question: None,
+            menu_open: false,
+            menu_button: Rc::default(),
             name_field,
             pattern_field,
             is_regex: false,
             case_sensitive: false,
+            session_only: false,
+            new_session_only: session.is_some() && scope == shellune_core::HighlightScope::Session,
+            advanced_open: false,
             color_slot: shellune_core::HighlightColorSlot::Yellow,
-            import_open: false,
+            attempted: false,
             import_field,
             error: None,
-            focus: cx.focus_handle(),
+            focus: focus.clone(),
+            focus_pending: Some(focus),
+            scroll: gpui::ScrollHandle::new(),
+            ring: DialogRing::default(),
         });
         cx.notify();
     }
 
-    /// Closes the custom keyword highlight rules manager modal (R5).
+    /// Opens the editor of a new rule for text selected in the active terminal (R3).
+    pub(super) fn open_highlight_editor_for_selection(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx);
+        self.edit_highlight_rule(None, cx);
+        if let Some(modal) = self.custom_highlights_modal.as_mut() {
+            modal.view = HighlightView::Edit {
+                id: None,
+                from_selection: true,
+            };
+            modal
+                .pattern_field
+                .update(cx, |field, cx| field.set_text(text, cx));
+        }
+    }
+
+    /// Closes the keyword highlight dialog.
     pub(super) fn close_custom_highlights_modal(&mut self, cx: &mut Context<Self>) {
         if self.custom_highlights_modal.take().is_some() {
             if self.shows_terminal(self.workspace.destination()) {
@@ -5442,693 +6008,1118 @@ impl ShelluneView {
         }
     }
 
-    fn custom_rules_for_scope(
-        &self,
-        scope: shellune_core::HighlightScope,
-        cx: &App,
-    ) -> Vec<shellune_core::CustomHighlightRule> {
-        match scope {
-            shellune_core::HighlightScope::Global => self.custom_highlight_rules.clone(),
-            shellune_core::HighlightScope::Session => self
-                .active_pane()
-                .map(|pane| pane.read(cx).session_custom_highlight_rules().to_vec())
-                .unwrap_or_default(),
+    /// Escape in the keyword highlight dialog: its menu, its question, the editor or
+    /// the import, and only then the dialog itself (R3).
+    pub(super) fn step_back_custom_highlights(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.custom_highlights_modal.as_mut() else {
+            return;
+        };
+        if modal.menu_open {
+            modal.menu_open = false;
+            modal.focus_pending = Some(modal.ring.handle("highlights.menu", cx));
+        } else if modal.question.is_some() {
+            self.drop_highlight_question(cx);
+        } else if modal.view != HighlightView::List {
+            self.show_highlight_list(cx);
+        } else {
+            self.close_custom_highlights_modal(cx);
         }
+        cx.notify();
     }
 
-    fn commit_custom_rules_for_scope(
+    fn drop_highlight_question(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.custom_highlights_modal.as_mut() {
+            modal.question = None;
+            modal.focus_pending = Some(match modal.view {
+                HighlightView::Import => modal.import_field.read(cx).focus_handle().clone(),
+                _ => modal.focus.clone(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn show_highlight_list(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.custom_highlights_modal.as_mut() {
+            modal.view = HighlightView::List;
+            modal.question = None;
+            modal.menu_open = false;
+            modal.error = None;
+            modal.focus_pending = Some(modal.focus.clone());
+        }
+        cx.notify();
+    }
+
+    /// Shows the editor, filled with `rule` or empty for a new one.
+    fn edit_highlight_rule(
         &mut self,
-        scope: shellune_core::HighlightScope,
-        next: Vec<shellune_core::CustomHighlightRule>,
+        rule: Option<shellune_core::CustomHighlightRule>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.custom_highlights_modal.as_mut() else {
+            return;
+        };
+        modal.view = HighlightView::Edit {
+            id: rule.as_ref().map(|rule| rule.id),
+            from_selection: false,
+        };
+        modal.question = None;
+        modal.menu_open = false;
+        modal.error = None;
+        modal.attempted = false;
+        modal.advanced_open = false;
+        modal.is_regex = rule.as_ref().is_some_and(|rule| rule.is_regex);
+        modal.case_sensitive = rule.as_ref().is_some_and(|rule| rule.case_sensitive);
+        modal.session_only = rule.as_ref().map_or(modal.new_session_only, |rule| {
+            rule.scope == shellune_core::HighlightScope::Session
+        });
+        modal.color_slot = rule
+            .as_ref()
+            .map_or_else(Default::default, |r| r.color_slot);
+        let pattern = rule.as_ref().map(|r| r.pattern.clone()).unwrap_or_default();
+        // A name the pattern gave stays empty here, so it follows the pattern.
+        let name = rule
+            .map(|rule| rule.name)
+            .filter(|name| *name != shellune_core::CustomHighlightRule::default_name(&pattern))
+            .unwrap_or_default();
+        modal
+            .name_field
+            .update(cx, |field, cx| field.set_text(name, cx));
+        modal
+            .pattern_field
+            .update(cx, |field, cx| field.set_text(pattern, cx));
+        modal.focus_pending = Some(modal.pattern_field.read(cx).focus_handle().clone());
+        cx.notify();
+    }
+
+    /// The rules the dialog lists: the ones for every terminal, then this session's.
+    fn listed_highlight_rules(&self, cx: &App) -> Vec<shellune_core::CustomHighlightRule> {
+        let mut rules = self.custom_highlight_rules.clone();
+        rules.extend(self.session_highlight_rules(cx));
+        rules
+    }
+
+    /// The terminal whose session rules the dialog works on, while it is open.
+    fn highlight_session_pane(&self) -> Option<&gpui::Entity<crate::app::terminal::TerminalPane>> {
+        let session = self.custom_highlights_modal.as_ref()?.session?;
+        self.pane_for(session)
+    }
+
+    fn session_highlight_rules(&self, cx: &App) -> Vec<shellune_core::CustomHighlightRule> {
+        self.highlight_session_pane()
+            .map(|pane| pane.read(cx).session_custom_highlight_rules().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Puts `rules` in force: each where its scope says, all of them or, with an error,
+    /// none.
+    fn commit_highlight_rules(
+        &mut self,
+        rules: Vec<shellune_core::CustomHighlightRule>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let compiled = shellune_terminal::CompiledCustomRules::compile(&next)
-            .map_err(|err| err.to_string())?;
-        let compiled = std::sync::Arc::new(compiled);
-        match scope {
-            shellune_core::HighlightScope::Global => {
-                self.custom_highlight_rules = next;
-                self.compiled_global_highlights = std::sync::Arc::clone(&compiled);
-                for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
-                    let shared = std::sync::Arc::clone(&compiled);
-                    pane.update(cx, |pane, cx| {
-                        pane.set_global_custom_highlights(shared, cx);
-                    });
-                }
-                self.persist_preferences();
-            }
-            shellune_core::HighlightScope::Session => {
-                let Some(pane) = self.active_pane().cloned() else {
-                    let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-                    return Err(ops.highlights_no_session.to_owned());
-                };
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let (global, session): (Vec<_>, Vec<_>) = rules
+            .into_iter()
+            .partition(|rule| rule.scope == shellune_core::HighlightScope::Global);
+        let compile = |rules: &[shellune_core::CustomHighlightRule]| {
+            shellune_terminal::CompiledCustomRules::compile(rules)
+                .map(std::sync::Arc::new)
+                .map_err(|problem| highlight_compile_problem(&problem, ops))
+        };
+        let compiled_global = compile(&global)?;
+        let compiled_session = compile(&session)?;
+        match self.highlight_session_pane().cloned() {
+            Some(pane) => pane.update(cx, |pane, cx| {
+                pane.set_session_custom_highlights(session, compiled_session, cx);
+            }),
+            None if session.is_empty() => {}
+            None => return Err(ops.highlights_no_session.to_owned()),
+        }
+        if global != self.custom_highlight_rules {
+            self.custom_highlight_rules = global;
+            self.compiled_global_highlights = std::sync::Arc::clone(&compiled_global);
+            for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+                let shared = std::sync::Arc::clone(&compiled_global);
                 pane.update(cx, |pane, cx| {
-                    pane.set_session_custom_highlights(next, compiled, cx);
+                    pane.set_global_custom_highlights(shared, cx);
                 });
             }
+            self.persist_preferences();
         }
         Ok(())
     }
 
-    fn save_custom_highlight_form(&mut self, cx: &mut Context<Self>) {
-        let Some((scope, editing_id, name, pattern, is_regex, case_sensitive, color_slot)) =
-            self.custom_highlights_modal.as_ref().map(|modal| {
-                (
-                    modal.scope,
-                    modal.editing_id,
-                    modal.name_field.read(cx).text().to_owned(),
-                    modal.pattern_field.read(cx).text().to_owned(),
+    /// The rule the editor describes now, or why it is not one yet.
+    fn highlight_draft(
+        &self,
+        cx: &App,
+    ) -> Option<
+        Result<shellune_core::CustomHighlightRule, shellune_terminal::CustomHighlightCompileError>,
+    > {
+        let modal = self.custom_highlights_modal.as_ref()?;
+        let pattern = modal.pattern_field.read(cx).text();
+        let mut name = modal.name_field.read(cx).text().trim().to_owned();
+        if name.is_empty() {
+            name = shellune_core::CustomHighlightRule::default_name(pattern);
+        }
+        let scope = if modal.session_only {
+            shellune_core::HighlightScope::Session
+        } else {
+            shellune_core::HighlightScope::Global
+        };
+        let rule = shellune_core::check_rule_pattern(pattern)
+            .and_then(|()| {
+                shellune_core::CustomHighlightRule::new(
+                    name,
+                    pattern,
                     modal.is_regex,
-                    modal.case_sensitive,
                     modal.color_slot,
+                    scope,
                 )
             })
+            .map_err(shellune_terminal::CustomHighlightCompileError::from)
+            .and_then(|mut rule| {
+                rule.case_sensitive = modal.case_sensitive;
+                shellune_terminal::validate_custom_highlight_rule(&rule).map(|()| rule)
+            });
+        Some(rule)
+    }
+
+    /// Saves the rule in the editor (R3). A rule that is not valid is not saved: the
+    /// field says why and the rules in force stay.
+    fn save_highlight_rule(&mut self, cx: &mut Context<Self>) {
+        let Some(HighlightView::Edit { id, from_selection }) = self
+            .custom_highlights_modal
+            .as_ref()
+            .map(|modal| modal.view)
         else {
             return;
         };
-        let mut next = self.custom_rules_for_scope(scope, cx);
-        let mut rule = match shellune_core::CustomHighlightRule::new(
-            name, pattern, is_regex, color_slot, scope,
-        ) {
-            Ok(rule) => rule,
-            Err(err) => {
-                if let Some(modal) = self.custom_highlights_modal.as_mut() {
-                    modal.error = Some(err.to_string());
-                }
-                cx.notify();
-                return;
-            }
+        let Some(draft) = self.highlight_draft(cx) else {
+            return;
         };
-        rule.case_sensitive = case_sensitive;
-        if let Err(err) = shellune_terminal::validate_custom_highlight_rule(&rule) {
+        let Ok(mut rule) = draft else {
             if let Some(modal) = self.custom_highlights_modal.as_mut() {
-                modal.error = Some(err.to_string());
+                modal.attempted = true;
             }
             cx.notify();
             return;
-        }
-        if let Some(edit_id) = editing_id {
-            rule.id = edit_id;
-            if let Some(existing) = next.iter_mut().find(|r| r.id == edit_id) {
-                rule.enabled = existing.enabled;
-                *existing = rule;
-            } else {
-                next.push(rule);
+        };
+        let mut rules = self.listed_highlight_rules(cx);
+        match rules.iter_mut().find(|saved| Some(saved.id) == id) {
+            Some(saved) => {
+                rule.id = saved.id;
+                rule.enabled = saved.enabled;
+                *saved = rule;
             }
-        } else {
-            next.push(rule);
+            None => rules.push(rule),
         }
-        match self.commit_custom_rules_for_scope(scope, next, cx) {
+        match self.commit_highlight_rules(rules, cx) {
             Ok(()) => {
-                if let Some(modal) = self.custom_highlights_modal.as_mut() {
-                    modal.editing_id = None;
-                    modal.error = None;
-                    modal.name_field.update(cx, |f, cx| f.set_text("", cx));
-                    modal.pattern_field.update(cx, |f, cx| f.set_text("", cx));
-                }
                 let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
                 self.toast(Tone::Positive, ops.highlights_saved_toast, None, cx);
-            }
-            Err(reason) => {
-                if let Some(modal) = self.custom_highlights_modal.as_mut() {
-                    modal.error = Some(reason);
+                if from_selection {
+                    self.close_custom_highlights_modal(cx);
+                } else {
+                    self.show_highlight_list(cx);
                 }
             }
+            Err(problem) => self.highlight_error(problem, cx),
+        }
+    }
+
+    fn highlight_error(&mut self, problem: String, cx: &mut Context<Self>) {
+        if let Some(modal) = self.custom_highlights_modal.as_mut() {
+            modal.error = Some(problem);
         }
         cx.notify();
     }
 
-    fn toggle_custom_highlight_rule(
+    fn toggle_highlight_rule(
         &mut self,
-        scope: shellune_core::HighlightScope,
         id: shellune_core::HighlightRuleId,
         cx: &mut Context<Self>,
     ) {
-        let mut next = self.custom_rules_for_scope(scope, cx);
-        if let Some(rule) = next.iter_mut().find(|r| r.id == id) {
+        let mut rules = self.listed_highlight_rules(cx);
+        if let Some(rule) = rules.iter_mut().find(|rule| rule.id == id) {
             rule.enabled = !rule.enabled;
         }
-        if let Err(reason) = self.commit_custom_rules_for_scope(scope, next, cx)
-            && let Some(modal) = self.custom_highlights_modal.as_mut()
-        {
-            modal.error = Some(reason);
+        if let Err(problem) = self.commit_highlight_rules(rules, cx) {
+            self.highlight_error(problem, cx);
         }
         cx.notify();
     }
 
-    fn delete_custom_highlight_rule(
-        &mut self,
-        scope: shellune_core::HighlightScope,
-        id: shellune_core::HighlightRuleId,
-        cx: &mut Context<Self>,
-    ) {
-        let mut next = self.custom_rules_for_scope(scope, cx);
-        next.retain(|r| r.id != id);
-        if let Err(reason) = self.commit_custom_rules_for_scope(scope, next, cx)
-            && let Some(modal) = self.custom_highlights_modal.as_mut()
-        {
-            modal.error = Some(reason);
+    fn ask_highlight_question(&mut self, question: HighlightQuestion, cx: &mut Context<Self>) {
+        if let Some(modal) = self.custom_highlights_modal.as_mut() {
+            modal.question = Some(question);
+            modal.error = None;
+            modal.focus_pending = Some(modal.ring.handle("highlights.question.cancel", cx));
         }
         cx.notify();
     }
 
-    fn export_custom_highlight_rules(
-        &mut self,
-        scope: shellune_core::HighlightScope,
-        cx: &mut Context<Self>,
-    ) {
-        let rules = self.custom_rules_for_scope(scope, cx);
+    /// Does what the open question asked about.
+    fn confirm_highlight_question(&mut self, cx: &mut Context<Self>) {
+        let question = self
+            .custom_highlights_modal
+            .as_mut()
+            .and_then(|modal| modal.question.take());
+        match question {
+            Some(HighlightQuestion::Delete(id)) => {
+                let mut rules = self.listed_highlight_rules(cx);
+                rules.retain(|rule| rule.id != id);
+                match self.commit_highlight_rules(rules, cx) {
+                    Ok(()) => self.show_highlight_list(cx),
+                    Err(problem) => self.highlight_error(problem, cx),
+                }
+            }
+            Some(HighlightQuestion::Import(rules)) => self.apply_highlight_import(rules, cx),
+            None => {}
+        }
+    }
+
+    fn export_highlight_rules(&mut self, cx: &mut Context<Self>) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let rules = self.listed_highlight_rules(cx);
+        if let Some(modal) = self.custom_highlights_modal.as_mut() {
+            modal.menu_open = false;
+            modal.focus_pending = Some(modal.ring.handle("highlights.menu", cx));
+        }
         match shellune_core::export_custom_highlight_rules_json(&rules) {
             Ok(json) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(json));
-                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
                 self.toast(Tone::Positive, ops.highlights_exported_toast, None, cx);
             }
-            Err(err) => {
-                if let Some(modal) = self.custom_highlights_modal.as_mut() {
-                    modal.error = Some(err.to_string());
-                }
-            }
+            Err(problem) => self.highlight_error(highlight_rule_problem(&problem, ops), cx),
         }
         cx.notify();
     }
 
-    fn import_custom_highlight_rules(&mut self, cx: &mut Context<Self>) {
-        let Some((scope, raw)) = self
+    fn show_highlight_import(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.custom_highlights_modal.as_mut() {
+            modal.view = HighlightView::Import;
+            modal.menu_open = false;
+            modal.error = None;
+            modal
+                .import_field
+                .update(cx, |area, cx| area.replace_all("", cx));
+            modal.focus_pending = Some(modal.import_field.read(cx).focus_handle().clone());
+        }
+        cx.notify();
+    }
+
+    /// Reads the pasted rules and, when there are rules they would replace, asks first.
+    fn review_highlight_import(&mut self, cx: &mut Context<Self>) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let Some(raw) = self
             .custom_highlights_modal
             .as_ref()
-            .map(|modal| (modal.scope, modal.import_field.read(cx).text().to_owned()))
+            .map(|modal| modal.import_field.read(cx).text().to_owned())
         else {
             return;
         };
-        let mut imported = match shellune_core::import_custom_highlight_rules_json(&raw) {
+        let rules = match shellune_core::import_custom_highlight_rules_json(&raw) {
             Ok(rules) => rules,
-            Err(err) => {
-                if let Some(modal) = self.custom_highlights_modal.as_mut() {
-                    modal.error = Some(err.to_string());
-                }
-                cx.notify();
+            Err(problem) => {
+                self.highlight_error(highlight_rule_problem(&problem, ops), cx);
                 return;
             }
         };
-        for rule in &mut imported {
-            rule.scope = scope;
+        // What could not be put in force is said before the question, not after it.
+        if let Err(problem) = shellune_terminal::CompiledCustomRules::compile(&rules) {
+            self.highlight_error(highlight_compile_problem(&problem, ops), cx);
+            return;
         }
-        let count = imported.len();
-        match self.commit_custom_rules_for_scope(scope, imported, cx) {
+        if self.listed_highlight_rules(cx).is_empty() {
+            self.apply_highlight_import(rules, cx);
+        } else {
+            self.ask_highlight_question(HighlightQuestion::Import(rules), cx);
+        }
+    }
+
+    fn apply_highlight_import(
+        &mut self,
+        rules: Vec<shellune_core::CustomHighlightRule>,
+        cx: &mut Context<Self>,
+    ) {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let count = rules.len().to_string();
+        match self.commit_highlight_rules(rules, cx) {
             Ok(()) => {
-                if let Some(modal) = self.custom_highlights_modal.as_mut() {
-                    modal.import_open = false;
-                    modal.error = None;
-                    modal
-                        .import_field
-                        .update(cx, |area, cx| area.replace_all("", cx));
-                }
-                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-                self.toast(
-                    Tone::Positive,
-                    copy::fill(
-                        ops.highlights_imported_toast,
-                        &[("count", &count.to_string())],
-                    ),
-                    None,
-                    cx,
-                );
+                self.show_highlight_list(cx);
+                let done = copy::fill(ops.highlights_imported_toast, &[("count", &count)]);
+                self.toast(Tone::Positive, done, None, cx);
             }
-            Err(reason) => {
-                if let Some(modal) = self.custom_highlights_modal.as_mut() {
-                    modal.error = Some(reason);
-                }
-            }
+            Err(problem) => self.highlight_error(problem, cx),
         }
+    }
+
+    fn custom_highlights_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.custom_highlights_modal.as_ref() else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let control = modal.ring.focused_control(window);
+        let in_list = control.is_some() || modal.focus.is_focused(window);
+        let covered = modal.menu_open || modal.question.is_some();
+        let stepped = match key {
+            "escape" => {
+                self.step_back_custom_highlights(cx);
+                cx.stop_propagation();
+                return;
+            }
+            "tab" if !mods.control && !mods.alt && !mods.platform => {
+                modal.ring.step("", mods.shift, window)
+            }
+            "up" | "down" if in_list && !mods.modified() => {
+                let rows = if covered || modal.view != HighlightView::List {
+                    ""
+                } else {
+                    "highlights.row."
+                };
+                modal.ring.step(rows, key == "up", window)
+            }
+            "left" | "right" if in_list && !mods.modified() => {
+                let colors = control
+                    .as_ref()
+                    .is_some_and(|name| name.starts_with("highlights.color."));
+                modal.ring.step(
+                    if colors { "highlights.color." } else { "" },
+                    key == "left",
+                    window,
+                )
+            }
+            // The focused control is pressed as the key comes up.
+            "enter" | "space" if control.is_some() => {
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        // The list follows the keyboard to a rule below its fold.
+        if modal.view == HighlightView::List
+            && let Some(row) = stepped
+                .as_ref()
+                .and_then(|name| name.rsplit('.').next())
+                .and_then(|row| row.parse::<usize>().ok())
+        {
+            modal.scroll.scroll_to_item(row);
+        }
+        cx.stop_propagation();
         cx.notify();
     }
 
-    /// Renders the custom keyword highlight rules manager modal (R5).
-    pub(super) fn custom_highlights_overlay(
+    /// `text` as the terminal draws a match of a rule with this colour: on the
+    /// terminal's own background, so it is judged where it will be read.
+    fn highlight_sample(
         &self,
-        window: &mut Window,
+        text: impl Into<SharedString>,
+        slot: shellune_core::HighlightColorSlot,
+    ) -> Div {
+        let metrics = self.metrics();
+        let (ink, canvas) = crate::app::terminal::highlight_sample_colors(slot);
+        div()
+            .min_w_0()
+            .max_w_full()
+            .truncate()
+            .px(metrics.scale(spacing::NARROW))
+            .py(metrics.scale(spacing::HALF))
+            .rounded(px(radius::SMALL))
+            .bg(canvas)
+            .border_1()
+            .border_color(theme::swatch(colors::BORDER))
+            .font_family(crate::app::terminal::monospace_family())
+            .text_size(metrics.label_size())
+            .text_color(ink)
+            .child(components::line_text(text))
+    }
+
+    /// One rule of the list: whether it is on, its match in its colour, and what is
+    /// special about it.
+    fn highlight_rule_row(
+        &self,
+        index: usize,
+        rule: shellune_core::CustomHighlightRule,
+        ring: &DialogRing,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let modal = self.custom_highlights_modal.as_ref()?;
+    ) -> Stateful<Div> {
         let metrics = self.metrics();
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        let scope = modal.scope;
-        let has_session = self.active_pane().is_some();
-        let rules = self.custom_rules_for_scope(scope, cx);
-
-        let scope_tabs = components::segmented(metrics)
-            .child(
-                components::segment(
-                    ops.highlights_scope_global,
-                    scope == shellune_core::HighlightScope::Global,
-                    metrics,
-                )
-                .id("highlights.scope.global")
-                .debug_selector(|| "highlights.scope.global".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(modal) = this.custom_highlights_modal.as_mut() {
-                        modal.scope = shellune_core::HighlightScope::Global;
-                        modal.editing_id = None;
-                        modal.error = None;
-                    }
-                    cx.notify();
-                })),
+        let id = rule.id;
+        let color = highlight_color_label(rule.color_slot, ops);
+        let named = rule.name != shellune_core::CustomHighlightRule::default_name(&rule.pattern);
+        let session_only = rule.scope == shellune_core::HighlightScope::Session;
+        let editable = rule.clone();
+        let row = ring.control(
+            format!("highlights.row.{index}"),
+            ring_room(
+                components::compact_row_frame(components::ControlState::Resting, false, metrics)
+                    .id(SharedString::from(format!("highlights.row.{index}"))),
+            ),
+            cx,
+        );
+        let toggle = ring
+            .control(
+                format!("highlights.toggle.{index}"),
+                ring_room(
+                    div()
+                        .id(SharedString::from(format!("highlights.toggle.{index}")))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .rounded_full(),
+                ),
+                cx,
             )
-            .child(
-                components::segment(
-                    ops.highlights_scope_session,
-                    scope == shellune_core::HighlightScope::Session,
-                    metrics,
-                )
-                .id("highlights.scope.session")
-                .debug_selector(|| "highlights.scope.session".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(modal) = this.custom_highlights_modal.as_mut() {
-                        modal.scope = shellune_core::HighlightScope::Session;
-                        modal.editing_id = None;
-                        modal.error = None;
-                    }
-                    cx.notify();
-                })),
-            );
-
-        const HIGHLIGHTS_LIST_MAX_HEIGHT: f32 = 200.0;
-        let mut list = div()
-            .id("highlights.list")
-            .debug_selector(|| "highlights.list".to_owned())
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .max_h(metrics.scale(HIGHLIGHTS_LIST_MAX_HEIGHT))
-            .overflow_y_scroll();
-
-        if scope == shellune_core::HighlightScope::Session && !has_session {
-            list = list.child(
-                div()
-                    .p(metrics.scale(spacing::TIGHT))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .child(ops.highlights_no_session),
-            );
-        } else if rules.is_empty() {
-            list = list.child(
-                div()
-                    .p(metrics.scale(spacing::TIGHT))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .debug_selector(|| "highlights.empty".to_owned())
-                    .child(match scope {
-                        shellune_core::HighlightScope::Global => ops.highlights_empty_global,
-                        shellune_core::HighlightScope::Session => ops.highlights_empty_session,
-                    }),
-            );
-        } else {
-            for (idx, rule) in rules.into_iter().enumerate() {
-                let rule_id = rule.id;
-                let rule_clone = rule.clone();
-                let mode_badge = if rule.is_regex {
-                    ops.highlights_mode_regex
-                } else {
-                    ops.highlights_mode_literal
-                };
-                let color_label = match rule.color_slot {
-                    shellune_core::HighlightColorSlot::Red => ops.highlights_color_red,
-                    shellune_core::HighlightColorSlot::Yellow => ops.highlights_color_yellow,
-                    shellune_core::HighlightColorSlot::Green => ops.highlights_color_green,
-                    shellune_core::HighlightColorSlot::Blue => ops.highlights_color_blue,
-                    shellune_core::HighlightColorSlot::Magenta => ops.highlights_color_magenta,
-                    shellune_core::HighlightColorSlot::Cyan => ops.highlights_color_cyan,
-                };
-                list = list.child(
-                    components::list_row_frame(components::ControlState::Resting, metrics)
-                        .debug_selector(move || format!("highlights.row.{idx}"))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(metrics.scale(spacing::HAIRLINE))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(metrics.scale(spacing::HALF))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_size(metrics.label_size())
-                                                .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                                                .child(SharedString::from(rule.name)),
-                                        )
-                                        .child(components::chip(mode_badge, Tone::Neutral, metrics))
-                                        .child(components::chip(
-                                            color_label,
-                                            Tone::Accent,
-                                            metrics,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(crate::app::terminal::monospace_family())
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(colors::TEXT_SECONDARY))
-                                        .child(SharedString::from(rule.pattern)),
-                                ),
-                        )
-                        .child(
-                            components::switch(rule.enabled, metrics)
-                                .id(SharedString::from(format!("highlights.toggle.{idx}")))
-                                .debug_selector(move || format!("highlights.toggle.{idx}"))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |view, _event, _window, cx| {
-                                    view.toggle_custom_highlight_rule(scope, rule_id, cx);
-                                })),
-                        )
-                        .child(
-                            components::compact_button(
-                                ops.highlights_edit,
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id(SharedString::from(format!("highlights.edit.{idx}")))
-                            .debug_selector(move || format!("highlights.edit.{idx}"))
-                            .on_click(cx.listener(
-                                move |this, _event, _window, cx| {
-                                    if let Some(modal) = this.custom_highlights_modal.as_mut() {
-                                        modal.editing_id = Some(rule_clone.id);
-                                        modal.is_regex = rule_clone.is_regex;
-                                        modal.case_sensitive = rule_clone.case_sensitive;
-                                        modal.color_slot = rule_clone.color_slot;
-                                        modal.error = None;
-                                        modal
-                                            .name_field
-                                            .update(cx, |f, cx| f.set_text(&rule_clone.name, cx));
-                                        modal.pattern_field.update(cx, |f, cx| {
-                                            f.set_text(&rule_clone.pattern, cx)
-                                        });
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            components::compact_button(
-                                ops.highlights_delete,
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id(SharedString::from(format!("highlights.delete.{idx}")))
-                            .debug_selector(move || format!("highlights.delete.{idx}"))
-                            .on_click(cx.listener(
-                                move |this, _event, _window, cx| {
-                                    this.delete_custom_highlight_rule(scope, rule_id, cx);
-                                },
-                            )),
-                        ),
-                );
-            }
-        }
-
-        let mode_picker = components::segmented(metrics)
-            .child(
-                components::segment(ops.highlights_mode_literal, !modal.is_regex, metrics)
-                    .id("highlights.mode.literal")
-                    .debug_selector(|| "highlights.mode.literal".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
-                            modal.is_regex = false;
-                        }
-                        cx.notify();
-                    })),
+            .debug_selector(move || format!("highlights.toggle.{index}"))
+            .cursor_pointer()
+            .tooltip(components::tooltip(if rule.enabled {
+                ops.highlights_turn_off
+            } else {
+                ops.highlights_turn_on
+            }))
+            .child(components::switch(rule.enabled, metrics))
+            .on_click(cx.listener(move |view, _event, _window, cx| {
+                cx.stop_propagation();
+                view.toggle_highlight_rule(id, cx);
+            }));
+        let delete = ring
+            .control(
+                format!("highlights.delete.{index}"),
+                ring_room(
+                    components::icon_only_button(Icon::Trash, metrics)
+                        .id(SharedString::from(format!("highlights.delete.{index}"))),
+                ),
+                cx,
             )
-            .child(
-                components::segment(ops.highlights_mode_regex, modal.is_regex, metrics)
-                    .id("highlights.mode.regex")
-                    .debug_selector(|| "highlights.mode.regex".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
-                            modal.is_regex = true;
-                        }
-                        cx.notify();
-                    })),
-            );
-
-        let mut color_picker = components::segmented(metrics).flex_wrap();
-        for slot in shellune_core::HighlightColorSlot::ALL {
-            let label = match slot {
-                shellune_core::HighlightColorSlot::Red => ops.highlights_color_red,
-                shellune_core::HighlightColorSlot::Yellow => ops.highlights_color_yellow,
-                shellune_core::HighlightColorSlot::Green => ops.highlights_color_green,
-                shellune_core::HighlightColorSlot::Blue => ops.highlights_color_blue,
-                shellune_core::HighlightColorSlot::Magenta => ops.highlights_color_magenta,
-                shellune_core::HighlightColorSlot::Cyan => ops.highlights_color_cyan,
-            };
-            color_picker = color_picker.child(
-                components::segment(label, modal.color_slot == slot, metrics)
-                    .id(SharedString::from(format!(
-                        "highlights.color.{}",
-                        slot.as_str()
-                    )))
-                    .debug_selector(move || format!("highlights.color.{}", slot.as_str()))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
-                            modal.color_slot = slot;
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
-            .track_focus(&modal.focus)
+            .debug_selector(move || format!("highlights.delete.{index}"))
+            .tooltip(components::tooltip(ops.highlights_delete))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                this.ask_highlight_question(HighlightQuestion::Delete(id), cx);
+            }));
+        row.debug_selector(move || format!("highlights.row.{index}"))
+            .cursor_pointer()
+            .tooltip(components::tooltip(ops.highlights_edit))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.edit_highlight_rule(Some(editable.clone()), cx);
+            }))
+            .child(toggle)
             .child(
                 div()
                     .flex()
+                    .flex_1()
                     .items_center()
-                    .justify_between()
-                    .flex_wrap()
+                    .min_w_0()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .child(scope_tabs)
+                    .when(!rule.enabled, |cell| cell.opacity(0.55))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.scale(spacing::HALF))
-                            .child(
-                                components::compact_button(
-                                    ops.highlights_export_json,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id("highlights.export")
-                                .debug_selector(|| "highlights.export".to_owned())
-                                .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
-                                        this.export_custom_highlight_rules(scope, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                components::compact_button(
-                                    ops.highlights_import_json,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id("highlights.import.toggle")
-                                .debug_selector(|| "highlights.import.toggle".to_owned())
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
-                                            modal.import_open = !modal.import_open;
-                                            modal.error = None;
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
+                        self.highlight_sample(rule.pattern, rule.color_slot)
+                            .flex_shrink()
+                            .debug_selector(move || format!("highlights.sample.{index}")),
+                    )
+                    .when(named, |cell| {
+                        cell.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(colors::TEXT_SECONDARY))
+                                .child(components::line_text(rule.name)),
+                        )
+                    }),
+            )
+            .when(rule.is_regex, |row| {
+                row.child(components::tag(ops.highlights_regex, metrics))
+            })
+            .when(session_only, |row| {
+                row.child(components::tag(ops.highlights_session_only, metrics))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(colors::TEXT_MUTED))
+                    .child(color),
+            )
+            .child(delete)
+    }
+
+    /// The editor of one rule: what to match, its colour, and the rest folded away.
+    fn highlight_editor(
+        &self,
+        modal: &CustomHighlightsModal,
+        problem: Option<&shellune_terminal::CustomHighlightCompileError>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use shellune_core::HighlightRuleProblem as Rule;
+        use shellune_terminal::CustomHighlightCompileError as Problem;
+        let metrics = self.metrics();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let ring = &modal.ring;
+        let pattern = modal.pattern_field.read(cx).text().to_owned();
+        let about_name = matches!(
+            problem,
+            Some(Problem::Rule(
+                Rule::EmptyName | Rule::InvalidName | Rule::NameTooLong { .. }
+            ))
+        );
+        // An empty pattern is where everyone starts; it is a problem once saving it was
+        // tried.
+        let worth_saying = |problem: &&Problem| {
+            modal.attempted || !matches!(problem, Problem::Rule(Rule::EmptyPattern))
+        };
+        let error_line = |selector: &'static str, text: String| {
+            div()
+                .debug_selector(move || selector.to_owned())
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(Tone::Danger.text())
+                .child(components::line_text(text))
+        };
+        let problem_text = problem
+            .filter(worth_saying)
+            .map(|problem| highlight_compile_problem(problem, ops));
+        let (name_error, pattern_error) = if about_name {
+            (problem_text, None)
+        } else {
+            (None, problem_text)
+        };
+
+        ring.field(
+            "highlights.field.pattern",
+            modal.pattern_field.read(cx).focus_handle().clone(),
+        );
+        let pattern_block = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(components::form_label(
+                ops.highlights_pattern_label,
+                metrics,
+            ))
+            .child(
+                div()
+                    .debug_selector(|| "highlights.field.pattern".to_owned())
+                    .child(modal.pattern_field.clone()),
+            )
+            .children(pattern_error.map(|text| error_line("highlights.error", text)))
+            .when(!pattern.is_empty(), |block| {
+                block.child(
+                    div().flex().min_w_0().child(
+                        self.highlight_sample(pattern.clone(), modal.color_slot)
+                            .debug_selector(|| "highlights.preview".to_owned()),
+                    ),
+                )
+            });
+
+        let mut swatches = div()
+            .flex()
+            .flex_wrap()
+            .gap(metrics.scale(spacing::HAIRLINE));
+        for slot in shellune_core::HighlightColorSlot::ALL {
+            let selector = format!("highlights.color.{}", slot.as_str());
+            let chosen = modal.color_slot == slot;
+            let (color, canvas) = crate::app::terminal::highlight_sample_colors(slot);
+            swatches = swatches.child(
+                ring.control(
+                    selector.clone(),
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.scale(spacing::NARROW))
+                        .h(metrics.compact_control_height())
+                        .px(metrics.scale(spacing::TIGHT))
+                        .rounded(px(radius::MEDIUM))
+                        .border_1()
+                        .border_color(if chosen {
+                            theme::swatch(colors::ACCENT)
+                        } else {
+                            theme::swatch(colors::BORDER)
+                        }),
+                    cx,
+                )
+                .debug_selector(move || selector.clone())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::swatch(colors::SURFACE_HOVER)))
+                .text_size(metrics.label_size())
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                        modal.color_slot = slot;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(metrics.scale(TAB_SWATCH_SIZE))
+                        .rounded_full()
+                        .bg(color)
+                        .when(chosen, |drop| {
+                            drop.child(icons::icon(
+                                Icon::Check,
+                                metrics.scale(TAB_SWATCH_MARK_SIZE),
+                                canvas,
+                            ))
+                        }),
+                )
+                .child(highlight_color_label(slot, ops)),
+            );
+        }
+
+        let advanced_open = modal.advanced_open || about_name;
+        let mut in_use = Vec::new();
+        let name = modal.name_field.read(cx).text().trim().to_owned();
+        if !name.is_empty() {
+            in_use.push(name);
+        }
+        for (on, label) in [
+            (modal.is_regex, ops.highlights_regex),
+            (modal.case_sensitive, ops.highlights_case_sensitive),
+            (modal.session_only, ops.highlights_session_only),
+        ] {
+            if on {
+                in_use.push(label.to_owned());
+            }
+        }
+        let disclosure = ring
+            .control(
+                "highlights.advanced",
+                components::disclosure(
+                    advanced_open,
+                    ops.highlights_advanced,
+                    if in_use.is_empty() {
+                        ops.highlights_advanced_hint.to_owned()
+                    } else {
+                        in_use.join(" · ")
+                    },
+                    metrics,
+                )
+                .id("highlights.advanced"),
+                cx,
+            )
+            .debug_selector(|| "highlights.advanced".to_owned())
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                    modal.advanced_open = !modal.advanced_open;
+                }
+                cx.notify();
+            }));
+        let advanced = advanced_open.then(|| {
+            ring.field(
+                "highlights.field.name",
+                modal.name_field.read(cx).focus_handle().clone(),
+            );
+            type Flag = fn(&mut CustomHighlightsModal) -> &mut bool;
+            let mut options: Vec<(&'static str, &'static str, bool, Flag)> = vec![
+                (
+                    "highlights.regex",
+                    ops.highlights_regex,
+                    modal.is_regex,
+                    |modal| &mut modal.is_regex,
+                ),
+                (
+                    "highlights.case_sensitive",
+                    ops.highlights_case_sensitive,
+                    modal.case_sensitive,
+                    |modal| &mut modal.case_sensitive,
+                ),
+            ];
+            if self.highlight_session_pane().is_some() {
+                options.push((
+                    "highlights.session_only",
+                    ops.highlights_session_only,
+                    modal.session_only,
+                    |modal| &mut modal.session_only,
+                ));
+            }
+            let mut flags = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::BASE));
+            for (id, label, on, flag) in options {
+                flags = flags.child(
+                    ring.control(
+                        id,
+                        ring_room(components::checkbox(id, label, on, metrics)),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                            let flag = flag(modal);
+                            *flag = !*flag;
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(metrics.scale(spacing::TIGHT))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .child(components::form_label(ops.highlights_name_label, metrics))
+                        .child(
+                            div()
+                                .debug_selector(|| "highlights.field.name".to_owned())
+                                .child(modal.name_field.clone()),
+                        )
+                        .children(name_error.map(|text| error_line("highlights.name_error", text))),
+                )
+                .child(flags)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(pattern_block)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(components::form_label(ops.highlights_color_label, metrics))
+                    .child(swatches),
+            )
+            .child(disclosure)
+            .children(advanced)
+    }
+
+    /// The dialog's own menu, for what is needed rarely: import and export.
+    fn highlight_menu(
+        &self,
+        modal: &CustomHighlightsModal,
+        window: &Window,
+        can_export: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let viewport = window.viewport_size();
+        modal.ring.begin();
+        let import = modal
+            .ring
+            .control(
+                "highlights.import.open",
+                ring_room(components::menu_entry(
+                    ops.highlights_import_json,
+                    "highlights.import.open",
+                    Some(Icon::Import),
+                    true,
+                    false,
+                    metrics,
+                )),
+                cx,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| this.show_highlight_import(cx)));
+        let export = ring_room(components::menu_entry(
+            ops.highlights_export_json,
+            "highlights.export",
+            Some(Icon::Copy),
+            can_export,
+            false,
+            metrics,
+        ));
+        let export = if can_export {
+            modal
+                .ring
+                .control("highlights.export", export, cx)
+                .on_click(cx.listener(|this, _event, _window, cx| this.export_highlight_rules(cx)))
+        } else {
+            export
+        };
+        let button = modal.menu_button.get();
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w(viewport.width)
+            .h(viewport.height)
+            .child(
+                div()
+                    .id("highlights.menu.backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_any_mouse_down(cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.step_back_custom_highlights(cx);
+                    })),
+            )
+            .child(
+                gpui::anchored()
+                    .anchor(gpui::Corner::TopRight)
+                    .position(gpui::point(button.right(), button.bottom()))
+                    .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div().occlude().child(
+                            components::menu_card("highlights.menu.card", metrics)
+                                .child(import)
+                                .child(export),
+                        ),
                     ),
             )
-            .child(list);
+    }
 
-        if modal.import_open {
-            body = body.child(
-                components::inline_form(Tone::Accent, metrics)
-                    .debug_selector(|| "highlights.import.form".to_owned())
-                    .child(modal.import_field.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(
-                                components::compact_button(
-                                    ops.highlights_cancel,
-                                    Variant::Ghost,
-                                    metrics,
-                                )
-                                .id("highlights.import.cancel")
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        if let Some(modal) = this.custom_highlights_modal.as_mut() {
-                                            modal.import_open = false;
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                components::compact_button(
-                                    ops.highlights_import_apply,
-                                    Variant::Primary,
-                                    metrics,
-                                )
-                                .id("highlights.import.apply")
-                                .debug_selector(|| "highlights.import.apply".to_owned())
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.import_custom_highlight_rules(cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            );
-        } else if scope == shellune_core::HighlightScope::Global || has_session {
-            body = body.child(
-                components::inline_form(Tone::Neutral, metrics)
-                    .debug_selector(|| "highlights.form".to_owned())
-                    .child(
-                        components::form_row(metrics)
-                            .child(components::form_field(
-                                ops.highlights_name_label,
-                                div()
-                                    .debug_selector(|| "highlights.field.name".to_owned())
-                                    .child(modal.name_field.clone()),
-                                1.0,
-                                components::FORM_FIELD_MIN_WIDTH,
-                                metrics,
-                            ))
-                            .child(components::form_field(
-                                ops.highlights_pattern_label,
-                                div()
-                                    .debug_selector(|| "highlights.field.pattern".to_owned())
-                                    .child(modal.pattern_field.clone()),
-                                1.4,
-                                components::FORM_FIELD_MIN_WIDTH,
-                                metrics,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(mode_picker)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(metrics.scale(spacing::HALF))
-                                    .child(
-                                        div()
-                                            .text_size(metrics.caption_size())
-                                            .text_color(theme::swatch(colors::TEXT_SECONDARY))
-                                            .child(ops.highlights_case_sensitive),
-                                    )
-                                    .child(self.switch_control(
-                                        "highlights.case_sensitive",
-                                        modal.case_sensitive,
-                                        cx,
-                                        |view, on, cx| {
-                                            if let Some(modal) =
-                                                view.custom_highlights_modal.as_mut()
-                                            {
-                                                modal.case_sensitive = on;
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .child(components::form_label(ops.highlights_color_label, metrics))
-                            .child(color_picker),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(
-                                components::compact_button(
-                                    if modal.editing_id.is_some() {
-                                        ops.highlights_save
-                                    } else {
-                                        ops.highlights_add
-                                    },
-                                    Variant::Primary,
-                                    metrics,
-                                )
-                                .id("highlights.save")
-                                .debug_selector(|| "highlights.save".to_owned())
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.save_custom_highlight_form(cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            );
+    /// Renders the keyword highlight dialog (R3).
+    pub(super) fn custom_highlights_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if let Some(handle) = self.custom_highlights_modal.as_mut()?.focus_pending.take() {
+            window.focus(&handle);
         }
+        let modal = self.custom_highlights_modal.as_ref()?;
+        let metrics = self.metrics();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let ring = modal.ring.clone();
+        ring.begin();
+        let rules = self.listed_highlight_rules(cx);
+        let count = rules.len();
+        let in_list = modal.view == HighlightView::List;
 
-        if let Some(error) = modal.error.as_ref() {
-            body = body.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "highlights.error".to_owned())
-                    .child(SharedString::from(error.clone())),
-            );
-        }
-
-        let footer = div().flex().justify_end().w_full().child(
-            components::compact_button(self.strings().files_cancel, Variant::Secondary, metrics)
-                .id("highlights.close")
-                .debug_selector(|| "highlights.close".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.close_custom_highlights_modal(cx);
-                })),
-        );
-
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Sparkle),
-            ops.highlights_title.to_owned(),
-            Some(ops.highlights_desc.to_owned()),
+        let menu_button = in_list.then(|| {
+            let place = modal.menu_button.clone();
+            ring.control(
+                "highlights.menu",
+                ring_room(components::icon_only_button(Icon::More, metrics).id("highlights.menu")),
+                cx,
+            )
+            .debug_selector(|| "highlights.menu".to_owned())
+            .tooltip(components::tooltip(ops.highlights_menu))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                if let Some(modal) = this.custom_highlights_modal.as_mut() {
+                    modal.menu_open = true;
+                    modal.question = None;
+                    modal.focus_pending = Some(modal.ring.handle("highlights.import.open", cx));
+                }
+                cx.notify();
+            }))
+            .child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| place.set(bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+        });
+        let (title, desc) = match modal.view {
+            HighlightView::List => (ops.highlights_title, Some(ops.highlights_desc)),
+            HighlightView::Edit { id: None, .. } => (ops.highlights_add, None),
+            HighlightView::Edit { .. } => (ops.highlights_edit, None),
+            HighlightView::Import => (ops.highlights_import_title, None),
+        };
+        let (header, subtitle) = self.modal_header_with_trailing(
+            Some(Icon::Pencil),
+            title.to_owned(),
+            desc.map(str::to_owned),
+            menu_button,
             "highlights.close_x",
             cx,
             |view, cx| view.close_custom_highlights_modal(cx),
         );
-        Some(self.modal(
-            window,
-            "custom.highlights",
-            660.0,
-            ModalContent {
-                header,
-                subtitle,
-                body: body.into_any_element(),
-                footer: Some(footer),
-            },
-        ))
+
+        let draft = matches!(modal.view, HighlightView::Edit { .. })
+            .then(|| self.highlight_draft(cx))
+            .flatten();
+        let draft_problem = draft.as_ref().and_then(|draft| draft.as_ref().err());
+        let names: HashMap<_, _> = rules
+            .iter()
+            .map(|rule| (rule.id, rule.name.clone()))
+            .collect();
+        let content = match modal.view {
+            HighlightView::List if rules.is_empty() => div()
+                .py(metrics.scale(spacing::BASE))
+                .text_size(metrics.label_size())
+                .text_color(theme::swatch(colors::TEXT_MUTED))
+                .debug_selector(|| "highlights.empty".to_owned())
+                .child(ops.highlights_empty)
+                .into_any_element(),
+            HighlightView::List => {
+                let mut list = div()
+                    .id("highlights.list")
+                    .debug_selector(|| "highlights.list".to_owned())
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .max_h(dialog_list_height(window, metrics))
+                    .track_scroll(&modal.scroll)
+                    .overflow_y_scroll();
+                for (index, rule) in rules.into_iter().enumerate() {
+                    list = list.child(self.highlight_rule_row(index, rule, &ring, cx));
+                }
+                list.into_any_element()
+            }
+            HighlightView::Edit { .. } => self
+                .highlight_editor(modal, draft_problem, cx)
+                .into_any_element(),
+            HighlightView::Import => {
+                ring.field(
+                    "highlights.import.field",
+                    modal.import_field.read(cx).focus_handle().clone(),
+                );
+                div()
+                    .debug_selector(|| "highlights.import.form".to_owned())
+                    .child(modal.import_field.clone())
+                    .into_any_element()
+            }
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::LOOSE))
+            .pb(metrics.scale(spacing::SNUG))
+            .track_focus(&modal.focus)
+            .child(content)
+            .children(modal.error.clone().map(|error| {
+                components::callout_frame(Tone::Danger, "highlights.problem", metrics).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(components::line_text(error)),
+                )
+            }));
+
+        let button = |id: &'static str, label: &'static str, variant: Variant, cx: &App| {
+            ring.control(
+                id,
+                components::compact_button(label, variant, metrics).id(id),
+                cx,
+            )
+            .debug_selector(move || id.to_owned())
+        };
+        let footer = if let Some(question) = modal.question.as_ref() {
+            ring.begin();
+            let (text, label) = match question {
+                HighlightQuestion::Delete(id) => (
+                    copy::fill(
+                        ops.highlights_delete_prompt,
+                        &[("name", names.get(id).map_or("", String::as_str))],
+                    ),
+                    ops.highlights_delete,
+                ),
+                HighlightQuestion::Import(rules) => (
+                    copy::fill(
+                        ops.highlights_import_prompt,
+                        &[
+                            ("old", &count.to_string()),
+                            ("new", &rules.len().to_string()),
+                        ],
+                    ),
+                    ops.highlights_import_replace,
+                ),
+            };
+            self.dialog_question(
+                "highlights.question",
+                text,
+                ("highlights.question.confirm", label),
+                "highlights.question.cancel",
+                &ring,
+                cx,
+                |this, cx| this.confirm_highlight_question(cx),
+                |this, cx| this.drop_highlight_question(cx),
+            )
+        } else if in_list {
+            components::modal_footer(metrics)
+                .child(
+                    button(
+                        "highlights.close",
+                        copy::ux().tool_close,
+                        Variant::Secondary,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.close_custom_highlights_modal(cx);
+                    })),
+                )
+                .child(
+                    button("highlights.add", ops.highlights_add, Variant::Primary, cx).on_click(
+                        cx.listener(|this, _event, _window, cx| {
+                            this.edit_highlight_rule(None, cx);
+                        }),
+                    ),
+                )
+        } else {
+            let import = modal.view == HighlightView::Import;
+            let back = button(
+                "highlights.cancel",
+                ops.highlights_cancel,
+                Variant::Secondary,
+                cx,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| this.show_highlight_list(cx)));
+            let go = if import {
+                button(
+                    "highlights.import.apply",
+                    ops.highlights_import_apply,
+                    Variant::Primary,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.review_highlight_import(cx);
+                }))
+            } else if draft_problem.is_some() {
+                components::compact_button_with_state(
+                    ops.highlights_save,
+                    Variant::Primary,
+                    components::ControlState::Disabled,
+                    metrics,
+                )
+                .id("highlights.save")
+                .debug_selector(|| "highlights.save".to_owned())
+                // It saves nothing, but an empty pattern then says what is missing.
+                .on_click(cx.listener(|this, _event, _window, cx| this.save_highlight_rule(cx)))
+            } else {
+                button("highlights.save", ops.highlights_save, Variant::Primary, cx)
+                    .on_click(cx.listener(|this, _event, _window, cx| this.save_highlight_rule(cx)))
+            };
+            components::modal_footer(metrics).child(back).child(go)
+        };
+        let menu = modal
+            .menu_open
+            .then(|| self.highlight_menu(modal, window, count > 0, cx));
+        Some(
+            self.modal(
+                window,
+                "custom.highlights",
+                580.0,
+                ModalContent {
+                    header,
+                    subtitle,
+                    body: body.into_any_element(),
+                    footer: Some(footer),
+                },
+            )
+            .children(menu)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.custom_highlights_key(event, window, cx);
+            })),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -6191,15 +7182,57 @@ impl ShelluneView {
         self.command_history_matches(cx).len()
     }
 
+    /// What the keyword highlight dialog has on top, for a test.
     #[cfg(test)]
-    pub fn custom_highlights_error_for_test(&self) -> Option<String> {
-        self.custom_highlights_modal
-            .as_ref()
-            .and_then(|modal| modal.error.clone())
+    pub fn highlight_view_for_test(&self) -> Option<&'static str> {
+        let modal = self.custom_highlights_modal.as_ref()?;
+        Some(match modal.view {
+            _ if modal.menu_open => "menu",
+            _ if modal.question.is_some() => "question",
+            HighlightView::List => "list",
+            HighlightView::Edit { .. } => "edit",
+            HighlightView::Import => "import",
+        })
     }
 
     #[cfg(test)]
     pub fn history_bounds_error_for_test(&self) -> Option<String> {
         self.history_bounds_error.clone()
+    }
+}
+
+#[cfg(feature = "ui-capture")]
+impl ShelluneView {
+    /// Opens the command history on its first failed command, for a capture (R2).
+    pub fn capture_open_command_history(&mut self, cx: &mut Context<Self>) {
+        self.open_command_history_modal(cx);
+        let failed = self
+            .command_history_matches(cx)
+            .iter()
+            .position(shellune_storage::CommandHistoryEntry::failed);
+        if let Some(modal) = self.command_history_modal.as_mut() {
+            modal.selected = failed.unwrap_or_default();
+        }
+    }
+
+    /// Opens the keyword highlights on their list, or with `edit` on the first rule, for
+    /// a capture (R3).
+    pub fn capture_open_highlights(&mut self, edit: bool, cx: &mut Context<Self>) {
+        self.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx);
+        if edit {
+            let rule = self.custom_highlight_rules.first().cloned();
+            self.edit_highlight_rule(rule, cx);
+        }
+    }
+
+    /// How many rows the open dialog of the two lists, for a capture.
+    #[must_use]
+    pub fn capture_dialog_rows(&self, cx: &App) -> Option<usize> {
+        if self.command_history_modal.is_some() {
+            return Some(self.command_history_matches(cx).len());
+        }
+        self.custom_highlights_modal
+            .is_some()
+            .then(|| self.listed_highlight_rules(cx).len())
     }
 }
