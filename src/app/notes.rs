@@ -323,6 +323,27 @@ impl NoteLibrary {
         }
     }
 
+    /// Reads `notes.json` again after it could not be read, in place: writes a sync or an
+    /// import holds back stay held. Every save was refused meanwhile, so the empty book
+    /// kept in its place holds nothing to lose. Returns whether the file is readable now.
+    pub fn reload_after_read_problem(&mut self) -> bool {
+        if self.read_problem.is_none() {
+            return true;
+        }
+        match self.store.load() {
+            Ok(book) => {
+                self.book = book;
+                self.read_problem = None;
+                self.write_problem = None;
+                true
+            }
+            Err(error) => {
+                self.read_problem = Some(error.to_string());
+                false
+            }
+        }
+    }
+
     /// Current in-memory note book.
     #[must_use]
     pub fn book(&self) -> &NoteBook {
@@ -866,6 +887,20 @@ pub struct EditorSnapshot {
     pub body: String,
 }
 
+impl EditorSnapshot {
+    /// What the library holds of `note`, with every line break written as the editor
+    /// writes it.
+    #[must_use]
+    pub fn of_note(note: &Note) -> Self {
+        Self {
+            title: note.title().to_owned(),
+            tags: note.tags().to_vec(),
+            scope: note.scope().clone(),
+            body: note.body().replace("\r\n", "\n").replace('\r', "\n"),
+        }
+    }
+}
+
 /// Where the note editor is being left for. While its draft holds unsaved changes the
 /// way out waits behind an inline question; only the first way out asked for waits,
 /// so a second click never replaces what "Discard" would do.
@@ -955,6 +990,13 @@ pub struct NoteEditor {
     pub body_problem: Option<String>,
     /// What the draft held when the editor opened.
     pub original: EditorSnapshot,
+    /// What the library held of the note when the draft was last taken from it; `None`
+    /// for a note that is not in the library.
+    pub library: Option<EditorSnapshot>,
+    /// The note was deleted while it was open here; saving adds it as a new one.
+    pub removed_elsewhere: bool,
+    /// A save waits for a choice between this draft and a change made elsewhere.
+    pub confirm_overwrite: bool,
     /// True for pre-filled unsaved drafts (AI handoff, terminal capture, `.md` import)
     /// so pressing Escape or switching away triggers unsaved-draft confirmation (R5).
     pub prefilled_unsaved: bool,

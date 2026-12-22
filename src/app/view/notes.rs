@@ -227,6 +227,12 @@ fn builtin_template_label(id: &str, strings: &copy::NotesStrings) -> &'static st
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this test's thread was asked which Markdown files to import.
+    pub(crate) static IMPORT_PROMPTS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl ShelluneView {
     /// Whether the Runbook Notes module is enabled on this device (R1).
     #[must_use]
@@ -1237,6 +1243,9 @@ impl ShelluneView {
             scope: scope.clone(),
             body: body_area.read(cx).text().to_owned(),
         };
+        let library = id
+            .and_then(|id| self.notes.get(id))
+            .map(EditorSnapshot::of_note);
         self.notes_panel.pending_delete = None;
         self.notes_panel.pending_mismatch_run = None;
         self.notes_panel.find_open = false;
@@ -1260,6 +1269,9 @@ impl ShelluneView {
             tags_problem: None,
             body_problem: None,
             original,
+            library,
+            removed_elsewhere: false,
+            confirm_overwrite: false,
             prefilled_unsaved,
             confirm_leave: None,
             fields_scroll: gpui::ScrollHandle::new(),
@@ -1489,7 +1501,8 @@ impl ShelluneView {
     /// otherwise the editor is left for the list, asking first when it has changes.
     pub(super) fn notes_escape_editor(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.notes_panel.editor.as_mut()
-            && editor.confirm_leave.take().is_some()
+            && (editor.confirm_leave.take().is_some()
+                || std::mem::take(&mut editor.confirm_overwrite))
         {
             cx.notify();
             return;
@@ -1626,9 +1639,104 @@ impl ShelluneView {
         );
     }
 
+    /// What the library holds of the note open in `editor` when that is not what the
+    /// draft was taken from. `None` too while the notes cannot be read: that is not a
+    /// change to the note.
+    fn note_changed_elsewhere(&self, editor: &NoteEditor) -> Option<EditorSnapshot> {
+        if !self.notes.can_write() {
+            return None;
+        }
+        let latest = EditorSnapshot::of_note(self.notes.get(editor.id?)?);
+        (editor.library.as_ref() != Some(&latest)).then_some(latest)
+    }
+
+    /// Follows a change made to the open note elsewhere - by the AI, MCP, a sync, an
+    /// import or another window. A draft without changes of its own takes it; an edited
+    /// one is kept for its save to ask about. A deleted note's draft becomes a new,
+    /// unsaved note, so what may be its last copy is not dropped without a question.
+    pub(super) fn notes_settle_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.notes_panel.editor.as_ref() else {
+            return;
+        };
+        let latest = self.note_changed_elsewhere(editor);
+        let removed =
+            self.notes.can_write() && editor.id.is_some_and(|id| self.notes.get(id).is_none());
+        let draft = (latest.is_some()).then(|| editor.snapshot(cx));
+        let edited = editor.is_dirty(cx);
+        if let Some(latest) = latest {
+            if draft.as_ref() == Some(&latest) {
+                // The same change was made on both sides.
+                if let Some(editor) = self.notes_panel.editor.as_mut() {
+                    editor.original = latest.clone();
+                    editor.library = Some(latest);
+                    editor.confirm_overwrite = false;
+                }
+            } else if !edited {
+                self.notes_load_into_editor(latest, cx);
+            }
+        } else if let Some(editor) = self.notes_panel.editor.as_mut() {
+            editor.confirm_overwrite = false;
+            if removed {
+                editor.id = None;
+                editor.library = None;
+                editor.removed_elsewhere = true;
+                editor.prefilled_unsaved = true;
+            }
+        }
+    }
+
+    /// Replaces the draft with `latest`, what the library holds of its note now.
+    fn notes_load_into_editor(&mut self, latest: EditorSnapshot, cx: &mut Context<Self>) {
+        let Some(editor) = self.notes_panel.editor.as_mut() else {
+            return;
+        };
+        editor.title.update(cx, |field, cx| {
+            field.set_text(latest.title.clone(), cx);
+            field.set_invalid(false, cx);
+        });
+        editor.tags.update(cx, |field, cx| {
+            field.set_text(String::new(), cx);
+            field.set_invalid(false, cx);
+        });
+        editor.body.update(cx, |area, cx| {
+            area.replace_all(&latest.body, cx);
+            area.set_invalid(false, cx);
+        });
+        editor.tag_chips = latest.tags.clone();
+        editor.scope = latest.scope.clone();
+        editor.problem = None;
+        editor.title_problem = None;
+        editor.tags_problem = None;
+        editor.body_problem = None;
+        editor.confirm_overwrite = false;
+        editor.original = editor.snapshot(cx);
+        editor.library = Some(latest);
+    }
+
+    /// Saves the draft. When its note was changed elsewhere meanwhile, asks first which
+    /// of the two to keep.
     fn save_note_editor(&mut self, cx: &mut Context<Self>) {
+        self.notes_settle_editor(cx);
+        let conflict = self
+            .notes_panel
+            .editor
+            .as_ref()
+            .is_some_and(|editor| self.note_changed_elsewhere(editor).is_some());
+        if conflict {
+            if let Some(editor) = self.notes_panel.editor.as_mut() {
+                editor.confirm_leave = None;
+                editor.confirm_overwrite = true;
+            }
+            cx.notify();
+            return;
+        }
+        self.save_note_editor_now(cx);
+    }
+
+    fn save_note_editor_now(&mut self, cx: &mut Context<Self>) {
         let Some((id, title, tags, scope, pinned, body, title_field, tags_field, body_area)) =
             self.notes_panel.editor.as_mut().map(|editor| {
+                editor.confirm_overwrite = false;
                 editor.problem = None;
                 editor.title_problem = None;
                 editor.tags_problem = None;
@@ -1816,6 +1924,12 @@ impl ShelluneView {
     /// for review with unsaved-draft protection; multiple files bulk-import directly, R5).
     pub(super) fn import_note_markdown(&mut self, cx: &mut Context<Self>) {
         if !self.notes_enabled || !self.notes.can_write() {
+            return;
+        }
+        #[cfg(test)]
+        IMPORT_PROMPTS.with(|count| count.set(count.get() + 1));
+        // The test platform has no file dialog to open.
+        if cfg!(test) {
             return;
         }
         let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -5681,6 +5795,29 @@ impl ShelluneView {
             .on_click(cx.listener(|this, _event, _window, cx| this.notes_start_new(cx)))
     }
 
+    /// The side panel head's Import button: beside the filters it was out of sight until
+    /// they were opened, though it filters nothing (R7).
+    pub(super) fn notes_import_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let can_write = self.notes.can_write();
+        let state = if can_write {
+            ControlState::Resting
+        } else {
+            ControlState::Disabled
+        };
+        let button = components::icon_only_button_with_state(Icon::Import, state, self.metrics())
+            .flex_none()
+            .id("notes.import")
+            .debug_selector(|| "notes.import".to_owned())
+            .tooltip(components::tooltip(
+                copy::notes_for(self.workspace.locale()).import_markdown,
+            ));
+        if !can_write {
+            return button;
+        }
+        self.panel_stop(button)
+            .on_click(cx.listener(|this, _event, _window, cx| this.import_note_markdown(cx)))
+    }
+
     /// What the side panel's filters narrow the list to, in their own words.
     fn notes_filter_words(&self) -> Vec<String> {
         let strings = copy::notes_for(self.workspace.locale());
@@ -5984,28 +6121,6 @@ impl ShelluneView {
             bar = bar.child(div().flex_1().min_w_0());
         }
         bar.child(
-            self.panel_stop(
-                components::icon_only_button_with_state(
-                    Icon::Import,
-                    if self.notes.can_write() {
-                        ControlState::Resting
-                    } else {
-                        ControlState::Disabled
-                    },
-                    metrics,
-                )
-                .flex_none()
-                .id("notes.import"),
-            )
-            .debug_selector(|| "notes.import".to_owned())
-            .tooltip(components::tooltip(strings.import_markdown))
-            .when(self.notes.can_write(), |btn| {
-                btn.on_click(cx.listener(|this, _event, _window, cx| {
-                    this.import_note_markdown(cx);
-                }))
-            }),
-        )
-        .child(
             div()
                 .relative()
                 .flex()
@@ -6307,9 +6422,7 @@ impl ShelluneView {
             )
             .debug_selector(|| "notes.read_error.retry".to_owned())
             .on_click(cx.listener(|this, _event, _window, cx| {
-                this.notes = crate::app::notes::NoteLibrary::load(shellune_storage::NoteStore::at(
-                    this.store.root(),
-                ));
+                this.notes.reload_after_read_problem();
                 this.ensure_selected_note();
                 cx.notify();
             })),
@@ -9584,10 +9697,15 @@ impl ShelluneView {
         }
     }
 
-    /// Whether what `editor` holds is on disk: a saved note without changes whose last
-    /// save did not fail.
-    fn notes_editor_saved(editor: &NoteEditor, cx: &App) -> bool {
-        editor.id.is_some() && editor.problem.is_none() && !editor.is_dirty(cx)
+    /// Whether what `editor` holds is what the library holds: a saved note without changes
+    /// here or elsewhere, whose last save did not fail.
+    fn notes_editor_saved(&self, editor: &NoteEditor, cx: &App) -> bool {
+        editor.problem.is_none()
+            && !editor.is_dirty(cx)
+            && editor
+                .id
+                .and_then(|id| self.notes.get(id))
+                .is_some_and(|note| editor.library == Some(EditorSnapshot::of_note(note)))
     }
 
     /// Under the editor: a refused save, the question before the draft is dropped,
@@ -9600,7 +9718,7 @@ impl ShelluneView {
         } else {
             "Ctrl+S"
         };
-        let saved = Self::notes_editor_saved(editor, cx);
+        let saved = self.notes_editor_saved(editor, cx);
         let body_chars = editor.body.read(cx).text().chars().count();
         let near_limit = body_chars >= MAX_NOTE_BODY_CHARS.saturating_mul(85) / 100;
         let over_limit = body_chars > MAX_NOTE_BODY_CHARS;
@@ -9715,6 +9833,112 @@ impl ShelluneView {
                 )
         });
 
+        let changed_elsewhere = self.note_changed_elsewhere(editor).is_some();
+        // One question at a time: leaving drops the draft, which settles the other.
+        let asks_overwrite =
+            changed_elsewhere && editor.confirm_overwrite && editor.confirm_leave.is_none();
+        let notice = if editor.removed_elsewhere {
+            Some(("notes.editor.removed_elsewhere", strings.removed_elsewhere))
+        } else if changed_elsewhere && !asks_overwrite {
+            Some(("notes.editor.changed_elsewhere", strings.changed_elsewhere))
+        } else {
+            None
+        }
+        .map(|(selector, text)| {
+            components::banner(Tone::Warning, metrics)
+                .debug_selector(move || selector.to_owned())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(metrics.caption_size())
+                        .whitespace_normal()
+                        .child(text),
+                )
+        });
+        let overwrite_question = asks_overwrite.then(|| {
+            components::banner(Tone::Warning, metrics)
+                .debug_selector(|| "notes.overwrite_confirm_bar".to_owned())
+                .flex_col()
+                .items_start()
+                .gap(metrics.scale(spacing::TIGHT))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(metrics.caption_size())
+                        .whitespace_normal()
+                        .child(strings.overwrite_prompt),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .child(
+                            self.panel_stop(
+                                components::compact_button(
+                                    strings.overwrite_confirm,
+                                    Variant::Danger,
+                                    metrics,
+                                )
+                                .id("notes.overwrite.confirm"),
+                            )
+                            .debug_selector(|| "notes.overwrite.confirm".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.save_note_editor_now(cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            self.panel_stop(
+                                components::compact_button(
+                                    strings.overwrite_load,
+                                    Variant::Secondary,
+                                    metrics,
+                                )
+                                .id("notes.overwrite.load"),
+                            )
+                            .debug_selector(|| "notes.overwrite.load".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    let latest = this
+                                        .notes_panel
+                                        .editor
+                                        .as_ref()
+                                        .and_then(|editor| this.note_changed_elsewhere(editor));
+                                    if let Some(latest) = latest {
+                                        this.notes_load_into_editor(latest, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            self.panel_stop(
+                                components::compact_button(
+                                    strings.keep_editing,
+                                    Variant::Ghost,
+                                    metrics,
+                                )
+                                .id("notes.overwrite.keep"),
+                            )
+                            .debug_selector(|| "notes.overwrite.keep".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    if let Some(editor) = this.notes_panel.editor.as_mut() {
+                                        editor.confirm_overwrite = false;
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+        });
+
         div()
             .flex()
             .flex_col()
@@ -9740,8 +9964,13 @@ impl ShelluneView {
                         ),
                 )
             })
+            .children(notice)
             .children(leave_question)
-            .child(actions)
+            // The question's buttons stand in for Cancel and Save, so a short panel holds it.
+            .map(|footer| match overwrite_question {
+                Some(question) => footer.child(question),
+                None => footer.child(actions),
+            })
     }
 
     /// Opens one static Runbook state without saving or executing anything.
@@ -9932,13 +10161,19 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn notes_editor_saved_for_test(&self, cx: &App) -> Option<bool> {
         let editor = self.notes_panel.editor.as_ref()?;
-        Some(Self::notes_editor_saved(editor, cx))
+        Some(self.notes_editor_saved(editor, cx))
     }
 
     /// Whether the side panel's filters are put on show, for a test.
     #[cfg(test)]
     pub(crate) fn notes_filters_open_for_test(&self) -> bool {
         self.notes_filters_open
+    }
+
+    /// How often the import has asked for files, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_import_prompts_for_test(&self) -> usize {
+        IMPORT_PROMPTS.with(Cell::get)
     }
 
     /// Why the notes could not be read, for a test.

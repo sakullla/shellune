@@ -126,7 +126,6 @@ async fn the_notes_filters_wait_behind_one_button(cx: &mut TestAppContext) {
     }
     for selector in [
         "notes.filters",
-        "notes.import",
         "notes.filter.sort.trigger",
         "notes.side.focus_reading",
         "notes.side.filter_summary",
@@ -134,13 +133,21 @@ async fn the_notes_filters_wait_behind_one_button(cx: &mut TestAppContext) {
         assert!(!drawn(vcx, selector), "{selector} is not on the first row");
     }
 
+    // Import is in the panel's head, on show without opening anything.
+    let import = bounds_of(vcx, "notes.import");
+    assert_inside_bounds(
+        import,
+        bounds_of(vcx, "side_panel.header"),
+        "Import is in the head",
+    );
+    assert!(import.bottom() <= row.top(), "and not on the search's row");
+
     click(vcx, "notes.side.filter");
     for selector in [
         "notes.filters",
         "notes.filter.session",
         "notes.filter.all",
         "notes.filter.global",
-        "notes.import",
     ] {
         assert!(drawn(vcx, selector), "{selector} is in the filters");
     }
@@ -264,6 +271,235 @@ async fn the_editor_says_whether_the_note_is_saved(cx: &mut TestAppContext) {
     );
 }
 
+/// The first note opened in the side panel's editor, with its id.
+fn edit_first_note(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+) -> shellune_core::NoteId {
+    open_notes(vcx);
+    click(vcx, "notes.row.0");
+    click(vcx, "notes.detail.edit");
+    redraw(vcx);
+    vcx.update(|_window, app| view.read(app).notes_side_detail_for_test())
+        .expect("the open note")
+}
+
+fn editor_saved(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Option<bool> {
+    redraw(vcx);
+    vcx.update(|_window, app| view.read(app).notes_editor_saved_for_test(app))
+}
+
+fn editor_body(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> String {
+    vcx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+        .expect("an open editor")
+}
+
+fn type_body(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>, text: &str) {
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_body_for_test(text, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+}
+
+fn append_from_ai(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: shellune_core::NoteId,
+    text: &str,
+) {
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| view.append_ai_reply_to_note(id, text, cx))
+    })
+    .expect("appended");
+    vcx.run_until_parked();
+    redraw(vcx);
+}
+
+/// The bodies in `notes.json` as another reader finds them.
+fn stored_body(dir: &TempDir, id: shellune_core::NoteId) -> Option<String> {
+    shellune_storage::NoteStore::at(dir.path())
+        .load()
+        .expect("notes.json")
+        .get(id)
+        .map(|note| note.body().to_owned())
+}
+
+/// Changes `notes.json` behind the window and has it read the stores again, as a sync,
+/// an import or another window does.
+fn change_elsewhere(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    dir: &TempDir,
+    change: impl FnOnce(&mut shellune_core::NoteBook),
+) {
+    let store = shellune_storage::NoteStore::at(dir.path());
+    let mut book = store.load().expect("notes.json");
+    change(&mut book);
+    store.save(&book).expect("saved");
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+}
+
+/// An AI reply appended to the note open in the editor: an unchanged draft takes it, an
+/// edited one stays unsaved and its save asks which version to keep (R7).
+#[gpui::test]
+async fn a_note_the_ai_adds_to_is_never_overwritten_unasked(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-append");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let id = edit_first_note(vcx, &view);
+    assert_eq!(editor_saved(vcx, &view), Some(true));
+
+    append_from_ai(vcx, &view, id, "ADDED");
+    assert!(editor_body(vcx, &view).contains("ADDED"), "taken as it is");
+    assert_eq!(editor_saved(vcx, &view), Some(true));
+    assert!(!drawn(vcx, "notes.editor.changed_elsewhere"));
+
+    type_body(vcx, &view, "mine");
+    append_from_ai(vcx, &view, id, "SECOND");
+    assert_eq!(editor_body(vcx, &view), "mine", "the draft is kept");
+    assert_eq!(editor_saved(vcx, &view), Some(false));
+    assert!(drawn(vcx, "notes.editor.changed_elsewhere"));
+
+    // Save asks; asked again it still only asks; Escape and Keep editing change nothing.
+    let holds_theirs = || stored_body(&dir, id).expect("the note").contains("SECOND");
+    click(vcx, "notes.editor.save");
+    redraw(vcx);
+    assert!(drawn(vcx, "notes.overwrite_confirm_bar"));
+    press_key(vcx, "secondary-s");
+    redraw(vcx);
+    assert!(holds_theirs());
+    press_key(vcx, "escape");
+    redraw(vcx);
+    assert_eq!(editor_body(vcx, &view), "mine");
+    click(vcx, "notes.editor.save");
+    redraw(vcx);
+    click(vcx, "notes.overwrite.keep");
+    redraw(vcx);
+    assert_eq!(editor_body(vcx, &view), "mine");
+    assert!(holds_theirs());
+
+    // The other version is loaded on request, and is what is saved.
+    click(vcx, "notes.editor.save");
+    redraw(vcx);
+    click(vcx, "notes.overwrite.load");
+    redraw(vcx);
+    assert!(editor_body(vcx, &view).contains("SECOND"));
+    assert_eq!(editor_saved(vcx, &view), Some(true));
+
+    // Or replaced, once that was chosen.
+    type_body(vcx, &view, "mine again");
+    append_from_ai(vcx, &view, id, "THIRD");
+    click(vcx, "notes.editor.save");
+    redraw(vcx);
+    click(vcx, "notes.overwrite.confirm");
+    assert_eq!(editor_saved(vcx, &view), None, "saved and left");
+    assert_eq!(stored_body(&dir, id).as_deref(), Some("mine again"));
+}
+
+/// The stores read again from disk: a change to the open note is followed or asked
+/// about, and line breaks written another way are not a change (R7).
+#[gpui::test]
+async fn a_note_changed_on_disk_is_followed_by_its_editor(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-reload");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let id = edit_first_note(vcx, &view);
+    let rewrite = |book: &mut shellune_core::NoteBook, body: &str| {
+        let note = book.get(id).expect("the note").clone();
+        book.update(
+            id,
+            note.title(),
+            note.tags().to_vec(),
+            note.scope().clone(),
+            body,
+            note.updated_unix() + 1,
+        )
+        .expect("updated");
+    };
+    change_elsewhere(vcx, &view, &dir, |book| rewrite(book, "one\r\ntwo"));
+    assert_eq!(editor_body(vcx, &view), "one\ntwo");
+    assert_eq!(editor_saved(vcx, &view), Some(true));
+
+    type_body(vcx, &view, "mine");
+    change_elsewhere(vcx, &view, &dir, |book| rewrite(book, "one\ntwo"));
+    assert!(
+        !drawn(vcx, "notes.editor.changed_elsewhere"),
+        "only the line breaks differ"
+    );
+    change_elsewhere(vcx, &view, &dir, |book| rewrite(book, "theirs"));
+    assert!(drawn(vcx, "notes.editor.changed_elsewhere"));
+    assert_eq!(editor_body(vcx, &view), "mine");
+    click(vcx, "notes.editor.save");
+    redraw(vcx);
+    assert!(drawn(vcx, "notes.overwrite_confirm_bar"));
+    assert_eq!(stored_body(&dir, id).as_deref(), Some("theirs"));
+
+    // The same text arriving from elsewhere leaves nothing to ask or save.
+    change_elsewhere(vcx, &view, &dir, |book| rewrite(book, "mine"));
+    assert_eq!(editor_saved(vcx, &view), Some(true));
+}
+
+/// A note deleted while it is open is not called saved: its text stays, leaving asks,
+/// and Save adds it back as a new note (R7).
+#[gpui::test]
+async fn a_note_deleted_elsewhere_stays_as_an_unsaved_draft(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-deleted");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let id = edit_first_note(vcx, &view);
+    change_elsewhere(vcx, &view, &dir, |book| {
+        book.remove(id).expect("removed");
+    });
+    assert_eq!(editor_saved(vcx, &view), Some(false));
+    assert!(drawn(vcx, "notes.editor.removed_elsewhere"));
+    assert_eq!(editor_body(vcx, &view), "Run `uptime`.");
+    click(vcx, "notes.editor.cancel");
+    redraw(vcx);
+    assert!(drawn(vcx, "notes.discard_confirm_bar"));
+    click(vcx, "notes.discard.keep");
+    redraw(vcx);
+    click(vcx, "notes.editor.save");
+    assert_eq!(editor_saved(vcx, &view), None);
+    assert_eq!(stored_body(&dir, id), None);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).notes_book_for_test().notes().len()),
+        4,
+        "three left and the one added back"
+    );
+}
+
+/// Reading the notes again while a sync or an import owns the files keeps saves held:
+/// a new note waits for it instead of being written under it (R7).
+#[gpui::test]
+async fn reading_the_notes_again_keeps_writes_held(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-held");
+    let file = dir.path().join("notes.json");
+    std::fs::write(&file, b"{ not json").expect("a broken file");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, vcx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    click(vcx, "nav.notes");
+    redraw(vcx);
+    vcx.update(|_window, app| view.update(app, |view, _cx| view.hold_data_writes_for_test()));
+    std::fs::remove_file(&file).expect("removed");
+    click(vcx, "notes.read_error.retry");
+    redraw(vcx);
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(view.notes_read_problem_for_test().is_none());
+            view.notes_create_for_test("Held", Vec::new(), NoteScope::Global, "x", cx)
+                .expect("created");
+            assert!(view.held_writes_pending_for_test());
+        });
+    });
+    assert!(!file.exists(), "nothing is written while writes are held");
+}
+
 /// Notes that cannot be read say so and are read again on request; the file is left as
 /// it was found (R7).
 #[gpui::test]
@@ -324,7 +560,7 @@ async fn the_notes_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
     );
     assert_eq!(scope(vcx, &view), NotesFilter::Dangling);
     // Past the last control the list has the keyboard again.
-    for _ in 0..4 {
+    for _ in 0..3 {
         stroke(vcx, "tab");
     }
     stroke(vcx, "enter");
@@ -340,7 +576,19 @@ async fn the_notes_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
         vcx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
         None
     );
-    // Backwards from the list: Close, then Expand.
+    // Backwards from the list: Close, Expand, then Import, which asks for files.
+    for _ in 0..3 {
+        stroke(vcx, "shift-tab");
+    }
+    let asked = |vcx: &mut VisualTestContext| {
+        vcx.update(|_window, app| view.read(app).notes_import_prompts_for_test())
+    };
+    let before = asked(vcx);
+    stroke(vcx, "enter");
+    assert_eq!(asked(vcx), before + 1, "Enter on Import asks for files");
+    stroke(vcx, "tab");
+    stroke(vcx, "tab");
+    stroke(vcx, "tab");
     stroke(vcx, "shift-tab");
     stroke(vcx, "shift-tab");
     stroke(vcx, "enter");
@@ -456,6 +704,7 @@ async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut T
                 open_notes(vcx);
                 let head = [
                     "side_panel.segmented",
+                    "notes.import",
                     "notes.side.expand",
                     "notes.side.close",
                 ];
@@ -472,7 +721,6 @@ async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut T
                         "notes.filter.all",
                         "notes.filter.global",
                         "notes.filter.combined.trigger",
-                        "notes.import",
                         "notes.filter.sort.trigger",
                     ],
                     &what,
@@ -487,6 +735,29 @@ async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut T
                     &what,
                 );
                 click(vcx, "notes.editor.cancel");
+                redraw(vcx);
+                let id = vcx.update(|_window, app| view.read(app).notes_visible_ids_for_test()[0]);
+                click(vcx, "notes.row.0");
+                click(vcx, "notes.detail.edit");
+                type_body(vcx, &view, "mine");
+                append_from_ai(vcx, &view, id, "ADDED");
+                for selector in ["notes.editor.changed_elsewhere", "notes.editor.save"] {
+                    fits(vcx, "notes.side_panel", &[selector], &what);
+                }
+                click(vcx, "notes.editor.save");
+                redraw(vcx);
+                for selector in [
+                    "notes.overwrite.confirm",
+                    "notes.overwrite.load",
+                    "notes.overwrite.keep",
+                ] {
+                    fits(vcx, "notes.side_panel", &[selector], &what);
+                }
+                click(vcx, "notes.overwrite.load");
+                redraw(vcx);
+                click(vcx, "notes.editor.cancel");
+                redraw(vcx);
+                click(vcx, "notes.detail.back");
                 redraw(vcx);
                 click(vcx, "notes.side.switch_ai");
                 redraw(vcx);

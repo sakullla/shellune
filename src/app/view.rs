@@ -25084,7 +25084,9 @@ impl ShelluneView {
                 .into_any_element()
         };
 
-        self.side_panel_header_row(active, leading, None, cx)
+        let action = (active == SessionSidePanel::Notes)
+            .then(|| self.notes_import_button(cx).into_any_element());
+        self.side_panel_header_row(active, leading, action, cx)
     }
 
     /// The one row the AI, Notes and Monitor side panels share: what the panel is, its
@@ -36261,6 +36263,7 @@ impl Render for ShelluneView {
         // this frame is laid out, so no key is spent on a control nobody sees.
         self.mcp_settle_banner_focus(window, cx);
         self.sync_preferences_on_render(cx);
+        self.notes_settle_editor(cx);
         self.monitor_settle_fullscreen(cx);
         self.monitor_reconcile_on_render(window, cx);
         if let Some(adjust) = self.transfer_scroll_tracker.pending_center_adjust.take() {

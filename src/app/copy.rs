@@ -9149,6 +9149,19 @@ notes_strings! {
     discard_confirm: "Discard", "放弃";
     /// Button that stays in the editor
     keep_editing: "Keep editing", "继续编辑";
+    /// Under an edited draft whose note was changed elsewhere meanwhile
+    changed_elsewhere: "Updated elsewhere. Save asks which version to keep.",
+        "已在别处更新，保存时会询问保留哪个版本。";
+    /// Under a draft whose note was deleted meanwhile
+    removed_elsewhere: "Deleted elsewhere. Save adds it back as a new note.",
+        "已在别处删除，保存会重新添加为新笔记。";
+    /// Inline question before a save replaces a change made elsewhere
+    overwrite_prompt: "Updated elsewhere. Keep your draft or load the latest?",
+        "已在别处更新，保留你的草稿还是载入最新版本？";
+    /// Button that saves the draft over the change made elsewhere
+    overwrite_confirm: "Keep mine", "保留我的";
+    /// Button that drops the draft and shows the change made elsewhere
+    overwrite_load: "Load latest", "载入最新";
     /// Under the editor: what it holds is on disk
     state_saved: "Saved", "已保存";
     /// Under the editor: what it holds is not on disk
