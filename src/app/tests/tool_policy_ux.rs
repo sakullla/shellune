@@ -1849,9 +1849,9 @@ fn a_host_recording_survives_model_switch_and_single_approval(cx: &mut TestAppCo
     type_into(cx, "hosts.search", "staging");
     let session = live_remote(cx, &view);
     let log_action = |cx: &mut VisualTestContext, selector| {
-        right_click(cx, "terminal.viewport");
-        click(cx, "terminal.menu.more");
-        if selector == "terminal.menu.log_start" {
+        click(cx, "session.more");
+        click(cx, "session.more.logs");
+        if selector == "session.more.log_start" {
             hover(cx, selector);
             let _ = crate::app::components::take_shown_tooltip();
             cx.executor()
@@ -1863,7 +1863,7 @@ fn a_host_recording_survives_model_switch_and_single_approval(cx: &mut TestAppCo
         }
         click(cx, selector);
     };
-    log_action(cx, "terminal.menu.log_start");
+    log_action(cx, "session.more.log_start");
     assert!(cx.debug_bounds("terminal.log.indicator").is_some());
     feed_session(cx, &view, session, b"staging-output-only\r\n");
     click(cx, "session.sidebar");
@@ -1890,8 +1890,8 @@ fn a_host_recording_survives_model_switch_and_single_approval(cx: &mut TestAppCo
     wait_for_ai_stream(cx, &view);
     assert!(sent_contains(&sent_bytes(cx, &view, session), "pwd"));
     click(cx, "session.sidebar");
-    log_action(cx, "terminal.menu.log_stop");
-    log_action(cx, "terminal.menu.log_history");
+    log_action(cx, "session.more.log_stop");
+    log_action(cx, "session.more.log_history");
     type_into(cx, "logs.search", "10.0.0.5");
     press_key(cx, "enter");
     let text = cx.update(|_, app| {

@@ -583,14 +583,14 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
     );
 
     // 2. SSH duplicate_session stays in Destination::LocalShells and opens/switches to a new tab
-    //    instead of jumping back to Destination::Hosts; tab.menu & session.more align on core items.
+    //    instead of jumping back to Destination::Hosts; tab.menu holds the tab's commands.
     let (ssh_view, ssh_cx) = remote_view(cx);
     ssh_cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     ssh_cx.simulate_resize(design_window());
     let ssh_one = live_remote(ssh_cx, &ssh_view);
     show_remote_terminal(ssh_cx, &ssh_view, ssh_one);
 
-    // Check alignment between tab.menu and session.more when >1 tabs exist after duplicating.
+    // Check tab.menu when >1 tabs exist after duplicating.
     right_click(ssh_cx, "session.tab.0");
     for selector in [
         "tab.menu.duplicate",
@@ -695,35 +695,29 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
         "hiding the duplicated attempt activates the live terminal tab"
     );
 
-    // Switch back to live ssh_one tab and verify session.more aligns on rename, accents, forwards, close_others, close_right.
+    // The tab's commands are in the tab's own menu; the session's forwards and its close
+    // are in the session's (ADR-1).
     click(ssh_cx, "session.tab.0");
-    // The tab's, the tools' and the closing commands are one submenu away (ADR-6).
-    click(ssh_cx, "session.more");
-    for (submenu, selectors) in [
-        (
-            "session.more.tab",
-            &[
-                "session.more.duplicate",
-                "session.more.rename",
-                "session.more.accents",
-                "session.more.close_others",
-                "session.more.close_right",
-            ][..],
-        ),
-        ("session.more.tools", &["session.more.forwards"][..]),
+    right_click(ssh_cx, "session.tab.0");
+    for selector in [
+        "tab.menu.duplicate",
+        "tab.menu.rename",
+        "tab.menu.accents",
+        "tab.menu.close_others",
+        "tab.menu.close_right",
     ] {
-        click(ssh_cx, submenu);
-        for selector in selectors {
-            assert!(
-                ssh_cx.debug_bounds(selector).is_some(),
-                "session.more missing aligned item {selector}"
-            );
-        }
+        assert!(
+            ssh_cx.debug_bounds(selector).is_some(),
+            "tab.menu missing {selector}"
+        );
     }
-    assert!(
-        ssh_cx.debug_bounds("session.more.close").is_some(),
-        "session.more missing aligned item session.more.close"
-    );
+    ssh_cx.simulate_keystrokes("escape");
+    ssh_cx.run_until_parked();
+    click(ssh_cx, "session.more");
+    assert!(ssh_cx.debug_bounds("session.more.close").is_some());
+    click(ssh_cx, "session.more.transfers_menu");
+    assert!(ssh_cx.debug_bounds("session.more.forwards").is_some());
+    ssh_cx.simulate_keystrokes("escape");
     ssh_cx.simulate_keystrokes("escape");
     ssh_cx.run_until_parked();
 

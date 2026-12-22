@@ -5,16 +5,28 @@ use super::Locale;
 locale_table! {
     /// Strings of the layered menus, the launcher and the disconnect notice.
     MenusRedesignUxStrings, ENGLISH_MENUS_REDESIGN_UX, CHINESE_MENUS_REDESIGN_UX {
-        /// The submenu that holds a menu's less frequent commands.
-        more_submenu: "More", "更多";
+        /// Tooltip of the launcher's less frequent ways to open something.
+        launcher_more: "More", "更多";
+        /// The submenu of the right-click menu with the ways to split the pane.
+        split_submenu: "Split", "拆分";
+        /// The submenu of the session menu about saved commands.
+        snippets_submenu: "Snippets", "代码片段";
         /// Choose a saved command for the current terminal.
-        insert_snippet: "Insert command…", "插入快捷命令";
+        insert_snippet: "Insert…", "插入…";
         /// Open the library to create or edit a saved command.
-        manage_snippets: "Manage commands…", "管理快捷命令";
-        /// The submenu of the session menu with the tab's own commands.
-        tab_submenu: "Tab", "标签";
-        /// The submenu of the session menu with the window's tools.
-        tools_submenu: "Tools", "工具";
+        manage_snippets: "Manage…", "管理…";
+        /// Show or hide the bar of favorite saved commands under the terminal.
+        snippet_bar: "Shortcut bar", "快捷栏";
+        /// The submenu of the session menu about the session's log.
+        logs_submenu: "Session log", "会话记录";
+        /// Browse the saved logs of this session's target.
+        view_logs: "View logs…", "查看记录…";
+        /// The submenu of the session menu about files and ports.
+        transfers_submenu: "Transfers and forwarding", "传输与转发";
+        /// The port forwards of the session's own host.
+        host_forwards: "This host's port forwards…", "本主机端口转发…";
+        /// The submenu of the session menu about how the terminal draws its text.
+        display_submenu: "Display", "显示";
         /// The label of the font-size row of the session menu.
         font_row: "Font size", "字号";
         /// Tooltip of the font-size value: what a press does and the terminal size.

@@ -747,7 +747,7 @@ impl ShelluneView {
                 group: Group::Actions,
                 title: monitor.palette_open_monitor.to_owned(),
                 detail: monitor.palette_open_monitor_detail.to_owned(),
-                shortcut: None,
+                shortcut: self.keymap.label("monitor.toggle_panel"),
                 icon: Icon::Monitor,
                 current: self.session_side_panel == Some(super::SessionSidePanel::Monitor),
             });
@@ -2619,6 +2619,7 @@ impl ShelluneView {
             (None, Some(tab_id)) => self.pending_tab_can_duplicate(tab_id),
             (None, None) => false,
         };
+        let detach = tab.and_then(|tab_id| self.detachable_pane(tab_id));
         // The menu holds more than it used to (a name, the colours and the close
         // actions), so it caps its own height and scrolls: at 200% text in the
         // smallest window the last entry still has to be reachable (R4).
@@ -2722,6 +2723,21 @@ impl ShelluneView {
                     }))
                 }),
             )
+            .when_some(detach, |menu, pane| {
+                menu.child(
+                    item(
+                        copy::ux_for(self.workspace.locale()).pane_detach_to_tab,
+                        "tab.menu.detach_pane",
+                        Icon::Maximize,
+                        None,
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.close_tab_menu(window, cx);
+                        this.detach_pane_to_tab(pane, window, cx);
+                    })),
+                )
+            })
             // Broadcast input of this tab: offered only when it has two terminals; once it
             // runs, its members are chosen again or it is stopped from here (R1).
             .when_some(tab, |menu, tab_id| {
@@ -4586,7 +4602,7 @@ impl ShelluneView {
     }
 
     /// Turns cross-session command history recording and overlay on or off and persists locally.
-    pub(super) fn set_command_history_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_command_history_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.command_history_enabled() == on && self.command_history_enabled.is_some() {
             return;
         }

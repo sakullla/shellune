@@ -4418,6 +4418,13 @@ fn right_click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+/// Opens the find bar of the terminal on screen from its right-click menu: a bar that
+/// carries the session's half has no search button (ADR-1).
+fn find_in_terminal(cx: &mut VisualTestContext) {
+    right_click(cx, "terminal.viewport");
+    click(cx, "terminal.menu.search");
+}
+
 /// Moves the pointer onto the centre of a rendered element, the way a person does
 /// before clicking it.
 fn hover(cx: &mut VisualTestContext, selector: &'static str) {
@@ -17784,16 +17791,11 @@ async fn a_local_terminal_logs_through_its_menu_and_shows_that_it_does(cx: &mut 
     })
     .unwrap();
 
-    // The right-click menu starts immediately in the chosen format.
-    let viewport = bounds_of(cx, "terminal.viewport");
-    let inside = point(viewport.origin.x + px(40.0), viewport.origin.y + px(40.0));
-    cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
-    cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
-    cx.run_until_parked();
-    // The log commands wait under the menu's "More" (ADR-6).
-    click(cx, "terminal.menu.more");
-    assert!(cx.debug_bounds("terminal.menu.log_history").is_some());
-    click(cx, "terminal.menu.log_start");
+    // The session menu's log commands start immediately in the chosen format (ADR-1).
+    click(cx, "session.more");
+    click(cx, "session.more.logs");
+    assert!(cx.debug_bounds("session.more.log_history").is_some());
+    click(cx, "session.more.log_start");
     assert!(!cx.did_prompt_for_new_path());
     let (target, format) = cx
         .update(|_, app| {
@@ -17814,11 +17816,9 @@ async fn a_local_terminal_logs_through_its_menu_and_shows_that_it_does(cx: &mut 
 
     feed_session(cx, &view, id, b"\x1b[1mraw\x1b[0m bytes\r\n");
     // While logging, the menu offers the stop instead.
-    cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
-    cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
-    cx.run_until_parked();
-    click(cx, "terminal.menu.more");
-    click(cx, "terminal.menu.log_stop");
+    click(cx, "session.more");
+    click(cx, "session.more.logs");
+    click(cx, "session.more.log_stop");
     assert!(cx.update(|_window, app| pane.read(app).logging().is_none()));
     let written = std::fs::read(&target).expect("the log was written");
     assert!(
@@ -19540,8 +19540,8 @@ async fn a_window_that_widens_and_narrows_again_keeps_the_source_and_both_paths(
         "a narrow window shows one side"
     );
     assert!(
-        cx.debug_bounds("files.other").is_some(),
-        "the side that is not drawn is still named, with its folder"
+        cx.debug_bounds("files.other").is_none(),
+        "the switch names both sides; there is no second line for the hidden one"
     );
     let narrow = both_paths(cx, &view, id);
     let shown = cx.update(|_window, app| view.read(app).files_shown(id));
@@ -19590,6 +19590,21 @@ async fn a_window_that_widens_and_narrows_again_keeps_the_source_and_both_paths(
         both_paths(cx, &view, id),
         narrow,
         "narrowing the window again keeps both directories where they were"
+    );
+
+    // By hand too: switching sides and between one column and two loses neither path.
+    for press in [
+        "files.show.remote",
+        "files.show.local",
+        "files.layout.toggle",
+        "files.layout.toggle",
+    ] {
+        click(cx, press);
+        assert_eq!(both_paths(cx, &view, id), narrow, "after {press}");
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).files_shown(id)),
+        Some(FileSource::Local)
     );
 }
 
@@ -28574,12 +28589,12 @@ async fn an_update_waits_for_saves_held_by_a_sync_before_the_installer_starts(
 // The terminal's bar and its status cards (R3)
 // ---------------------------------------------------------------------------
 
-/// The controls the bar always draws on its line (ADR-7): where the session is, search
-/// and the session's menu when the pane carries the session's half, search and the
-/// pane's own menu otherwise.
+/// The controls the bar always draws on its line (ADR-1): where the session is and the
+/// session's menu when the pane carries the session's half, search and the pane's own
+/// menu otherwise.
 fn drawn_bar_controls(with_session: bool) -> Vec<&'static str> {
     if with_session {
-        vec!["session.context", "terminal.search", "session.more"]
+        vec!["session.context", "session.more"]
     } else {
         vec!["terminal.search", "terminal.more"]
     }
@@ -28597,16 +28612,6 @@ fn assert_bar_controls_inside(cx: &mut VisualTestContext, selectors: &[&'static 
         assert_fits_inside(bounds, viewport, selector);
     }
 }
-
-/// The tools a menu of the pane offers, wherever that menu is (ADR-7).
-const TOOL_ENTRIES: [&str; 6] = [
-    "terminal.more.font",
-    "terminal.more.mode",
-    "terminal.more.copy",
-    "terminal.more.font.decrease",
-    "terminal.more.font.increase",
-    "terminal.more.font.reset",
-];
 
 /// Whether the banner of `id` is on screen, as the window decides it.
 fn banner_shown(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, id: SessionId) -> bool {
@@ -28982,10 +28987,8 @@ fn bar_entry_selector(control: &'static str) -> &'static str {
     match control {
         "session.reconnect" => "session.more.reconnect",
         "files.close" | "session.files" => "session.more.files",
-        "pane.split.right" => "session.more.split_right",
-        "pane.split.down" => "session.more.split_down",
         "session.sidebar" => "session.more.sidebar",
-        "session.snippets" => "session.more.bar_snippets",
+        "session.monitor" => "session.more.monitor",
         other => panic!("no menu entry is known for {other}"),
     }
 }
@@ -29021,21 +29024,16 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
         cx.debug_bounds("session.more.reconnect").is_none(),
         "reconnect is not offered for a live session"
     );
-    click(cx, "session.more.tools");
-    for entry in ["session.more.split_right", "session.more.split_down"] {
-        assert!(
-            cx.debug_bounds(entry).is_some(),
-            "{entry} lives under Tools"
-        );
-    }
-    press_key(cx, "escape");
+    assert!(
+        cx.debug_bounds("session.more.monitor").is_none(),
+        "a control on the bar is not repeated in the menu"
+    );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
 
-    // The simplified session bar keeps only one trailing button (`session.ai`) on a
-    // local shell, so a split pane needs to get very narrow (170px per half at 340px
-    // total) before even that last control overflows into `session.more`.
+    // A local shell's bar has the sidebar and the monitor toggles, so a split pane needs
+    // to get very narrow (170px per half at 340px total) before they overflow.
     cx.simulate_resize(size(px(340.0), px(480.0)));
     largest_text_size(&view, cx);
     cx.run_until_parked();
@@ -29068,7 +29066,7 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
         "a narrow side-by-side pane has no room for every control"
     );
     assert!(
-        left_out.contains(&"session.sidebar"),
+        left_out.last() == Some(&"session.monitor"),
         "the last control is the first to give way: {left_out:?}"
     );
 
@@ -29084,17 +29082,14 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
         );
         assert_fits_inside(bounds_of(cx, entry), viewport, entry);
     }
-    let leaves = cx.update(|_window, app| view.read(app).leaf_ids_for_test().len());
-    click(cx, "session.more.tools");
-    click(cx, "session.more.split_down");
+    click(cx, "session.more.monitor");
     assert!(
         !cx.update(|_window, app| view.read(app).session_more_open()),
         "a command closes the menu"
     );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).leaf_ids_for_test().len()),
-        leaves + 1,
-        "the menu's split splits the active pane"
+    assert!(
+        cx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()),
+        "the menu's entry opens the monitor as the bar's toggle does"
     );
 }
 
@@ -30357,11 +30352,11 @@ async fn toast_stack_clears_session_bar_and_resets_hover_when_dismissed(cx: &mut
     show_remote_terminal(cx, &view, id);
     cx.simulate_resize(design_window());
     cx.run_until_parked();
-    let search = bounds_of(cx, "terminal.search");
+    let monitor = bounds_of(cx, "session.monitor");
     let more = bounds_of(cx, "session.more");
 
     // Emit a toast via copy_text and verify the toast stack sits strictly above
-    // terminal.search and session.more in the bottom-right corner.
+    // session.monitor and session.more in the bottom-right corner.
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.copy_text("copied-for-clearance-check".to_owned(), cx);
@@ -30373,8 +30368,8 @@ async fn toast_stack_clears_session_bar_and_resets_hover_when_dismissed(cx: &mut
 
     let toasts = bounds_of(cx, "toasts");
     assert!(
-        toasts.bottom() <= search.top() + px(0.5),
-        "toast stack must sit above terminal.search: toasts={toasts:?}, search={search:?}"
+        toasts.bottom() <= monitor.top() + px(0.5),
+        "toast stack must sit above session.monitor: toasts={toasts:?}, monitor={monitor:?}"
     );
     assert!(
         toasts.bottom() <= more.top() + px(0.5),
@@ -31008,7 +31003,7 @@ async fn r3_r13_terminal_search_isolation_split_independence_and_switch_controls
     let other_before = cx.update(|_window, app| other_pane.read(app).sent().len());
 
     // Open search on active pane.
-    click(cx, "terminal.search");
+    find_in_terminal(cx);
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("terminal.search.query").is_some(),
@@ -37321,7 +37316,7 @@ async fn terminal_links_context_menu_and_shell_key_passthrough_invariants(cx: &m
     });
     cx.run_until_parked();
 
-    // Right-click over http(s) URL shows Open link & Copy link, plus snippets/split/clear.
+    // Right-click over http(s) URL shows Open link & Copy link, plus split/clear.
     cx.simulate_mouse_down(http_point, MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(http_point, MouseButton::Right, Modifiers::default());
     cx.run_until_parked();
@@ -37329,9 +37324,7 @@ async fn terminal_links_context_menu_and_shell_key_passthrough_invariants(cx: &m
         "terminal.menu.open_link",
         "terminal.menu.copy_link",
         "terminal.menu.clear",
-        "terminal.menu.snippets",
-        "terminal.menu.split_right",
-        "terminal.menu.split_down",
+        "terminal.menu.split",
     ] {
         assert!(
             cx.debug_bounds(selector).is_some(),
@@ -37392,9 +37385,10 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
     let session = live_remote(cx, &view);
     show_remote_terminal(cx, &view, session);
 
-    // Right-click terminal -> Snippets… opens Tool::Snippets directly with search focused.
-    right_click(cx, "terminal.viewport");
-    click(cx, "terminal.menu.snippets");
+    // The session menu's Snippets > Manage opens Tool::Snippets with search focused.
+    click(cx, "session.more");
+    click(cx, "session.more.snippets_menu");
+    click(cx, "session.more.snippets");
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
         Some(crate::app::view::Tool::Snippets)
@@ -37516,13 +37510,16 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
         "a toast is still on screen while the menu opens"
     );
     click(cx, "session.more");
-    click(cx, "session.more.tools");
-    for selector in [
-        "session.more.snippets",
-        "session.more.transfers",
-        "session.more.global_forwards",
-        "session.more.batch",
+    assert!(cx.debug_bounds("session.more.batch").is_some());
+    for (submenu, selector) in [
+        ("session.more.snippets_menu", "session.more.snippets"),
+        (
+            "session.more.transfers_menu",
+            "session.more.global_forwards",
+        ),
+        ("session.more.transfers_menu", "session.more.transfers"),
     ] {
+        click(cx, submenu);
         assert!(
             cx.debug_bounds(selector).is_some(),
             "session.more menu offers {selector}"
@@ -38729,7 +38726,7 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
     //    keystrokes from leaking into the hidden PTY and restores terminal focus on Escape.
     let sent_before = snippet_sent(cx, &view, session).len();
     click(cx, "session.more");
-    click(cx, "session.more.tools");
+    click(cx, "session.more.transfers_menu");
     click(cx, "session.more.transfers");
     cx.run_until_parked();
     assert_eq!(
@@ -38752,7 +38749,7 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
     );
 
     click(cx, "session.more");
-    click(cx, "session.more.tools");
+    click(cx, "session.more.transfers_menu");
     click(cx, "session.more.global_forwards");
     cx.run_until_parked();
     click(cx, "forwards.new");
@@ -38776,7 +38773,6 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
         ..Default::default()
     });
     cx.run_until_parked();
-    click(cx, "session.more.tools");
     click(cx, "session.more.batch");
     cx.run_until_parked();
     assert!(cx.debug_bounds("batch.dialog").is_some());
@@ -38851,6 +38847,7 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
     show_remote_terminal(cx, &view, session);
     let sent_before_split = snippet_sent(cx, &view, session).len();
     right_click(cx, "terminal.viewport");
+    click(cx, "terminal.menu.split");
     click(cx, "terminal.menu.split_right");
     cx.run_until_parked();
     assert_eq!(
@@ -38955,7 +38952,7 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
     let sent_before = snippet_sent(cx, &view, session).len();
 
     click(cx, "session.more");
-    click(cx, "session.more.tools");
+    click(cx, "session.more.transfers_menu");
     click(cx, "session.more.transfers");
     cx.run_until_parked();
     go(cx, crate::app::actions::OpenPalette);
@@ -38989,7 +38986,7 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
     );
 
     click(cx, "session.more");
-    click(cx, "session.more.tools");
+    click(cx, "session.more.transfers_menu");
     click(cx, "session.more.global_forwards");
     cx.run_until_parked();
     click(cx, "forwards.new");
@@ -39030,7 +39027,6 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
         ..Default::default()
     });
     cx.run_until_parked();
-    click(cx, "session.more.tools");
     click(cx, "session.more.batch");
     cx.run_until_parked();
     assert!(cx.debug_bounds("batch.dialog").is_some());
@@ -39321,7 +39317,7 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     //    None of these `on_focus_lost` -> `reclaim_focus` transitions may leak focus to the terminal,
     //    and pressing `Escape` afterwards restores terminal focus.
     click(cx, "session.more");
-    click(cx, "session.more.tools");
+    click(cx, "session.more.transfers_menu");
     click(cx, "session.more.global_forwards");
     cx.run_until_parked();
     click(cx, "forwards.new");
@@ -39443,7 +39439,6 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
         ..Default::default()
     });
     cx.run_until_parked();
-    click(cx, "session.more.tools");
     click(cx, "session.more.batch");
     cx.run_until_parked();
     type_into(cx, "batch.step.field.0", "uptime");
@@ -39596,7 +39591,7 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     //    `Tool::Transfers` stays open: neither may leak focus to the underlying terminal PTY,
     //    and closing `Tool::Transfers` afterwards focuses the remaining active terminal.
     click(cx, "session.more");
-    click(cx, "session.more.tools");
+    click(cx, "session.more.transfers_menu");
     click(cx, "session.more.transfers");
     cx.run_until_parked();
     assert_eq!(
@@ -42248,7 +42243,9 @@ fn assert_zero_result_and_invalid_regex_fit(
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| pane.set_blocks_focused_for_test(false, cx));
     });
-    click(cx, "terminal.search");
+    // A bar with the session's half has no search button; this is what the shortcut runs.
+    cx.update(|window, app| pane.update(app, |pane, cx| pane.toggle_search(window, cx)));
+    cx.run_until_parked();
     cx.simulate_keystrokes("alt-r");
     cx.simulate_input("([broken");
     cx.run_until_parked();
@@ -61921,7 +61918,7 @@ async fn parameterised_command_multiline_confirm_and_batch_step_handoff(cx: &mut
 }
 
 #[gpui::test]
-async fn the_tools_submenu_opens_a_searchable_chooser_for_its_terminal(cx: &mut TestAppContext) {
+async fn the_snippets_submenu_opens_a_searchable_chooser_for_its_terminal(cx: &mut TestAppContext) {
     let dir = TempDir::new("snippet-picker");
     seed(
         &dir.store(),
@@ -61940,11 +61937,11 @@ async fn the_tools_submenu_opens_a_searchable_chooser_for_its_terminal(cx: &mut 
     assert!(cx.debug_bounds("session.snippets").is_none());
     click(cx, "session.more");
     assert!(cx.debug_bounds("session.more.bar_snippets").is_none());
-    click(cx, "session.more.tools");
+    click(cx, "session.more.snippets_menu");
     click(cx, "session.more.bar_snippets");
     assert!(
         cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()),
-        "the Tools submenu opens the chooser"
+        "the Snippets submenu opens the chooser"
     );
     assert!(cx.debug_bounds("snippet.picker").is_some());
     // One search box: the frame and the magnifier are `components::search_field`'s,
@@ -61994,7 +61991,7 @@ async fn the_tools_submenu_opens_a_searchable_chooser_for_its_terminal(cx: &mut 
     // Escape closes it and sends nothing.
     let before = snippet_sent(cx, &view, session);
     click(cx, "session.more");
-    click(cx, "session.more.tools");
+    click(cx, "session.more.snippets_menu");
     click(cx, "session.more.bar_snippets");
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -65796,7 +65793,7 @@ fn r8_notes_editor_compact_single_row_toolbar_and_grouped_format_popover(cx: &mu
 }
 
 /// R9: Multi-host terminal splitting opens a row in a split from the launcher (its split icons /
-/// and modifiers), pre-armed `session.more.split_right_with` / `split_down_with`, cancel disarm,
+/// and modifiers), pre-armed `terminal.menu.split_right_with` / `split_down_with`, cancel disarm,
 /// host context-menu split-connect entries, live zero-disconnect tab merge into active split,
 /// and pane detachment back to an independent tab.
 #[gpui::test]
@@ -65831,18 +65828,29 @@ fn r9_multi_host_split_launcher_live_tab_merge_detach_and_cancel_disarm(cx: &mut
         "cancelling launcher with Escape must disarm pending split"
     );
 
-    // 2. session.more 'Tools ▸ Connect in split right' opens launcher pre-armed and
-    //    Escape disarms.
-    click(cx, "session.more");
-    redraw(cx);
-    click(cx, "session.more.tools");
-    assert!(cx.debug_bounds("session.more.split_right_with").is_some());
-    assert!(cx.debug_bounds("session.more.split_down_with").is_some());
+    // 2. The right-click menu's 'Split ▸ Connect in split right' opens launcher pre-armed
+    //    and Escape disarms. A tab of one pane has nothing to detach.
+    let first_tab_idx = cx
+        .update(|_window, app| view.read(app).open_tabs())
+        .iter()
+        .position(|s| *s == first)
+        .expect("first tab index");
+    right_click(
+        cx,
+        Box::leak(format!("session.tab.{first_tab_idx}").into_boxed_str()),
+    );
+    assert!(cx.debug_bounds("tab.menu.duplicate").is_some());
     assert!(
-        cx.debug_bounds("session.more.detach_pane").is_none(),
+        cx.debug_bounds("tab.menu.detach_pane").is_none(),
         "single-pane tab does not show Detach pane"
     );
-    click(cx, "session.more.split_right_with");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    right_click(cx, "terminal.viewport");
+    click(cx, "terminal.menu.split");
+    assert!(cx.debug_bounds("terminal.menu.split_right_with").is_some());
+    assert!(cx.debug_bounds("terminal.menu.split_down_with").is_some());
+    click(cx, "terminal.menu.split_right_with");
     redraw(cx);
     assert!(
         cx.debug_bounds("launcher.target.chip").is_some(),
@@ -65856,13 +65864,13 @@ fn r9_multi_host_split_launcher_live_tab_merge_detach_and_cancel_disarm(cx: &mut
             .armed_split()
             .map(|(_, a)| a)),
         Some(SplitAxis::LeftRight),
-        "session.more.split_right_with pre-arms LeftRight split"
+        "terminal.menu.split_right_with pre-arms LeftRight split"
     );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(
         cx.update(|_window, app| view.read(app).workspace().layout().armed_split().is_none()),
-        "Escape disarms split opened via session.more.split_right_with"
+        "Escape disarms split opened via terminal.menu.split_right_with"
     );
 
     // 3. Host context menu exposes split-connect entries while an active terminal tab exists.
@@ -65919,15 +65927,14 @@ fn r9_multi_host_split_launcher_live_tab_merge_detach_and_cancel_disarm(cx: &mut
         );
     });
 
-    // 5. Detach pane back to an independent tab via session.more ▸ Tab ▸ detach_pane.
-    click(cx, "session.more");
+    // 5. Detach pane back to an independent tab via the tab's own menu.
+    right_click(cx, "session.tab.0");
     redraw(cx);
-    click(cx, "session.more.tab");
     assert!(
-        cx.debug_bounds("session.more.detach_pane").is_some(),
-        "multi-pane tab exposes Detach pane to tab in session.more"
+        cx.debug_bounds("tab.menu.detach_pane").is_some(),
+        "multi-pane tab exposes Detach pane to tab in its menu"
     );
-    click(cx, "session.more.detach_pane");
+    click(cx, "tab.menu.detach_pane");
     redraw(cx);
     cx.update(|_window, app| {
         let view = view.read(app);
@@ -67641,14 +67648,9 @@ async fn r12_inband_transfer_lost_session_cancelled_dialog_serial_drop_and_ssh_m
             crate::app::view::scratch_run_root().join(format!("trz-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&file, b"over ssh").unwrap();
         crate::app::view::remove_with_this_test(file.clone());
-        let viewport = bounds_of(cx, "terminal.viewport");
-        let inside = point(viewport.origin.x + px(40.0), viewport.origin.y + px(40.0));
-        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
-        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
-        cx.run_until_parked();
-        click(cx, "terminal.menu.more");
-        assert!(cx.debug_bounds("terminal.menu.trzsz_upload").is_some());
-        click(cx, "terminal.menu.trzsz_upload");
+        click(cx, "session.more");
+        click(cx, "session.more.transfers_menu");
+        click(cx, "session.more.trzsz_upload");
         assert_eq!(
             prompts.answer(Some(vec![file])),
             Some(crate::app::file_prompt::PathRequest::FILES)

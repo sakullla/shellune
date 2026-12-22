@@ -115,118 +115,699 @@ fn a_disconnect_reason_is_said_in_a_few_words() {
     );
 }
 
-/// Session actions fit in two levels, including at the largest text size.
+/// Opens the right-click menu of the terminal drawn by `viewport`.
+fn open_context_menu(cx: &mut VisualTestContext) {
+    let viewport = bounds_of(cx, "terminal.viewport");
+    let inside = point(viewport.origin.x + px(40.0), viewport.origin.y + px(40.0));
+    cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Switches the window to `locale`.
+fn speak(view: &Entity<ShelluneView>, cx: &mut VisualTestContext, locale: Locale) {
+    if cx.update(|_window, app| view.read(app).workspace().locale()) != locale {
+        cx.dispatch_action(ToggleLanguage);
+        cx.run_until_parked();
+    }
+}
+
+/// Walks Down in the session's menu until the row of `submenu` is marked.
+fn walk_to_submenu(view: &Entity<ShelluneView>, cx: &mut VisualTestContext, submenu: &str) {
+    let row = cx
+        .update(|_window, app| view.read(app).session_more_row_of_for_test(app, submenu))
+        .expect("the submenu's row");
+    for _ in 0..30 {
+        if cx.update(|_window, app| view.read(app).session_more_keys_for_test().0) == Some(row) {
+            return;
+        }
+        press_key(cx, "down");
+    }
+    panic!("Down reaches the {submenu} row");
+}
+
+/// The submenus of the session's menu, with what each holds for an SSH terminal.
+const SESSION_SUBMENUS: [(&str, &str, &[&str]); 4] = [
+    (
+        "session.more.snippets_menu",
+        "session.more.snippets_menu.menu",
+        &[
+            "session.more.bar_snippets",
+            "session.more.snippets",
+            "session.more.snippet_quick_bar",
+        ],
+    ),
+    (
+        "session.more.logs",
+        "session.more.logs.menu",
+        &["session.more.log_start", "session.more.log_history"],
+    ),
+    (
+        "session.more.transfers_menu",
+        "session.more.transfers_menu.menu",
+        &[
+            "session.more.transfers",
+            "session.more.trzsz_upload",
+            "session.more.forwards",
+            "session.more.global_forwards",
+        ],
+    ),
+    (
+        "session.more.display",
+        "session.more.display.menu",
+        &["session.more.command_blocks", "session.more.highlights"],
+    ),
+];
+
+/// Every command the right-click menu, its "More", the session's menu and its Tools and
+/// Tab submenus held before they were divided anew is in exactly one of the places a user
+/// looks for it: the right-click menu, the bar, the session's menu or the tab's menu
+/// (ADR-1, R1).
 #[gpui::test]
-async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
-    cx: &mut TestAppContext,
-) {
+async fn every_command_of_the_former_menus_has_one_new_place(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Place {
+        /// The right-click menu, or its Split submenu.
+        Context(Option<&'static str>),
+        /// The bar under the terminal.
+        Bar,
+        /// The session's menu, or one of its submenus.
+        More(Option<&'static str>),
+        /// The tab's right-click menu.
+        Tab,
+    }
+    use Place::{Bar, Context, More, Tab};
+    const SPLIT: Option<&str> = Some("terminal.menu.split");
+    const SNIPPETS: Option<&str> = Some("session.more.snippets_menu");
+    const LOGS: Option<&str> = Some("session.more.logs");
+    const TRANSFERS: Option<&str> = Some("session.more.transfers_menu");
+    const DISPLAY: Option<&str> = Some("session.more.display");
+    let moved: &[(&str, Place, &str)] = &[
+        // The right-click menu.
+        (
+            "context: open link",
+            Context(None),
+            "terminal.menu.open_link",
+        ),
+        (
+            "context: copy link",
+            Context(None),
+            "terminal.menu.copy_link",
+        ),
+        ("context: copy", Context(None), "terminal.menu.copy"),
+        ("context: paste", Context(None), "terminal.menu.paste"),
+        (
+            "context: select all",
+            Context(None),
+            "terminal.menu.select_all",
+        ),
+        ("context: find", Context(None), "terminal.menu.search"),
+        (
+            "context: jump to bottom",
+            Context(None),
+            "terminal.menu.jump_bottom",
+        ),
+        ("context: clear", Context(None), "terminal.menu.clear"),
+        ("context: snippets", More(SNIPPETS), "session.more.snippets"),
+        ("context: send to AI", Context(None), "terminal.menu.ask_ai"),
+        (
+            "context: split right",
+            Context(SPLIT),
+            "terminal.menu.split_right",
+        ),
+        (
+            "context: split down",
+            Context(SPLIT),
+            "terminal.menu.split_down",
+        ),
+        // Its "More" submenu.
+        (
+            "context more: save to note",
+            Context(None),
+            "terminal.menu.save_note",
+        ),
+        (
+            "context more: trzsz upload",
+            More(TRANSFERS),
+            "session.more.trzsz_upload",
+        ),
+        (
+            "context more: start log",
+            More(LOGS),
+            "session.more.log_start",
+        ),
+        (
+            "context more: session logs",
+            More(LOGS),
+            "session.more.log_history",
+        ),
+        (
+            "context more: command history",
+            More(None),
+            "session.more.command_history",
+        ),
+        (
+            "context more: highlights",
+            More(DISPLAY),
+            "session.more.highlights",
+        ),
+        // The session's menu.
+        ("more: copy", Context(None), "terminal.menu.copy"),
+        (
+            "more: command blocks",
+            More(DISPLAY),
+            "session.more.command_blocks",
+        ),
+        ("more: smaller", More(None), "terminal.more.font.decrease"),
+        ("more: font size", More(None), "terminal.more.font.reset"),
+        ("more: larger", More(None), "terminal.more.font.increase"),
+        ("more: close session", More(None), "session.more.close"),
+        // Its Tools submenu.
+        (
+            "tools: insert snippet",
+            More(SNIPPETS),
+            "session.more.bar_snippets",
+        ),
+        (
+            "tools: manage snippets",
+            More(SNIPPETS),
+            "session.more.snippets",
+        ),
+        ("tools: batch", More(None), "session.more.batch"),
+        (
+            "tools: snippet bar",
+            More(SNIPPETS),
+            "session.more.snippet_quick_bar",
+        ),
+        ("tools: monitor", Bar, "session.monitor"),
+        (
+            "tools: split right",
+            Context(SPLIT),
+            "terminal.menu.split_right",
+        ),
+        (
+            "tools: split down",
+            Context(SPLIT),
+            "terminal.menu.split_down",
+        ),
+        (
+            "tools: choose, right",
+            Context(SPLIT),
+            "terminal.menu.split_right_with",
+        ),
+        (
+            "tools: choose, down",
+            Context(SPLIT),
+            "terminal.menu.split_down_with",
+        ),
+        (
+            "tools: transfers",
+            More(TRANSFERS),
+            "session.more.transfers",
+        ),
+        (
+            "tools: host forwards",
+            More(TRANSFERS),
+            "session.more.forwards",
+        ),
+        (
+            "tools: all forwards",
+            More(TRANSFERS),
+            "session.more.global_forwards",
+        ),
+        // Its Tab submenu.
+        ("tab: duplicate", Tab, "tab.menu.duplicate"),
+        ("tab: rename", Tab, "tab.menu.rename"),
+        ("tab: colours", Tab, "tab.menu.accents"),
+        ("tab: detach pane", Tab, "tab.menu.detach_pane"),
+        ("tab: close others", Tab, "tab.menu.close_others"),
+        ("tab: close to the right", Tab, "tab.menu.close_right"),
+    ];
+
     let (view, cx) = remote_view(cx);
     let first = live_remote(cx, &view);
     let _second = live_remote_second(cx, &view, first);
     show_remote_terminal(cx, &view, first);
-    largest_text_size(&view, cx);
-    cx.simulate_resize(narrow_window());
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.split_active_for_test(SplitAxis::TopBottom, window, cx)
+        });
+    });
     cx.run_until_parked();
+    // The split leaves a waiting pane beside the terminal, which stays the focused one.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(
+                view.workspace_mut_for_test()
+                    .layout_mut()
+                    .focus_session(first)
+            );
+            view.activate(first, cx);
+        });
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(first).cloned())
+        .expect("the terminal");
+    // Output taller than the screen, scrolled back, ending in a link the menu opens on.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(&b"see https://example.com/guide here\r\n".repeat(200), cx);
+        });
+    });
+    cx.run_until_parked();
+    let grid = bounds_of(cx, "terminal.viewport");
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: grid.center(),
+        delta: gpui::ScrollDelta::Lines(point(0.0, 10.0)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.select_for_test((0, 0), (0, 3), cx));
+    });
+    cx.run_until_parked();
+    let link = bounds_of(cx, "terminal.row.1");
+    let cell = cx.update(|_window, app| pane.read(app).cell_size());
+    let link = point(link.left() + px(cell.width * 10.0), link.center().y);
 
-    click(cx, "session.more");
-    let viewport = cx.update(|window, _app| window.viewport_size());
-    let menu = bounds_of(cx, "session.more.menu");
-    assert_fits_inside(menu, viewport, "session.more.menu");
-    let rows = cx
-        .update(|_window, app| view.read(app).session_more_row_count_for_test(app))
-        .expect("the menu is open");
-    assert_eq!(rows, 5);
-    // Nothing in it scrolls: the menu is whole at 720x480.
-    let close = bounds_of(cx, "session.more.close");
-    assert!(
-        close.bottom() <= menu.bottom() + px(0.5),
-        "{close:?} {menu:?}"
-    );
-    for nested in [
-        "session.more.bar_snippets",
-        "session.more.snippets",
-        "session.more.split_right",
-        "session.more.split_down",
-        "session.more.split_with",
-        "session.more.split_right_with",
-        "session.more.split_down_with",
-        "session.more.close_more",
-        "session.more.close_others",
-        "session.more.close_right",
-        "terminal.more.copy",
-        "terminal.menu.log_start",
-    ] {
+    let open = |cx: &mut VisualTestContext, place: &Place| {
+        cx.update(|_window, app| match place {
+            Bar => true,
+            Context(_) => pane.read(app).context_menu_open(),
+            More(_) => view.read(app).session_more_open(),
+            Tab => view.read(app).tab_menu_open(),
+        })
+    };
+    // A selector keeps its last bounds after it is gone, so only the first opening of a
+    // submenu tells that its rows were not drawn before.
+    let mut seen = std::collections::BTreeSet::new();
+    for (command, place, selector) in moved {
+        let submenu = match place {
+            Bar => None,
+            Context(submenu) => {
+                cx.simulate_mouse_down(link, MouseButton::Right, Modifiers::default());
+                cx.simulate_mouse_up(link, MouseButton::Right, Modifiers::default());
+                cx.run_until_parked();
+                *submenu
+            }
+            More(submenu) => {
+                click(cx, "session.more");
+                *submenu
+            }
+            Tab => {
+                right_click(cx, "session.tab.0");
+                None
+            }
+        };
+        assert!(open(cx, place), "{command}: its menu opens");
+        if let Some(submenu) = submenu {
+            assert!(
+                !seen.insert(submenu) || cx.debug_bounds(selector).is_none(),
+                "{command}: {selector} waits in {submenu}"
+            );
+            click(cx, submenu);
+        }
         assert!(
-            cx.debug_bounds(nested).is_none(),
-            "{nested} is off the top level"
+            cx.debug_bounds(selector).is_some(),
+            "{command}: {selector} is in {place:?}"
         );
-    }
-    for top in [
-        "terminal.more.mode",
-        "terminal.more.font",
-        "session.more.tab",
-        "session.more.tools",
-        "session.more.close",
-    ] {
-        assert_inside_box(bounds_of(cx, top), menu, top);
+        if *place == Bar {
+            continue;
+        }
+        press_key(cx, "escape");
+        if submenu.is_some() {
+            press_key(cx, "escape");
+        }
+        assert!(!open(cx, place), "{command}: Escape closed its menu");
     }
 
-    // The pointer resting on Tools opens its submenu after the delay, beside the menu.
-    hover(cx, "session.more.tools");
-    assert_eq!(
-        more_keys(&view, cx).0,
-        None,
-        "it waits for the pointer to rest"
-    );
-    wait_submenu_delay(cx);
-    let tools_row = cx
-        .update(|_window, app| view.read(app).session_more_row_of_for_test(app, "tools"))
-        .expect("the tools row");
-    assert_eq!(more_keys(&view, cx).0, Some(tools_row));
-    let sub = bounds_of(cx, "session.more.tools.menu");
-    assert!(
-        sub.left() >= menu.right() - px(1.0) || sub.right() <= menu.left() + px(1.0),
-        "the submenu opens beside the menu, not over it: {sub:?} {menu:?}"
-    );
-    assert_fits_inside(sub, viewport, "session.more.tools.menu");
-    for item in [
-        "session.more.bar_snippets",
-        "session.more.split_right",
-        "session.more.split_down",
-        "session.more.split_right_with",
-        "session.more.split_down_with",
-        "session.more.forwards",
-        "session.more.global_forwards",
-        "session.more.transfers",
-        "session.more.snippets",
-        "session.more.batch",
-    ] {
-        assert_inside_box(bounds_of(cx, item), sub, item);
+    // Nothing is in both menus, whichever language names it.
+    for locale in [Locale::English, Locale::Chinese] {
+        speak(&view, cx, locale);
+        cx.run_until_parked();
+        let context = cx.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.context_menu_labels_for_test(cx))
+        });
+        let more =
+            cx.update(|_window, app| view.read(app).session_more_labels_for_test(first, app));
+        for label in &context {
+            assert!(
+                !more.contains(label),
+                "{label:?} is in the right-click menu and in the session's: {more:?}"
+            );
+        }
+        for labels in [&context, &more] {
+            let unique: std::collections::BTreeSet<_> = labels.iter().collect();
+            assert_eq!(
+                unique.len(),
+                labels.len(),
+                "a menu repeats a row: {labels:?}"
+            );
+        }
     }
+}
 
-    // A press opens one at once.
-    click(cx, "session.more.tab");
-    for item in [
-        "session.more.duplicate",
-        "session.more.rename",
-        "session.more.accents",
-        "session.more.close_others",
-        "session.more.close_right",
-    ] {
-        assert_inside_box(
-            bounds_of(cx, item),
-            bounds_of(cx, "session.more.tab.menu"),
-            item,
-        );
+/// The session's menu and its submenus stay whole or scroll inside the window at every
+/// size, text size and language, and hold no command of another menu (ADR-1, R1).
+#[gpui::test]
+async fn the_session_menu_and_the_bar_fit_at_every_size_and_language(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, id);
+    let _files = open_files(cx, &view, id);
+    click(cx, "files.close");
+    for locale in [Locale::English, Locale::Chinese] {
+        speak(&view, cx, locale);
+        for window in [design_window(), narrow_window()] {
+            cx.simulate_resize(window);
+            for zoom in Zoom::ALL {
+                let what = format!("{locale:?} {window:?} {zoom:?}");
+                cx.update(|_window, app| {
+                    view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx));
+                });
+                cx.run_until_parked();
+                redraw(cx);
+                redraw(cx);
+                // The bar: what it draws is in order and apart, and the menu's button and
+                // the target never give way.
+                let viewport = cx.update(|window, _app| window.viewport_size());
+                let hidden =
+                    cx.update(|_window, app| view.read(app).session_bar_hidden_for_test(id, app));
+                let mut left = bounds_of(cx, "session.context").right();
+                for control in ["session.files", "session.sidebar", "session.monitor"] {
+                    if hidden.contains(&control) {
+                        continue;
+                    }
+                    let bounds = bounds_of(cx, control);
+                    assert!(
+                        bounds.left() >= left - px(0.5),
+                        "{what}: {control} overlaps what stands before it"
+                    );
+                    left = bounds.right();
+                }
+                assert!(
+                    bounds_of(cx, "session.more").left() >= left - px(0.5),
+                    "{what}"
+                );
+                if window == design_window() {
+                    assert!(hidden.is_empty(), "{what}: one press each, not {hidden:?}");
+                }
+
+                click(cx, "session.more");
+                let menu = bounds_of(cx, "session.more.menu");
+                assert_fits_inside(menu, viewport, &format!("{what}: the menu"));
+                for (submenu, card, items) in SESSION_SUBMENUS {
+                    click(cx, submenu);
+                    redraw(cx);
+                    let card = bounds_of(cx, card);
+                    assert_fits_inside(card, viewport, &format!("{what}: {submenu}"));
+                    assert!(
+                        card.left() >= menu.right() - px(1.0)
+                            || card.right() <= menu.left() + px(1.0),
+                        "{what}: {submenu} opens beside the menu: {card:?} {menu:?}"
+                    );
+                    for item in items {
+                        assert_inside_box(bounds_of(cx, item), card, item);
+                    }
+                }
+                // End brings the last row into view where the menu has to scroll.
+                press_key(cx, "escape");
+                press_key(cx, "end");
+                redraw(cx);
+                let close = bounds_of(cx, "session.more.close");
+                assert!(
+                    close.top() >= menu.top() - px(0.5)
+                        && close.bottom() <= menu.bottom() + px(0.5),
+                    "{what}: Close session is reached from the keyboard: {close:?} {menu:?}"
+                );
+                press_key(cx, "escape");
+                assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
+
+                open_context_menu(cx);
+                assert_fits_inside(
+                    bounds_of(cx, "terminal.menu"),
+                    viewport,
+                    &format!("{what}: the right-click menu"),
+                );
+                click(cx, "terminal.menu.split");
+                assert_fits_inside(
+                    bounds_of(cx, "terminal.menu.split.menu"),
+                    viewport,
+                    &format!("{what}: the Split submenu"),
+                );
+                press_key(cx, "escape");
+                press_key(cx, "escape");
+            }
+        }
     }
-    // A command in a submenu runs and closes the menus.
-    click(cx, "session.more.tools");
-    click(cx, "session.more.transfers");
-    assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+}
+
+/// A bar too narrow for every control folds Monitor first, then AI/Notes, then files,
+/// and the session's menu offers what was folded (ADR-1, R1).
+#[gpui::test]
+async fn a_narrowing_bar_folds_the_monitor_then_the_sidebar_then_files(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let _files = open_files(cx, &view, id);
+    click(cx, "files.close");
+    let order = ["session.monitor", "session.sidebar", "session.files"];
+    let mut seen = 0;
+    let mut width = 720.0;
+    while width >= 120.0 {
+        cx.simulate_resize(size(px(width), px(480.0)));
+        cx.run_until_parked();
+        redraw(cx);
+        redraw(cx);
+        let hidden = cx.update(|_window, app| view.read(app).session_bar_hidden_for_test(id, app));
+        let mut expected = order[..hidden.len()].to_vec();
+        expected.reverse();
+        assert_eq!(hidden, expected, "at {width}");
+        if hidden.len() > seen {
+            seen = hidden.len();
+            click(cx, "session.more");
+            for control in &hidden {
+                let entry = bar_entry_selector(control);
+                assert!(cx.debug_bounds(entry).is_some(), "{entry} at {width}");
+            }
+            press_key(cx, "escape");
+        }
+        width -= 10.0;
+    }
+    assert!(seen >= 2, "the narrowest bars folded controls, not {seen}");
+}
+
+/// In a split tab the session's menu acts on the pane it was opened for: its log, its
+/// command blocks and its font change, and the other pane's do not (ADR-1, R1).
+#[gpui::test]
+async fn the_session_menu_of_a_split_acts_on_its_own_pane_only(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let first = live_remote(cx, &view);
+    let second = live_remote_second(cx, &view, first);
+    show_remote_terminal(cx, &view, first);
+    let index = cx
+        .update(|_window, app| view.read(app).open_tabs())
+        .iter()
+        .position(|tab| *tab == second)
+        .expect("the second tab");
+    right_click(
+        cx,
+        Box::leak(format!("session.tab.{index}").into_boxed_str()),
     );
+    click(cx, "tab.menu.merge_split_right");
+    redraw(cx);
+    let pane = |cx: &mut VisualTestContext, id| {
+        cx.update(|_window, app| view.read(app).pane_of(id).cloned())
+            .expect("a terminal")
+    };
+    let panes = [(first, pane(cx, first)), (second, pane(cx, second))];
+    let state = |cx: &mut VisualTestContext, pane: &Entity<TerminalPane>| {
+        cx.update(|_window, app| {
+            let pane = pane.read(app);
+            (
+                pane.logging().is_some(),
+                pane.presentation(),
+                pane.font_size(),
+                pane.sent().to_vec(),
+            )
+        })
+    };
+    for (at, (id, target)) in panes.iter().enumerate() {
+        let other = &panes[1 - at].1;
+        cx.update(|_window, app| view.update(app, |view, cx| view.activate(*id, cx)));
+        cx.run_until_parked();
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).active_session()),
+            Some(*id)
+        );
+        let untouched = state(cx, other);
+        let before = state(cx, target);
+
+        click(cx, "session.more");
+        click(cx, "session.more.logs");
+        click(cx, "session.more.log_start");
+        click(cx, "session.more");
+        click(cx, "session.more.display");
+        click(cx, "session.more.command_blocks");
+        click(cx, "session.more");
+        click(cx, "terminal.more.font.increase");
+        press_key(cx, "escape");
+        let after = state(cx, target);
+        assert!(after.0 && !before.0, "the log started here");
+        assert_ne!(after.1, before.1, "the command blocks switched here");
+        assert!(after.2 > before.2, "the font grew here");
+        assert_eq!(state(cx, other), untouched, "the other pane is as it was");
+
+        click(cx, "session.more");
+        click(cx, "session.more.logs");
+        click(cx, "session.more.log_stop");
+        assert!(!state(cx, target).0);
+        assert_eq!(state(cx, other), untouched);
+
+        // The right-click menu's chooser arms a split of this pane too.
+        cx.update(|_window, app| {
+            target.update(app, |_pane, cx| {
+                cx.emit(crate::app::terminal::PaneRequest::SplitWith(
+                    SplitAxis::TopBottom,
+                ));
+            });
+        });
+        cx.run_until_parked();
+        let armed_pane = cx.update(|_window, app| {
+            let layout = view.read(app).workspace().layout();
+            let (pane, axis) = layout.armed_split().expect("a split is armed");
+            assert_eq!(axis, SplitAxis::TopBottom);
+            layout
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.id() == pane)
+                .and_then(|leaf| leaf.session())
+        });
+        assert_eq!(armed_pane, Some(*id));
+        press_key(cx, "escape");
+    }
+}
+
+/// What a switched-off feature or a session without a terminal cannot do is not offered,
+/// and a submenu left empty goes with it (ADR-1, R1).
+#[gpui::test]
+async fn the_menus_offer_only_what_the_session_and_the_settings_allow(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the terminal");
+    // Without a selection, neither of its commands; with one, both.
+    open_context_menu(cx);
+    for selector in ["terminal.menu.ask_ai", "terminal.menu.save_note"] {
+        assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+    }
+    for selector in [
+        "terminal.menu.open_link",
+        "terminal.menu.copy_link",
+        "terminal.menu.jump_bottom",
+        "terminal.menu.snippets",
+        "terminal.menu.more",
+    ] {
+        assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+    }
+    press_key(cx, "escape");
+    let select = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.select_for_test((0, 0), (0, 3), cx));
+        });
+        cx.run_until_parked();
+    };
+    select(cx);
+    open_context_menu(cx);
+    for selector in ["terminal.menu.ask_ai", "terminal.menu.save_note"] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    press_key(cx, "escape");
+
+    // Each goes with its own feature.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_enabled(false, cx);
+            view.set_command_history_enabled(false, cx);
+        });
+    });
+    cx.run_until_parked();
+    // A selector keeps its last bounds after it is gone, so the rows are asked.
+    let offers = |cx: &mut VisualTestContext, label: &str| {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                pane.context_menu_labels_for_test(cx).contains(&label)
+            })
+        })
+    };
+    let ask_ai = copy::ai_for(Locale::English).terminal_ask_ai;
+    let save_note = copy::notes_for(Locale::English).terminal_save_selection;
+    select(cx);
+    assert!(!offers(cx, ask_ai) && offers(cx, save_note));
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_notes_enabled(false, cx)));
+    cx.run_until_parked();
+    select(cx);
+    assert!(!offers(cx, ask_ai) && !offers(cx, save_note));
+    click(cx, "session.more");
+    assert!(cx.debug_bounds("session.more.command_history").is_none());
+    press_key(cx, "escape");
+
+    // The bar's monitor is marked while its panel is open and closes it again.
+    click(cx, "session.monitor");
+    assert!(cx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+    click(cx, "session.monitor");
+    assert!(!cx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+
+    // A closed session has no terminal to log or to draw, so those submenus are left out
+    // whole while the window's own tools stay.
+    let submenus = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).session_more_submenus_for_test(id, app))
+    };
+    assert_eq!(submenus(cx), SESSION_SUBMENUS.map(|(row, _, _)| row));
+    cx.update(|_window, app| view.update(app, |view, cx| view.close_session(id, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        submenus(cx),
+        ["session.more.snippets_menu", "session.more.transfers_menu"]
+    );
+}
+
+/// The palette's monitor entry names the shortcut the user bound to it (R1).
+#[gpui::test]
+async fn the_palette_names_the_bound_monitor_shortcut(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let _id = live_remote(cx, &view);
+    let shortcut = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            view.read(app)
+                .palette_entries_for_test()
+                .into_iter()
+                .find(|entry| entry.command == crate::app::palette::Command::ToggleMonitorPanel)
+                .expect("the monitor entry")
+                .shortcut
+        })
+    };
+    assert_eq!(shortcut(cx), None, "nothing is bound by default");
+    let label = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut keymap = Keymap::defaults(Platform::current());
+            keymap
+                .set("monitor.toggle_panel", "ctrl-alt-m")
+                .expect("a free combination");
+            view.use_saved_preferences_for_test(
+                &shellune_storage::Preferences {
+                    keymap: Some(keymap.to_preferences(None)),
+                    ..Default::default()
+                },
+                cx,
+            );
+            view.keymap().label("monitor.toggle_panel")
+        })
+    });
+    assert!(label.is_some());
+    assert_eq!(shortcut(cx), label);
 }
 
 /// The head's "more" menu is walked from the keyboard while the terminal keeps it: the
@@ -242,22 +823,17 @@ async fn the_session_menu_and_its_submenus_answer_the_keyboard(cx: &mut TestAppC
         .update(|_window, app| view.read(app).pane_of(id).cloned())
         .expect("the terminal");
     let before = cx.update(|_window, app| pane.read(app).sent().to_vec());
-    let tools = cx
-        .update(|_window, app| view.read(app).session_more_row_of_for_test(app, "tools"))
-        .expect("the tools row");
-    press_key(cx, "down");
-    let mut guard = 0;
-    while cx.update(|_window, app| view.read(app).session_more_keys_for_test().0) != Some(tools) {
-        press_key(cx, "down");
-        guard += 1;
-        assert!(guard < 20, "Down reaches the Tools row");
-    }
+    let snippets = cx
+        .update(|_window, app| view.read(app).session_more_row_of_for_test(app, "snippets"))
+        .expect("the snippets row");
+    walk_to_submenu(&view, cx, "snippets");
     assert!(
-        cx.debug_bounds("session.more.tools.selected").is_some(),
+        cx.debug_bounds("session.more.snippets_menu.selected")
+            .is_some(),
         "the keyboard's row is drawn as selected"
     );
     press_key(cx, "right");
-    assert_eq!(more_keys(&view, cx), (Some(tools), true));
+    assert_eq!(more_keys(&view, cx), (Some(snippets), true));
     assert!(
         cx.debug_bounds("session.more.bar_snippets.selected")
             .is_some()
@@ -277,20 +853,15 @@ async fn the_session_menu_and_its_submenus_answer_the_keyboard(cx: &mut TestAppC
         cx.update(|_window, app| view.read(app).session_more_open()),
         "Escape closes the submenu first and leaves the menu up"
     );
+    walk_to_submenu(&view, cx, "transfers");
     press_key(cx, "enter");
-    assert_eq!(
-        more_keys(&view, cx),
-        (Some(tools), true),
-        "Enter opens it too"
-    );
-    // The last group contains transfers and the two forwarding commands.
+    assert!(more_keys(&view, cx).1, "Enter opens a submenu too");
     press_key(cx, "end");
     assert!(
         cx.debug_bounds("session.more.global_forwards.selected")
             .is_some()
     );
-    press_key(cx, "up");
-    press_key(cx, "up");
+    press_key(cx, "home");
     assert!(cx.debug_bounds("session.more.transfers.selected").is_some());
     press_key(cx, "enter");
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
@@ -305,52 +876,44 @@ async fn the_session_menu_and_its_submenus_answer_the_keyboard(cx: &mut TestAppC
     );
 }
 
-/// The terminal's right-click menu keeps its everyday commands on top and the less
-/// frequent ones - the trzsz upload and the session log - under "More", which the pointer
-/// and the keyboard open (ADR-6).
+/// The terminal's right-click menu keeps its ways to split in one submenu, which the
+/// pointer and the keyboard open (ADR-1).
 #[gpui::test]
-async fn the_terminal_menu_keeps_its_rare_commands_under_more(cx: &mut TestAppContext) {
+async fn the_terminal_menu_splits_from_its_submenu(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let id = live_remote(cx, &view);
     let pane = cx
         .update(|_window, app| view.read(app).pane_of(id).cloned())
         .expect("the terminal");
-    let open_menu = |cx: &mut VisualTestContext| {
-        let viewport = bounds_of(cx, "terminal.viewport");
-        let inside = point(viewport.origin.x + px(40.0), viewport.origin.y + px(40.0));
-        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
-        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
-        cx.run_until_parked();
-    };
-    open_menu(cx);
+    open_context_menu(cx);
     let menu = bounds_of(cx, "terminal.menu");
     assert_inside_box(
-        bounds_of(cx, "terminal.menu.more"),
+        bounds_of(cx, "terminal.menu.split"),
         menu,
-        "terminal.menu.more",
+        "terminal.menu.split",
     );
-    assert!(cx.debug_bounds("terminal.menu.trzsz_upload").is_none());
-    assert!(cx.debug_bounds("terminal.menu.log_start").is_none());
+    assert!(cx.debug_bounds("terminal.menu.split_right").is_none());
 
-    // The pointer resting on More opens it beside the menu.
-    hover(cx, "terminal.menu.more");
+    // The pointer resting on Split opens it beside the menu.
+    hover(cx, "terminal.menu.split");
     wait_submenu_delay(cx);
-    let sub = bounds_of(cx, "terminal.menu.more.menu");
+    let sub = bounds_of(cx, "terminal.menu.split.menu");
     assert!(
         sub.left() >= menu.right() - px(1.0) || sub.right() <= menu.left() + px(1.0),
         "{sub:?} beside {menu:?}"
     );
     for item in [
-        "terminal.menu.trzsz_upload",
-        "terminal.menu.log_start",
-        "terminal.menu.log_history",
+        "terminal.menu.split_right",
+        "terminal.menu.split_down",
+        "terminal.menu.split_right_with",
+        "terminal.menu.split_down_with",
     ] {
         assert_inside_box(bounds_of(cx, item), sub, item);
     }
     // Moving across the menu's other rows on the way does not close it at once.
-    hover(cx, "terminal.menu.split_down");
-    hover(cx, "terminal.menu.more.menu");
+    hover(cx, "terminal.menu.clear");
+    hover(cx, "terminal.menu.split.menu");
     wait_submenu_delay(cx);
     assert!(
         cx.update(|_window, app| pane.read(app).context_submenu_for_test().0)
@@ -365,23 +928,19 @@ async fn the_terminal_menu_keeps_its_rare_commands_under_more(cx: &mut TestAppCo
     press_key(cx, "escape");
     assert!(!cx.update(|_window, app| pane.read(app).context_menu_open()));
 
-    // From the keyboard: End reaches More, Right opens it with its first row marked,
+    // From the keyboard: End reaches Split, Right opens it with its first row marked,
     // Left comes back.
-    open_menu(cx);
+    open_context_menu(cx);
     press_key(cx, "end");
-    let more = cx.update(|_window, app| pane.read(app).menu_cursor_for_test());
+    let split = cx.update(|_window, app| pane.read(app).menu_cursor_for_test());
     press_key(cx, "right");
     assert_eq!(
         cx.update(|_window, app| pane.read(app).context_submenu_for_test()),
-        (more, true)
+        (split, true)
     );
     assert!(
-        [
-            "terminal.menu.save_note.selected",
-            "terminal.menu.trzsz_upload.selected",
-        ]
-        .iter()
-        .any(|first| cx.debug_bounds(first).is_some()),
+        cx.debug_bounds("terminal.menu.split_right.selected")
+            .is_some(),
         "the submenu's first row is marked"
     );
     press_key(cx, "left");
@@ -390,7 +949,107 @@ async fn the_terminal_menu_keeps_its_rare_commands_under_more(cx: &mut TestAppCo
         (None, false)
     );
     assert!(cx.update(|_window, app| pane.read(app).context_menu_open()));
+
+    // Enter on "choose, below" opens the launcher armed for a split of this pane, with the
+    // keyboard in its search.
+    press_key(cx, "enter");
+    press_key(cx, "end");
+    press_key(cx, "enter");
+    assert!(!cx.update(|_window, app| pane.read(app).context_menu_open()));
+    assert!(cx.update(|_window, app| view.read(app).shell_menu_open()));
+    assert_eq!(armed(&view, cx), Some(SplitAxis::TopBottom));
+    let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+    cx.simulate_input("web");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        sent,
+        "typing goes to the launcher"
+    );
     press_key(cx, "escape");
+}
+
+/// Session actions fit in two levels at 720x480 with the largest text size.
+#[gpui::test]
+async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let first = live_remote(cx, &view);
+    let _second = live_remote_second(cx, &view, first);
+    show_remote_terminal(cx, &view, first);
+    largest_text_size(&view, cx);
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+
+    click(cx, "session.more");
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    let menu = bounds_of(cx, "session.more.menu");
+    assert_fits_inside(menu, viewport, "session.more.menu");
+    let hidden = cx
+        .update(|_window, app| view.read(app).session_bar_hidden_for_test(first, app))
+        .len();
+    let rows = cx
+        .update(|_window, app| view.read(app).session_more_row_count_for_test(app))
+        .expect("the menu is open");
+    assert_eq!(rows, 8 + hidden);
+    for (_, _, items) in SESSION_SUBMENUS {
+        for nested in items {
+            assert!(
+                cx.debug_bounds(nested).is_none(),
+                "{nested} is off the top level"
+            );
+        }
+    }
+    for gone in [
+        "session.more.tools",
+        "session.more.tab",
+        "session.more.duplicate",
+        "session.more.split_right",
+        "terminal.more.copy",
+        "terminal.more.mode",
+    ] {
+        assert!(cx.debug_bounds(gone).is_none(), "{gone} left this menu");
+    }
+    for top in [
+        "session.more.snippets_menu",
+        "session.more.command_history",
+        "session.more.logs",
+        "session.more.batch",
+        "session.more.transfers_menu",
+        "session.more.display",
+        "terminal.more.font",
+        "session.more.close",
+    ] {
+        assert_inside_box(bounds_of(cx, top), menu, top);
+    }
+
+    // The pointer resting on a submenu's row opens it after the delay, beside the menu.
+    hover(cx, "session.more.transfers_menu");
+    assert_eq!(
+        more_keys(&view, cx).0,
+        None,
+        "it waits for the pointer to rest"
+    );
+    wait_submenu_delay(cx);
+    let row = cx
+        .update(|_window, app| {
+            view.read(app)
+                .session_more_row_of_for_test(app, "transfers")
+        })
+        .expect("the transfers row");
+    assert_eq!(more_keys(&view, cx).0, Some(row));
+
+    // A press opens another at once, and a command in it runs and closes the menus.
+    click(cx, "session.more.snippets_menu");
+    assert!(cx.debug_bounds("session.more.bar_snippets").is_some());
+    click(cx, "session.more.transfers_menu");
+    click(cx, "session.more.transfers");
+    assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Transfers)
+    );
 }
 
 /// The "+" launcher has no target switch (ADR-7): a row's icons and Cmd/Ctrl or Alt
@@ -458,11 +1117,11 @@ async fn the_launcher_opens_rows_in_splits_from_their_icons_keys_and_modifiers(
     cx.update(|_window, app| view.update(app, |view, _cx| view.workspace_mut_for_test().disarm()));
     show_remote_terminal(cx, &view, first);
 
-    // Opened for a split from the session's menu, the launcher says so in a chip;
+    // Opened for a split from the right-click menu, the launcher says so in a chip;
     // clearing it opens a new tab instead.
-    click(cx, "session.more");
-    click(cx, "session.more.tools");
-    click(cx, "session.more.split_right_with");
+    open_context_menu(cx);
+    click(cx, "terminal.menu.split");
+    click(cx, "terminal.menu.split_right_with");
     redraw(cx);
     let chip = bounds_of(cx, "launcher.target.chip");
     assert!(

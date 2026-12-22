@@ -308,17 +308,15 @@ async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens
     });
     vcx.run_until_parked();
 
-    // Open a live SSH session and open the Monitor side panel via session.more → tools → monitor.
+    // Open a live SSH session and open the Monitor side panel from the session bar.
     let id = live_remote(vcx, &view);
     show_remote_terminal(vcx, &view, id);
     redraw(vcx);
-    click(vcx, "session.more");
-    click(vcx, "session.more.tools");
     assert!(
-        vcx.debug_bounds("session.more.monitor").is_some(),
-        "SSH session tools submenu shows remote monitor entry when enabled"
+        vcx.debug_bounds("session.monitor").is_some(),
+        "an SSH session's bar has the monitor toggle when enabled"
     );
-    click(vcx, "session.more.monitor");
+    click(vcx, "session.monitor");
     redraw(vcx);
     assert!(
         vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()),
@@ -386,7 +384,7 @@ async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens
 
     // Verify persistence across app restart via PreferencesStore + use_saved_preferences_for_test
     // (under cfg(test), restore_preferences skips ~/.config/shellune), and confirm on a fresh
-    // window that `session.more.monitor` is never drawn in the element tree and zero probes run.
+    // window that `session.monitor` is never drawn in the element tree and zero probes run.
     let written = vcx.update(|_window, app| view.read(app).current_preferences_for_test());
     let pref_store = shellune_storage::PreferencesStore::at(dir.path());
     pref_store.save(&written).expect("save preferences");
@@ -415,9 +413,9 @@ async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens
     show_remote_terminal(rcx, &restarted, restarted_id);
     redraw(rcx);
     click(rcx, "session.more");
-    click(rcx, "session.more.tools");
     assert!(
-        rcx.debug_bounds("session.more.monitor").is_none(),
+        rcx.debug_bounds("session.monitor").is_none()
+            && rcx.debug_bounds("session.more.monitor").is_none(),
         "monitor entry must never be drawn in a session when disabled in settings"
     );
     assert_eq!(

@@ -2082,6 +2082,9 @@ pub struct ShelluneView {
     session_more: Option<(SessionId, gpui::Point<gpui::Pixels>)>,
     /// The row of the head's "more" menu the keyboard is on (ADR-6).
     session_more_cursor: Option<usize>,
+    /// Scroll position of the head's "more" menu, so the keyboard's row can be brought
+    /// into view in a window shorter than the menu.
+    session_more_scroll: gpui::ScrollHandle,
     /// The submenus of the head's "more" menu (ADR-6).
     session_more_submenu: components::SubmenuState,
     /// Where the "more" menu's submenu rows were drawn, by row, which a submenu opens
@@ -2183,8 +2186,6 @@ pub(crate) enum AccentRow {
     Menu,
     /// The swatches in the tab-name dialog.
     Rename,
-    /// The swatches in the session bar's more menu.
-    SessionMore,
 }
 
 impl AccentRow {
@@ -2194,7 +2195,6 @@ impl AccentRow {
         match self {
             Self::Menu => "tab.menu",
             Self::Rename => "tab.rename",
-            Self::SessionMore => "session.more",
         }
     }
 }
@@ -4590,6 +4590,7 @@ impl ShelluneView {
             session_menu: None,
             session_more: None,
             session_more_cursor: None,
+            session_more_scroll: gpui::ScrollHandle::new(),
             session_more_submenu: components::SubmenuState::new(),
             session_more_rows: Rc::default(),
             backup: None,
@@ -8983,14 +8984,6 @@ impl ShelluneView {
                 self.open_block_draft(pane, command, cx);
                 return;
             }
-            terminal::PaneRequest::OpenSnippets => {
-                if self.workspace.layout_mut().focus_session(id) {
-                    self.active = Some(id);
-                    self.stop_inactive_line_senders(cx);
-                }
-                self.open_snippets(false, cx);
-                return;
-            }
             terminal::PaneRequest::SendSelectionToAi(text) => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
@@ -9115,16 +9108,8 @@ impl ShelluneView {
                 self.split_session_pane(id, axis, cx);
                 return;
             }
-            terminal::PaneRequest::LogHistory => {
-                self.open_session_logs(Some(id), cx);
-                return;
-            }
-            terminal::PaneRequest::StartLog => {
-                self.start_session_log(id, cx);
-                return;
-            }
-            terminal::PaneRequest::StopLog => {
-                self.stop_session_log(id, cx);
+            terminal::PaneRequest::SplitWith(axis) => {
+                self.choose_split_of(id, axis, cx);
                 return;
             }
             terminal::PaneRequest::LogEnded(report) => {
@@ -9196,14 +9181,6 @@ impl ShelluneView {
                 {
                     self.record_platform(host, platform, cx);
                 }
-                return;
-            }
-            terminal::PaneRequest::OpenCustomHighlights => {
-                self.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx);
-                return;
-            }
-            terminal::PaneRequest::OpenCommandHistory => {
-                self.open_command_history_modal(cx);
                 return;
             }
             terminal::PaneRequest::RecordCommandHistory {
@@ -23219,7 +23196,7 @@ impl ShelluneView {
                     components::toggle_icon_button(Icon::More, self.launcher_more_open, metrics)
                         .id("launcher.more")
                         .debug_selector(|| "launcher.more".to_owned())
-                        .tooltip(components::tooltip(redesign.more_submenu))
+                        .tooltip(components::tooltip(redesign.launcher_more))
                         .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
                             window.prevent_default();
                         })
@@ -24115,51 +24092,6 @@ impl ShelluneView {
                     FileSource::Remote,
                 ))
         });
-        // A narrow window shows one source at a time, but never forgets the other one:
-        // beside the switch, the line names the folder the hidden side is showing. A
-        // window that gets narrower and wider again therefore keeps both paths and the
-        // side that was chosen, instead of starting over on the remote one (R6).
-        let other_side = (!wide).then(|| {
-            let hidden = match shown {
-                FileSource::Local => FileSource::Remote,
-                FileSource::Remote => FileSource::Local,
-            };
-            let label = self
-                .files
-                .browser_in(id, hidden)
-                .map(|browser| {
-                    let path = browser
-                        .path()
-                        .map(|path| display_path(hidden, path))
-                        .unwrap_or_else(|| strings.files_unknown_path.to_owned());
-                    format!("{} · {}: {path}", strings.files_other_side, browser.host())
-                })
-                .unwrap_or_else(|| strings.files_other_side.to_owned());
-            let full = label.clone();
-            let hover = theme::swatch(palette::SURFACE_HOVER);
-            div().flex().flex_1().justify_end().min_w_0().child(
-                div()
-                    .id("files.other")
-                    .truncate()
-                    .px(metrics.scale(spacing::HAIRLINE))
-                    .py(px(components::HAIRLINE_WIDTH))
-                    .rounded(px(radius::SMALL))
-                    .cursor_pointer()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .hover(move |style| {
-                        style
-                            .bg(hover)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    })
-                    .debug_selector(|| "files.other".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(full)))
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_show(id, hidden, cx);
-                    }))
-                    .child(SharedString::from(label)),
-            )
-        });
         // Manual single/dual-pane toggle so users can switch layouts at any docked/focused width (R9).
         let layout_toggle = {
             let zh = self.workspace.locale() == Locale::Chinese;
@@ -24186,7 +24118,6 @@ impl ShelluneView {
                 .bg(theme::swatch(palette::CHROME))
                 .debug_selector(|| "files.toolbar".to_owned())
                 .children(switch)
-                .children(other_side)
                 .child(div().flex_1())
                 .child(layout_toggle)
                 .when(self.files_dock_capable(), |toolbar| {

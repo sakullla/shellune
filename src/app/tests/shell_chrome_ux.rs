@@ -290,8 +290,10 @@ async fn the_session_menu_is_drawn_over_the_toasts(cx: &mut TestAppContext) {
     click(cx, "session.more");
     let toasts = bounds_of(cx, "toasts");
     let rows = [
-        "session.more.tab",
-        "session.more.tools",
+        "session.more.snippets_menu",
+        "session.more.logs",
+        "session.more.transfers_menu",
+        "session.more.display",
         "session.more.close",
     ];
     assert!(
@@ -309,8 +311,10 @@ async fn the_session_menu_is_drawn_over_the_toasts(cx: &mut TestAppContext) {
             continue;
         }
         let wanted = match row {
-            "session.more.tab" => "tab",
-            "session.more.tools" => "tools",
+            "session.more.snippets_menu" => "snippets",
+            "session.more.logs" => "logs",
+            "session.more.transfers_menu" => "transfers",
+            "session.more.display" => "display",
             _ => continue,
         };
         click(cx, row);
@@ -319,7 +323,7 @@ async fn the_session_menu_is_drawn_over_the_toasts(cx: &mut TestAppContext) {
             cx.update(|_window, app| view.read(app).session_more_row_of_for_test(app, wanted));
         assert_eq!(open, expected, "the press on {row} opened its submenu");
     }
-    click(cx, "session.more.tools");
+    click(cx, "session.more.transfers_menu");
     click(cx, "session.more.transfers");
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
     assert_eq!(
@@ -361,8 +365,8 @@ async fn escape_closes_the_session_submenu_before_the_telnet_question(cx: &mut T
     show_remote_terminal(cx, &view, id);
 
     click(cx, "session.more");
-    click(cx, "session.more.tools");
-    assert!(cx.debug_bounds("session.more.tools.menu").is_some());
+    click(cx, "session.more.logs");
+    assert!(cx.debug_bounds("session.more.logs.menu").is_some());
     cx.update(|_window, app| {
         view.update(app, |view, cx| view.connect_saved_connection(telnet_id, cx));
     });
@@ -377,7 +381,7 @@ async fn escape_closes_the_session_submenu_before_the_telnet_question(cx: &mut T
         "and the menu is still open over it"
     );
     let open = cx.update(|_window, app| view.read(app).session_more_keys_for_test().1);
-    assert!(open.is_some(), "with its Tools submenu");
+    assert!(open.is_some(), "with its log submenu");
 
     press_key(cx, "escape");
     assert_eq!(
@@ -1829,11 +1833,9 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     show_remote_terminal(vcx, &view, id);
     redraw(vcx);
 
-    // Open Monitor via session.more → Tools → Monitor. It has its own header: no AI/Notes
+    // Open Monitor from the bar. It has its own header: no AI/Notes
     // segments, no full screen, the SSH host as its target (R1).
-    click(vcx, "session.more");
-    click(vcx, "session.more.tools");
-    click(vcx, "session.more.monitor");
+    click(vcx, "session.monitor");
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
     assert!(vcx.debug_bounds("monitor.side_panel").is_some());
@@ -2110,9 +2112,7 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
     redraw(vcx);
 
     // Open Monitor on id_a.
-    click(vcx, "session.more");
-    click(vcx, "session.more.tools");
-    click(vcx, "session.more.monitor");
+    click(vcx, "session.monitor");
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
 
@@ -2165,7 +2165,7 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
         "switching back to SSH tab A must restore tab A's filter text"
     );
 
-    // Close Monitor, stay on id_a, and trigger MoreAction::Monitor targeting non-active id_b:
+    // Close Monitor, stay on id_a, and trigger the menu's Monitor targeting non-active id_b:
     // it must activate id_b, open Monitor, and sync id_b's filter text.
     click(vcx, "monitor.side.close");
     redraw(vcx);
@@ -2179,7 +2179,7 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
     assert_eq!(
         vcx.update(|_window, app| view.read(app).active_session()),
         Some(id_b),
-        "MoreAction::Monitor on a non-active SSH session must activate that session"
+        "the menu's Monitor on a non-active SSH session must activate that session"
     );
     assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
     assert_eq!(
@@ -2213,7 +2213,7 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
 
     // Opening a Tool overlay (Transfers) hides Monitor and stops polling; Escape restores Monitor.
     click(vcx, "session.more");
-    click(vcx, "session.more.tools");
+    click(vcx, "session.more.transfers_menu");
     click(vcx, "session.more.transfers");
     redraw(vcx);
     assert!(!vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));

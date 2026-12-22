@@ -34,7 +34,7 @@ locale_table! {
         history_cleared: "Local command history cleared", "已清空本机命令历史";
         history_hints: "Enter inserts into input line · Shift+Enter runs · ↑↓ select · Esc close", "Enter 仅填入输入行 · Shift+Enter 立即执行 · ↑↓ 选择 · Esc 关闭";
         history_local_shell: "Local shell", "本地终端";
-        history_open_menu: "Command History…", "跨会话命令历史…";
+        history_open_menu: "Command history…", "命令历史…";
         history_no_terminal: "Open a live terminal to insert or run a command.", "请先打开活动终端后再填入或执行命令。";
         history_read_problem: "Could not load command-history.json ({reason}). Existing file is preserved read-only and changes stay in memory only.", "无法读取 command-history.json（{reason}）。磁盘原文件将保持只读不覆盖，新记录和清空仅留在内存中。";
         history_retry_read: "Retry reading", "重新读取";

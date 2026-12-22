@@ -390,6 +390,38 @@ impl ShelluneView {
         self.checkpoint_layout();
     }
 
+    /// Asks what opens beside the pane of session `id`, in the launcher armed for a split
+    /// along `axis`. The pane is focused first, so the split is that pane's.
+    ///
+    /// The request comes from the pane without a window, so the launcher, which takes the
+    /// keyboard, opens once the window is free.
+    pub(super) fn choose_split_of(
+        &mut self,
+        id: SessionId,
+        axis: SplitAxis,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.window_handle else {
+            return;
+        };
+        let target = match axis {
+            SplitAxis::LeftRight => super::LauncherTarget::SplitRight,
+            SplitAxis::TopBottom => super::LauncherTarget::SplitDown,
+        };
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_root, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if view.workspace.layout_mut().focus_session(id) {
+                        view.active = Some(id);
+                        view.stop_inactive_line_senders(cx);
+                    }
+                    view.open_launcher_for(target, window, cx);
+                });
+            });
+        });
+    }
+
     pub(super) fn split_session_pane(
         &mut self,
         id: SessionId,
@@ -839,6 +871,39 @@ impl ShelluneView {
 
     /// Detaches one pane from a multi-pane tab into a new independent tab without
     /// disconnecting its session (R9).
+    /// The pane the menu of tab `tab` detaches: the one with the keyboard when the tab is
+    /// on screen, otherwise the one the tab is known by. `None` for a tab of one pane,
+    /// which already is a tab of its own.
+    pub(super) fn detachable_pane(&self, tab: TabId) -> Option<PaneId> {
+        fn first_leaf(node: &Node) -> PaneId {
+            match node {
+                Node::Leaf(leaf) => leaf.id(),
+                Node::Split { first, .. } => first_leaf(first),
+            }
+        }
+        let layout = self.workspace.layout();
+        let index = layout.tabs().iter().position(|entry| entry.id() == tab)?;
+        let entry = &layout.tabs()[index];
+        if entry.pane_count() < 2 {
+            return None;
+        }
+        if layout.active_tab_id() == Some(tab)
+            && let Some(pane) = layout.active_pane()
+        {
+            return Some(pane);
+        }
+        layout
+            .anchor_of(index)
+            .and_then(|anchor| {
+                layout
+                    .leaves()
+                    .into_iter()
+                    .find(|leaf| leaf.session() == Some(anchor))
+                    .map(|leaf| leaf.id())
+            })
+            .or_else(|| Some(first_leaf(entry.root())))
+    }
+
     pub(super) fn detach_pane_to_tab(
         &mut self,
         pane: PaneId,

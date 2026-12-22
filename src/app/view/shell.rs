@@ -103,6 +103,8 @@ pub enum BarControl {
     Files,
     /// The shared AI and notes panel.
     Sidebar,
+    /// The monitor panel of an SSH session or a local terminal.
+    Monitor,
 }
 
 /// The session's half of the bar, before it is handed to the bar that draws it.
@@ -709,7 +711,7 @@ impl ShelluneView {
     /// tools, as in an editor's status line. The left half is where it is - the
     /// target, and the state when it is news; the right half is what it does - the
     /// reconnect, the save or the close that is waiting, files, the AI/Notes sidebar
-    /// toggle, and the menu, which also holds splitting and Monitor. A Close shows here
+    /// toggle, the monitor toggle, and the menu (ADR-1). A Close shows here
     /// only once the session ended for good; otherwise the tab closes the session.
     pub(super) fn session_bar_parts(&self, cx: &mut Context<Self>) -> Option<SessionBarParts> {
         let id = self.bar_session()?;
@@ -981,6 +983,27 @@ impl ShelluneView {
                     .into_any_element(),
             );
         }
+        if kinds.contains(&BarControl::Monitor) {
+            let monitor = copy::monitor_ux::monitor_ux_for(self.workspace.locale());
+            let tooltip = match self.keymap.label("monitor.toggle_panel") {
+                Some(shortcut) => format!("{} ({shortcut})", monitor.panel_title),
+                None => monitor.panel_title.to_owned(),
+            };
+            right.push(
+                self.bar_icon(
+                    "session.monitor",
+                    Icon::Monitor,
+                    tooltip,
+                    self.monitor_side_panel_drawn(),
+                )
+                .size(metrics.hit_target())
+                .flex_none()
+                .on_click(cx.listener(move |view, _event, window, cx| {
+                    view.toggle_session_monitor(id, window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
         debug_assert_eq!(
             right.len(),
             kinds.len(),
@@ -1021,7 +1044,7 @@ impl ShelluneView {
     }
 
     /// The name and icon of the bar's sidebar toggle, which opens AI and Notes only;
-    /// Monitor is opened from the Tools menu, the palette or its shortcut (R1).
+    /// Monitor has its own toggle beside it (ADR-1).
     pub(super) fn session_sidebar_label(&self) -> (&'static str, Icon) {
         let locale = self.workspace.locale();
         match (self.ai_enabled, self.notes_enabled) {
@@ -1073,6 +1096,25 @@ impl ShelluneView {
         }
     }
 
+    /// Opens or closes the monitor of session `id`, from the bar or, when the bar has no
+    /// room for it, from the session's menu.
+    pub(super) fn toggle_session_monitor(
+        &mut self,
+        id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active == Some(id) {
+            self.toggle_side_panel_tab(super::SessionSidePanel::Monitor, cx);
+        } else {
+            let _ = self.workspace.layout_mut().focus_session(id);
+            self.activate_in(id, window, cx);
+            if self.active == Some(id) {
+                self.open_monitor_panel(cx);
+            }
+        }
+    }
+
     /// The session the bar under the terminal speaks for.
     pub(super) fn bar_session(&self) -> Option<SessionId> {
         if self.workspace.layout().active_tab().is_some() {
@@ -1112,9 +1154,12 @@ impl ShelluneView {
         if browsable {
             controls.push(BarControl::Files);
         }
-        // The sidebar toggle stands for AI and Notes only; Monitor lives in Tools (R1).
+        // The last ones give way first on a narrow bar: Monitor, AI/Notes, then files.
         if self.ai_enabled || self.notes_enabled {
             controls.push(BarControl::Sidebar);
+        }
+        if self.monitor_available_for(id) {
+            controls.push(BarControl::Monitor);
         }
         controls
     }
@@ -1149,6 +1194,7 @@ impl ShelluneView {
                 BarControl::Close => "session.close",
                 BarControl::Files => "session.files",
                 BarControl::Sidebar => "session.sidebar",
+                BarControl::Monitor => "session.monitor",
             })
             .collect()
     }

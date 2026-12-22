@@ -617,9 +617,6 @@ pub struct Strings {
     pub files_empty: &'static str,
     /// Next step under the empty-directory line.
     pub files_empty_hint: &'static str,
-    /// Names the folder the other side of the file view is showing while one side is
-    /// hidden (a narrow window).
-    pub files_other_side: &'static str,
     /// Shown while no path is known yet.
     pub files_unknown_path: &'static str,
     /// Shown when a directory could not be read.
@@ -1665,7 +1662,6 @@ pub static ENGLISH: Strings = Strings {
     files_loading: "Reading the directory…",
     files_empty: "This directory is empty.",
     files_empty_hint: "Drag a file from the other side to copy it here, or use New folder above.",
-    files_other_side: "Other side",
     files_unknown_path: "Waiting for the server",
     files_failed: "The directory could not be read",
     files_terminal_note: "The terminal keeps running. Only this source is affected.",
@@ -2315,7 +2311,6 @@ pub static CHINESE: Strings = Strings {
     files_loading: "正在读取目录…",
     files_empty: "这个目录是空的。",
     files_empty_hint: "从另一侧把文件拖过来即可复制到这里，或使用上面的新建文件夹。",
-    files_other_side: "另一侧",
     files_unknown_path: "等待服务器返回",
     files_failed: "无法读取这个目录",
     files_terminal_note: "终端仍在运行，只有这个来源受影响。",
@@ -10313,7 +10308,7 @@ locale_table! {
         plain: "Readable text", "可读文本";
         raw: "Raw output", "原始输出";
         privacy: "Only output received after you start is saved. Echoed text may contain secrets. Raw output includes control sequences.", "只记录开始后收到的输出。回显内容可能包含敏感信息。原始输出保留控制序列。";
-        empty: "No recordings. Right-click a terminal and choose More → Start session log.", "暂无记录。在终端中右键选择「更多 → 开始记录」。";
+        empty: "No recordings. In a terminal, choose ⋯ → Session log → Start session log.", "暂无记录。在终端底栏选择「⋯ → 会话记录 → 开始记录」。";
         no_match: "No matching session logs", "没有匹配的会话记录";
         saved: "Saved", "已保存";
         unfinished: "Unfinished", "未完成";
@@ -10329,8 +10324,8 @@ locale_table! {
         next: "Next", "下一页";
         back: "Back to logs", "返回列表";
         no_output: "No readable output on this page", "此页没有可读输出";
-        retry: "Check the folder in More → Session logs → Recording options.", "请在「更多 → 会话记录 → 记录选项」检查保存文件夹。";
-        after: "Find it under More → Session logs.", "可在「更多 → 会话记录」中查看。";
+        retry: "Check the folder in ⋯ → Session log → View logs → Recording options.", "请在「⋯ → 会话记录 → 查看记录 → 记录选项」检查保存文件夹。";
+        after: "Find it under ⋯ → Session log → View logs.", "可在「⋯ → 会话记录 → 查看记录」中查看。";
     }
 }
 

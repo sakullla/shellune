@@ -1820,6 +1820,16 @@ pub fn menu_shortcut(label: impl Into<SharedString>, metrics: Metrics) -> Div {
         .child(label.into())
 }
 
+/// The check at the far end of a [`menu_entry`] whose setting is on.
+pub fn menu_check(metrics: Metrics) -> Div {
+    div()
+        .flex_none()
+        .pl(metrics.scale(spacing::BASE))
+        .text_size(metrics.caption_size())
+        .text_color(theme::swatch(palette::TEXT_MUTED))
+        .child("\u{2713}")
+}
+
 /// The small heading over one group of a [`menu_card`]'s entries.
 pub fn menu_section(label: impl Into<SharedString>, metrics: Metrics) -> Div {
     div()

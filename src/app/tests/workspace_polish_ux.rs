@@ -70,7 +70,12 @@ async fn the_session_bar_controls_share_one_height(cx: &mut TestAppContext) {
         cx.run_until_parked();
         redraw(cx);
         let target = cx.update(|_window, app| view.read(app).metrics_for_test().hit_target());
-        for selector in ["session.status", "session.sidebar", "session.more"] {
+        for selector in [
+            "session.status",
+            "session.sidebar",
+            "session.monitor",
+            "session.more",
+        ] {
             let height = bounds_of(cx, selector).size.height;
             assert!(
                 (height - target).abs() < px(0.5),
@@ -211,8 +216,8 @@ async fn the_side_panel_divider_and_its_bounds_scale_with_the_text(cx: &mut Test
     );
 }
 
-/// The session's "more" menu and its Tools submenu name the bound shortcut beside a
-/// command, as the terminal's context menu does (R5).
+/// The session's "more" menu and the right-click menu's Split submenu name the bound
+/// shortcut beside a command (R5).
 #[gpui::test]
 async fn the_session_more_menu_shows_bound_shortcuts(cx: &mut TestAppContext) {
     let Some((view, cx)) = split_local_shell(cx, SplitAxis::LeftRight) else {
@@ -236,23 +241,34 @@ async fn the_session_more_menu_shows_bound_shortcuts(cx: &mut TestAppContext) {
         );
     }
 
-    click(cx, "session.more.tools");
-    let split_key = cx.update(|_window, app| {
+    let history_key = cx.update(|_window, app| {
         view.read(app)
-            .session_more_shortcut_for_test("session.more.split_right")
+            .session_more_shortcut_for_test("session.more.command_history")
     });
     assert_eq!(
-        split_key,
-        cx.update(|_window, app| view.read(app).keymap().label("pane.split-right"))
+        history_key,
+        cx.update(|_window, app| view.read(app).keymap().label("history.open"))
     );
+    assert_eq!(
+        cx.debug_bounds("session.more.command_history.shortcut")
+            .is_some(),
+        history_key.is_some(),
+        "the row draws a shortcut exactly when one is bound"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    right_click(cx, "terminal.viewport");
+    click(cx, "terminal.menu.split");
+    let split_key = cx.update(|_window, app| view.read(app).keymap().label("pane.split-right"));
     assert!(split_key.is_some(), "splitting right has a default binding");
     assert_stays_inside_box(
-        bounds_of(cx, "session.more.split_right.shortcut"),
-        bounds_of(cx, "session.more.split_right"),
+        bounds_of(cx, "terminal.menu.split_right.shortcut"),
+        bounds_of(cx, "terminal.menu.split_right"),
         "the split shortcut",
     );
     assert!(
-        cx.debug_bounds("session.more.split_right_with.shortcut")
+        cx.debug_bounds("terminal.menu.split_right_with.shortcut")
             .is_none(),
         "a command with no binding draws no shortcut"
     );

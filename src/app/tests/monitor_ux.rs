@@ -52,10 +52,8 @@ fn local_tab(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Sessio
     id
 }
 
-fn open_monitor_from_tools(vcx: &mut VisualTestContext) {
-    click(vcx, "session.more");
-    click(vcx, "session.more.tools");
-    click(vcx, "session.more.monitor");
+fn toggle_monitor_from_bar(vcx: &mut VisualTestContext) {
+    click(vcx, "session.monitor");
     redraw(vcx);
 }
 
@@ -150,9 +148,9 @@ async fn monitor_is_a_tools_entry_for_ssh_and_local_tabs_only(cx: &mut TestAppCo
     vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
     vcx.run_until_parked();
 
-    // SSH tab: Tools → Monitor opens it with the host as its target; repeating closes it.
-    assert!(vcx.update(|_window, app| view.read(app).session_more_tools_has_monitor_for_test(ssh)));
-    open_monitor_from_tools(vcx);
+    // SSH tab: the bar's toggle opens it with the host as its target; repeating closes it.
+    assert!(vcx.update(|_window, app| view.read(app).session_bar_has_monitor_for_test(ssh, app)));
+    toggle_monitor_from_bar(vcx);
     assert!(monitor_open(vcx, &view));
     assert!(vcx.debug_bounds("monitor.header").is_some());
     assert!(vcx.debug_bounds("monitor.header.target").is_some());
@@ -160,23 +158,22 @@ async fn monitor_is_a_tools_entry_for_ssh_and_local_tabs_only(cx: &mut TestAppCo
         vcx.update(|_window, app| view.read(app).monitor_source_kind_for_test(ssh)),
         Some(crate::app::monitor::MonitorSourceKind::Ssh)
     );
-    open_monitor_from_tools(vcx);
+    toggle_monitor_from_bar(vcx);
     assert!(
         !monitor_open(vcx, &view),
-        "the Tools entry toggles the panel"
+        "the bar's button toggles the panel"
     );
 
     // Local tab: the same entry monitors this machine.
     let local = local_tab(vcx, &view);
-    assert!(vcx.update(|_window, app| {
-        view.read(app)
-            .session_more_tools_has_monitor_for_test(local)
-    }));
+    assert!(
+        vcx.update(|_window, app| { view.read(app).session_bar_has_monitor_for_test(local, app) })
+    );
     assert_eq!(
         vcx.update(|_window, app| view.read(app).monitor_source_kind_for_test(local)),
         Some(crate::app::monitor::MonitorSourceKind::Local)
     );
-    open_monitor_from_tools(vcx);
+    toggle_monitor_from_bar(vcx);
     assert!(monitor_open(vcx, &view));
     click(vcx, "monitor.side.close");
     assert!(!monitor_open(vcx, &view));
@@ -190,10 +187,11 @@ async fn monitor_is_a_tools_entry_for_ssh_and_local_tabs_only(cx: &mut TestAppCo
         vcx.update(|_window, app| view.read(app).monitor_source_kind_for_test(serial)),
         None
     );
-    assert!(!vcx.update(|_window, app| {
-        view.read(app)
-            .session_more_tools_has_monitor_for_test(serial)
-    }));
+    assert!(
+        !vcx.update(|_window, app| {
+            view.read(app).session_bar_has_monitor_for_test(serial, app)
+        })
+    );
     assert!(!vcx.update(|_window, app| view.read(app).monitor_available_for_active_for_test()));
     vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
     vcx.run_until_parked();
@@ -284,7 +282,7 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
     click(vcx, "ai.side.switch_notes");
     redraw(vcx);
     assert!(notes_open(vcx));
-    open_monitor_from_tools(vcx);
+    toggle_monitor_from_bar(vcx);
     assert!(monitor_open(vcx, &view));
     assert!(!notes_open(vcx));
     click(vcx, "session.sidebar");
@@ -296,8 +294,8 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
     assert!(!monitor_open(vcx, &view));
 }
 
-/// With AI and Notes both off, the bar has no sidebar toggle even though Monitor is
-/// available from Tools (R1).
+/// With AI and Notes both off, the bar has no sidebar toggle even though Monitor stays
+/// on the bar (R1).
 #[gpui::test]
 async fn the_sidebar_toggle_is_absent_without_ai_and_notes(cx: &mut TestAppContext) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
@@ -310,8 +308,8 @@ async fn the_sidebar_toggle_is_absent_without_ai_and_notes(cx: &mut TestAppConte
     let id = live_remote(vcx, &view);
     redraw(vcx);
     assert!(vcx.debug_bounds("session.sidebar").is_none());
-    assert!(vcx.update(|_window, app| view.read(app).session_more_tools_has_monitor_for_test(id)));
-    open_monitor_from_tools(vcx);
+    assert!(vcx.update(|_window, app| view.read(app).session_bar_has_monitor_for_test(id, app)));
+    toggle_monitor_from_bar(vcx);
     assert!(monitor_open(vcx, &view));
 }
 
@@ -324,7 +322,7 @@ async fn local_process_actions_confirm_name_the_target_and_warn_on_shellune(
 ) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
     let id = local_tab(vcx, &view);
-    open_monitor_from_tools(vcx);
+    toggle_monitor_from_bar(vcx);
     assert!(monitor_open(vcx, &view));
     click(vcx, "monitor.tab.processes");
 
@@ -444,7 +442,7 @@ async fn local_process_actions_confirm_name_the_target_and_warn_on_shellune(
 async fn local_containers_have_no_sudo_and_explain_a_missing_engine(cx: &mut TestAppContext) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
     let id = local_tab(vcx, &view);
-    open_monitor_from_tools(vcx);
+    toggle_monitor_from_bar(vcx);
     click(vcx, "monitor.tab.containers");
     redraw(vcx);
     assert!(vcx.debug_bounds("monitor.containers.engine.auto").is_some());
@@ -542,7 +540,7 @@ async fn local_polling_follows_the_window_panel_and_switch(cx: &mut TestAppConte
     let timer = |vcx: &mut VisualTestContext| {
         vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test())
     };
-    open_monitor_from_tools(vcx);
+    toggle_monitor_from_bar(vcx);
     assert!(probes(vcx) >= 1, "opening samples at once");
     assert_eq!(timer(vcx), Some(id));
 
@@ -579,7 +577,7 @@ async fn local_polling_follows_the_window_panel_and_switch(cx: &mut TestAppConte
         view.update(app, |v, cx| v.monitor_dispatch_probe_for_test(id, cx));
     });
     assert_eq!(probes(vcx), before);
-    assert!(!vcx.update(|_window, app| view.read(app).session_more_tools_has_monitor_for_test(id)));
+    assert!(!vcx.update(|_window, app| view.read(app).session_bar_has_monitor_for_test(id, app)));
 }
 
 /// The header says what is watched, its state and when it last updated; a stopped
@@ -589,7 +587,7 @@ async fn local_polling_follows_the_window_panel_and_switch(cx: &mut TestAppConte
 async fn the_panel_reports_state_caps_lists_and_keeps_the_selection(cx: &mut TestAppContext) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::Chinese, Zoom::Regular);
     let id = local_tab(vcx, &view);
-    open_monitor_from_tools(vcx);
+    toggle_monitor_from_bar(vcx);
     assert!(
         vcx.debug_bounds("monitor.placeholder").is_some(),
         "first load shows placeholders"

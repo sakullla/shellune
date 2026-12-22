@@ -684,11 +684,11 @@ async fn every_filter_combines_with_the_search_query(cx: &mut TestAppContext) {
     );
 }
 
-/// The bar under a terminal is 28 high and keeps files, split, search and the session's
-/// menu on its line; the grid size, the presentation, copy and the font size are in that
-/// menu, where they still work, and the bar fits 720x480 at 115% (ADR-7).
+/// The bar under a terminal is 28 high and keeps files, AI/Notes, monitor and the
+/// session's menu on its line, with no search button; the presentation and the font size
+/// are in that menu, where they still work, and the bar fits 720x480 at 115% (ADR-1).
 #[gpui::test]
-async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in_the_menu(
+async fn the_terminal_bar_keeps_files_sidebar_monitor_and_more_and_its_tools_are_in_the_menu(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view(cx);
@@ -711,10 +711,11 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
         "terminal.font.reset",
         "terminal.font.increase",
         "terminal.more",
+        "terminal.search",
     ] {
         assert!(
             cx.debug_bounds(gone).is_none(),
-            "{gone} is in the menu, not on the bar"
+            "{gone} is in a menu, not on the bar"
         );
     }
     assert_bar_controls_inside(cx, &drawn_bar_controls(true));
@@ -725,12 +726,12 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
         );
     }
     let side_panel_btn = bounds_of(cx, "session.sidebar");
-    let search = bounds_of(cx, "terminal.search");
+    let monitor = bounds_of(cx, "session.monitor");
     let more = bounds_of(cx, "session.more");
     assert!(
-        side_panel_btn.right() <= search.left() + px(0.5)
-            && search.right() <= more.left() + px(0.5),
-        "the bar reads sidebar, search, more: {side_panel_btn:?} {search:?} {more:?}"
+        side_panel_btn.right() <= monitor.left() + px(0.5)
+            && monitor.right() <= more.left() + px(0.5),
+        "the bar reads sidebar, monitor, more: {side_panel_btn:?} {monitor:?} {more:?}"
     );
     if let Some(files) = cx.debug_bounds("session.files") {
         assert!(
@@ -739,15 +740,10 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
         );
     }
 
-    // With a selection, the session menu includes Copy alongside display controls.
+    // Copy stays in the right-click menu even with a selection: nothing is in both.
     cx.update(|_, app| pane.update(app, |pane, cx| pane.select_for_test((0, 0), (0, 2), cx)));
     click(cx, "session.more");
-    for entry in TOOL_ENTRIES {
-        assert!(
-            cx.debug_bounds(entry).is_some(),
-            "{entry} is in the session's menu"
-        );
-    }
+    assert!(cx.debug_bounds("terminal.more.copy").is_none());
     let before = cx.update(|_window, app| pane.read(app).font_size());
     click(cx, "terminal.more.font.increase");
     assert!(
@@ -765,7 +761,8 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
         "the reset puts the default size back"
     );
     let mode = cx.update(|_window, app| pane.read(app).presentation());
-    click(cx, "terminal.more.mode");
+    click(cx, "session.more.display");
+    click(cx, "session.more.command_blocks");
     assert_ne!(
         cx.update(|_window, app| pane.read(app).presentation()),
         mode,
@@ -787,7 +784,7 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
         "the bar follows the text size: {bar:?}, floor {bar_floor:?}"
     );
     assert_bar_controls_inside(cx, &drawn_bar_controls(true));
-    assert_pointer_target(cx, "terminal.search");
+    assert_pointer_target(cx, "session.monitor");
     assert_pointer_target(cx, "session.more");
     click(cx, "session.more");
     let viewport = cx.update(|window, _app| window.viewport_size());
@@ -2018,7 +2015,7 @@ async fn window_search_cancels_replaced_scans_and_rejects_disappeared_sources(
     });
     show_remote_terminal(cx, &view, first);
     let sent = sent_bytes(&origin, cx);
-    click(cx, "terminal.search");
+    find_in_terminal(cx);
     click(cx, "terminal.search.window");
     cx.simulate_input("fragment");
     cx.simulate_keystrokes("ctrl-u");
@@ -2101,7 +2098,7 @@ async fn window_search_layout_and_repeated_matches_follow_the_selected_result(
             });
         });
         cx.run_until_parked();
-        click(cx, "terminal.search");
+        find_in_terminal(cx);
         click(cx, "terminal.search.window");
         cx.simulate_input("探针");
         cx.run_until_parked();
