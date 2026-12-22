@@ -114,9 +114,15 @@ pub(crate) struct MetalRenderer {
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
-    path_intermediate_texture: Option<metal::Texture>,
-    path_intermediate_msaa_texture: Option<metal::Texture>,
+    path_textures: path_textures::PathTextures<PathIntermediateTextures>,
     path_sample_count: u32,
+}
+
+/// The window-sized textures a batch of paths is rasterized into before it is copied to the
+/// drawable.
+struct PathIntermediateTextures {
+    resolve: metal::Texture,
+    msaa: Option<metal::Texture>,
 }
 
 #[repr(C)]
@@ -271,8 +277,7 @@ impl MetalRenderer {
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
-            path_intermediate_texture: None,
-            path_intermediate_msaa_texture: None,
+            path_textures: path_textures::PathTextures::default(),
             path_sample_count: PATH_SAMPLE_COUNT,
         }
     }
@@ -306,39 +311,33 @@ impl MetalRenderer {
                 setDrawableSize: size
             ];
         }
-        let device_pixels_size = Size {
-            width: DevicePixels(size.width as i32),
-            height: DevicePixels(size.height as i32),
-        };
-        self.update_path_intermediate_textures(device_pixels_size);
+        self.path_textures
+            .resized((size.width as i32, size.height as i32));
     }
 
-    fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
-        // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
-        // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
-        // https://github.com/zed-industries/zed/issues/36229
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            self.path_intermediate_texture = None;
-            self.path_intermediate_msaa_texture = None;
-            return;
-        }
-
-        let texture_descriptor = metal::TextureDescriptor::new();
-        texture_descriptor.set_width(size.width.0 as u64);
-        texture_descriptor.set_height(size.height.0 as u64);
-        texture_descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
-        texture_descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        self.path_intermediate_texture = Some(self.device.new_texture(&texture_descriptor));
-
-        if self.path_sample_count > 1 {
-            let mut msaa_descriptor = texture_descriptor;
-            msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
-            msaa_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-            msaa_descriptor.set_sample_count(self.path_sample_count as _);
-            self.path_intermediate_msaa_texture = Some(self.device.new_texture(&msaa_descriptor));
-        } else {
-            self.path_intermediate_msaa_texture = None;
+    /// Creates the path textures if this frame needs them and releases them once they have been
+    /// idle. Must run before the frame is encoded, so that a missing texture is never mistaken
+    /// for a full instance buffer.
+    ///
+    /// Releasing here is safe while earlier frames are still on the GPU: command buffers come
+    /// from `new_command_buffer` (`-[MTLCommandQueue commandBuffer]`), which retains every
+    /// resource encoded into it until it completes. Dropping our reference only frees the
+    /// memory after the last such command buffer is done.
+    fn prepare_path_textures(&mut self, scene: &Scene, viewport_size: Size<DevicePixels>) {
+        let device = &self.device;
+        let sample_count = self.path_sample_count;
+        let newly_failed = self.path_textures.begin_frame(
+            (viewport_size.width.0, viewport_size.height.0),
+            !scene.paths.is_empty(),
+            |(width, height)| {
+                create_path_intermediate_textures(device, width as u64, height as u64, sample_count)
+            },
+        );
+        if newly_failed {
+            log::error!(
+                "failed to create path textures of size {:?}; drawing without paths",
+                viewport_size
+            );
         }
     }
 
@@ -366,6 +365,8 @@ impl MetalRenderer {
             );
             return;
         };
+
+        self.prepare_path_textures(scene, viewport_size);
 
         loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
@@ -455,10 +456,16 @@ impl MetalRenderer {
                     command_encoder,
                 ),
                 PrimitiveBatch::Paths(paths) => {
+                    // Without textures the paths are left out of this frame. Reporting a failure
+                    // instead would grow the instance buffer, which cannot help.
+                    let Some(textures) = self.path_textures.get() else {
+                        continue;
+                    };
                     command_encoder.end_encoding();
 
                     let did_draw = self.draw_paths_to_intermediate(
                         paths,
+                        textures,
                         instance_buffer,
                         &mut instance_offset,
                         viewport_size,
@@ -477,6 +484,7 @@ impl MetalRenderer {
                     if did_draw {
                         self.draw_paths_from_intermediate(
                             paths,
+                            textures,
                             instance_buffer,
                             &mut instance_offset,
                             viewport_size,
@@ -550,6 +558,7 @@ impl MetalRenderer {
     fn draw_paths_to_intermediate(
         &self,
         paths: &[Path<ScaledPixels>],
+        textures: &PathIntermediateTextures,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport_size: Size<DevicePixels>,
@@ -558,9 +567,6 @@ impl MetalRenderer {
         if paths.is_empty() {
             return true;
         }
-        let Some(intermediate_texture) = &self.path_intermediate_texture else {
-            return false;
-        };
 
         let render_pass_descriptor = metal::RenderPassDescriptor::new();
         let color_attachment = render_pass_descriptor
@@ -570,12 +576,12 @@ impl MetalRenderer {
         color_attachment.set_load_action(metal::MTLLoadAction::Clear);
         color_attachment.set_clear_color(metal::MTLClearColor::new(0., 0., 0., 0.));
 
-        if let Some(msaa_texture) = &self.path_intermediate_msaa_texture {
+        if let Some(msaa_texture) = &textures.msaa {
             color_attachment.set_texture(Some(msaa_texture));
-            color_attachment.set_resolve_texture(Some(intermediate_texture));
+            color_attachment.set_resolve_texture(Some(&textures.resolve));
             color_attachment.set_store_action(metal::MTLStoreAction::MultisampleResolve);
         } else {
-            color_attachment.set_texture(Some(intermediate_texture));
+            color_attachment.set_texture(Some(&textures.resolve));
             color_attachment.set_store_action(metal::MTLStoreAction::Store);
         }
 
@@ -758,6 +764,7 @@ impl MetalRenderer {
     fn draw_paths_from_intermediate(
         &self,
         paths: &[Path<ScaledPixels>],
+        textures: &PathIntermediateTextures,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport_size: Size<DevicePixels>,
@@ -765,10 +772,6 @@ impl MetalRenderer {
     ) -> bool {
         let Some(first_path) = paths.first() else {
             return true;
-        };
-
-        let Some(ref intermediate_texture) = self.path_intermediate_texture else {
-            return false;
         };
 
         command_encoder.set_render_pipeline_state(&self.path_sprites_pipeline_state);
@@ -785,7 +788,7 @@ impl MetalRenderer {
 
         command_encoder.set_fragment_texture(
             SpriteInputIndex::AtlasTexture as u64,
-            Some(intermediate_texture),
+            Some(&textures.resolve),
         );
 
         // When copying paths from the intermediate texture to the drawable,
@@ -1153,6 +1156,244 @@ impl MetalRenderer {
             *instance_offset = next_offset;
         }
         true
+    }
+}
+
+/// Creates both path textures, or neither: the rasterization pipeline has a fixed sample count, so
+/// it cannot draw to the resolve texture alone.
+fn create_path_intermediate_textures(
+    device: &metal::DeviceRef,
+    width: u64,
+    height: u64,
+    sample_count: u32,
+) -> Option<PathIntermediateTextures> {
+    let descriptor = metal::TextureDescriptor::new();
+    descriptor.set_width(width);
+    descriptor.set_height(height);
+    descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
+    descriptor.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+    let resolve = try_new_texture(device, &descriptor)?;
+
+    let msaa = if sample_count > 1 {
+        descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
+        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+        descriptor.set_sample_count(sample_count as _);
+        Some(try_new_texture(device, &descriptor)?)
+    } else {
+        None
+    };
+    Some(PathIntermediateTextures { resolve, msaa })
+}
+
+/// `DeviceRef::new_texture` wraps the returned pointer without checking it, but Metal returns nil
+/// when it cannot allocate the texture.
+fn try_new_texture(
+    device: &metal::DeviceRef,
+    descriptor: &metal::TextureDescriptorRef,
+) -> Option<metal::Texture> {
+    // SAFETY: `newTextureWithDescriptor:` returns nil or a texture we own (+1), which is what
+    // `from_ptr` takes over once nil is ruled out.
+    unsafe {
+        let texture: *mut metal::MTLTexture =
+            msg_send![device, newTextureWithDescriptor: descriptor];
+        (!texture.is_null()).then(|| metal::Texture::from_ptr(texture))
+    }
+}
+
+/// Decides when the window-sized path textures exist. Knows nothing about Metal, and must stay
+/// free of outside references: vendor/README.md ("Path textures on demand") tests this module by
+/// cutting it out of the file, from its `mod` line to the first closing brace in column one.
+mod path_textures {
+    /// Drawn frames without a path after which the textures are released. Long enough that a
+    /// path missing from a few frames does not recreate them, short enough that a window that
+    /// only blinks its cursor gives them back within about half a minute.
+    pub(super) const IDLE_FRAMES: u32 = 60;
+
+    /// Width and height in device pixels.
+    type PixelSize = (i32, i32);
+
+    pub(super) struct PathTextures<T> {
+        held: Option<(PixelSize, T)>,
+        idle_frames: u32,
+        failing: bool,
+    }
+
+    impl<T> Default for PathTextures<T> {
+        fn default() -> Self {
+            Self {
+                held: None,
+                idle_frames: 0,
+                failing: false,
+            }
+        }
+    }
+
+    impl<T> PathTextures<T> {
+        pub(super) fn get(&self) -> Option<&T> {
+            self.held.as_ref().map(|(_, textures)| textures)
+        }
+
+        /// Drops textures of another size. Never creates any.
+        pub(super) fn resized(&mut self, size: PixelSize) {
+            if self.held.as_ref().is_some_and(|(held, _)| *held != size) {
+                self.held = None;
+            }
+        }
+
+        /// Call once per drawn frame, before encoding it. Returns true when creating the textures
+        /// failed and the previous attempt had not, so the caller logs a lasting failure once.
+        pub(super) fn begin_frame(
+            &mut self,
+            size: PixelSize,
+            has_paths: bool,
+            create: impl FnOnce(PixelSize) -> Option<T>,
+        ) -> bool {
+            self.resized(size);
+
+            if !has_paths {
+                self.idle_frames = self.idle_frames.saturating_add(1);
+                if self.idle_frames >= IDLE_FRAMES {
+                    self.held = None;
+                }
+                return false;
+            }
+
+            self.idle_frames = 0;
+            // Creating a zero-sized texture aborts the process, and the size can be 0 before the
+            // first layout. https://github.com/zed-industries/zed/issues/36229
+            if self.held.is_some() || size.0 <= 0 || size.1 <= 0 {
+                return false;
+            }
+            self.held = create(size).map(|textures| (size, textures));
+            let newly_failed = self.held.is_none() && !self.failing;
+            self.failing = self.held.is_none();
+            newly_failed
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{cell::Cell, rc::Rc};
+
+        const SIZE: PixelSize = (800, 600);
+
+        /// Counts creations; the textures it hands out share `alive`, so its strong count tells
+        /// how many are still held.
+        #[derive(Default)]
+        struct Gpu {
+            created: Cell<u32>,
+            alive: Rc<()>,
+            out_of_memory: Cell<bool>,
+        }
+
+        impl Gpu {
+            fn frame(
+                &self,
+                textures: &mut PathTextures<(PixelSize, Rc<()>)>,
+                size: PixelSize,
+                has_paths: bool,
+            ) -> bool {
+                textures.begin_frame(size, has_paths, |size| {
+                    self.created.set(self.created.get() + 1);
+                    (!self.out_of_memory.get()).then(|| (size, self.alive.clone()))
+                })
+            }
+
+            fn alive(&self) -> usize {
+                Rc::strong_count(&self.alive) - 1
+            }
+        }
+
+        #[test]
+        fn frames_without_paths_and_resizes_create_nothing() {
+            let (gpu, mut textures) = (Gpu::default(), PathTextures::default());
+            for width in 1..200 {
+                textures.resized((width, 600));
+                gpu.frame(&mut textures, (width, 600), false);
+            }
+            assert_eq!(gpu.created.get(), 0);
+            assert!(textures.get().is_none());
+        }
+
+        #[test]
+        fn continuous_paths_create_the_textures_once() {
+            let (gpu, mut textures) = (Gpu::default(), PathTextures::default());
+            for _ in 0..IDLE_FRAMES * 3 {
+                assert!(!gpu.frame(&mut textures, SIZE, true));
+                textures.resized(SIZE);
+                assert!(textures.get().is_some());
+            }
+            assert_eq!(gpu.created.get(), 1);
+        }
+
+        #[test]
+        fn a_resize_drops_the_old_size_and_the_next_path_uses_the_new_one() {
+            let (gpu, mut textures) = (Gpu::default(), PathTextures::default());
+            gpu.frame(&mut textures, SIZE, true);
+            textures.resized((1024, 768));
+            assert_eq!(gpu.alive(), 0);
+            assert_eq!(gpu.created.get(), 1);
+            gpu.frame(&mut textures, (1024, 768), true);
+            assert_eq!(textures.get().unwrap().0, (1024, 768));
+            // A frame drawn at a size no resize announced must not use the old textures either.
+            gpu.frame(&mut textures, SIZE, true);
+            assert_eq!(textures.get().unwrap().0, SIZE);
+            assert_eq!(gpu.alive(), 1);
+        }
+
+        #[test]
+        fn a_zero_size_never_creates_and_drops_what_is_held() {
+            let (gpu, mut textures) = (Gpu::default(), PathTextures::default());
+            for size in [(0, 0), (0, 600), (800, 0), (-1, 600)] {
+                assert!(!gpu.frame(&mut textures, size, true));
+                assert!(textures.get().is_none());
+            }
+            assert_eq!(gpu.created.get(), 0);
+            gpu.frame(&mut textures, SIZE, true);
+            textures.resized((0, 0));
+            assert_eq!(gpu.alive(), 0);
+        }
+
+        #[test]
+        fn textures_are_released_only_after_enough_consecutive_idle_frames() {
+            let (gpu, mut textures) = (Gpu::default(), PathTextures::default());
+            gpu.frame(&mut textures, SIZE, true);
+            for _ in 1..IDLE_FRAMES {
+                gpu.frame(&mut textures, SIZE, false);
+            }
+            assert_eq!(gpu.alive(), 1);
+            // One path starts the count again.
+            gpu.frame(&mut textures, SIZE, true);
+            for _ in 1..IDLE_FRAMES {
+                gpu.frame(&mut textures, SIZE, false);
+            }
+            assert_eq!(gpu.alive(), 1);
+            assert_eq!(gpu.created.get(), 1);
+            gpu.frame(&mut textures, SIZE, false);
+            assert_eq!(gpu.alive(), 0);
+
+            gpu.frame(&mut textures, SIZE, true);
+            assert_eq!(gpu.alive(), 1);
+            assert_eq!(gpu.created.get(), 2);
+        }
+
+        #[test]
+        fn a_lasting_failure_is_reported_once_and_recovers() {
+            let (gpu, mut textures) = (Gpu::default(), PathTextures::default());
+            gpu.out_of_memory.set(true);
+            assert!(gpu.frame(&mut textures, SIZE, true));
+            assert!(!gpu.frame(&mut textures, SIZE, true));
+            assert!(textures.get().is_none());
+            assert_eq!(gpu.created.get(), 2, "one attempt per frame");
+
+            gpu.out_of_memory.set(false);
+            assert!(!gpu.frame(&mut textures, SIZE, true));
+            assert!(textures.get().is_some());
+
+            gpu.out_of_memory.set(true);
+            assert!(gpu.frame(&mut textures, (1024, 768), true));
+        }
     }
 }
 

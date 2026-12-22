@@ -20,6 +20,7 @@ re-run the check each one names before accepting the upgrade.
 | Unchanged window title | `src/platform/mac/window.rs` | `set_title` returns early when the title is the one the window already has, so a repeated title does not relayout the title bar and reset the mouse pointer |
 | Cursor readback for tests | `src/window.rs` | `Window::cursor_style_for_test` (test-support only) reads the cursor the drawn frame asks for under the mouse, since test windows are never hovered and never set the platform cursor. Check: the terminal pointer tests in `src/app/tests.rs` |
 | Window button visibility | `src/platform.rs`, `src/window.rs`, `src/platform/mac/window.rs` | `Window::set_window_buttons_hidden` hides or shows the macOS traffic lights so focus mode can give the session the top of the window; a no-op elsewhere. Check: enter and leave focus mode on macOS, the buttons disappear and return |
+| Path textures on demand | `src/platform/mac/metal_renderer.rs` | a macOS window holds the two window-sized path textures only while it draws paths. Check: the extracted module tests under "Path textures on demand" |
 
 ### Frame readback
 
@@ -190,6 +191,51 @@ file through `#[path]` and stand in the few `crate::` types it names
 The Linux build (X11 and Wayland) is checked with `cargo check -p gpui` on Linux. The
 macOS build cannot be checked from Windows or Linux: `gpui_media` generates its
 bindings from the macOS SDK.
+
+### Path textures on demand
+
+Paths are rasterized into a window-sized 4x MSAA texture, resolved into a second
+window-sized texture and copied from there to the drawable. The released macOS renderer
+creates both on every resize and keeps them for the life of the window: 20 bytes per
+device pixel (about 100 MB of texture for a 2560x1920-pixel window), although Shellune
+draws paths only in the monitor's charts.
+
+- `src/platform/mac/metal_renderer.rs`, `update_drawable_size`: a resize creates no
+  path texture; it only drops textures of another size.
+- `prepare_path_textures`, called by `draw` before anything is encoded: a frame with
+  paths creates the textures at the drawable's size unless they exist already (never
+  at size 0, which aborts the process); after 60 consecutive drawn frames without a
+  path both are released. A window that draws nothing releases nothing until it draws
+  again.
+- Releasing does not wait for the GPU. The renderer's command buffers come from
+  `-[MTLCommandQueue commandBuffer]`, which retains the resources encoded into it until
+  it completes. A renderer changed to `commandBufferWithUnretainedReferences` would have
+  to keep the textures alive itself.
+- Missing textures (size 0, or Metal returned nil, which the `metal` crate's
+  `new_texture` does not check) leave the paths out of that frame and are logged once
+  per run of failures. The released code reported them as "scene too large", which
+  doubled the instance buffer up to 256 MiB and dropped the whole frame. A buffer that
+  is really too small still grows as before.
+
+Not changed: texture formats, sample count, shaders, draw order and the pixels drawn;
+the Windows and Linux renderers still create their path textures on resize.
+
+Check after re-applying: when the textures are created and released is decided by the
+`path_textures` module inside `metal_renderer.rs`, which uses no Metal type. `gpui` is
+not a workspace member, so its tests are run by cutting the module out of the file, from
+the repository root:
+
+    mkdir -p target/gpui-path-textures
+    sed -n '/^mod path_textures {$/,/^}$/p' \
+        vendor/gpui/src/platform/mac/metal_renderer.rs \
+        > target/gpui-path-textures/lib.rs
+    rustc --edition 2024 --test -A dead_code \
+        -o target/gpui-path-textures/tests target/gpui-path-textures/lib.rs
+    target/gpui-path-textures/tests
+
+Six tests must run; none means the extraction no longer finds the module. Then build
+on macOS with `cargo build -p shellune`, open the monitor and check that its charts are
+drawn, also after resizing the window and after closing and reopening the panel.
 
 ## `xattr` 0.2.3
 
