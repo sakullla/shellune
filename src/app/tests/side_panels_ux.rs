@@ -2,7 +2,7 @@
 //! state of a note, and the way through all of it from the keyboard (R7, R9).
 
 use super::*;
-use crate::app::notes::{NotesFilter, NotesSort};
+use crate::app::notes::{NoteEditorMode, NotesFilter, NotesSort};
 use shellune_core::{GroupPath, HostId, NoteScope};
 
 /// A window at `window`'s size with a host in a group, a local terminal and four notes:
@@ -528,6 +528,16 @@ fn focus_body(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
     redraw(vcx);
 }
 
+/// Gives the keyboard to the editor's title.
+fn focus_title(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_title_for_test(window, cx);
+        });
+    });
+    redraw(vcx);
+}
+
 fn panel_drawn(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool {
     vcx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test())
 }
@@ -660,6 +670,135 @@ async fn the_leave_question_is_answered_from_the_keyboard(cx: &mut TestAppContex
         if surface == "dialog" {
             stroke(vcx, "escape");
             assert!(!dialog_open(vcx, &view), "then Escape closes the dialog");
+        }
+    }
+}
+
+fn preview_has_keys(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool {
+    vcx.update(|window, app| {
+        view.read(app)
+            .notes_preview_focus_for_test()
+            .is_focused(window)
+    })
+}
+
+fn mode(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Option<NoteEditorMode> {
+    vcx.update(|_window, app| view.read(app).notes_editor_mode_for_test())
+}
+
+/// Switching the draft between writing and preview, by the pointer and by the shortcut:
+/// the keyboard stays in the editor, so nothing typed goes to the terminal beside it,
+/// and it is back in the text when the text is back (R9).
+#[gpui::test]
+async fn switching_to_the_preview_keeps_the_keyboard_in_the_note(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-mode-keys");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    edit_first_note(vcx, &view);
+    type_body(vcx, &view, "mine");
+
+    for by_pointer in [true, false] {
+        let switch = |vcx: &mut VisualTestContext, to: &'static str| {
+            if by_pointer {
+                click(vcx, to);
+            } else {
+                vcx.dispatch_action(crate::app::keymap::NotesTogglePreview);
+            }
+            vcx.run_until_parked();
+            redraw(vcx);
+        };
+        focus_body(vcx, &view);
+        for round in 0..2 {
+            let what = format!("pointer {by_pointer}, round {round}");
+            switch(vcx, "notes.editor.mode.preview");
+            assert_eq!(mode(vcx, &view), Some(NoteEditorMode::Preview), "{what}");
+            assert!(preview_has_keys(vcx, &view), "{what}");
+            for key in ["x", "enter", "down"] {
+                stroke(vcx, key);
+                assert!(!terminal_has_keys(vcx, &view), "{what}: {key}");
+                assert!(preview_has_keys(vcx, &view), "{what}: {key}");
+            }
+            assert_eq!(editor_body(vcx, &view), "mine", "{what}");
+
+            switch(vcx, "notes.editor.mode.edit");
+            assert_eq!(mode(vcx, &view), Some(NoteEditorMode::Edit), "{what}");
+            assert_eq!(editing_field(vcx, &view), Some(2), "{what}");
+        }
+        // The title is on screen either way and keeps the keyboard.
+        focus_title(vcx, &view);
+        assert_eq!(editing_field(vcx, &view), Some(0));
+        switch(vcx, "notes.editor.mode.preview");
+        assert_eq!(editing_field(vcx, &view), Some(0), "pointer {by_pointer}");
+        switch(vcx, "notes.editor.mode.edit");
+        assert_eq!(editing_field(vcx, &view), Some(0), "pointer {by_pointer}");
+    }
+
+    // A question asked from the preview gives the keyboard back to it.
+    focus_body(vcx, &view);
+    click(vcx, "notes.editor.mode.preview");
+    redraw(vcx);
+    stroke(vcx, "escape");
+    assert!(leaving(vcx, &view).is_some());
+    stroke(vcx, "enter");
+    assert_eq!(leaving(vcx, &view), None);
+    assert!(preview_has_keys(vcx, &view));
+
+    // From the terminal the shortcut changes the note and leaves the keyboard there.
+    vcx.update(|window, app| {
+        let view = view.read(app);
+        let pane = view
+            .active_session()
+            .and_then(|id| view.pane_for_test(id))
+            .expect("a terminal");
+        window.focus(pane.read(app).focus_handle());
+    });
+    redraw(vcx);
+    vcx.dispatch_action(crate::app::keymap::NotesTogglePreview);
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert_eq!(mode(vcx, &view), Some(NoteEditorMode::Edit));
+    assert!(terminal_has_keys(vcx, &view));
+}
+
+/// The question of leaving is one row where the panel has the width, and in the
+/// narrowest panel its buttons go under the text with neither cut off (R9).
+#[gpui::test]
+async fn the_leave_question_lies_in_one_row_when_it_fits(cx: &mut TestAppContext) {
+    for locale in [Locale::English, Locale::Chinese] {
+        for (window, wide) in [(design(), true), (size(px(720.0), px(480.0)), false)] {
+            for zoom in Zoom::ALL {
+                let what = format!("{window:?} {locale:?} {zoom:?}");
+                let dir = TempDir::new("side-notes-leave-row");
+                let (view, vcx) = panel_window(cx, &dir, window, locale, zoom);
+                edit_first_note(vcx, &view);
+                type_body(vcx, &view, "mine");
+                if wide {
+                    click(vcx, "notes.side.expand");
+                } else {
+                    vcx.update(|_window, app| {
+                        view.update(app, |view, cx| view.set_side_panel_width_for_test(1.0, cx));
+                    });
+                }
+                redraw(vcx);
+                stroke(vcx, "escape");
+                assert!(leaving(vcx, &view).is_some(), "{what}");
+                let bar = bounds_of(vcx, "notes.discard_confirm_bar");
+                let prompt = bounds_of(vcx, "notes.discard.prompt");
+                let discard = bounds_of(vcx, "notes.discard.confirm");
+                let keep = bounds_of(vcx, "notes.discard.keep");
+                for (name, part) in [("prompt", prompt), ("discard", discard), ("keep", keep)] {
+                    assert_inside_bounds(part, bar, &format!("{what}: {name}"));
+                }
+                assert!(discard.right() <= keep.left() + px(0.5), "{what}");
+                assert!(prompt.size.width > px(60.0), "{what}: {prompt:?}");
+                if wide {
+                    assert!(prompt.right() <= discard.left() + px(0.5), "{what}");
+                    assert!(
+                        (prompt.center().y - discard.center().y).abs() <= px(1.0),
+                        "{what}: {prompt:?} {discard:?}"
+                    );
+                }
+                close_test_windows(cx);
+            }
         }
     }
 }

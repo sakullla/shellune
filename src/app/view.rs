@@ -1058,6 +1058,11 @@ pub struct ShelluneView {
     focus_ai_prompt_pending: bool,
     /// Whether the Runbook note title field should take keyboard focus on the next frame (R2).
     focus_note_title_pending: bool,
+    /// The keyboard on the preview of a note that is being edited.
+    notes_preview_focus: FocusHandle,
+    /// The note editor just changed between writing and preview, and the keyboard
+    /// follows on the next frame.
+    note_mode_focus_pending: bool,
     /// Shared partial text selection state across rendered Markdown blocks (R3).
     markdown_selection: crate::app::markdown::MarkdownSelectionHandle,
     /// Set when a read-only block was painted into the shared selection's surface;
@@ -4252,6 +4257,8 @@ impl ShelluneView {
             copied_feedback_generation: 0,
             focus_ai_prompt_pending: false,
             focus_note_title_pending: false,
+            notes_preview_focus: cx.focus_handle(),
+            note_mode_focus_pending: false,
             markdown_selection: crate::app::markdown::MarkdownSelectionHandle::new(),
             readonly_drawn: Rc::new(std::cell::Cell::new(false)),
             toasts: Vec::new(),
@@ -37212,12 +37219,12 @@ impl Render for ShelluneView {
                 this.open_new_note_tool(cx);
             }))
             .on_action(
-                cx.listener(|this, _: &keymap::NotesTogglePreview, _window, cx| {
+                cx.listener(|this, _: &keymap::NotesTogglePreview, window, cx| {
                     if !this.notes_enabled || !this.notes_editor_shown() {
                         cx.propagate();
                         return;
                     }
-                    this.notes_toggle_editor_preview(cx);
+                    this.notes_toggle_editor_preview(window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &McpApprovalFocus, window, cx| {

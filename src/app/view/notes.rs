@@ -180,6 +180,9 @@ const TEMPLATE_MANAGER_BODY_MIN_HEIGHT: f32 = 140.0;
 /// Maximum height of the custom template manager body area, before zoom.
 const TEMPLATE_MANAGER_MAX_HEIGHT: f32 = 420.0;
 
+/// The least width the question of leaving a draft keeps beside its buttons, before zoom.
+const LEAVE_PROMPT_MIN_WIDTH: f32 = 140.0;
+
 /// Modal width for the standalone AI assistant dialog, before zoom.
 pub(super) const AI_MODAL_WIDTH: f32 = 580.0;
 
@@ -533,12 +536,33 @@ impl ShelluneView {
     }
 
     /// Toggles the note editor between Edit and Preview modes (R5).
-    pub(super) fn notes_toggle_editor_preview(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// The keyboard follows from the text to the preview and back; anywhere else, such as
+    /// in the title or the terminal, it stays where it is.
+    pub(super) fn notes_toggle_editor_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.notes_panel.editor.as_ref() else {
+            return;
+        };
+        let mode = match editor.mode {
+            NoteEditorMode::Edit => NoteEditorMode::Preview,
+            NoteEditorMode::Preview | NoteEditorMode::Split => NoteEditorMode::Edit,
+        };
+        let follows = self.notes_preview_focus.is_focused(window)
+            || editor.body.read(cx).focus_handle().is_focused(window);
+        self.notes_set_editor_mode(mode, follows, cx);
+    }
+
+    /// Shows the draft in `mode`. With `take_keyboard`, the editor has the keyboard on the
+    /// next frame: the field that had it last, or the preview in place of the text.
+    fn notes_set_editor_mode(
+        &mut self,
+        mode: NoteEditorMode,
+        take_keyboard: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(editor) = self.notes_panel.editor.as_mut() {
-            editor.mode = match editor.mode {
-                NoteEditorMode::Edit => NoteEditorMode::Preview,
-                NoteEditorMode::Preview | NoteEditorMode::Split => NoteEditorMode::Edit,
-            };
+            editor.mode = mode;
+            self.note_mode_focus_pending = take_keyboard;
             cx.notify();
         }
     }
@@ -1797,6 +1821,7 @@ impl ShelluneView {
             // The question of leaving takes its place for good: the next save asks again.
             editor.confirm_overwrite = false;
         }
+        let mode_changed = std::mem::take(&mut self.note_mode_focus_pending);
         if question.is_some() {
             if !covered && std::mem::take(&mut editor.question_focus_pending) {
                 window.focus(&editor.question_focus[NoteAnswer::KeepEditing as usize]);
@@ -1805,18 +1830,22 @@ impl ShelluneView {
         }
         editor.question_focus_pending = false;
         editor.question_pressed = None;
-        if editor
+        let answered = editor
             .question_focus
             .iter()
-            .any(|button| button.is_focused(window))
-        {
+            .any(|button| button.is_focused(window));
+        if answered || (mode_changed && !covered) {
+            let field = editor.last_field.clone().unwrap_or(if mode_changed {
+                body.clone()
+            } else {
+                title
+            });
             // The body is not on screen in the preview.
-            let field = editor
-                .last_field
-                .clone()
-                .filter(|field| editor.mode != NoteEditorMode::Preview || *field != body)
-                .unwrap_or(title);
-            window.focus(&field);
+            if editor.mode == NoteEditorMode::Preview && field == body {
+                window.focus(&self.notes_preview_focus);
+            } else {
+                window.focus(&field);
+            }
         }
     }
 
@@ -8865,10 +8894,7 @@ impl ShelluneView {
                 .id("notes.editor.mode.edit")
                 .debug_selector(|| "notes.editor.mode.edit".to_owned())
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(editor) = this.notes_panel.editor.as_mut() {
-                        editor.mode = NoteEditorMode::Edit;
-                        cx.notify();
-                    }
+                    this.notes_set_editor_mode(NoteEditorMode::Edit, true, cx);
                 })),
             );
         if split_available {
@@ -8881,10 +8907,7 @@ impl ShelluneView {
                 .id("notes.editor.mode.split")
                 .debug_selector(|| "notes.editor.mode.split".to_owned())
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(editor) = this.notes_panel.editor.as_mut() {
-                        editor.mode = NoteEditorMode::Split;
-                        cx.notify();
-                    }
+                    this.notes_set_editor_mode(NoteEditorMode::Split, true, cx);
                 })),
             );
         }
@@ -8897,10 +8920,7 @@ impl ShelluneView {
             .id("notes.editor.mode.preview")
             .debug_selector(|| "notes.editor.mode.preview".to_owned())
             .on_click(cx.listener(|this, _event, _window, cx| {
-                if let Some(editor) = this.notes_panel.editor.as_mut() {
-                    editor.mode = NoteEditorMode::Preview;
-                    cx.notify();
-                }
+                this.notes_set_editor_mode(NoteEditorMode::Preview, true, cx);
             })),
         );
         let plaintext_notice = div()
@@ -9621,6 +9641,7 @@ impl ShelluneView {
                 .h_full()
                 .overflow_y_scroll()
                 .track_scroll(&editor.preview_scroll)
+                .track_focus(&self.notes_preview_focus)
                 .p(metrics.scale(spacing::SNUG))
                 .bg(theme::swatch(palette::CANVAS));
             if draft_body.trim().is_empty() {
@@ -10047,18 +10068,28 @@ impl ShelluneView {
             components::banner(Tone::Warning, metrics)
                 .debug_selector(|| "notes.discard_confirm_bar".to_owned())
                 .on_key_down(cx.listener(Self::notes_question_tab_key))
+                // One row when the text keeps a readable width beside the buttons, else
+                // the buttons go under it.
+                .flex_row()
                 .flex_wrap()
                 .items_center()
                 .gap(metrics.scale(spacing::TIGHT))
                 .child(
                     div()
+                        .debug_selector(|| "notes.discard.prompt".to_owned())
                         .flex_1()
-                        .min_w_0()
+                        .min_w(metrics.scale(LEAVE_PROMPT_MIN_WIDTH))
                         .text_size(metrics.caption_size())
                         .whitespace_normal()
                         .child(prompt),
                 )
-                .children(self.notes_question_buttons(editor, NoteQuestion::Leave, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .children(self.notes_question_buttons(editor, NoteQuestion::Leave, cx)),
+                )
         });
 
         let changed_elsewhere = self.note_changed_elsewhere(editor).is_some();
@@ -10461,6 +10492,12 @@ impl ShelluneView {
         ]
         .into_iter()
         .position(|focus| focus.is_focused(window))
+    }
+
+    /// What holds the keyboard for the draft's preview, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_preview_focus_for_test(&self) -> &gpui::FocusHandle {
+        &self.notes_preview_focus
     }
 
     /// Gives the keyboard to the editor's body, for a test.

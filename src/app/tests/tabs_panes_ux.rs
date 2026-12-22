@@ -1793,3 +1793,113 @@ async fn the_current_waiting_tab_the_chord_reaches_wears_the_focus_ring(cx: &mut
         "Escape takes the keyboard, and with it the ring, off the waiting tab"
     );
 }
+
+/// Closing a tab lets go of its terminal: with a real shell behind it, and after every
+/// panel, menu and dialog that works on a terminal was opened over it, nothing holds the
+/// pane once the tab is closed, round after round (R6).
+#[gpui::test]
+async fn a_closed_tab_lets_go_of_its_terminal(cx: &mut TestAppContext) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let kept = cx.update(|_window, app| view.read(app).open_tabs());
+    let press = |cx: &mut VisualTestContext, key: &str| {
+        press_key(cx, key);
+        redraw(cx);
+    };
+    let mut closed = Vec::new();
+    for round in 0..3 {
+        new_default_shell(cx);
+        redraw(cx);
+        let id = cx
+            .update(|_window, app| view.read(app).active_session())
+            .expect("a new shell");
+        assert!(!kept.contains(&id));
+        let pane = cx.update(|_window, app| {
+            let pane = view.read(app).pane_of(id).expect("its terminal");
+            pane.downgrade()
+        });
+        feed_session(cx, &view, id, REPORTED_COMMAND);
+        feed_session(
+            cx,
+            &view,
+            id,
+            "a line of output\r\n".repeat(2000).as_bytes(),
+        );
+
+        // Each panel beside the terminal, and the ones that fill the window.
+        cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+        cx.run_until_parked();
+        redraw(cx);
+        cx.dispatch_action(crate::app::keymap::AiTogglePanel);
+        cx.run_until_parked();
+        redraw(cx);
+        click(cx, "session.monitor");
+        redraw(cx);
+        click(cx, "monitor.side.expand");
+        redraw(cx);
+        press(cx, "escape");
+        assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+        click(cx, "session.monitor");
+        redraw(cx);
+
+        // The menus and the dialogs over it.
+        right_click(cx, "terminal.viewport");
+        redraw(cx);
+        press(cx, "escape");
+        click(cx, "session.more");
+        redraw(cx);
+        press(cx, "escape");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.open_command_history_for_test(cx));
+        });
+        cx.run_until_parked();
+        redraw(cx);
+        press(cx, "escape");
+        cx.simulate_keystrokes(palette_keystroke());
+        cx.run_until_parked();
+        redraw(cx);
+        press(cx, "escape");
+
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).active_session()),
+            Some(id),
+            "round {round}: the tab is still the one on screen"
+        );
+        assert!(pane.upgrade().is_some());
+        cx.update(|_window, app| view.update(app, |view, cx| view.close_session(id, cx)));
+        cx.run_until_parked();
+        redraw(cx);
+        closed.push(pane);
+        assert_eq!(cx.update(|_window, app| view.read(app).open_tabs()), kept);
+    }
+    // The reader of a real shell ends on its own thread.
+    let gone = wait_for(|| {
+        cx.run_until_parked();
+        closed.iter().all(|pane| pane.upgrade().is_none())
+    });
+    assert!(
+        gone,
+        "still held: {:?}",
+        closed
+            .iter()
+            .map(|pane| pane.upgrade().is_some())
+            .collect::<Vec<_>>()
+    );
+    for id in kept {
+        let pane = cx.update(|_window, app| {
+            let pane = view.read(app).pane_of(id).expect("its terminal");
+            pane.downgrade()
+        });
+        cx.update(|_window, app| view.update(app, |view, cx| view.close_session(id, cx)));
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            wait_for(|| {
+                cx.run_until_parked();
+                pane.upgrade().is_none()
+            }),
+            "the last tabs are let go too"
+        );
+    }
+}
