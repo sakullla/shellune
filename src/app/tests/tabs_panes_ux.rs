@@ -1003,6 +1003,167 @@ async fn the_strip_chord_and_arrows_reach_a_background_tab_and_delete_closes_onl
     );
 }
 
+/// Walks Down in the open tab menu until the row `selector` is marked, and returns every
+/// row passed on the way.
+fn walk_tab_menu(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    selector: &str,
+) -> Vec<&'static str> {
+    let mut passed = Vec::new();
+    for _ in 0..30 {
+        let at = cx.update(|_window, app| view.read(app).tab_menu_keys_for_test().0);
+        passed.extend(at);
+        if at == Some(selector) {
+            return passed;
+        }
+        press_key(cx, "down");
+    }
+    panic!("Down reaches {selector}: {passed:?}");
+}
+
+/// The menu of a tab opens from the strip with the menu key or Shift+F10 and is worked
+/// with the arrows, Home, End, Enter and Escape: what cannot run is skipped, the marked
+/// row is scrolled into view, and the strip has the keyboard again after it (R1, R9).
+#[gpui::test]
+async fn the_tab_menu_is_opened_walked_and_run_from_the_keyboard(cx: &mut TestAppContext) {
+    let Some((view, cx)) = three_shells(cx) else {
+        return;
+    };
+    let tabs = cx.update(|_window, app| view.read(app).open_tabs());
+    let menu_open =
+        |cx: &mut VisualTestContext| cx.update(|_window, app| view.read(app).tab_menu_open());
+    let marked = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).tab_menu_keys_for_test().0)
+    };
+    // The smallest window at the largest text: the menu is taller than the window.
+    cx.simulate_resize(narrow_window());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    press_key(cx, &strip_chord());
+    for chord in ["menu", "shift-f10"] {
+        press_key(cx, chord);
+        redraw(cx);
+        assert!(menu_open(cx), "{chord} opens the tab's menu");
+        assert_eq!(marked(cx), Some("tab.menu.duplicate"));
+        press_key(cx, "escape");
+        assert!(!menu_open(cx));
+        assert_eq!(keyboard_tab(cx, &view), Some(2), "the strip has the keys");
+    }
+
+    // The last tab has nothing to its right: that row and "move right" are passed over.
+    press_key(cx, "shift-f10");
+    press_key(cx, "end");
+    assert_eq!(marked(cx), Some("tab.menu.close_others"));
+    redraw(cx);
+    redraw(cx);
+    let menu = bounds_of(cx, "tab.menu");
+    assert_inside_box(
+        bounds_of(cx, "tab.menu.close_others"),
+        menu,
+        "the marked row is scrolled into view",
+    );
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    assert_fits_inside(menu, viewport, "tab.menu");
+    press_key(cx, "down");
+    assert_eq!(marked(cx), Some("tab.menu.duplicate"), "Down wraps");
+    press_key(cx, "up");
+    assert_eq!(marked(cx), Some("tab.menu.close_others"), "Up wraps");
+    press_key(cx, "home");
+    let passed = walk_tab_menu(cx, &view, "tab.menu.close_others");
+    assert!(passed.contains(&"tab.menu.move_left"));
+    for disabled in ["tab.menu.move_right", "tab.menu.close_right"] {
+        assert!(!passed.contains(&disabled), "{disabled} cannot run");
+    }
+
+    // The colours are one row: Left and Right choose, Enter sets, the menu stays.
+    press_key(cx, "home");
+    walk_tab_menu(cx, &view, "tab.menu.accents");
+    press_key(cx, "right");
+    let swatch = cx.update(|_window, app| view.read(app).tab_menu_keys_for_test().1);
+    assert_eq!(swatch, Some(TabAccent::ALL[0]));
+    press_key(cx, "enter");
+    let accent = cx.update(|_window, app| {
+        let workspace = view.read(app).workspace();
+        workspace.tab_accent(workspace.layout().tabs()[2].id())
+    });
+    assert_eq!(accent, swatch);
+    assert!(menu_open(cx));
+    press_key(cx, "escape");
+
+    // From the middle tab, "close to the right" closes the last one only.
+    press_key(cx, "left");
+    press_key(cx, "shift-f10");
+    walk_tab_menu(cx, &view, "tab.menu.close_right");
+    press_key(cx, "enter");
+    assert!(!menu_open(cx));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).open_tabs()),
+        tabs[..2].to_vec()
+    );
+
+    // Duplicate the first tab, which is behind the one on screen.
+    press_key(cx, &strip_chord());
+    press_key(cx, "left");
+    press_key(cx, "menu");
+    walk_tab_menu(cx, &view, "tab.menu.duplicate");
+    press_key(cx, "enter");
+    let after = cx.update(|_window, app| view.read(app).open_tabs());
+    assert_eq!(after.len(), 3, "Enter duplicated the tab");
+
+    // Close from the menu leaves the keyboard on a neighbour, as Delete does.
+    press_key(cx, &strip_chord());
+    let at = keyboard_tab(cx, &view).expect("a tab has the keyboard");
+    press_key(cx, "shift-f10");
+    walk_tab_menu(cx, &view, "tab.menu.close");
+    press_key(cx, "enter");
+    let mut left = after.clone();
+    left.remove(at);
+    assert_eq!(cx.update(|_window, app| view.read(app).open_tabs()), left);
+    assert_eq!(keyboard_tab(cx, &view), Some(at.min(left.len() - 1)));
+
+    // Close others keeps the tab the menu is of.
+    let at = keyboard_tab(cx, &view).expect("a tab has the keyboard");
+    press_key(cx, "shift-f10");
+    walk_tab_menu(cx, &view, "tab.menu.close_others");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).open_tabs()),
+        [left[at]]
+    );
+}
+
+/// A pane is detached into its own tab from the keyboard, through the menu of its tab
+/// (R1, R9).
+#[gpui::test]
+async fn a_pane_is_detached_from_the_tab_menu_with_the_keyboard(cx: &mut TestAppContext) {
+    let Some((view, cx, _left, right)) = split_tab(cx) else {
+        return;
+    };
+    let tab_count = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).workspace().layout().tabs().len())
+    };
+    assert_eq!(tab_count(cx), 1);
+    cx.update(|_window, app| view.update(app, |view, cx| view.activate(right, cx)));
+    cx.run_until_parked();
+    press_key(cx, &strip_chord());
+    press_key(cx, "shift-f10");
+    walk_tab_menu(cx, &view, "tab.menu.detach_pane");
+    press_key(cx, "enter");
+    assert_eq!(tab_count(cx), 2);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(right),
+        "the pane with the keyboard is the one that left"
+    );
+}
+
 /// Three local shells in three tabs, the last one on screen.
 fn three_shells(cx: &mut TestAppContext) -> Option<(Entity<ShelluneView>, &mut VisualTestContext)> {
     let (view, cx) = two_shells(cx)?;

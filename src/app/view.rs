@@ -1759,6 +1759,13 @@ pub struct ShelluneView {
     settings_virtualize_in_test: bool,
     /// The tab whose menu is open, and where the pointer opened it.
     tab_menu: Option<(TabMenuTarget, gpui::Point<gpui::Pixels>)>,
+    /// The command of the tab menu the keyboard is on.
+    tab_menu_cursor: Option<overlays::TabMenuAction>,
+    /// The colour the keyboard is on in the tab menu's row of colours, `None` for "no
+    /// colour".
+    tab_menu_swatch: Option<TabAccent>,
+    /// Scroll position of the tab menu, so the keyboard's row can be brought into view.
+    tab_menu_scroll: gpui::ScrollHandle,
     /// The tab whose name is being edited, while that dialog is open.
     tab_rename: Option<TabRename>,
     /// The colour swatch the pointer is on, and which of the two rows it is in.
@@ -4567,6 +4574,9 @@ impl ShelluneView {
             #[cfg(test)]
             settings_virtualize_in_test: false,
             tab_menu: None,
+            tab_menu_cursor: None,
+            tab_menu_swatch: None,
+            tab_menu_scroll: gpui::ScrollHandle::new(),
             tab_rename: None,
             accent_hover: None,
             broadcasts: Vec::new(),
@@ -34286,7 +34296,8 @@ impl ShelluneView {
 
     /// What a key does on the tab at `index` while the keyboard is on it (R2): Enter
     /// or Space shows it, Left and Right move to the neighbouring tab, Delete closes
-    /// it - the close button the tab now shows - and Escape goes back to the pane.
+    /// it - the close button the tab now shows - the menu key or Shift+F10 opens its
+    /// menu, and Escape goes back to the pane.
     ///
     /// A compact row draws the current tab alone, so there Left and Right show the
     /// neighbouring tab as they reach it; the keyboard stays on the strip.
@@ -34298,6 +34309,11 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
+        if terminal::is_menu_key(keystroke) {
+            cx.stop_propagation();
+            self.open_tab_menu_from_key(index, window, cx);
+            return;
+        }
         if keystroke.modifiers.number_of_modifiers() != 0 {
             return;
         }
@@ -34336,22 +34352,7 @@ impl ShelluneView {
                     Some(id) => self.request_close_tab_anchor(id, cx),
                     None => self.close_pending_tab(index, cx),
                 }
-                // A tab that closed at once leaves the keyboard on its neighbour, so
-                // the strip can be walked on; with no tab left it goes back to the page.
-                if self.workspace.layout().tabs().len() < count {
-                    let left = self.workspace.layout().tabs().len();
-                    let neighbour = index.min(left.saturating_sub(1));
-                    match self
-                        .workspace
-                        .layout()
-                        .tabs()
-                        .get(neighbour)
-                        .map(|tab| tab.id())
-                    {
-                        Some(tab) => self.focus_strip_tab(neighbour, tab, window, cx),
-                        None => self.restore_focus(window, cx),
-                    }
-                }
+                self.refocus_strip_after_removal(index, count, window, cx);
             }
             "escape" => {
                 // Reached only when Escape is not bound to the window's own dismiss.
@@ -34360,6 +34361,28 @@ impl ShelluneView {
                 cx.notify();
             }
             _ => {}
+        }
+    }
+
+    /// Keeps the keyboard in reach after the tab at `index` of a strip of `count` was
+    /// told to go. A tab that left at once leaves the keyboard on its neighbour, so the
+    /// strip can be walked on; with no tab left it goes back to the page. A tab that asks
+    /// first is still there and keeps it.
+    fn refocus_strip_after_removal(
+        &mut self,
+        index: usize,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = self.workspace.layout().tabs();
+        if tabs.len() >= count {
+            return;
+        }
+        let neighbour = index.min(tabs.len().saturating_sub(1));
+        match tabs.get(neighbour).map(|tab| tab.id()) {
+            Some(tab) => self.focus_strip_tab(neighbour, tab, window, cx),
+            None => self.restore_focus(window, cx),
         }
     }
 
@@ -36450,6 +36473,11 @@ impl Render for ShelluneView {
                     cx.stop_propagation();
                     return;
                 }
+                // A tab's menu walks its commands with the arrows (R1).
+                if this.tab_menu.is_some() && this.tab_menu_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 // The head's "more" menu walks its rows and submenus with the arrows
                 // while the terminal under it keeps the keyboard (ADR-6).
                 if this.session_more.is_some() && this.session_more_key(event, window, cx) {
@@ -36717,6 +36745,13 @@ impl Render for ShelluneView {
             .on_action(
                 cx.listener(|this, _: &keymap::OpenTabsOverview, window, cx| {
                     this.toggle_tab_list(window, cx);
+                }),
+            )
+            // The terminal passes its "more" chord on when the session's menu is the one
+            // that holds its tools.
+            .on_action(
+                cx.listener(|this, _: &keymap::TerminalToolsMenu, window, cx| {
+                    this.open_session_more_from_key(window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &keymap::FocusTabStrip, window, cx| {

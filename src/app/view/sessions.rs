@@ -400,6 +400,31 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Opens the "more" menu of the terminal that has the keyboard, at the end of its
+    /// bar and with the first row marked, so everything in it is reached without a
+    /// pointer (R1, R9).
+    pub(super) fn open_session_more_from_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_more.is_some() {
+            return;
+        }
+        let Some((id, position)) = window
+            .focused(cx)
+            .and_then(|focus| self.session_of_work_focus(&focus))
+            .and_then(|id| Some((id, self.pane_for(id)?.read(cx).menu_corner()?)))
+        else {
+            return;
+        };
+        self.open_session_more(id, position, window, cx);
+        self.session_more_cursor = self
+            .session_more_rows(id, cx)
+            .iter()
+            .position(MoreRow::selectable);
+    }
+
     /// Whether the head's more menu is open.
     #[allow(dead_code)]
     #[must_use]
@@ -520,8 +545,9 @@ impl ShelluneView {
             }),
             MoreSubmenu::Transfers => {
                 let mut items = vec![(MoreAction::Transfers, true)];
-                // The keyboard's way to what a drop does, and on SSH the way to trzsz
-                // beside the file channel a drop uses (R8).
+                // The way to what a drop does without a pointer - the menu opens from
+                // the keyboard too - and on SSH the way to trzsz beside the file channel
+                // a drop uses (R8).
                 if let Some(pane) = pane {
                     items.push((MoreAction::TrzszUpload, pane.can_send_trzsz()));
                 }

@@ -1934,6 +1934,14 @@ enum RemoteBootstrap {
 /// waiting for input, so the SSH integration line can be typed (R1).
 pub const REMOTE_BOOTSTRAP_QUIET: Duration = Duration::from_millis(400);
 
+/// Whether `keystroke` is one that opens the menu of what has the keyboard: the
+/// physical menu key, or Shift+F10.
+pub(crate) fn is_menu_key(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = keystroke.modifiers;
+    (keystroke.key == "menu" && modifiers.number_of_modifiers() == 0)
+        || (keystroke.key == "f10" && modifiers.shift && modifiers.number_of_modifiers() == 1)
+}
+
 /// Whether the text before the cursor reads like a shell prompt waiting for a
 /// command, so the SSH integration line may be typed there (R1).
 ///
@@ -7271,11 +7279,7 @@ impl TerminalPane {
         // an open menu answers above, and the blocks panel and the find bar consume
         // every key while they hold the keyboard, so the menu key can never stack a
         // second layer over them (ADR-5).
-        let menu_key_pressed = (keystroke.key == "menu"
-            && keystroke.modifiers.number_of_modifiers() == 0)
-            || (keystroke.key == "f10"
-                && keystroke.modifiers.shift
-                && keystroke.modifiers.number_of_modifiers() == 1);
+        let menu_key_pressed = is_menu_key(keystroke);
         // The command blocks panel, while it holds the keyboard, consumes every key:
         // Escape steps back towards the grid one layer at a time and nothing else
         // may leak to the shell (ADR-6).
@@ -9704,22 +9708,29 @@ impl TerminalPane {
         cx.notify();
     }
 
-    /// Opens the "more" menu from the keyboard at the bar's end, first enabled
-    /// command preselected (ADR-4).
-    ///
-    /// A pane that carries the session's half of the bar draws no "more" button -
-    /// the session's menu holds these tools for the pointer - but the keyboard
-    /// shortcut still opens this menu here, because it is the one menu whose rows
-    /// the pane's own keys walk (ADR-5). The alternative, the window's session
-    /// menu, is a pointer surface without a keyboard cursor, so a chord that opened
-    /// it would strand a keyboard user in a menu they cannot walk.
+    /// Whether this pane's tools are in the session's menu, which the window opens: the
+    /// pane carries the session's half of the bar, or would if focus mode did not hide
+    /// the bar.
+    fn tools_in_session_menu(&self) -> bool {
+        self.bar_has_slot.get() || self.focus_mode.get()
+    }
+
+    /// The end of the bar, where a "more" menu opened from the keyboard is put.
+    pub(crate) fn menu_corner(&self) -> Option<gpui::Point<Pixels>> {
+        self.viewport
+            .map(|bounds| point(bounds.right(), bounds.bottom()))
+    }
+
+    /// Opens this pane's own "more" menu from the keyboard at the bar's end, first
+    /// enabled command preselected (ADR-4). Only a pane that does not carry the
+    /// session's half of the bar has it; see [`Self::tools_in_session_menu`].
     fn open_tools_menu(&mut self, cx: &mut Context<Self>) {
-        let Some(bounds) = self.viewport else {
+        let Some(corner) = self.menu_corner() else {
             return;
         };
         self.menu = None;
         self.menu_link = None;
-        self.more_menu = Some(point(bounds.right(), bounds.bottom()));
+        self.more_menu = Some(corner);
         self.menu_cursor = self
             .more_menu_rows()
             .iter()
@@ -13761,10 +13772,8 @@ impl TerminalPane {
 
     /// The bar's own "more" menu: every tool of the pane but search (ADR-7).
     ///
-    /// The pointer can only open it in a pane that does not carry the session's
-    /// half, because that pane is the one whose bar draws the button. The keyboard
-    /// shortcut opens it in either, so a slotted pane's tools stay in reach of the
-    /// keys too (ADR-4).
+    /// Only a pane that does not carry the session's half has it: the other's tools are
+    /// in the session's menu, for the button and the shortcut alike (ADR-1).
     fn more_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let position = self.more_menu?;
         let metrics = theme::metrics();
@@ -17010,6 +17019,10 @@ impl TerminalPane {
             .on_action(cx.listener(|this, _: &TerminalToolsMenu, _window, cx| {
                 if this.overlay_owns_keyboard() || this.alternate_screen() {
                     cx.stop_propagation();
+                    return;
+                }
+                if this.tools_in_session_menu() {
+                    cx.propagate();
                     return;
                 }
                 this.open_tools_menu(cx);

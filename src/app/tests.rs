@@ -42256,28 +42256,33 @@ fn assert_zero_result_and_invalid_regex_fit(
     assert_terminal_overlay_geometry(cx, false);
 }
 
-/// Opens the pane's own overflowing tools menu at the measured size and checks that
-/// its scrolling card, rather than its clipped content, is the box inside the window.
+/// Opens the pane's own overflowing tools menu, then the session's menu its shortcut
+/// opens, at the measured size and checks that each scrolling card, rather than its
+/// clipped content, is the box inside the window.
 fn assert_tools_menu_fits_inside_window(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) {
     cx.update(|window, app| window.focus(pane.read(app).focus_handle()));
     cx.run_until_parked();
     let (tools_key, ..) = interface_keys();
-    cx.simulate_keystrokes(tools_key);
-    cx.run_until_parked();
-    redraw(cx);
-    assert!(
-        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
-        "the tools shortcut opens the menu whose boundary is measured"
-    );
-    let viewport = cx.update(|window, _app| window.viewport_size());
-    let menu = bounds_of(cx, "terminal.more.menu");
-    assert_fits_inside(menu, viewport, "terminal.more.menu");
-    assert!(
-        menu.size.height <= viewport.height - px(1.0),
-        "the menu is scrollable inside the window instead of overflowing it: {menu:?} in {viewport:?}"
-    );
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
+    for card in ["terminal.more.menu", "session.more.menu"] {
+        if card == "terminal.more.menu" {
+            cx.update(|_window, app| {
+                pane.update(app, |pane, cx| pane.open_tools_menu_for_test(cx))
+            });
+        } else {
+            cx.simulate_keystrokes(tools_key);
+        }
+        cx.run_until_parked();
+        redraw(cx);
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        let menu = bounds_of(cx, card);
+        assert_fits_inside(menu, viewport, card);
+        assert!(
+            menu.size.height <= viewport.height - px(1.0),
+            "the menu is scrollable inside the window instead of overflowing it: {menu:?} in {viewport:?}"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
 }
 
 /// The marker bytes of one command: input, output and - unless `end` is empty - the

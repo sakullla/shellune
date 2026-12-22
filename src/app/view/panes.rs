@@ -869,8 +869,6 @@ impl ShelluneView {
         true
     }
 
-    /// Detaches one pane from a multi-pane tab into a new independent tab without
-    /// disconnecting its session (R9).
     /// The pane the menu of tab `tab` detaches: the one with the keyboard when the tab is
     /// on screen, otherwise the one the tab is known by. `None` for a tab of one pane,
     /// which already is a tab of its own.
@@ -904,6 +902,8 @@ impl ShelluneView {
             .or_else(|| Some(first_leaf(entry.root())))
     }
 
+    /// Detaches one pane from a multi-pane tab into a new independent tab without
+    /// disconnecting its session (R9).
     pub(super) fn detach_pane_to_tab(
         &mut self,
         pane: PaneId,

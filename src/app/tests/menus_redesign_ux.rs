@@ -876,6 +876,76 @@ async fn the_session_menu_and_its_submenus_answer_the_keyboard(cx: &mut TestAppC
     );
 }
 
+/// The terminal's "more" chord opens the session's menu with its first row marked, in
+/// focus mode too, so a trzsz upload is run from the keyboard alone (ADR-1, R1, R9).
+#[gpui::test]
+async fn the_more_chord_reaches_a_trzsz_upload_without_the_pointer(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let prompts = cx.update(|_window, app| crate::app::file_prompt::ScriptedPrompts::install(app));
+    let id = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the terminal");
+    cx.update(|window, app| window.focus(pane.read(app).focus_handle()));
+    cx.run_until_parked();
+    let (more_chord, ..) = interface_keys();
+    let before = cx.update(|_window, app| pane.read(app).sent().to_vec());
+    for focus_mode in [false, true] {
+        if focus_mode {
+            cx.dispatch_action(crate::app::keymap::ToggleFocusMode);
+            cx.run_until_parked();
+            redraw(cx);
+            assert!(cx.update(|_window, app| view.read(app).focus_mode()));
+        }
+        press_key(cx, more_chord);
+        redraw(cx);
+        assert!(
+            cx.update(|_window, app| view.read(app).session_more_open()
+                && !pane.read(app).more_menu_open_for_test()),
+            "the chord opens the session's menu, not the pane's own"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).session_more_keys_for_test().0),
+            Some(0),
+            "the first row is marked"
+        );
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        assert_fits_inside(
+            bounds_of(cx, "session.more.menu"),
+            viewport,
+            "session.more.menu",
+        );
+        // The chord again neither stacks a second menu nor reaches the program.
+        press_key(cx, more_chord);
+        walk_to_submenu(&view, cx, "transfers");
+        press_key(cx, "right");
+        press_key(cx, "down");
+        assert!(
+            cx.debug_bounds("session.more.trzsz_upload.selected")
+                .is_some(),
+            "the upload is marked"
+        );
+        press_key(cx, "enter");
+        assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
+        assert_eq!(
+            prompts.answer(None),
+            Some(crate::app::file_prompt::PathRequest::FILES),
+            "Enter asked which files to send"
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+            "the terminal has the keyboard again"
+        );
+    }
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        before,
+        "no key of the menu reached the program"
+    );
+}
+
 /// The terminal's right-click menu keeps its ways to split in one submenu, which the
 /// pointer and the keyboard open (ADR-1).
 #[gpui::test]

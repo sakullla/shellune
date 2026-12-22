@@ -10,8 +10,8 @@ use gpui::{
     SharedString, Stateful, Window, div, px,
 };
 use shellune_core::{
-    HostConfig, MAX_TAB_NAME_CHARS, PaneTarget, SessionId, SessionKind, SplitAxis, TabAccent,
-    TabId, tab_name_in_limits,
+    HostConfig, HostId, MAX_TAB_NAME_CHARS, PaneTarget, SessionId, SessionKind, SplitAxis,
+    TabAccent, TabId, tab_name_in_limits,
 };
 
 use super::shell::ModalContent;
@@ -2108,9 +2108,6 @@ impl ShelluneView {
     // -----------------------------------------------------------------------
 
     /// Opens the menu of one tab where the pointer is.
-    ///
-    /// The menu takes the keyboard while it is open, so Escape closes it even when a
-    /// terminal had the focus (Escape in a terminal belongs to the program in it).
     pub(super) fn open_tab_menu(
         &mut self,
         id: SessionId,
@@ -2118,12 +2115,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_open_launcher();
-        self.remember_focus(window, cx);
-        self.accent_hover = None;
-        self.tab_menu = Some((TabMenuTarget::Session(id), event.position));
-        window.focus(&self.root_focus.clone());
-        cx.notify();
+        self.open_tab_menu_at(TabMenuTarget::Session(id), event.position, window, cx);
     }
 
     pub(super) fn open_pending_tab_menu(
@@ -2133,12 +2125,57 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_tab_menu_at(TabMenuTarget::Tab(tab), event.position, window, cx);
+    }
+
+    /// The menu takes the keyboard while it is open, so Escape closes it even when a
+    /// terminal had the focus (Escape in a terminal belongs to the program in it).
+    fn open_tab_menu_at(
+        &mut self,
+        target: TabMenuTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_open_launcher();
         self.remember_focus(window, cx);
         self.accent_hover = None;
-        self.tab_menu = Some((TabMenuTarget::Tab(tab), event.position));
+        self.tab_menu = Some((target, position));
+        self.tab_menu_cursor = None;
+        self.tab_menu_swatch = None;
+        self.tab_menu_scroll = gpui::ScrollHandle::new();
         window.focus(&self.root_focus.clone());
         cx.notify();
+    }
+
+    /// Opens the menu of the strip's tab at `index` from the keyboard, under that tab
+    /// and with its first command marked (R1, R9).
+    pub(super) fn open_tab_menu_from_key(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let layout = self.workspace.layout();
+        let target = match layout.anchor_of(index) {
+            Some(id) => TabMenuTarget::Session(id),
+            None => match layout.tabs().get(index) {
+                Some(tab) => TabMenuTarget::Tab(tab.id()),
+                None => return,
+            },
+        };
+        // The menu keeps itself below the header, so only its left edge is chosen here.
+        // A compact row does not scroll: its one tab is at the row's start.
+        let left = (!self.header_compact())
+            .then(|| self.tab_scroll.bounds_for_item(index))
+            .flatten()
+            .map_or(px(0.0), |bounds| bounds.left() + self.tab_scroll.offset().x);
+        self.open_tab_menu_at(target, gpui::point(left, px(0.0)), window, cx);
+        self.tab_menu_cursor = self
+            .tab_menu_rows(target, cx)
+            .into_iter()
+            .flatten()
+            .find_map(|(action, enabled)| enabled.then_some(action));
     }
 
     pub(super) fn open_batch_tool(&mut self, cx: &mut Context<Self>) {
@@ -2178,6 +2215,7 @@ impl ShelluneView {
     pub(super) fn close_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab_menu.take().is_some() {
             self.accent_hover = None;
+            self.tab_menu_cursor = None;
             self.restore_overlay_focus(window, cx);
             cx.notify();
         }
@@ -2515,446 +2553,454 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// The tab a tab menu acts on: its place in the strip, itself, and the session it is
+    /// known by when it has one.
+    fn tab_menu_subject(
+        &self,
+        target: TabMenuTarget,
+    ) -> Option<(usize, Option<TabId>, Option<SessionId>)> {
+        let layout = self.workspace.layout();
+        match target {
+            TabMenuTarget::Session(id) => {
+                let index =
+                    (0..layout.tabs().len()).find(|index| layout.anchor_of(*index) == Some(id))?;
+                Some((index, self.workspace.tab_of_session(id), Some(id)))
+            }
+            TabMenuTarget::Tab(tab) => {
+                let index = layout.tabs().iter().position(|entry| entry.id() == tab)?;
+                Some((index, Some(tab), layout.anchor_of(index)))
+            }
+        }
+    }
+
+    /// The rows of a tab's menu in the order they are drawn and walked, each with whether
+    /// it can run now; `None` is the hairline between groups.
+    fn tab_menu_rows(&self, target: TabMenuTarget, cx: &App) -> Vec<Option<(TabMenuAction, bool)>> {
+        let Some((index, tab, session)) = self.tab_menu_subject(target) else {
+            return Vec::new();
+        };
+        let layout = self.workspace.layout();
+        let tab_count = layout.tabs().len();
+        let mut rows = Vec::new();
+        // The tab is known by the pane that has its keyboard, so that is the one a
+        // reconnect restarts; the entry is only there when another attempt can help.
+        match (session, tab) {
+            (Some(id), _) if self.may_reconnect_session(id) => {
+                rows.extend([Some((TabMenuAction::Reconnect, true)), None]);
+            }
+            (None, Some(tab)) => {
+                let can_connect = self.pending_tab_can_connect(tab);
+                rows.extend([Some((TabMenuAction::Connect, can_connect)), None]);
+            }
+            _ => {}
+        }
+        if tab.is_some_and(|tab| {
+            self.shows_terminal(self.workspace.destination())
+                && layout.active_pane().is_some()
+                && layout.active_tab_id() != Some(tab)
+        }) {
+            rows.extend([
+                Some((TabMenuAction::Merge(SplitAxis::LeftRight), true)),
+                Some((TabMenuAction::Merge(SplitAxis::TopBottom), true)),
+                None,
+            ]);
+        }
+        let can_duplicate =
+            session.is_some() || tab.is_some_and(|tab| self.pending_tab_can_duplicate(tab));
+        rows.push(Some((TabMenuAction::Duplicate, can_duplicate)));
+        rows.push(Some((TabMenuAction::Rename, tab.is_some())));
+        if let Some(tab) = tab {
+            if self.detachable_pane(tab).is_some() {
+                rows.push(Some((TabMenuAction::DetachPane, true)));
+            }
+            // Broadcast input of this tab: offered only when it has two terminals; once
+            // it runs, its members are chosen again or it is stopped from here (R1). A
+            // tab with fewer has nothing to broadcast to, so it is not offered (R7).
+            if self.broadcast_group(tab).is_some() {
+                rows.push(Some((TabMenuAction::BroadcastChoose, true)));
+                rows.push(Some((TabMenuAction::BroadcastStop, true)));
+            } else if self.broadcast_possible(tab) {
+                rows.push(Some((TabMenuAction::BroadcastStart, true)));
+            }
+        }
+        if let Some(host) = self.tab_menu_forward_host(tab, session) {
+            rows.push(Some((TabMenuAction::Forwards(host), true)));
+        }
+        rows.push(None);
+        if tab.is_some() {
+            rows.push(Some((TabMenuAction::Accents, true)));
+        }
+        rows.push(None);
+        rows.push(Some((TabMenuAction::MoveLeft, index > 0)));
+        rows.push(Some((TabMenuAction::MoveRight, index + 1 < tab_count)));
+        if let Some(tab) = tab {
+            let can_move = !self.tab_has_connecting_attempt(tab);
+            rows.push(Some((TabMenuAction::MoveToNewWindow, can_move)));
+            for (window, number, _handle) in
+                crate::app::hub::AppHub::sibling_windows(self.window_id, self.store.root(), cx)
+            {
+                rows.push(Some((
+                    TabMenuAction::MoveToWindow { window, number },
+                    can_move,
+                )));
+            }
+        }
+        rows.push(None);
+        rows.push(Some((TabMenuAction::Close, true)));
+        rows.push(Some((TabMenuAction::CloseOthers, tab_count > 1)));
+        rows.push(Some((TabMenuAction::CloseRight, index + 1 < tab_count)));
+        rows
+    }
+
+    /// The saved host whose forwards a tab's menu opens, if it has one.
+    fn tab_menu_forward_host(
+        &self,
+        tab: Option<TabId>,
+        session: Option<SessionId>,
+    ) -> Option<HostId> {
+        let host = match session {
+            Some(id) => match self.workspace.session(id)?.kind() {
+                SessionKind::Remote { host } => *host,
+                _ => return None,
+            },
+            None => match first_target(self.workspace.layout().tab(tab?)?.root())? {
+                PaneTarget::Remote { host } => *host,
+                _ => return None,
+            },
+        };
+        self.book.host(host).map(|_| host)
+    }
+
+    /// The words, selector, icon and shortcut in force of one command of a tab's menu.
+    fn tab_menu_visual(
+        &self,
+        action: TabMenuAction,
+    ) -> (SharedString, &'static str, Icon, Option<String>) {
+        let strings = self.strings();
+        let ux = copy::ux_for(self.workspace.locale());
+        let broadcast = copy::broadcast_for(self.workspace.locale());
+        let shortcut = match action {
+            TabMenuAction::Reconnect => self.keymap.label("session.reconnect"),
+            TabMenuAction::BroadcastStart | TabMenuAction::BroadcastStop => {
+                self.keymap.label("broadcast.toggle")
+            }
+            TabMenuAction::Close => self.keymap.label("tab.close"),
+            _ => None,
+        };
+        let (label, selector, icon) = match action {
+            TabMenuAction::Reconnect => (
+                strings.session_reconnect,
+                "tab.menu.reconnect",
+                Icon::Refresh,
+            ),
+            TabMenuAction::Connect => (strings.pane_connect, "tab.menu.connect", Icon::Plug),
+            TabMenuAction::Merge(SplitAxis::LeftRight) => (
+                ux.tab_menu_merge_split_right,
+                "tab.menu.merge_split_right",
+                Icon::SplitRight,
+            ),
+            TabMenuAction::Merge(SplitAxis::TopBottom) => (
+                ux.tab_menu_merge_split_down,
+                "tab.menu.merge_split_down",
+                Icon::SplitDown,
+            ),
+            TabMenuAction::Duplicate => {
+                (strings.tab_menu_duplicate, "tab.menu.duplicate", Icon::Copy)
+            }
+            TabMenuAction::Rename => (strings.tab_menu_rename, "tab.menu.rename", Icon::Pencil),
+            TabMenuAction::DetachPane => (
+                ux.pane_detach_to_tab,
+                "tab.menu.detach_pane",
+                Icon::Maximize,
+            ),
+            TabMenuAction::BroadcastChoose => (
+                broadcast.choose,
+                "tab.menu.broadcast.choose",
+                Icon::Broadcast,
+            ),
+            TabMenuAction::BroadcastStart => {
+                (broadcast.start, "tab.menu.broadcast.start", Icon::Broadcast)
+            }
+            TabMenuAction::BroadcastStop => {
+                (broadcast.stop, "tab.menu.broadcast.stop", Icon::Broadcast)
+            }
+            TabMenuAction::Forwards(_) => (ux.session_forwards, "tab.menu.forwards", Icon::Forward),
+            TabMenuAction::Accents => (strings.tab_accent_label, "tab.menu.accents", Icon::Star),
+            TabMenuAction::MoveLeft => (
+                strings.tab_menu_move_left,
+                "tab.menu.move_left",
+                Icon::ChevronLeft,
+            ),
+            TabMenuAction::MoveRight => (
+                strings.tab_menu_move_right,
+                "tab.menu.move_right",
+                Icon::ChevronRight,
+            ),
+            TabMenuAction::MoveToNewWindow => (
+                strings.tab_menu_move_to_new_window,
+                "tab.menu.move_new_window",
+                Icon::Maximize,
+            ),
+            TabMenuAction::MoveToWindow { number, .. } => {
+                let label = copy::fill(
+                    strings.tab_menu_move_to_window,
+                    &[("number", &number.to_string())],
+                );
+                return (label.into(), "tab.menu.move_window", Icon::ArrowRight, None);
+            }
+            TabMenuAction::Close => (strings.tab_menu_close, "tab.menu.close", Icon::Close),
+            TabMenuAction::CloseOthers => (
+                strings.tab_menu_close_others,
+                "tab.menu.close_others",
+                Icon::Layers,
+            ),
+            TabMenuAction::CloseRight => (
+                strings.tab_menu_close_right,
+                "tab.menu.close_right",
+                Icon::ArrowRight,
+            ),
+        };
+        (label.into(), selector, icon, shortcut)
+    }
+
+    /// Runs one command of a tab's menu, from its click or its key: one path, so the two
+    /// cannot diverge. The menu closes first, except for a colour, which leaves it up to
+    /// show the choice.
+    fn run_tab_menu(
+        &mut self,
+        target: TabMenuTarget,
+        action: TabMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((index, tab, session)) = self.tab_menu_subject(target) else {
+            self.close_tab_menu(window, cx);
+            return;
+        };
+        if action == TabMenuAction::Accents {
+            if let Some(tab) = tab {
+                self.set_tab_accent(tab, self.tab_menu_swatch, cx);
+            }
+            return;
+        }
+        self.close_tab_menu(window, cx);
+        let count = self.workspace.layout().tabs().len();
+        // Opened from the strip, the menu gives the keyboard back to its tab, which may
+        // be about to leave the strip.
+        let keyboard_on_tab = tab.is_some_and(|tab| {
+            self.tab_focuses
+                .borrow()
+                .get(&tab)
+                .is_some_and(|focus| focus.is_focused(window))
+        });
+        match (action, session, tab) {
+            (TabMenuAction::Reconnect, Some(id), _) => {
+                if self.may_reconnect_session(id) {
+                    self.reconnect_session(id, cx);
+                }
+            }
+            (TabMenuAction::Connect, _, Some(tab)) => {
+                self.connect_pending_tab_from_menu(tab, window, cx);
+            }
+            (TabMenuAction::Merge(axis), _, Some(tab)) => {
+                self.merge_tab_into_active_split(tab, axis, window, cx);
+            }
+            (TabMenuAction::Duplicate, Some(id), _) => self.duplicate_session(id, window, cx),
+            (TabMenuAction::Duplicate, None, Some(tab)) => {
+                self.duplicate_pending_tab(tab, window, cx);
+            }
+            (TabMenuAction::Rename, _, Some(tab)) => self.open_tab_rename(tab, window, cx),
+            (TabMenuAction::DetachPane, _, Some(tab)) => {
+                if let Some(pane) = self.detachable_pane(tab) {
+                    self.detach_pane_to_tab(pane, window, cx);
+                }
+            }
+            (TabMenuAction::BroadcastChoose | TabMenuAction::BroadcastStart, _, Some(tab)) => {
+                self.start_broadcast(tab, window, cx);
+            }
+            (TabMenuAction::BroadcastStop, _, Some(tab)) => self.stop_broadcast(tab, window, cx),
+            (TabMenuAction::Forwards(host), _, _) => {
+                self.show_forwards_scope(crate::app::forwarding::ForwardScope::Host(host), cx);
+            }
+            (TabMenuAction::MoveLeft, Some(id), _) => self.reorder_tab(id, -1, cx),
+            (TabMenuAction::MoveLeft, None, Some(tab)) => self.reorder_tab_by_id(tab, -1, cx),
+            (TabMenuAction::MoveRight, Some(id), _) => self.reorder_tab(id, 1, cx),
+            (TabMenuAction::MoveRight, None, Some(tab)) => self.reorder_tab_by_id(tab, 1, cx),
+            (TabMenuAction::MoveToNewWindow, _, Some(tab)) => {
+                self.move_tab_to_new_window(tab, None, cx);
+            }
+            (TabMenuAction::MoveToWindow { window, .. }, _, Some(tab)) => {
+                self.move_tab_to_window(tab, window, cx);
+            }
+            (TabMenuAction::Close, Some(id), _) => self.request_close_tab_anchor(id, cx),
+            (TabMenuAction::Close, None, Some(tab)) => self.close_tab_by_id(tab, cx),
+            (TabMenuAction::CloseOthers, Some(id), _) => self.close_other_tabs(id, cx),
+            (TabMenuAction::CloseOthers, None, Some(tab)) => self.close_other_tabs_by_id(tab, cx),
+            (TabMenuAction::CloseRight, Some(id), _) => self.close_tabs_after(id, cx),
+            (TabMenuAction::CloseRight, None, Some(tab)) => self.close_tabs_after_by_id(tab, cx),
+            _ => {}
+        }
+        if keyboard_on_tab
+            && matches!(
+                action,
+                TabMenuAction::Close
+                    | TabMenuAction::MoveToNewWindow
+                    | TabMenuAction::MoveToWindow { .. }
+            )
+        {
+            self.refocus_strip_after_removal(index, count, window, cx);
+        }
+    }
+
+    /// One key while a tab's menu is open: Up, Down, Home and End walk the commands that
+    /// can run, Left and Right the colours of their row, and Enter or Space run the
+    /// marked one; Escape closes the menu with the window's other layers. Says whether
+    /// the key was the menu's (R1, R9).
+    pub(super) fn tab_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((target, _)) = self.tab_menu else {
+            return false;
+        };
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.number_of_modifiers() != 0 {
+            return false;
+        }
+        let key = keystroke.key.as_str();
+        let rows = self.tab_menu_rows(target, cx);
+        let enabled: Vec<TabMenuAction> = rows
+            .iter()
+            .flatten()
+            .filter_map(|(action, enabled)| enabled.then_some(*action))
+            .collect();
+        // The mark is the command itself, not its place: a row that comes or goes while
+        // the menu is open cannot slide another command under it.
+        let at = self
+            .tab_menu_cursor
+            .and_then(|cursor| enabled.iter().position(|action| *action == cursor));
+        let last = enabled.len().saturating_sub(1);
+        let next = match key {
+            "down" => at.map_or(0, |at| if at == last { 0 } else { at + 1 }),
+            "up" => at.map_or(last, |at| at.checked_sub(1).unwrap_or(last)),
+            "home" => 0,
+            "end" => last,
+            "left" | "right" => {
+                if self.tab_menu_cursor == Some(TabMenuAction::Accents) {
+                    let swatches: Vec<Option<TabAccent>> = std::iter::once(None)
+                        .chain(TabAccent::ALL.into_iter().map(Some))
+                        .collect();
+                    let count = swatches.len();
+                    let at = swatches
+                        .iter()
+                        .position(|swatch| *swatch == self.tab_menu_swatch)
+                        .unwrap_or(0);
+                    let step = if key == "left" { count - 1 } else { 1 };
+                    self.tab_menu_swatch = swatches[(at + step) % count];
+                    cx.notify();
+                }
+                return true;
+            }
+            "enter" | "space" => {
+                // A key held down since before the menu opened chooses nothing.
+                if !event.is_held
+                    && let Some(at) = at
+                {
+                    self.run_tab_menu(target, enabled[at], window, cx);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        self.tab_menu_cursor = enabled.get(next).copied();
+        if self.tab_menu_cursor == Some(TabMenuAction::Accents) {
+            // The row starts at the colour that is set.
+            self.tab_menu_swatch = self
+                .tab_menu_subject(target)
+                .and_then(|(_, tab, _)| tab)
+                .and_then(|tab| self.workspace.tab_accent(tab));
+        }
+        if let Some(row) = rows
+            .iter()
+            .position(|row| row.is_some_and(|(action, _)| Some(action) == self.tab_menu_cursor))
+        {
+            self.tab_menu_scroll.scroll_to_item(row);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The selector of the tab menu's row the keyboard is on, and the colour marked in
+    /// the row of colours, for a test.
+    #[cfg(test)]
+    pub fn tab_menu_keys_for_test(&self) -> (Option<&'static str>, Option<TabAccent>) {
+        (
+            self.tab_menu_cursor
+                .map(|action| self.tab_menu_visual(action).1),
+            self.tab_menu_swatch,
+        )
+    }
+
     /// The tab menu, where it was opened.
     pub(super) fn tab_menu_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let (target, position) = self.tab_menu?;
+        let (_, tab, _) = self.tab_menu_subject(target)?;
         let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
         let viewport = window.viewport_size();
-        let tab_count = self.workspace.layout().tabs().len();
-        let (index, tab, session_opt) = match target {
-            TabMenuTarget::Session(id) => {
-                let index = (0..tab_count)
-                    .find(|index| self.workspace.layout().anchor_of(*index) == Some(id))?;
-                let tab = self.workspace.tab_of_session(id);
-                (index, tab, Some(id))
-            }
-            TabMenuTarget::Tab(tab_id) => {
-                let index = self
-                    .workspace
-                    .layout()
-                    .tabs()
-                    .iter()
-                    .position(|tab| tab.id() == tab_id)?;
-                let anchor = self.workspace.layout().anchor_of(index);
-                (index, Some(tab_id), anchor)
-            }
-        };
-        // The shared menu entry, with the shortcut in force at its far end: the tab's
-        // menu is the same object as every other menu (R2).
-        let item = |label: &'static str,
-                    selector: &'static str,
-                    icon: Icon,
-                    shortcut: Option<String>,
-                    enabled: bool| {
-            components::menu_entry(label, selector, Some(icon), enabled, false, metrics)
-                .children(shortcut.map(|shortcut| components::menu_shortcut(shortcut, metrics)))
-        };
-        let divider = || components::menu_divider(metrics);
-
-        let has_others = tab_count > 1;
-        let has_right = index + 1 < tab_count;
-        let forward_host = session_opt
-            .and_then(|id| self.workspace.session(id))
-            .and_then(|session| match session.kind() {
-                SessionKind::Remote { host } if self.book.host(*host).is_some() => Some(*host),
-                _ => None,
-            })
-            .or_else(|| {
-                if session_opt.is_none() {
-                    tab.and_then(|tab_id| self.workspace.layout().tab(tab_id))
-                        .and_then(|t| first_target(t.root()))
-                        .and_then(|target| match target {
-                            PaneTarget::Remote { host } if self.book.host(*host).is_some() => {
-                                Some(*host)
-                            }
-                            _ => None,
-                        })
-                } else {
-                    None
-                }
-            });
-        // The tab is known by the pane that has its keyboard, so that is the one a
-        // reconnect restarts; the entry is only there when another attempt can help.
-        let reconnect = session_opt
-            .filter(|id| self.may_reconnect_session(*id))
-            .map(|id| {
-                item(
-                    strings.session_reconnect,
-                    "tab.menu.reconnect",
-                    Icon::Refresh,
-                    self.keymap.label("session.reconnect"),
-                    true,
-                )
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.close_tab_menu(window, cx);
-                    if this.may_reconnect_session(id) {
-                        this.reconnect_session(id, cx);
-                    }
-                }))
-            });
-        let pending_connect = if session_opt.is_none() {
-            tab.map(|tab_id| {
-                let can_connect = self.pending_tab_can_connect(tab_id);
-                item(
-                    strings.pane_connect,
-                    "tab.menu.connect",
-                    Icon::Plug,
-                    None,
-                    can_connect,
-                )
-                .when(can_connect, |entry| {
-                    entry.on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        this.connect_pending_tab_from_menu(tab_id, window, cx);
-                    }))
-                })
-            })
-        } else {
-            None
-        };
-        let can_duplicate = match (session_opt, tab) {
-            (Some(_), _) => true,
-            (None, Some(tab_id)) => self.pending_tab_can_duplicate(tab_id),
-            (None, None) => false,
-        };
-        let detach = tab.and_then(|tab_id| self.detachable_pane(tab_id));
         // The menu holds more than it used to (a name, the colours and the close
         // actions), so it caps its own height and scrolls: at 200% text in the
         // smallest window the last entry still has to be reachable (R4).
         let max_height =
             (viewport.height - metrics.header_height() - metrics.scale(spacing::LOOSE))
                 .max(metrics.scale(MENU_MIN_HEIGHT));
-        let can_merge_into_active = tab.is_some_and(|tab_id| {
-            self.shows_terminal(self.workspace.destination())
-                && self.workspace.layout().active_pane().is_some()
-                && self.workspace.layout().active_tab_id() != Some(tab_id)
-        });
-        let menu = components::menu_card("tab.menu", metrics)
+        let mut menu = components::menu_card("tab.menu", metrics)
             .id("tab.menu")
             .min_w(metrics.scale(TAB_MENU_MIN_WIDTH))
             .max_h(max_height)
-            .overflow_y_scroll()
-            .when_some(reconnect, |menu, reconnect| {
-                menu.child(reconnect).child(divider())
-            })
-            .when_some(pending_connect, |menu, connect| {
-                menu.child(connect).child(divider())
-            })
-            .when(can_merge_into_active, |menu| {
-                if let Some(tab_id) = tab {
-                    menu.child(
-                        item(
-                            ux.tab_menu_merge_split_right,
-                            "tab.menu.merge_split_right",
-                            Icon::SplitRight,
-                            None,
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
-                                this.close_tab_menu(window, cx);
-                                this.merge_tab_into_active_split(
-                                    tab_id,
-                                    SplitAxis::LeftRight,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(
-                        item(
-                            ux.tab_menu_merge_split_down,
-                            "tab.menu.merge_split_down",
-                            Icon::SplitDown,
-                            None,
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
-                                this.close_tab_menu(window, cx);
-                                this.merge_tab_into_active_split(
-                                    tab_id,
-                                    SplitAxis::TopBottom,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(divider())
-                } else {
-                    menu
-                }
-            })
-            .child(
-                item(
-                    strings.tab_menu_duplicate,
-                    "tab.menu.duplicate",
-                    Icon::Copy,
-                    None,
-                    can_duplicate,
-                )
-                .when(can_duplicate, |entry| {
-                    entry.on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        if let Some(id) = session_opt {
-                            this.duplicate_session(id, window, cx);
-                        } else if let Some(tab_id) = tab {
-                            this.duplicate_pending_tab(tab_id, window, cx);
-                        }
-                    }))
-                }),
-            )
-            .child(
-                item(
-                    strings.tab_menu_rename,
-                    "tab.menu.rename",
-                    Icon::Pencil,
-                    None,
-                    tab.is_some(),
-                )
-                .when_some(tab, |menu, tab| {
-                    menu.on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        this.open_tab_rename(tab, window, cx);
-                    }))
-                }),
-            )
-            .when_some(detach, |menu, pane| {
-                menu.child(
-                    item(
-                        copy::ux_for(self.workspace.locale()).pane_detach_to_tab,
-                        "tab.menu.detach_pane",
-                        Icon::Maximize,
-                        None,
-                        true,
-                    )
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        this.detach_pane_to_tab(pane, window, cx);
-                    })),
-                )
-            })
-            // Broadcast input of this tab: offered only when it has two terminals; once it
-            // runs, its members are chosen again or it is stopped from here (R1).
-            .when_some(tab, |menu, tab_id| {
-                let broadcast = copy::broadcast_for(self.workspace.locale());
-                if self.broadcast_group(tab_id).is_some() {
-                    menu.child(
-                        item(
-                            broadcast.choose,
-                            "tab.menu.broadcast.choose",
-                            Icon::Broadcast,
-                            None,
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
-                                this.close_tab_menu(window, cx);
-                                this.start_broadcast(tab_id, window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        item(
-                            broadcast.stop,
-                            "tab.menu.broadcast.stop",
-                            Icon::Broadcast,
-                            self.keymap.label("broadcast.toggle"),
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
-                                this.close_tab_menu(window, cx);
-                                this.stop_broadcast(tab_id, window, cx);
-                            },
-                        )),
-                    )
-                } else if self.broadcast_possible(tab_id) {
-                    menu.child(
-                        item(
-                            broadcast.start,
-                            "tab.menu.broadcast.start",
-                            Icon::Broadcast,
-                            self.keymap.label("broadcast.toggle"),
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
-                                this.close_tab_menu(window, cx);
-                                this.start_broadcast(tab_id, window, cx);
-                            },
-                        )),
-                    )
-                } else {
-                    // A tab with fewer than two terminals has nothing to broadcast to,
-                    // so the entry is not offered at all (R7).
-                    menu
-                }
-            })
-            .when_some(forward_host, |menu, host| {
-                menu.child(
-                    item(
-                        ux.session_forwards,
-                        "tab.menu.forwards",
-                        Icon::Forward,
-                        None,
-                        true,
-                    )
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        this.show_forwards_scope(
-                            crate::app::forwarding::ForwardScope::Host(host),
-                            cx,
-                        );
-                    })),
-                )
-            })
-            .child(divider())
-            .children(tab.map(|tab| self.tab_accent_choices(tab, AccentRow::Menu, cx)))
-            .child(divider())
-            .child(
-                item(
-                    strings.tab_menu_move_left,
-                    "tab.menu.move_left",
-                    Icon::ChevronLeft,
-                    None,
-                    index > 0,
-                )
-                .when(index > 0, |item| {
-                    item.on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        if let Some(id) = session_opt {
-                            this.reorder_tab(id, -1, cx);
-                        } else if let Some(tab_id) = tab {
-                            this.reorder_tab_by_id(tab_id, -1, cx);
-                        }
-                    }))
-                }),
-            )
-            .child(
-                item(
-                    strings.tab_menu_move_right,
-                    "tab.menu.move_right",
-                    Icon::ChevronRight,
-                    None,
-                    index + 1 < tab_count,
-                )
-                .when(index + 1 < tab_count, |item| {
-                    item.on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        if let Some(id) = session_opt {
-                            this.reorder_tab(id, 1, cx);
-                        } else if let Some(tab_id) = tab {
-                            this.reorder_tab_by_id(tab_id, 1, cx);
-                        }
-                    }))
-                }),
-            )
-            .when_some(tab, |menu, tab_id| {
-                let siblings =
-                    crate::app::hub::AppHub::sibling_windows(self.window_id, self.store.root(), cx);
-                let can_move_window = !self.tab_has_connecting_attempt(tab_id);
-                let mut menu = menu.child(
-                    item(
-                        strings.tab_menu_move_to_new_window,
-                        "tab.menu.move_new_window",
-                        Icon::Maximize,
-                        None,
-                        can_move_window,
-                    )
-                    .when(can_move_window, |entry| {
-                        entry.on_click(cx.listener(move |this, _event, window, cx| {
-                            this.close_tab_menu(window, cx);
-                            this.move_tab_to_new_window(tab_id, None, cx);
-                        }))
-                    }),
+            .track_scroll(&self.tab_menu_scroll)
+            .overflow_y_scroll();
+        // One child for each row, so a row's place is also its place in the scroll.
+        for row in self.tab_menu_rows(target, cx) {
+            let Some((action, enabled)) = row else {
+                menu = menu.child(components::menu_divider(metrics));
+                continue;
+            };
+            let marked = self.tab_menu_cursor == Some(action);
+            if action == TabMenuAction::Accents {
+                let keyboard = marked.then_some(self.tab_menu_swatch);
+                menu = menu.children(
+                    tab.map(|tab| self.tab_accent_choices(tab, AccentRow::Menu, keyboard, cx)),
                 );
-                for (target_window_id, number, _handle) in siblings {
-                    let label = copy::fill(
-                        strings.tab_menu_move_to_window,
-                        &[("number", &number.to_string())],
-                    );
-                    menu = menu.child(
-                        components::menu_entry(
-                            label,
-                            "tab.menu.move_window",
-                            Some(Icon::ArrowRight),
-                            can_move_window,
-                            false,
-                            metrics,
-                        )
-                        .id(("tab.menu.move_window", number))
-                        .debug_selector(move || format!("tab.menu.move_window.{number}"))
-                        .when(can_move_window, |entry| {
-                            entry.on_click(cx.listener(move |this, _event, window, cx| {
-                                this.close_tab_menu(window, cx);
-                                this.move_tab_to_window(tab_id, target_window_id, cx);
-                            }))
-                        }),
-                    );
-                }
-                menu
-            })
-            .child(divider())
-            .child(
-                item(
-                    strings.tab_menu_close,
-                    "tab.menu.close",
-                    Icon::Close,
-                    self.keymap.label("tab.close"),
-                    true,
-                )
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.close_tab_menu(window, cx);
-                    if let Some(id) = session_opt {
-                        this.request_close_tab_anchor(id, cx);
-                    } else if let Some(tab_id) = tab {
-                        this.close_tab_by_id(tab_id, cx);
-                    }
-                })),
+                continue;
+            }
+            let (label, selector, icon, shortcut) = self.tab_menu_visual(action);
+            // The shared menu entry, with the shortcut in force at its far end: the tab's
+            // menu is the same object as every other menu (R2).
+            let entry = components::menu_entry_selected(
+                label,
+                selector,
+                Some(icon),
+                enabled,
+                false,
+                marked,
+                metrics,
             )
-            .child(
-                item(
-                    strings.tab_menu_close_others,
-                    "tab.menu.close_others",
-                    Icon::Layers,
-                    None,
-                    has_others,
-                )
-                .when(has_others, |item| {
-                    item.on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        if let Some(id) = session_opt {
-                            this.close_other_tabs(id, cx);
-                        } else if let Some(tab_id) = tab {
-                            this.close_other_tabs_by_id(tab_id, cx);
-                        }
-                    }))
-                }),
-            )
-            .child(
-                item(
-                    strings.tab_menu_close_right,
-                    "tab.menu.close_right",
-                    Icon::ArrowRight,
-                    None,
-                    has_right,
-                )
-                .when(has_right, |item| {
-                    item.on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        if let Some(id) = session_opt {
-                            this.close_tabs_after(id, cx);
-                        } else if let Some(tab_id) = tab {
-                            this.close_tabs_after_by_id(tab_id, cx);
-                        }
-                    }))
-                }),
-            );
+            .children(shortcut.map(|shortcut| components::menu_shortcut(shortcut, metrics)))
+            .when(enabled, |entry| {
+                entry.on_click(cx.listener(move |this, _event, window, cx| {
+                    this.run_tab_menu(target, action, window, cx);
+                }))
+            });
+            menu = menu.child(match action {
+                TabMenuAction::MoveToWindow { number, .. } => entry
+                    .id((selector, number))
+                    .debug_selector(move || format!("{selector}.{number}"))
+                    .into_any_element(),
+                _ => entry.into_any_element(),
+            });
+        }
 
         Some(
             super::overlay_layer().child(
@@ -2990,6 +3036,34 @@ impl ShelluneView {
             ),
         )
     }
+}
+
+/// A command of a tab's menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabMenuAction {
+    Reconnect,
+    Connect,
+    /// Take this tab's panes into the tab on screen.
+    Merge(SplitAxis),
+    Duplicate,
+    Rename,
+    DetachPane,
+    BroadcastChoose,
+    BroadcastStart,
+    BroadcastStop,
+    Forwards(HostId),
+    /// The row of colours.
+    Accents,
+    MoveLeft,
+    MoveRight,
+    MoveToNewWindow,
+    MoveToWindow {
+        window: gpui::WindowId,
+        number: usize,
+    },
+    Close,
+    CloseOthers,
+    CloseRight,
 }
 
 /// Places a tab menu at the pointer, inside the window and below the tab bar, so it
@@ -3032,10 +3106,13 @@ impl ShelluneView {
     /// A swatch is a control like the button beside it, so it answers the pointer the
     /// same way: the fill and ring of a hovered or pressed swatch come from
     /// [`theme::accent_swatch_face`], and the chosen one keeps its ring in every state.
-    pub(super) fn tab_accent_choices(
+    /// The swatch named by `keyboard` wears the focus ring instead: the check on the
+    /// chosen one still tells the two apart.
+    fn tab_accent_choices(
         &self,
         tab: TabId,
         row: AccentRow,
+        keyboard: Option<Option<TabAccent>>,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -3071,7 +3148,11 @@ impl ShelluneView {
                 .rounded_full()
                 .bg(none_face.fill_color())
                 .border_1()
-                .border_color(none_face.ring_color())
+                .border_color(if keyboard == Some(None) {
+                    theme::swatch(colors::FOCUS_RING)
+                } else {
+                    none_face.ring_color()
+                })
                 .cursor_pointer()
                 .hover(move |style| {
                     style
@@ -3118,7 +3199,11 @@ impl ShelluneView {
                     .rounded_full()
                     .bg(face.fill_color())
                     .border_1()
-                    .border_color(face.ring_color())
+                    .border_color(if keyboard == Some(Some(accent)) {
+                        theme::swatch(colors::FOCUS_RING)
+                    } else {
+                        face.ring_color()
+                    })
                     .cursor_pointer()
                     .active(move |style| {
                         style
@@ -4161,7 +4246,7 @@ impl ShelluneView {
                 };
                 self.tab_rename_notice(selector, template)
             }))
-            .child(self.tab_accent_choices(tab, AccentRow::Rename, cx))
+            .child(self.tab_accent_choices(tab, AccentRow::Rename, None, cx))
             // The explanation of the whole dialog closes the body, where it scrolls
             // rather than pushing the field out of the part of the body that is on screen.
             .child(
