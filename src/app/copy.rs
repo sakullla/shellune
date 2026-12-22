@@ -9061,6 +9061,13 @@ notes_strings! {
     /// Read error banner hint (R4)
     read_error_hint: "The file on disk was left untouched. Fix or restore it before saving new notes.",
         "磁盘上的原文件未被覆写；请先修复或恢复该文件后再保存新笔记。";
+    /// Read error banner: reads the file again
+    read_retry: "Retry", "重试";
+    /// Write error banner title
+    write_error_title: "Your last change was not saved", "上次修改未保存";
+    /// Write error banner: the next step
+    write_error_hint: "Check the disk space and the file's permissions, then make the change again.",
+        "请检查磁盘空间和文件权限，然后重新操作。";
     /// Toast: saved
     toast_saved: "Runbook note saved", "运维笔记已保存";
     /// Toast: deleted
@@ -9142,8 +9149,10 @@ notes_strings! {
     discard_confirm: "Discard", "放弃";
     /// Button that stays in the editor
     keep_editing: "Keep editing", "继续编辑";
-    /// What the save shortcut beside the editor's buttons does
-    save_hint: "save", "保存";
+    /// Under the editor: what it holds is on disk
+    state_saved: "Saved", "已保存";
+    /// Under the editor: what it holds is not on disk
+    state_unsaved: "Unsaved", "未保存";
     /// Explicit heading when editing an existing note (R6)
     edit_note: "Edit note", "编辑笔记";
     /// Note editor mode: raw Markdown editor (R6)
@@ -9291,8 +9300,6 @@ notes_strings! {
     filter_host_prefix: "Host: {name}", "主机：{name}";
     /// Editor character counter label
     body_chars_count: "{count} / {max} chars", "{count} / {max} 字";
-    /// Toggle 3-pane navigation rail on narrow viewports
-    nav_rail_toggle: "Toggle navigation", "显示或隐藏导航栏";
     /// Navigation rail section: hosts
     nav_hosts: "Hosts", "主机";
     /// Navigation rail section: groups

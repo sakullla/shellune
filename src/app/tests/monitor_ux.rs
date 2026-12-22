@@ -1448,3 +1448,56 @@ async fn the_full_screen_monitor_uses_the_width_and_fits_every_window(cx: &mut T
         }
     }
 }
+
+/// Where the containers need more rights, both ways on - Retry and sudo - are reached with
+/// Tab, and Enter or Space presses sudo (R9).
+#[gpui::test]
+async fn the_sudo_offer_is_pressed_from_the_keyboard(cx: &mut TestAppContext) {
+    use shellune_core::monitor::{ContainerEngine, ContainerPrivilege};
+
+    for key in ["enter", "space"] {
+        let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+        let id = live_remote(vcx, &view);
+        show_remote_terminal(vcx, &view, id);
+        redraw(vcx);
+        toggle_monitor_from_bar(vcx);
+        click(vcx, "monitor.tab.containers");
+        redraw(vcx);
+        vcx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                v.set_monitor_ssh_connected_for_test();
+                v.monitor_state_mut_for_test(id).apply_failure(
+                    crate::app::monitor::MonitorFailure::PermissionDenied {
+                        engine: ContainerEngine::Docker,
+                        privilege: ContainerPrivilege::CurrentUser,
+                        detail: "permission denied".to_owned(),
+                    },
+                    1_000,
+                );
+                cx.notify();
+            });
+        });
+        redraw(vcx);
+        assert!(vcx.debug_bounds("monitor.containers.switch_sudo").is_some());
+        // The card's buttons are the page's last controls: Shift+Tab from the page.
+        vcx.update(|window, app| {
+            window.focus(view.read(app).destination_focus(Destination::Monitor));
+        });
+        redraw(vcx);
+        press_key(vcx, "shift-tab");
+        redraw(vcx);
+        let keystroke = gpui::Keystroke::parse(key).expect("a key");
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+        vcx.run_until_parked();
+        redraw(vcx);
+        assert_eq!(
+            vcx.update(|_window, app| view
+                .read(app)
+                .monitor_state_for_test(id)
+                .map(|st| st.privilege)),
+            Some(ContainerPrivilege::Sudo),
+            "{key} presses the sudo button"
+        );
+        close_test_windows(cx);
+    }
+}

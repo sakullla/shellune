@@ -364,6 +364,10 @@ impl ShelluneView {
         if !matches!(session.state(), SessionState::Connected) {
             return false;
         }
+        #[cfg(test)]
+        if self.monitor_ssh_connected_in_test {
+            return true;
+        }
         match self.monitor_source_kind(id) {
             Some(MonitorSourceKind::Ssh) => self
                 .pane_for(id)
@@ -2494,16 +2498,18 @@ impl ShelluneView {
             );
             if offer_sudo {
                 actions = actions.child(
-                    components::compact_button(ux.privilege_sudo, Variant::Secondary, metrics)
-                        .id("monitor.containers.switch_sudo")
-                        .debug_selector(|| "monitor.containers.switch_sudo".to_owned())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let state = view.monitor.ensure(session_id, &view.monitor_prefs);
-                            state.privilege = ContainerPrivilege::Sudo;
-                            state.retry();
-                            view.monitor_sync_polling(true, cx);
-                            cx.notify();
-                        })),
+                    self.monitor_stop(
+                        components::compact_button(ux.privilege_sudo, Variant::Secondary, metrics)
+                            .id("monitor.containers.switch_sudo"),
+                    )
+                    .debug_selector(|| "monitor.containers.switch_sudo".to_owned())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let state = view.monitor.ensure(session_id, &view.monitor_prefs);
+                        state.privilege = ContainerPrivilege::Sudo;
+                        state.retry();
+                        view.monitor_sync_polling(true, cx);
+                        cx.notify();
+                    })),
                 );
             }
         }
@@ -4276,6 +4282,12 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn monitor_prefs_for_test(&self) -> &crate::app::monitor::MonitorPrefs {
         &self.monitor_prefs
+    }
+
+    /// Has the monitor take a scripted SSH session for a connected one.
+    #[cfg(test)]
+    pub(crate) fn set_monitor_ssh_connected_for_test(&mut self) {
+        self.monitor_ssh_connected_in_test = true;
     }
 
     #[cfg(test)]

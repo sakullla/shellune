@@ -158,7 +158,7 @@ fn the_send_shortcut_streams_a_reply_and_a_failed_turn_can_be_retried(cx: &mut T
         Some(crate::app::ai::AiFailureKind::ServiceUnavailable { status: 500 })
     );
     // Its icon and words sit on one line; its buttons on the next, side by side.
-    let icon = bounds_of(cx, "ai.failure.icon");
+    let icon = bounds_of(cx, "ai.error.icon");
     let reason = bounds_of(cx, "ai.failure.reason");
     assert!(
         (icon.center().y - reason.center().y).abs() < px(1.0),
@@ -3384,8 +3384,8 @@ fn the_empty_page_beside_a_terminal_opens_at_its_heading(cx: &mut TestAppContext
              opens matters ({max})"
         );
         assert_eq!(offset, 0.0, "{what}: the empty page opens at its top");
-        assert_in_transcript_viewport(vcx, "ai.empty.title", &what);
-        assert_in_transcript_viewport(vcx, "ai.empty.privacy", &what);
+        assert_in_transcript_viewport(vcx, "empty.state.title", &what);
+        assert_in_transcript_viewport(vcx, "empty.state.body", &what);
         assert!(
             vcx.update(|_window, app| view.read(app).ai_way_down_for_test())
                 .is_none(),
@@ -3413,8 +3413,8 @@ fn the_empty_page_beside_a_terminal_opens_at_its_heading(cx: &mut TestAppContext
         vcx.run_until_parked();
         let (offset, _, _, _) = vcx.update(|_window, app| view.read(app).ai_transcript_for_test());
         assert_eq!(offset, 0.0, "{what}: a new empty page opens at its top");
-        assert_in_transcript_viewport(vcx, "ai.empty.title", &what);
-        assert_in_transcript_viewport(vcx, "ai.empty.privacy", &what);
+        assert_in_transcript_viewport(vcx, "empty.state.title", &what);
+        assert_in_transcript_viewport(vcx, "empty.state.body", &what);
         close_test_windows(cx);
     }
 }
@@ -4514,7 +4514,9 @@ fn the_ai_icon_buttons_are_full_targets_named_by_their_tooltips(cx: &mut TestApp
         "the chip is removed"
     );
 
-    click(cx, "ai.fullscreen.find");
+    assert!(cx.debug_bounds("ai.fullscreen.find").is_none());
+    click(cx, "ai.more");
+    click(cx, "ai.more.find");
     full(cx, "ai.find_bar.close");
     assert_eq!(
         ai_tooltip_of(cx, "ai.find_bar.close").as_deref(),

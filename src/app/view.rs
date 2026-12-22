@@ -1349,6 +1349,8 @@ pub struct ShelluneView {
     notes: NoteLibrary,
     /// UI state for the Runbook notes modal and session side panel.
     notes_panel: NotesPanelState,
+    /// Whether the notes side panel shows its filters under the search (R7).
+    notes_filters_open: bool,
     /// Device-local preference: send AI prompt on Enter (Shift+Enter inserts newline) (R4).
     ai_send_on_enter: bool,
     /// The AI x terminal linkage preferences, kept exactly as read so a save writes
@@ -1765,6 +1767,10 @@ pub struct ShelluneView {
     /// Enables settings scroll virtualization inside unit tests that verify it explicitly.
     #[cfg(test)]
     settings_virtualize_in_test: bool,
+    /// Whether the monitor takes a scripted SSH session, which has no transport, for a
+    /// connected one.
+    #[cfg(test)]
+    pub(super) monitor_ssh_connected_in_test: bool,
     /// The tab whose menu is open, and where the pointer opened it.
     tab_menu: Option<(TabMenuTarget, gpui::Point<gpui::Pixels>)>,
     /// The command of the tab menu the keyboard is on.
@@ -4425,6 +4431,7 @@ impl ShelluneView {
             opened_paths: Vec::new(),
             notes: NoteLibrary::load(note_store),
             notes_panel: NotesPanelState::new(),
+            notes_filters_open: false,
             ai_providers: AiProviderLibrary::load(ai_provider_store),
             ai_history: AiHistoryLibrary::load(ai_history_store),
             ai_panel: AiPanelState::new(),
@@ -4585,6 +4592,8 @@ impl ShelluneView {
             settings_preset_installed_cache: std::cell::RefCell::new(None),
             #[cfg(test)]
             settings_virtualize_in_test: false,
+            #[cfg(test)]
+            monitor_ssh_connected_in_test: false,
             tab_menu: None,
             tab_menu_cursor: None,
             tab_menu_swatch: None,
@@ -23841,6 +23850,9 @@ impl ShelluneView {
             return div()
                 .id("ai.frame")
                 .track_focus(self.destination_focus(Destination::Ai))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.panel_tab_key(Destination::Ai, event, window, cx);
+                }))
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -23853,6 +23865,9 @@ impl ShelluneView {
             return div()
                 .id("notes.frame")
                 .track_focus(self.destination_focus(Destination::Notes))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.panel_tab_key(Destination::Notes, event, window, cx);
+                }))
                 .when(self.notes_panel.editor.is_none(), |frame| {
                     frame.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.notes_list_key(event, false, window, cx);
@@ -24936,7 +24951,8 @@ impl ShelluneView {
                         })
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.show_side_panel_tab(SessionSidePanel::Ai, cx);
-                        }));
+                        }))
+                        .map(|seg| self.panel_stop(seg));
                 }
                 track = track.child(seg);
             }
@@ -25013,7 +25029,11 @@ impl ShelluneView {
                         })
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.show_side_panel_tab(SessionSidePanel::Notes, cx);
-                        }));
+                            if !this.pointer_input {
+                                this.focus_notes_panel();
+                            }
+                        }))
+                        .map(|seg| self.panel_stop(seg));
                 }
                 track = track.child(seg);
             }
@@ -25083,7 +25103,10 @@ impl ShelluneView {
             SessionSidePanel::Notes => ("notes.side.expand", "notes.side.close"),
             SessionSidePanel::Monitor => ("monitor.side.expand", "monitor.side.close"),
         };
-        let by_keyboard = active == SessionSidePanel::Monitor;
+        let stop = |button| match active {
+            SessionSidePanel::Monitor => self.monitor_stop(button),
+            SessionSidePanel::Ai | SessionSidePanel::Notes => self.panel_stop(button),
+        };
 
         div()
             .flex()
@@ -25098,27 +25121,159 @@ impl ShelluneView {
             .child(leading)
             .children(action)
             .child(
-                components::icon_only_button(Icon::Maximize, metrics)
-                    .flex_none()
-                    .id(expand_id)
-                    .debug_selector(move || expand_id.to_owned())
-                    .when(by_keyboard, |button| self.monitor_stop(button))
-                    .tooltip(components::tooltip(shared.expand_fullscreen))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.expand_side_panel_to_fullscreen(active, window, cx);
-                    })),
+                stop(
+                    components::icon_only_button(Icon::Maximize, metrics)
+                        .flex_none()
+                        .id(expand_id),
+                )
+                .debug_selector(move || expand_id.to_owned())
+                .tooltip(components::tooltip(shared.expand_fullscreen))
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.expand_side_panel_to_fullscreen(active, window, cx);
+                })),
             )
             .child(
-                components::icon_only_button(Icon::Close, metrics)
-                    .flex_none()
-                    .id(close_id)
-                    .debug_selector(move || close_id.to_owned())
-                    .when(by_keyboard, |button| self.monitor_stop(button))
-                    .tooltip(components::tooltip(shared.close_panel))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.close_side_panel(cx);
-                    })),
+                stop(
+                    components::icon_only_button(Icon::Close, metrics)
+                        .flex_none()
+                        .id(close_id),
+                )
+                .debug_selector(move || close_id.to_owned())
+                .tooltip(components::tooltip(shared.close_panel))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.close_side_panel(cx);
+                })),
             )
+    }
+
+    /// Makes a control of the AI or Notes panel reachable with Tab and pressable with
+    /// Enter or Space, as the monitor's are. A click presses it and leaves the keyboard
+    /// where it was - in the composer, the search or the editor (R9).
+    pub(super) fn panel_stop(&self, control: Stateful<Div>) -> Stateful<Div> {
+        self.monitor_stop(control)
+            .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
+                window.prevent_default();
+            })
+    }
+
+    /// A [`Self::panel_stop`] that opens a menu. The keys act as they go down: the menu
+    /// gives the keyboard back while Enter is still held, and its release must not open
+    /// the menu again.
+    pub(super) fn panel_menu_stop(
+        &self,
+        control: Stateful<Div>,
+        open: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let open = std::rc::Rc::new(open);
+        let by_key = open.clone();
+        self.panel_stop(control)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let stroke = &event.keystroke;
+                if matches!(stroke.key.as_str(), "enter" | "space")
+                    && stroke.modifiers.number_of_modifiers() == 0
+                {
+                    cx.stop_propagation();
+                    by_key(this, window, cx);
+                }
+            }))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    if !matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                        open(this, window, cx);
+                    }
+                }),
+            )
+    }
+
+    /// [`Self::select_control`] with its trigger a [`Self::panel_menu_stop`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn panel_select(
+        &self,
+        kind: shell::PickerKind,
+        selector: &'static str,
+        label: impl Into<SharedString>,
+        sublabel: Option<SharedString>,
+        items: Vec<shell::PickerItem>,
+        on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let count = items.len();
+        let shape = components::TriggerShape {
+            parts: Some(selector),
+            ..components::TriggerShape::default()
+        };
+        let trigger = components::select_trigger(
+            label,
+            sublabel,
+            self.picker_is_open(kind),
+            count > 0,
+            shape,
+            self.metrics(),
+        )
+        .id(selector)
+        .debug_selector(move || selector.to_owned());
+        let trigger = if count > 0 {
+            self.panel_menu_stop(
+                trigger,
+                move |this, window, cx| this.toggle_picker(kind, count, window, cx),
+                cx,
+            )
+        } else {
+            trigger
+        };
+        div()
+            .relative()
+            .flex()
+            .min_w_0()
+            .child(trigger)
+            .children(self.picker_popover(kind, items, on_pick, cx))
+    }
+
+    /// Tab and Shift+Tab walk the controls of the AI or Notes `page`, beside the terminal
+    /// or in full screen. Past either end the keyboard is back where the work is: the
+    /// composer, or the notes list or editor (R9).
+    pub(super) fn panel_tab_key(
+        &mut self,
+        page: Destination,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        if event.keystroke.key != "tab"
+            || modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || self.open_picker_kind().is_some()
+        {
+            return;
+        }
+        cx.stop_propagation();
+        if modifiers.shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        if !self.destination_focus(page).contains_focused(window, cx) {
+            if page == Destination::Notes {
+                self.focus_notes_panel();
+            } else {
+                self.focus_ai_prompt_pending = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Gives the keyboard to the notes on the next frame: the editor's title while a note
+    /// is edited, else the list.
+    fn focus_notes_panel(&mut self) {
+        if self.notes_panel.editor.is_some() {
+            self.focus_note_title_pending = true;
+        } else {
+            self.notes_panel.list_focus_pending = true;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -37032,6 +37187,10 @@ impl Render for ShelluneView {
                     this.select(back, window, cx);
                 } else if this.side_panel_context() {
                     this.toggle_side_panel_tab(SessionSidePanel::Notes, cx);
+                    // Opened from the keyboard, the notes take it, as the AI's composer does.
+                    if this.notes_side_panel_drawn() {
+                        this.focus_notes_panel();
+                    }
                 } else {
                     this.open_notes_tool(cx);
                 }

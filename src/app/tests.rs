@@ -51050,7 +51050,7 @@ fn t6_notes_pin_sort_duplicate_copy_export_duplicate_h1_and_side_panel_collapse(
 
     // Sort by Title (A-Z) -> pinned Zebra stays first, followed by Alpha then Middle, and
     // device-local Preferences::notes_sort persists as "title".
-    click(cx, "notes.filter.sort.trigger");
+    click(cx, "notes.bulk.menu");
     click(cx, "notes.sort.title");
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_sort_for_test()),
@@ -68154,6 +68154,7 @@ mod session_logs;
 mod settings_panel_ux;
 mod sftp_ux;
 mod shell_chrome_ux;
+mod side_panels_ux;
 mod tabs_panes_ux;
 mod terminal_linkage_ux;
 mod terminal_ops_ux;
