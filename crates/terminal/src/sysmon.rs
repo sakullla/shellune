@@ -394,6 +394,104 @@ fn finite_percent(value: f32) -> Option<f32> {
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
+/// The macOS page counts Activity Monitor's memory figures are made of.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MacPageCounts {
+    internal: u64,
+    external: u64,
+    purgeable: u64,
+    wired: u64,
+    compressor: u64,
+}
+
+/// Memory as Activity Monitor counts it (R5): used is app memory (internal less
+/// purgeable) plus wired plus compressed, cached is file-backed plus purgeable, and
+/// available is whatever is not used.
+#[cfg(any(target_os = "macos", test))]
+fn mac_memory_usage(total: u64, page_size: u64, pages: MacPageCounts) -> Option<MemoryUsage> {
+    if total == 0 || page_size == 0 {
+        return None;
+    }
+    let used = pages
+        .internal
+        .saturating_sub(pages.purgeable)
+        .saturating_add(pages.wired)
+        .saturating_add(pages.compressor)
+        .saturating_mul(page_size)
+        .min(total);
+    let available = total - used;
+    let cached = pages
+        .external
+        .saturating_add(pages.purgeable)
+        .saturating_mul(page_size)
+        .min(available);
+    Some(MemoryUsage {
+        total_bytes: total,
+        used_bytes: used,
+        available_bytes: available,
+        cached_bytes: Some(cached),
+        usage_percent: percent(used, total)?,
+    })
+}
+
+/// Reads the kernel's page counts, or `None` when the call fails.
+#[cfg(target_os = "macos")]
+fn read_mac_page_counts() -> Option<MacPageCounts> {
+    // Every `mach_host_self` call adds a reference to the port right, so one is kept
+    // for the life of the process instead of taking another on each sample.
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    let host = *HOST.get_or_init(|| {
+        // SAFETY: takes no arguments and only returns a port name owned by this task.
+        #[allow(deprecated)] // libc points to `mach2`; one call does not merit a dependency.
+        unsafe {
+            libc::mach_host_self()
+        }
+    });
+    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `stats` is writable for `count` integers, the size the constant states
+    // for this struct, and the kernel writes at most `count` of them.
+    let result = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            stats.as_mut_ptr().cast::<libc::integer_t>(),
+            &raw mut count,
+        )
+    };
+    // A kernel that returns a shorter revision leaves the later fields zero, which
+    // must not be read as real counts.
+    let needed = std::mem::offset_of!(
+        libc::vm_statistics64,
+        total_uncompressed_pages_in_compressor
+    ) / size_of::<libc::integer_t>();
+    if result != libc::KERN_SUCCESS || (count as usize) < needed {
+        return None;
+    }
+    // SAFETY: the struct holds only integers and was zeroed before the call, so every
+    // byte is initialized whatever length the kernel wrote.
+    let stats = unsafe { stats.assume_init() };
+    Some(MacPageCounts {
+        internal: u64::from(stats.internal_page_count),
+        external: u64::from(stats.external_page_count),
+        purgeable: u64::from(stats.purgeable_count),
+        wired: u64::from(stats.wire_count),
+        compressor: u64::from(stats.compressor_page_count),
+    })
+}
+
+/// `sysinfo` subtracts compressed pages from its available figure, which reaches zero
+/// on a machine that compresses a lot, and keeps its old values when a read fails. Only
+/// the installed memory size, which never changes, is taken from it here.
+#[cfg(target_os = "macos")]
+fn memory_usage(system: &System) -> Option<MemoryUsage> {
+    // SAFETY: `sysconf` takes a plain integer and has no memory effects.
+    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    mac_memory_usage(system.total_memory(), page_size, read_mac_page_counts()?)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn memory_usage(system: &System) -> Option<MemoryUsage> {
     let total = system.total_memory();
     if total == 0 {
@@ -933,6 +1031,133 @@ mod tests {
                 assert!(rx >= 0.0);
             }
         }
+    }
+
+    const PAGE: u64 = 16_384;
+
+    fn page_counts() -> MacPageCounts {
+        MacPageCounts {
+            internal: 400,
+            external: 150,
+            purgeable: 50,
+            wired: 100,
+            compressor: 200,
+        }
+    }
+
+    #[test]
+    fn mac_memory_counts_app_wired_and_compressed_pages_as_used() {
+        let memory = mac_memory_usage(1_000 * PAGE, PAGE, page_counts()).expect("usage");
+        assert_eq!(memory.total_bytes, 1_000 * PAGE);
+        assert_eq!(memory.used_bytes, 650 * PAGE);
+        assert_eq!(memory.available_bytes, 350 * PAGE);
+        assert_eq!(memory.cached_bytes, Some(200 * PAGE));
+        assert!((memory.usage_percent - 65.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn mac_memory_stays_available_when_compressed_pages_exceed_the_reclaimable_ones() {
+        // 1000 pages: 20 free, 230 active, 200 inactive, 50 purgeable, 100 wired and
+        // 400 compressed. Free + inactive + purgeable is 270, below the 400 compressed
+        // pages, so subtracting them the way `sysinfo` does leaves nothing available.
+        let (free, inactive) = (20_u64, 200_u64);
+        let pages = MacPageCounts {
+            internal: 330,
+            external: 150,
+            purgeable: 50,
+            wired: 100,
+            compressor: 400,
+        };
+        assert_eq!(
+            (free + inactive + pages.purgeable).saturating_sub(pages.compressor),
+            0
+        );
+        let memory = mac_memory_usage(1_000 * PAGE, PAGE, pages).expect("usage");
+        assert_eq!(memory.used_bytes, 780 * PAGE);
+        assert_eq!(memory.available_bytes, 220 * PAGE);
+        assert!(memory.usage_percent < 100.0);
+    }
+
+    #[test]
+    fn mac_memory_does_not_underflow_when_purgeable_exceeds_internal() {
+        let pages = MacPageCounts {
+            internal: 10,
+            purgeable: 50,
+            ..page_counts()
+        };
+        let memory = mac_memory_usage(1_000 * PAGE, PAGE, pages).expect("usage");
+        assert_eq!(memory.used_bytes, 300 * PAGE);
+        assert_eq!(memory.available_bytes, 700 * PAGE);
+    }
+
+    #[test]
+    fn mac_memory_never_exceeds_the_total() {
+        let memory = mac_memory_usage(500 * PAGE, PAGE, page_counts()).expect("usage");
+        assert_eq!(memory.used_bytes, 500 * PAGE);
+        assert_eq!(memory.available_bytes, 0);
+        assert_eq!(memory.cached_bytes, Some(0));
+        assert!((memory.usage_percent - 100.0).abs() < 0.01);
+
+        let huge = MacPageCounts {
+            internal: u64::MAX,
+            external: u64::MAX,
+            purgeable: 1,
+            wired: u64::MAX,
+            compressor: u64::MAX,
+        };
+        let memory = mac_memory_usage(500 * PAGE, PAGE, huge).expect("usage");
+        assert_eq!(memory.used_bytes, 500 * PAGE);
+    }
+
+    #[test]
+    fn mac_memory_without_a_total_or_page_size_is_unavailable() {
+        assert_eq!(mac_memory_usage(0, PAGE, page_counts()), None);
+        assert_eq!(mac_memory_usage(1_000 * PAGE, 0, page_counts()), None);
+    }
+
+    /// Compares a live sample with `vm_stat`; run with `--ignored --nocapture`. Memory
+    /// moves between the two reads, so this is not part of the default run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "compares live memory figures, which move between the two reads"]
+    fn a_live_sample_agrees_with_vm_stat() {
+        let monitor = LocalMonitor::new();
+        let sampled = monitor
+            .sample_resources()
+            .expect("sample")
+            .memory
+            .expect("memory");
+        let output = std::process::Command::new("vm_stat")
+            .output()
+            .expect("vm_stat runs");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let page_size: u64 = text
+            .split("page size of ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|size| size.parse().ok())
+            .expect("page size");
+        let pages = |label: &str| -> u64 {
+            text.lines()
+                .find_map(|line| line.strip_prefix(label)?.strip_prefix(':'))
+                .and_then(|value| value.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or_else(|| panic!("{label} missing in {text}"))
+        };
+        let expected = mac_memory_usage(
+            sampled.total_bytes,
+            page_size,
+            MacPageCounts {
+                internal: pages("Anonymous pages"),
+                external: pages("File-backed pages"),
+                purgeable: pages("Pages purgeable"),
+                wired: pages("Pages wired down"),
+                compressor: pages("Pages occupied by compressor"),
+            },
+        )
+        .expect("usage");
+        println!("sampled: {sampled:?}\nvm_stat: {expected:?}");
+        let tolerance = sampled.total_bytes / 50;
+        assert!(sampled.used_bytes.abs_diff(expected.used_bytes) <= tolerance);
     }
 
     #[test]
