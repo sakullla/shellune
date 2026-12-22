@@ -404,6 +404,172 @@ async fn a_note_the_ai_adds_to_is_never_overwritten_unasked(cx: &mut TestAppCont
     assert_eq!(stored_body(&dir, id).as_deref(), Some("mine again"));
 }
 
+/// Whether the note editor's title, tags or body has the keyboard, by its place.
+fn editing_field(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Option<usize> {
+    vcx.update(|window, app| {
+        view.read(app)
+            .notes_editor_focused_field_for_test(window, app)
+    })
+}
+
+/// The question which version of a note to keep, asked and answered without a pointer:
+/// it takes the keyboard on Keep editing, Tab stays on its buttons, no key reaches the
+/// draft, and the field that was being edited has the keyboard again (R9).
+#[gpui::test]
+async fn the_overwrite_question_is_answered_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-question-keys");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let id = edit_first_note(vcx, &view);
+    for fullscreen in [false, true] {
+        let what = if fullscreen {
+            "full screen"
+        } else {
+            "side panel"
+        };
+        if fullscreen {
+            click(vcx, "notes.detail.edit");
+            redraw(vcx);
+            click(vcx, "notes.side.expand");
+            redraw(vcx);
+            assert_eq!(destination_of(&view, vcx), Destination::Notes);
+        }
+        let asked = |vcx: &mut VisualTestContext| {
+            redraw(vcx);
+            vcx.update(|_window, app| view.read(app).notes_asks_overwrite_for_test())
+        };
+        let ask = |vcx: &mut VisualTestContext, keys: &str| {
+            press_key(vcx, keys);
+            assert!(asked(vcx), "{what}: {keys} asks");
+            assert_eq!(editing_field(vcx, &view), None, "{what}: off the draft");
+        };
+        let focus_body = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    view.focus_notes_editor_body_for_test(window, cx);
+                });
+            });
+            redraw(vcx);
+        };
+        let mine = format!("mine {what}");
+        let theirs = format!("THEIRS {what}");
+        type_body(vcx, &view, &mine);
+        append_from_ai(vcx, &view, id, &theirs);
+        focus_body(vcx);
+
+        // Keep editing has the keyboard. Letting go of the keys that asked, a letter, or
+        // an Enter still held from before answers nothing.
+        ask(vcx, "secondary-enter");
+        let enter = gpui::Keystroke::parse("enter").expect("a key");
+        vcx.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: true,
+        });
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+        for key in ["x", "backspace", "down"] {
+            stroke(vcx, key);
+        }
+        assert!(asked(vcx), "{what}: still asked");
+        // Round the three buttons, both ways.
+        for key in ["tab", "tab", "tab", "shift-tab", "shift-tab", "shift-tab"] {
+            stroke(vcx, key);
+            assert!(asked(vcx) && editing_field(vcx, &view).is_none(), "{what}");
+        }
+        stroke(vcx, "enter");
+        assert!(!asked(vcx), "{what}: Enter on Keep editing");
+        assert_eq!(editing_field(vcx, &view), Some(2), "{what}: the body again");
+        assert_eq!(editor_body(vcx, &view), mine);
+
+        // Escape is Keep editing, and goes back to whichever field it was.
+        for field in [2, 0, 1] {
+            if field != 2 {
+                stroke(vcx, if field == 0 { "shift-tab" } else { "tab" });
+                if field == 0 {
+                    stroke(vcx, "shift-tab");
+                }
+            }
+            assert_eq!(editing_field(vcx, &view), Some(field), "{what}");
+            ask(vcx, "secondary-s");
+            stroke(vcx, "escape");
+            assert!(!asked(vcx));
+            assert_eq!(editing_field(vcx, &view), Some(field), "{what}");
+        }
+        assert_eq!(editor_body(vcx, &view), mine);
+        assert!(stored_body(&dir, id).expect("stored").contains(&theirs));
+
+        // Space on Load latest, one step back.
+        focus_body(vcx);
+        ask(vcx, "secondary-s");
+        stroke(vcx, "shift-tab");
+        stroke(vcx, "space");
+        assert!(!asked(vcx));
+        assert!(editor_body(vcx, &view).ends_with(&theirs), "{what}: theirs");
+        assert_eq!(editing_field(vcx, &view), Some(2), "{what}");
+        assert_eq!(editor_saved(vcx, &view), Some(true));
+
+        // Keep mine, one step on, saves and leaves as every save does.
+        type_body(vcx, &view, &mine);
+        append_from_ai(vcx, &view, id, "AGAIN");
+        focus_body(vcx);
+        ask(vcx, "secondary-s");
+        stroke(vcx, "tab");
+        stroke(vcx, "enter");
+        assert_eq!(editor_saved(vcx, &view), None, "{what}: saved and left");
+        assert_eq!(stored_body(&dir, id).as_deref(), Some(mine.as_str()));
+    }
+}
+
+/// The editor's own keys, and the controls around it that can be reached: a note deleted
+/// elsewhere is saved again with the shortcut, Escape asks and takes the question back,
+/// and Shift+Tab from the title goes to the buttons above the editor (R9).
+#[gpui::test]
+async fn the_notes_editor_is_left_and_saved_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-editor-keys");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let id = edit_first_note(vcx, &view);
+    assert_eq!(editing_field(vcx, &view), Some(0));
+    // Close, then Expand, which shows the same editor in full screen.
+    stroke(vcx, "shift-tab");
+    assert_eq!(editing_field(vcx, &view), None, "off the title");
+    stroke(vcx, "tab");
+    assert_eq!(editing_field(vcx, &view), Some(0), "and back");
+    stroke(vcx, "shift-tab");
+    stroke(vcx, "shift-tab");
+    stroke(vcx, "enter");
+    assert_eq!(destination_of(&view, vcx), Destination::Notes);
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_title_for_test(window, cx);
+        });
+    });
+    redraw(vcx);
+    // The nearest control before the title is the one that docks it back.
+    stroke(vcx, "shift-tab");
+    stroke(vcx, "enter");
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert!(drawn(vcx, "notes.side_panel"));
+
+    change_elsewhere(vcx, &view, &dir, |book| {
+        book.remove(id).expect("removed");
+    });
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx);
+        });
+    });
+    redraw(vcx);
+    let leaving = |vcx: &mut VisualTestContext| {
+        vcx.update(|_window, app| view.read(app).notes_leave_question_for_test().is_some())
+    };
+    stroke(vcx, "escape");
+    assert!(leaving(vcx));
+    stroke(vcx, "escape");
+    assert!(!leaving(vcx));
+    assert_eq!(editing_field(vcx, &view), Some(2));
+    assert_eq!(editor_body(vcx, &view), "Run `uptime`.");
+    stroke(vcx, "secondary-s");
+    assert_eq!(editor_saved(vcx, &view), None, "added back and left");
+}
+
 /// The stores read again from disk: a change to the open note is followed or asked
 /// about, and line breaks written another way are not a change (R7).
 #[gpui::test]

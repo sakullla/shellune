@@ -180,6 +180,11 @@ const TEMPLATE_MANAGER_BODY_MIN_HEIGHT: f32 = 140.0;
 /// Maximum height of the custom template manager body area, before zoom.
 const TEMPLATE_MANAGER_MAX_HEIGHT: f32 = 420.0;
 
+/// The question which version of a note to keep has its buttons in this order.
+const OVERWRITE_CONFIRM: usize = 0;
+const OVERWRITE_LOAD: usize = 1;
+const OVERWRITE_KEEP: usize = 2;
+
 /// Modal width for the standalone AI assistant dialog, before zoom.
 pub(super) const AI_MODAL_WIDTH: f32 = 580.0;
 
@@ -1050,7 +1055,7 @@ impl ShelluneView {
             area.set_placeholder(strings.field_body_placeholder, cx);
             area
         });
-        // Wire full Tab / Shift+Tab focus flow across title -> tags -> body (R2, R6),
+        // Wire Tab / Shift+Tab focus flow across the buttons above -> title -> tags -> body (R2, R6),
         // skipping `body` when the editor is in Preview-only mode where `body` is unmounted.
         {
             let view_for_title = cx.entity().downgrade();
@@ -1058,20 +1063,29 @@ impl ShelluneView {
             let body_prev = body_area.downgrade();
             title_field.update(cx, |field, _cx| {
                 field.on_tab(move |shift, window, app| {
-                    let preview_only = view_for_title
-                        .upgrade()
-                        .and_then(|v| v.read(app).notes_panel.editor.as_ref().map(|e| e.mode))
-                        == Some(NoteEditorMode::Preview);
                     if shift {
-                        if preview_only {
-                            if let Some(target) = tags_next.upgrade() {
-                                let handle = target.read(app).focus_handle().clone();
-                                window.focus(&handle);
-                                return true;
-                            }
-                        } else if let Some(target) = body_prev.upgrade() {
-                            let handle = target.read(app).focus_handle().clone();
-                            window.focus(&handle);
+                        // The buttons above the editor come before the title. The notes
+                        // dialog has none there, and goes round to the last field.
+                        let Some(view) = view_for_title.upgrade() else {
+                            return false;
+                        };
+                        let view = view.read(app);
+                        if view.tool != Some(Tool::Notes) {
+                            return false;
+                        }
+                        let preview_only = view.notes_panel.editor.as_ref().map(|e| e.mode)
+                            == Some(NoteEditorMode::Preview);
+                        let last = if preview_only {
+                            tags_next
+                                .upgrade()
+                                .map(|tags| tags.read(app).focus_handle().clone())
+                        } else {
+                            body_prev
+                                .upgrade()
+                                .map(|body| body.read(app).focus_handle().clone())
+                        };
+                        if let Some(last) = last {
+                            window.focus(&last);
                             return true;
                         }
                     } else if let Some(target) = tags_next.upgrade() {
@@ -1272,6 +1286,10 @@ impl ShelluneView {
             library,
             removed_elsewhere: false,
             confirm_overwrite: false,
+            overwrite_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            overwrite_focus_pending: false,
+            overwrite_pressed: None,
+            last_field: None,
             prefilled_unsaved,
             confirm_leave: None,
             fields_scroll: gpui::ScrollHandle::new(),
@@ -1452,7 +1470,8 @@ impl ShelluneView {
 
     /// Layered Escape handler for Notes (full-screen workspace, legacy modal, and side panel) (R1, R5, R10).
     ///
-    /// Dismisses in order: overlay nav rail drawer -> mismatch confirmation -> in-note find bar ->
+    /// Dismisses in order: overlay nav rail drawer -> mismatch confirmation -> the question
+    /// which version of the note to keep -> in-note find bar ->
     /// outline -> delete confirmation -> note editor (with unsaved-draft guard) -> bulk select ->
     /// side-panel focus reading.
     pub(super) fn notes_handle_escape_layer(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1463,6 +1482,11 @@ impl ShelluneView {
         }
         if self.notes_panel.pending_mismatch_run.take().is_some() {
             cx.notify();
+            return true;
+        }
+        // The question has the keyboard, so it is answered before the find bar above it.
+        if self.notes_asks_overwrite() {
+            self.notes_escape_editor(cx);
             return true;
         }
         if self.notes_panel.find_open {
@@ -1713,6 +1737,173 @@ impl ShelluneView {
         editor.library = Some(latest);
     }
 
+    /// Whether the editor asks which version of its note to keep.
+    fn notes_asks_overwrite(&self) -> bool {
+        self.notes_panel.editor.as_ref().is_some_and(|editor| {
+            editor.confirm_overwrite
+                && editor.confirm_leave.is_none()
+                && self.note_changed_elsewhere(editor).is_some()
+        })
+    }
+
+    /// Gives the keyboard to "Keep editing" when the editor asks which version to keep,
+    /// and back to the field it came from once that is settled, whichever way it was (R9).
+    pub(super) fn notes_settle_question_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.notes_editor_shown() {
+            return;
+        }
+        let asks = self.notes_asks_overwrite();
+        let Some(editor) = self.notes_panel.editor.as_mut() else {
+            return;
+        };
+        let title = editor.title.read(cx).focus_handle().clone();
+        let tags = editor.tags.read(cx).focus_handle().clone();
+        let body = editor.body.read(cx).focus_handle().clone();
+        if let Some(field) = [&title, &tags, &body]
+            .into_iter()
+            .find(|field| field.is_focused(window))
+        {
+            editor.last_field = Some(field.clone());
+        }
+        if asks {
+            if std::mem::take(&mut editor.overwrite_focus_pending) {
+                window.focus(&editor.overwrite_focus[OVERWRITE_KEEP]);
+            }
+            return;
+        }
+        // The question of leaving takes this one's place for good: the next save asks again.
+        editor.confirm_overwrite = false;
+        editor.overwrite_focus_pending = false;
+        editor.overwrite_pressed = None;
+        if editor
+            .overwrite_focus
+            .iter()
+            .any(|button| button.is_focused(window))
+        {
+            // The body is not on screen in the preview.
+            let field = editor
+                .last_field
+                .clone()
+                .filter(|field| editor.mode != NoteEditorMode::Preview || *field != body)
+                .unwrap_or(title);
+            window.focus(&field);
+        }
+    }
+
+    /// Tab and Shift+Tab stay on the question's buttons, round and round.
+    fn notes_overwrite_tab_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        if event.keystroke.key != "tab" || modifiers.control || modifiers.alt || modifiers.platform
+        {
+            return;
+        }
+        let Some(editor) = self.notes_panel.editor.as_mut() else {
+            return;
+        };
+        cx.stop_propagation();
+        editor.overwrite_pressed = None;
+        let buttons = &editor.overwrite_focus;
+        let at = buttons
+            .iter()
+            .position(|button| button.is_focused(window))
+            .unwrap_or(OVERWRITE_KEEP);
+        let step = if modifiers.shift {
+            buttons.len() - 1
+        } else {
+            1
+        };
+        window.focus(&buttons[(at + step) % buttons.len()]);
+        cx.notify();
+    }
+
+    /// Answers the question which version of the note to keep with the button at `index`.
+    fn notes_answer_overwrite(&mut self, index: usize, cx: &mut Context<Self>) {
+        match index {
+            OVERWRITE_CONFIRM => self.save_note_editor_now(cx),
+            OVERWRITE_LOAD => {
+                let latest = self
+                    .notes_panel
+                    .editor
+                    .as_ref()
+                    .and_then(|editor| self.note_changed_elsewhere(editor));
+                if let Some(latest) = latest {
+                    self.notes_load_into_editor(latest, cx);
+                }
+            }
+            _ => {
+                if let Some(editor) = self.notes_panel.editor.as_mut() {
+                    editor.confirm_overwrite = false;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// A button of the question which version of the note to keep. Enter and Space answer
+    /// as they are let go, so a key still held does not type into the field that gets the
+    /// keyboard back.
+    fn notes_overwrite_button(
+        &self,
+        editor: &NoteEditor,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let strings = copy::notes_for(self.workspace.locale());
+        let (id, label, variant) = match index {
+            OVERWRITE_CONFIRM => (
+                "notes.overwrite.confirm",
+                strings.overwrite_confirm,
+                Variant::Danger,
+            ),
+            OVERWRITE_LOAD => (
+                "notes.overwrite.load",
+                strings.overwrite_load,
+                Variant::Secondary,
+            ),
+            _ => ("notes.overwrite.keep", strings.keep_editing, Variant::Ghost),
+        };
+        self.panel_stop(
+            components::compact_button(label, variant, self.metrics())
+                .id(id)
+                .track_focus(&editor.overwrite_focus[index]),
+        )
+        .debug_selector(move || id.to_owned())
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+            let stroke = &event.keystroke;
+            if matches!(stroke.key.as_str(), "enter" | "space")
+                && stroke.modifiers.number_of_modifiers() == 0
+            {
+                cx.stop_propagation();
+                if !event.is_held
+                    && let Some(editor) = this.notes_panel.editor.as_mut()
+                {
+                    editor.overwrite_pressed = Some(index);
+                }
+            }
+        }))
+        .on_click(
+            cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                let pressed = this
+                    .notes_panel
+                    .editor
+                    .as_mut()
+                    .and_then(|editor| editor.overwrite_pressed.take());
+                if !matches!(event, gpui::ClickEvent::Keyboard(_)) || pressed == Some(index) {
+                    this.notes_answer_overwrite(index, cx);
+                }
+            }),
+        )
+    }
+
     /// Saves the draft. When its note was changed elsewhere meanwhile, asks first which
     /// of the two to keep.
     fn save_note_editor(&mut self, cx: &mut Context<Self>) {
@@ -1726,6 +1917,8 @@ impl ShelluneView {
             if let Some(editor) = self.notes_panel.editor.as_mut() {
                 editor.confirm_leave = None;
                 editor.confirm_overwrite = true;
+                editor.overwrite_focus_pending = true;
+                editor.overwrite_pressed = None;
             }
             cx.notify();
             return;
@@ -9835,8 +10028,7 @@ impl ShelluneView {
 
         let changed_elsewhere = self.note_changed_elsewhere(editor).is_some();
         // One question at a time: leaving drops the draft, which settles the other.
-        let asks_overwrite =
-            changed_elsewhere && editor.confirm_overwrite && editor.confirm_leave.is_none();
+        let asks_overwrite = self.notes_asks_overwrite();
         let notice = if editor.removed_elsewhere {
             Some(("notes.editor.removed_elsewhere", strings.removed_elsewhere))
         } else if changed_elsewhere && !asks_overwrite {
@@ -9859,6 +10051,7 @@ impl ShelluneView {
         let overwrite_question = asks_overwrite.then(|| {
             components::banner(Tone::Warning, metrics)
                 .debug_selector(|| "notes.overwrite_confirm_bar".to_owned())
+                .on_key_down(cx.listener(Self::notes_overwrite_tab_key))
                 .flex_col()
                 .items_start()
                 .gap(metrics.scale(spacing::TIGHT))
@@ -9877,64 +10070,9 @@ impl ShelluneView {
                         .w_full()
                         .min_w_0()
                         .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(
-                            self.panel_stop(
-                                components::compact_button(
-                                    strings.overwrite_confirm,
-                                    Variant::Danger,
-                                    metrics,
-                                )
-                                .id("notes.overwrite.confirm"),
-                            )
-                            .debug_selector(|| "notes.overwrite.confirm".to_owned())
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    this.save_note_editor_now(cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            self.panel_stop(
-                                components::compact_button(
-                                    strings.overwrite_load,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id("notes.overwrite.load"),
-                            )
-                            .debug_selector(|| "notes.overwrite.load".to_owned())
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    let latest = this
-                                        .notes_panel
-                                        .editor
-                                        .as_ref()
-                                        .and_then(|editor| this.note_changed_elsewhere(editor));
-                                    if let Some(latest) = latest {
-                                        this.notes_load_into_editor(latest, cx);
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            self.panel_stop(
-                                components::compact_button(
-                                    strings.keep_editing,
-                                    Variant::Ghost,
-                                    metrics,
-                                )
-                                .id("notes.overwrite.keep"),
-                            )
-                            .debug_selector(|| "notes.overwrite.keep".to_owned())
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    if let Some(editor) = this.notes_panel.editor.as_mut() {
-                                        editor.confirm_overwrite = false;
-                                    }
-                                    cx.notify();
-                                },
-                            )),
+                        .children(
+                            [OVERWRITE_CONFIRM, OVERWRITE_LOAD, OVERWRITE_KEEP]
+                                .map(|index| self.notes_overwrite_button(editor, index, cx)),
                         ),
                 )
         });
@@ -10243,6 +10381,29 @@ impl ShelluneView {
             .editor
             .as_ref()
             .map(|editor| editor.body.read(cx).scroll_for_test())
+    }
+
+    /// Whether the editor asks which version of its note to keep, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_asks_overwrite_for_test(&self) -> bool {
+        self.notes_asks_overwrite()
+    }
+
+    /// Which of the editor's title, tags and body has the keyboard, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_editor_focused_field_for_test(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<usize> {
+        let editor = self.notes_panel.editor.as_ref()?;
+        [
+            editor.title.read(cx).focus_handle(),
+            editor.tags.read(cx).focus_handle(),
+            editor.body.read(cx).focus_handle(),
+        ]
+        .into_iter()
+        .position(|focus| focus.is_focused(window))
     }
 
     /// Gives the keyboard to the editor's body, for a test.

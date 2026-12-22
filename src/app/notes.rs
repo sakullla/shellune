@@ -997,6 +997,15 @@ pub struct NoteEditor {
     pub removed_elsewhere: bool,
     /// A save waits for a choice between this draft and a change made elsewhere.
     pub confirm_overwrite: bool,
+    /// The keyboard on that choice: "Keep mine", "Load latest" and "Keep editing".
+    pub overwrite_focus: [FocusHandle; 3],
+    /// The question was just asked and takes the keyboard on the next frame.
+    pub overwrite_focus_pending: bool,
+    /// The button of the question Enter or Space went down on. Its release answers; the
+    /// release of the Cmd/Ctrl+Enter that asked does not.
+    pub overwrite_pressed: Option<usize>,
+    /// The field that last had the keyboard, which gets it back after the question.
+    pub last_field: Option<FocusHandle>,
     /// True for pre-filled unsaved drafts (AI handoff, terminal capture, `.md` import)
     /// so pressing Escape or switching away triggers unsaved-draft confirmation (R5).
     pub prefilled_unsaved: bool,

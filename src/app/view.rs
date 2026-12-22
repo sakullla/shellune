@@ -25268,11 +25268,15 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Gives the keyboard to the notes on the next frame: the editor's title while a note
-    /// is edited, else the list.
+    /// Gives the keyboard to the notes on the next frame: the editor's title, or the
+    /// question it asks, while a note is edited, else the list.
     fn focus_notes_panel(&mut self) {
-        if self.notes_panel.editor.is_some() {
-            self.focus_note_title_pending = true;
+        if let Some(editor) = self.notes_panel.editor.as_mut() {
+            if editor.confirm_overwrite {
+                editor.overwrite_focus_pending = true;
+            } else {
+                self.focus_note_title_pending = true;
+            }
         } else {
             self.notes_panel.list_focus_pending = true;
         }
@@ -36617,6 +36621,7 @@ impl Render for ShelluneView {
                 window.focus(&handle);
             }
         }
+        self.notes_settle_question_focus(window, cx);
         // A security, backup or sync dialog that just asked for a field gives it the keyboard,
         // and remembers where the keyboard was once per outer modal stack so closing restores it.
         if let Some(handle) = self.field_focus_pending.take()
