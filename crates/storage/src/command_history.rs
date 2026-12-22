@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use shellune_core::HostId;
 
 use crate::error::PersistError;
-use crate::store::{load_versioned, save_versioned};
+use crate::store::{StorageLock, load_versioned, save_versioned};
 
 /// Name of the device-local command history file inside the data directory.
 pub const FILE_NAME: &str = "command-history.json";
@@ -376,17 +376,53 @@ impl CommandHistoryBook {
     }
 }
 
+/// Which `command-history.json` was on disk at some moment; `None` for no file.
+type SeenFile = Option<FileStamp>;
+
+/// What sets one written file apart from another. Every save puts a new file in place,
+/// so on Unix its inode differs even when size and time happen to agree; the change
+/// time also covers permissions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(metadata: &std::fs::Metadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
 /// Atomic file store for device-local `command-history.json`.
 #[derive(Clone, Debug)]
 pub struct CommandHistoryStore {
     root: PathBuf,
+    /// The file last loaded or written, when known.
+    seen: Option<SeenFile>,
 }
 
 impl CommandHistoryStore {
     /// A store inside the given directory.
     #[must_use]
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            seen: None,
+        }
     }
 
     /// A store inside the platform's per-user data directory.
@@ -421,6 +457,50 @@ impl CommandHistoryStore {
             LABEL,
             CommandHistoryBook::validate,
         )
+    }
+
+    /// The file as it is on disk now; an outer `None` when that cannot be told.
+    fn on_disk(&self) -> Option<SeenFile> {
+        match std::fs::metadata(self.path()) {
+            Ok(metadata) => FileStamp::of(&metadata).ok().map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    /// Loads the file like [`Self::load`], or returns `None` without reading it when it
+    /// is still the one this store last loaded here or wrote with [`Self::save_seen`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::load`]. The next call then reads the file again.
+    pub fn load_if_changed(&mut self) -> Result<Option<CommandHistoryBook>, PersistError> {
+        // Taken before reading: a file put in place meanwhile then counts as changed.
+        let on_disk = self.on_disk();
+        if on_disk.is_some() && on_disk == self.seen {
+            return Ok(None);
+        }
+        self.seen = None;
+        let book = self.load()?;
+        self.seen = on_disk;
+        Ok(Some(book))
+    }
+
+    /// Writes the file like [`Self::save`] and remembers it for [`Self::load_if_changed`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::save`].
+    pub fn save_seen(&mut self, book: &CommandHistoryBook) -> Result<(), PersistError> {
+        // Held until the file is noted, so it is never one another window just wrote.
+        let _lock = StorageLock::acquire(&self.root).map_err(|error| PersistError::Write {
+            label: LABEL,
+            path: self.path(),
+            reason: error.to_string(),
+        })?;
+        self.save(book)?;
+        self.seen = self.on_disk();
+        Ok(())
     }
 
     /// Atomically writes `command-history.json` with private permissions.
@@ -532,6 +612,55 @@ mod tests {
         assert_eq!(fuzzy.len(), 1);
         assert_eq!(fuzzy[0].command, "journalctl -u nginx -n 50");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_file_another_writer_put_in_place_is_read_again() {
+        let dir = scratch("stamp");
+        let mut store = CommandHistoryStore::at(&dir);
+        let book = |command: &str| {
+            let mut book = CommandHistoryBook::new();
+            book.record(CommandHistoryEntry::new(
+                command,
+                None,
+                None,
+                CommandHistorySource::Manual,
+                1,
+            ));
+            book
+        };
+        let load = |store: &mut CommandHistoryStore| store.load_if_changed().expect("loads");
+        assert_eq!(load(&mut store), Some(CommandHistoryBook::new()));
+        assert_eq!(load(&mut store), None, "still no file");
+
+        store.save_seen(&book("aaaa")).expect("saves");
+        assert_eq!(load(&mut store), None, "its own file");
+
+        // Another window replaces it with a file of the same size and the same time.
+        let written = std::fs::metadata(store.path())
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        CommandHistoryStore::at(&dir)
+            .save(&book("bbbb"))
+            .expect("saves");
+        if cfg!(unix) {
+            std::fs::File::options()
+                .write(true)
+                .open(store.path())
+                .and_then(|file| file.set_modified(written))
+                .expect("sets the time");
+        }
+        assert_eq!(load(&mut store), Some(book("bbbb")));
+        assert_eq!(load(&mut store), None);
+
+        // A file that cannot be read is reported every time, not once.
+        std::fs::write(store.path(), "damaged").expect("writes");
+        for _ in 0..2 {
+            assert!(store.load_if_changed().is_err());
+        }
+        std::fs::remove_file(store.path()).expect("removes");
+        assert_eq!(load(&mut store), Some(CommandHistoryBook::new()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

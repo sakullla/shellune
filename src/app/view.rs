@@ -1372,6 +1372,8 @@ pub struct ShelluneView {
     /// Whether the last write of the book failed, so what is in memory is newer than
     /// the file and must not be replaced by it.
     command_history_unsaved: bool,
+    /// Whether a change waits for the write at the end of this round of events.
+    command_history_save_pending: bool,
     /// Automated commands recorded and not finished yet, with the entry whose exit code
     /// the shell will report (R2).
     command_history_runs: Vec<overlays::HistoryRun>,
@@ -4001,14 +4003,15 @@ impl ShelluneView {
                 cx,
             )
         });
-        let command_history_store = shellune_storage::CommandHistoryStore::at(store.root());
-        let (command_history, command_history_read_problem) = match command_history_store.load() {
-            Ok(book) => (book, None),
-            Err(error) => (
-                shellune_storage::CommandHistoryBook::default(),
-                Some(error.to_string()),
-            ),
-        };
+        let mut command_history_store = shellune_storage::CommandHistoryStore::at(store.root());
+        let (command_history, command_history_read_problem) =
+            match command_history_store.load_if_changed() {
+                Ok(book) => (book.unwrap_or_default(), None),
+                Err(error) => (
+                    shellune_storage::CommandHistoryBook::default(),
+                    Some(error.to_string()),
+                ),
+            };
         let tool_policy_fields = tool_policy::ToolPolicyFields::new(workspace.locale(), cx);
         let terminal_scrollback_field = cx.new(|cx| {
             TextField::with_text(
@@ -4401,6 +4404,7 @@ impl ShelluneView {
             command_history,
             command_history_read_problem,
             command_history_unsaved: false,
+            command_history_save_pending: false,
             command_history_runs: Vec::new(),
             command_history_modal: None,
             command_history_enabled: None,

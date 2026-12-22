@@ -2305,6 +2305,86 @@ fn deleting_and_clearing_the_history_survive_a_restart(app_cx: &mut TestAppConte
     assert!(store.load().expect("loads").is_empty());
 }
 
+/// Commands that end in one piece of output are written once, on top of whatever another
+/// window wrote since; a file that cannot be read any more is left alone (R2).
+#[gpui::test]
+fn commands_that_end_together_are_written_once_over_the_newest_file(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-history-batch");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.1.0.1", 22, "ops", None)],
+    );
+    let store = CommandHistoryStore::at(&dir.path);
+    let entry = |command: &str| {
+        CommandHistoryEntry::new(command, None, None, CommandHistorySource::Manual, 10)
+    };
+    let mut book = shellune_storage::CommandHistoryBook::new();
+    book.record(entry("deleted elsewhere"));
+    book.record(entry("kept"));
+    store.save(&book).expect("saves");
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    let id = live_remote(cx, &view);
+    let on_disk = |store: &CommandHistoryStore| {
+        let book = store.load().expect("loads");
+        let commands = book.entries().iter().map(|entry| entry.command.clone());
+        commands.collect::<Vec<_>>()
+    };
+
+    // Another window deletes one command and records another.
+    book.remove(&entry("deleted elsewhere"));
+    book.record(entry("recorded elsewhere"));
+    store.save(&book).expect("saves");
+
+    // Notes the file after the window handled each command.
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let watching = cx.update(|_w, app| {
+        let pane = view.read(app).pane_for_test(id).unwrap().clone();
+        let (seen, store) = (seen.clone(), store.clone());
+        app.subscribe(
+            &pane,
+            move |_pane, request: &crate::app::terminal::PaneRequest, _cx| {
+                if matches!(
+                    request,
+                    crate::app::terminal::PaneRequest::RecordCommandHistory { .. }
+                ) {
+                    seen.borrow_mut().push(on_disk(&store));
+                }
+            },
+        )
+    });
+    let output: String = ["one", "two", "three"]
+        .map(|command| finished_block(command, ";0"))
+        .concat();
+    feed(cx, &view, id, &output);
+    let before = ["recorded elsewhere", "kept"].map(str::to_owned).to_vec();
+    assert_eq!(
+        *seen.borrow(),
+        vec![before; 3],
+        "nothing written in between"
+    );
+    drop(watching);
+    let after = ["three", "two", "one", "recorded elsewhere", "kept"];
+    assert_eq!(on_disk(&store), after);
+    assert_eq!(history(cx, &view).len(), after.len());
+
+    // The next one finds the file it wrote itself, and one replaced after that.
+    feed(cx, &view, id, &finished_block("four", ";0"));
+    assert_eq!(on_disk(&store).len(), 6);
+    let mut book = store.load().expect("loads");
+    book.clear();
+    store.save(&book).expect("saves");
+    feed(cx, &view, id, &finished_block("five", ";0"));
+    assert_eq!(on_disk(&store), ["five"], "cleared commands stay gone");
+
+    std::fs::write(store.path(), "damaged").expect("writes");
+    feed(cx, &view, id, &finished_block("six", ";0"));
+    assert_eq!(
+        std::fs::read_to_string(store.path()).expect("reads"),
+        "damaged"
+    );
+}
+
 fn rules(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Vec<CustomHighlightRule> {
     cx.update(|_w, app| view.read(app).custom_highlight_rules_for_test())
 }
@@ -2571,6 +2651,200 @@ fn the_highlight_dialog_fits_and_shows_real_colours(app_cx: &mut TestAppContext)
                     }
                     press_key(cx, "escape");
                 }
+            }
+        }
+    }
+}
+
+fn session_rules(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+) -> Vec<CustomHighlightRule> {
+    cx.update(|_w, app| {
+        let pane = view.read(app).pane_for_test(id).unwrap().read(app);
+        pane.session_custom_highlight_rules().to_vec()
+    })
+}
+
+/// Pastes `rules` into the import of the open highlight dialog and presses Import.
+fn import_rules(cx: &mut VisualTestContext, rules: &[CustomHighlightRule]) {
+    let json = export_custom_highlight_rules_json(rules).expect("exports");
+    click(cx, "highlights.menu");
+    click(cx, "highlights.import.open");
+    cx.write_to_clipboard(ClipboardItem::new_string(json));
+    press_key(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        },
+    );
+    click(cx, "highlights.import.apply");
+}
+
+fn highlight_rules(count: usize, scope: HighlightScope) -> Vec<CustomHighlightRule> {
+    (0..count)
+        .map(|index| {
+            CustomHighlightRule::new(
+                format!("{scope:?} {index}"),
+                format!("word{index}"),
+                false,
+                HighlightColorSlot::Yellow,
+                scope,
+            )
+            .expect("valid")
+        })
+        .collect()
+}
+
+/// Full lists of global and session rules can be copied and imported again, and a global
+/// and a session rule with one id stay two rules: a change is to the chosen one (R3).
+#[gpui::test]
+fn global_and_session_rules_export_together_and_change_apart(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-highlight-lists");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.1.0.1", 22, "ops", None)],
+    );
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.open_custom_highlights_for_test(HighlightScope::Global, cx)
+        })
+    });
+    cx.run_until_parked();
+
+    let max = shellune_core::MAX_CUSTOM_HIGHLIGHT_RULES;
+    let global = highlight_rules(max, HighlightScope::Global);
+    let mut session = highlight_rules(max, HighlightScope::Session);
+    session[0].id = global[0].id;
+    let all = [global.clone(), session.clone()].concat();
+    import_rules(cx, &all);
+    assert_eq!(rules(cx, &view), global);
+    assert_eq!(session_rules(cx, &view, id), session);
+    click(cx, "highlights.menu");
+    click(cx, "highlights.export");
+    assert!(cx.debug_bounds("highlights.problem").is_none());
+    let exported = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("copied");
+    assert_eq!(
+        shellune_core::import_custom_highlight_rules_json(&exported),
+        Ok(all)
+    );
+
+    // One of each, with the same id. The global one is listed first.
+    let (global, session) = (vec![global[0].clone()], vec![session[0].clone()]);
+    import_rules(cx, &[global.clone(), session.clone()].concat());
+    click(cx, "highlights.question.confirm");
+    click(cx, "highlights.toggle.1");
+    assert_eq!(rules(cx, &view), global);
+    assert!(!session_rules(cx, &view, id)[0].enabled);
+    click(cx, "highlights.toggle.0");
+    assert!(!rules(cx, &view)[0].enabled);
+    click(cx, "highlights.toggle.0");
+    assert_eq!(rules(cx, &view), global);
+    assert!(!session_rules(cx, &view, id)[0].enabled);
+
+    click(cx, "highlights.row.1");
+    click(cx, "highlights.color.red");
+    click(cx, "highlights.save");
+    assert_eq!(rules(cx, &view), global);
+    let edited = session_rules(cx, &view, id);
+    assert_eq!(edited[0].color_slot, HighlightColorSlot::Red);
+    assert_eq!(edited[0].id, global[0].id);
+
+    // Made global, it joins the rule that has its id there instead of replacing it.
+    click(cx, "highlights.row.1");
+    click(cx, "highlights.advanced");
+    click(cx, "highlights.session_only");
+    click(cx, "highlights.save");
+    assert!(session_rules(cx, &view, id).is_empty());
+    let both = rules(cx, &view);
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], global[0]);
+    assert_eq!(both[1].name, session[0].name);
+    assert_ne!(both[1].id, both[0].id);
+
+    // Deleting either of two with one id leaves the other.
+    for (row, left) in [(0, (0, 1)), (1, (1, 0))] {
+        import_rules(cx, &[global.clone(), session.clone()].concat());
+        click(cx, "highlights.question.confirm");
+        click(cx, ["highlights.delete.0", "highlights.delete.1"][row]);
+        click(cx, "highlights.question.confirm");
+        let now = (rules(cx, &view).len(), session_rules(cx, &view, id).len());
+        assert_eq!(now, left, "row {row}");
+    }
+}
+
+/// The question before a replacing import names what it replaces, fits the smallest
+/// window, and leaves both lists and their order alone when it is cancelled (R3).
+#[gpui::test]
+fn cancelling_an_import_keeps_global_and_session_rules_in_order(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-highlight-cancel");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.1.0.1", 22, "ops", None)],
+    );
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.open_custom_highlights_for_test(HighlightScope::Global, cx)
+        })
+    });
+    cx.run_until_parked();
+    let global = highlight_rules(3, HighlightScope::Global);
+    let session = highlight_rules(2, HighlightScope::Session);
+    import_rules(cx, &[global.clone(), session.clone()].concat());
+
+    let other = [
+        highlight_rules(1, HighlightScope::Session),
+        highlight_rules(1, HighlightScope::Global),
+    ]
+    .concat();
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    for locale in [Locale::English, Locale::Chinese] {
+        if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
+            cx.dispatch_action(ToggleLanguage);
+            cx.run_until_parked();
+        }
+        for zoom in Zoom::ALL {
+            cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+            cx.run_until_parked();
+            for cancel in ["pointer", "escape"] {
+                let what = format!("{locale:?} {zoom:?} {cancel}");
+                import_rules(cx, &other);
+                redraw(cx);
+                let viewport = cx.update(|window, _app| window.viewport_size());
+                let dialog = bounds_of(cx, "custom.highlights");
+                assert_fits_inside(dialog, viewport, &what);
+                for part in [
+                    "highlights.question",
+                    "highlights.question.cancel",
+                    "highlights.question.confirm",
+                ] {
+                    assert_inside_box(bounds_of(cx, part), dialog, part);
+                }
+                if cancel == "pointer" {
+                    click(cx, "highlights.question.cancel");
+                } else {
+                    press_key(cx, "escape");
+                }
+                let view_now = cx.update(|_w, app| view.read(app).highlight_view_for_test());
+                assert_eq!(view_now, Some("import"), "{what}");
+                assert_eq!(rules(cx, &view), global, "{what}");
+                assert_eq!(session_rules(cx, &view, id), session, "{what}");
+                // Back to the list, from where the next round starts.
+                press_key(cx, "escape");
             }
         }
     }

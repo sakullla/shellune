@@ -101,7 +101,7 @@ locale_table! {
         highlights_import_title: "Import rules", "导入规则";
         highlights_import_apply: "Import", "导入";
         highlights_import_replace: "Replace rules", "替换规则";
-        highlights_import_prompt: "Importing replaces the existing rules ({old}) with the imported ones ({new}). This cannot be undone.", "导入会用 {new} 条新规则替换现有的 {old} 条规则，此操作无法撤销。";
+        highlights_import_prompt: "Importing replaces the global rules and this session's rules ({old}) with the imported ones ({new}). Session rules in other tabs stay as they are. This cannot be undone.", "导入会用 {new} 条新规则替换全局规则与当前会话规则（共 {old} 条），其他标签的会话规则不受影响。此操作无法撤销。";
         highlights_import_placeholder: "Paste exported highlight rules JSON here…", "在此粘贴导出的高亮规则 JSON…";
         highlights_exported_toast: "Highlight rules copied as JSON", "已复制高亮规则 JSON";
         highlights_imported_toast: "Highlight rules imported: {count}", "已导入 {count} 条高亮规则";
@@ -111,7 +111,7 @@ locale_table! {
         highlights_problem_empty: "Enter the text to highlight.", "请输入要高亮的内容。";
         highlights_problem_control: "The match must be one line without control characters.", "匹配内容只能是一行，且不含控制字符。";
         highlights_problem_long: "The match can have at most {max} characters.", "匹配内容最多 {max} 个字符。";
-        highlights_problem_many: "There can be at most {max} rules.", "最多支持 {max} 条规则。";
+        highlights_problem_many: "There can be at most {max} global rules and {max} rules per session.", "全局规则与每个会话的规则各最多 {max} 条。";
         highlights_problem_duplicate: "Two rules have the same id.", "存在标识重复的规则。";
         highlights_problem_json: "This is not a valid highlight rules JSON.", "内容不是有效的高亮规则 JSON。";
         highlights_problem_version: "These rules were exported by a newer version of the app.", "这些规则由更新版本的应用导出，当前版本无法读取。";

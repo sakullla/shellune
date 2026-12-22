@@ -4745,13 +4745,24 @@ pub(super) struct CommandHistoryModal {
     ring: DialogRing,
 }
 
+/// Names one listed rule. The global rules and those of a session are separate lists, so
+/// an identifier alone may stand for one rule in each.
+type HighlightRuleKey = (
+    shellune_core::HighlightScope,
+    shellune_core::HighlightRuleId,
+);
+
+fn highlight_rule_key(rule: &shellune_core::CustomHighlightRule) -> HighlightRuleKey {
+    (rule.scope, rule.id)
+}
+
 /// What the keyword highlight dialog shows (R3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HighlightView {
     List,
     Edit {
         /// The rule being changed; `None` for a new one.
-        id: Option<shellune_core::HighlightRuleId>,
+        key: Option<HighlightRuleKey>,
         /// Opened from a selection in the terminal: saving goes back there.
         from_selection: bool,
     },
@@ -4760,7 +4771,7 @@ enum HighlightView {
 
 /// A question of the keyword highlight dialog about something it would remove.
 enum HighlightQuestion {
-    Delete(shellune_core::HighlightRuleId),
+    Delete(HighlightRuleKey),
     /// Replace the rules there are with these.
     Import(Vec<shellune_core::CustomHighlightRule>),
 }
@@ -5095,7 +5106,7 @@ impl ShelluneView {
                     entry,
                 });
             }
-            self.save_command_history_if_safe();
+            self.save_command_history_soon(cx);
             if self.command_history_modal.is_some() {
                 cx.notify();
             }
@@ -5124,7 +5135,7 @@ impl ShelluneView {
         }
         self.refresh_command_history();
         if self.command_history.set_exit_code(&entry, exit_code) {
-            self.save_command_history_if_safe();
+            self.save_command_history_soon(cx);
             if self.command_history_modal.is_some() {
                 cx.notify();
             }
@@ -5135,24 +5146,46 @@ impl ShelluneView {
     /// neither loses its commands nor brings back what it deleted.
     ///
     /// A file that can no longer be read is left alone from here on, as at the start.
+    /// One that nobody replaced since is not read again.
     fn refresh_command_history(&mut self) {
-        if self.command_history_read_problem.is_some() || self.command_history_unsaved {
+        if self.command_history_read_problem.is_some()
+            || self.command_history_unsaved
+            || self.command_history_save_pending
+        {
             return;
         }
-        match self.command_history_store.load() {
-            Ok(book) => self.command_history = book,
+        match self.command_history_store.load_if_changed() {
+            Ok(Some(book)) => self.command_history = book,
+            Ok(None) => {}
             Err(error) => self.command_history_read_problem = Some(error.to_string()),
         }
+    }
+
+    /// Writes the history once the events being handled now are done, so commands that
+    /// ended together are written together.
+    fn save_command_history_soon(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.command_history_save_pending, true) {
+            return;
+        }
+        let view = cx.entity();
+        cx.defer(move |cx| {
+            view.update(cx, |view, _cx| {
+                if view.command_history_save_pending {
+                    view.save_command_history_if_safe();
+                }
+            });
+        });
     }
 
     /// Persists `command_history` to `command-history.json` only when no read problem
     /// is active, so a corrupt or newer-version file on disk is never overwritten (R9).
     /// Returns whether the change is safe: written, or known to stay in memory only.
     pub(super) fn save_command_history_if_safe(&mut self) -> bool {
+        self.command_history_save_pending = false;
         if self.command_history_read_problem.is_some() {
             return true;
         }
-        let saved = self.command_history_store.save(&self.command_history);
+        let saved = self.command_history_store.save_seen(&self.command_history);
         self.command_history_unsaved = saved.is_err();
         saved.is_ok()
     }
@@ -5162,9 +5195,11 @@ impl ShelluneView {
     /// protection so subsequent commands persist normally (R9).
     pub(super) fn retry_command_history_read(&mut self, cx: &mut Context<Self>) {
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        match self.command_history_store.load() {
+        match self.command_history_store.load_if_changed() {
             Ok(book) => {
-                self.command_history = book;
+                if let Some(book) = book {
+                    self.command_history = book;
+                }
                 self.command_history_read_problem = None;
                 self.command_history_unsaved = false;
                 if let Some(modal) = self.command_history_modal.as_mut() {
@@ -5989,7 +6024,7 @@ impl ShelluneView {
         self.edit_highlight_rule(None, cx);
         if let Some(modal) = self.custom_highlights_modal.as_mut() {
             modal.view = HighlightView::Edit {
-                id: None,
+                key: None,
                 from_selection: true,
             };
             modal
@@ -6059,7 +6094,7 @@ impl ShelluneView {
             return;
         };
         modal.view = HighlightView::Edit {
-            id: rule.as_ref().map(|rule| rule.id),
+            key: rule.as_ref().map(highlight_rule_key),
             from_selection: false,
         };
         modal.question = None;
@@ -6188,7 +6223,10 @@ impl ShelluneView {
     /// Saves the rule in the editor (R3). A rule that is not valid is not saved: the
     /// field says why and the rules in force stay.
     fn save_highlight_rule(&mut self, cx: &mut Context<Self>) {
-        let Some(HighlightView::Edit { id, from_selection }) = self
+        let Some(HighlightView::Edit {
+            key,
+            from_selection,
+        }) = self
             .custom_highlights_modal
             .as_ref()
             .map(|modal| modal.view)
@@ -6206,11 +6244,22 @@ impl ShelluneView {
             return;
         };
         let mut rules = self.listed_highlight_rules(cx);
-        match rules.iter_mut().find(|saved| Some(saved.id) == id) {
-            Some(saved) => {
-                rule.id = saved.id;
-                rule.enabled = saved.enabled;
-                *saved = rule;
+        let at = key.and_then(|key| {
+            rules
+                .iter()
+                .position(|saved| highlight_rule_key(saved) == key)
+        });
+        match at {
+            Some(at) => {
+                // Moved into a list where its identifier is taken, it gets one of its own.
+                let id = rules[at].id;
+                if !rules.iter().enumerate().any(|(other, saved)| {
+                    other != at && highlight_rule_key(saved) == (rule.scope, id)
+                }) {
+                    rule.id = id;
+                }
+                rule.enabled = rules[at].enabled;
+                rules[at] = rule;
             }
             None => rules.push(rule),
         }
@@ -6235,13 +6284,12 @@ impl ShelluneView {
         cx.notify();
     }
 
-    fn toggle_highlight_rule(
-        &mut self,
-        id: shellune_core::HighlightRuleId,
-        cx: &mut Context<Self>,
-    ) {
+    fn toggle_highlight_rule(&mut self, key: HighlightRuleKey, cx: &mut Context<Self>) {
         let mut rules = self.listed_highlight_rules(cx);
-        if let Some(rule) = rules.iter_mut().find(|rule| rule.id == id) {
+        if let Some(rule) = rules
+            .iter_mut()
+            .find(|rule| highlight_rule_key(rule) == key)
+        {
             rule.enabled = !rule.enabled;
         }
         if let Err(problem) = self.commit_highlight_rules(rules, cx) {
@@ -6266,9 +6314,9 @@ impl ShelluneView {
             .as_mut()
             .and_then(|modal| modal.question.take());
         match question {
-            Some(HighlightQuestion::Delete(id)) => {
+            Some(HighlightQuestion::Delete(key)) => {
                 let mut rules = self.listed_highlight_rules(cx);
-                rules.retain(|rule| rule.id != id);
+                rules.retain(|rule| highlight_rule_key(rule) != key);
                 match self.commit_highlight_rules(rules, cx) {
                     Ok(()) => self.show_highlight_list(cx),
                     Err(problem) => self.highlight_error(problem, cx),
@@ -6327,9 +6375,14 @@ impl ShelluneView {
             }
         };
         // What could not be put in force is said before the question, not after it.
-        if let Err(problem) = shellune_terminal::CompiledCustomRules::compile(&rules) {
-            self.highlight_error(highlight_compile_problem(&problem, ops), cx);
-            return;
+        // The two lists are put in force separately, so each is checked on its own.
+        for scope in shellune_core::HighlightScope::ALL {
+            if let Err(problem) =
+                shellune_terminal::CompiledCustomRules::compile_for_scope(&rules, scope)
+            {
+                self.highlight_error(highlight_compile_problem(&problem, ops), cx);
+                return;
+            }
         }
         if self.listed_highlight_rules(cx).is_empty() {
             self.apply_highlight_import(rules, cx);
@@ -6452,7 +6505,7 @@ impl ShelluneView {
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        let id = rule.id;
+        let key = highlight_rule_key(&rule);
         let color = highlight_color_label(rule.color_slot, ops);
         let named = rule.name != shellune_core::CustomHighlightRule::default_name(&rule.pattern);
         let session_only = rule.scope == shellune_core::HighlightScope::Session;
@@ -6488,7 +6541,7 @@ impl ShelluneView {
             .child(components::switch(rule.enabled, metrics))
             .on_click(cx.listener(move |view, _event, _window, cx| {
                 cx.stop_propagation();
-                view.toggle_highlight_rule(id, cx);
+                view.toggle_highlight_rule(key, cx);
             }));
         let delete = ring
             .control(
@@ -6503,7 +6556,7 @@ impl ShelluneView {
             .tooltip(components::tooltip(ops.highlights_delete))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 cx.stop_propagation();
-                this.ask_highlight_question(HighlightQuestion::Delete(id), cx);
+                this.ask_highlight_question(HighlightQuestion::Delete(key), cx);
             }));
         row.debug_selector(move || format!("highlights.row.{index}"))
             .cursor_pointer()
@@ -6928,7 +6981,7 @@ impl ShelluneView {
         });
         let (title, desc) = match modal.view {
             HighlightView::List => (ops.highlights_title, Some(ops.highlights_desc)),
-            HighlightView::Edit { id: None, .. } => (ops.highlights_add, None),
+            HighlightView::Edit { key: None, .. } => (ops.highlights_add, None),
             HighlightView::Edit { .. } => (ops.highlights_edit, None),
             HighlightView::Import => (ops.highlights_import_title, None),
         };
@@ -6948,7 +7001,7 @@ impl ShelluneView {
         let draft_problem = draft.as_ref().and_then(|draft| draft.as_ref().err());
         let names: HashMap<_, _> = rules
             .iter()
-            .map(|rule| (rule.id, rule.name.clone()))
+            .map(|rule| (highlight_rule_key(rule), rule.name.clone()))
             .collect();
         let content = match modal.view {
             HighlightView::List if rules.is_empty() => div()
@@ -7016,10 +7069,10 @@ impl ShelluneView {
         let footer = if let Some(question) = modal.question.as_ref() {
             ring.begin();
             let (text, label) = match question {
-                HighlightQuestion::Delete(id) => (
+                HighlightQuestion::Delete(key) => (
                     copy::fill(
                         ops.highlights_delete_prompt,
-                        &[("name", names.get(id).map_or("", String::as_str))],
+                        &[("name", names.get(key).map_or("", String::as_str))],
                     ),
                     ops.highlights_delete,
                 ),

@@ -14,7 +14,8 @@ use uuid::Uuid;
 /// Format version written for exported custom highlight rule bundles.
 pub const CUSTOM_HIGHLIGHT_RULES_FORMAT_VERSION: u32 = 1;
 
-/// Maximum number of custom highlight rules in a single list or export bundle.
+/// Maximum number of custom highlight rules in a single list: the global one, or the
+/// one of a session. An export bundle holds up to this many of each.
 pub const MAX_CUSTOM_HIGHLIGHT_RULES: usize = 64;
 
 /// Maximum characters allowed for a custom highlight rule's display name.
@@ -385,6 +386,26 @@ pub fn check_custom_highlight_rules(
     Ok(())
 }
 
+/// Validates a bundle of global and session rules together. The two are separate lists,
+/// so the count limit and the unique identifiers hold for each on its own.
+///
+/// # Errors
+///
+/// Returns the first [`HighlightRuleProblem`] found.
+fn check_custom_highlight_bundle(
+    rules: &[CustomHighlightRule],
+) -> Result<(), HighlightRuleProblem> {
+    for scope in HighlightScope::ALL {
+        let list: Vec<_> = rules
+            .iter()
+            .filter(|rule| rule.scope == scope)
+            .cloned()
+            .collect();
+        check_custom_highlight_rules(&list)?;
+    }
+    Ok(())
+}
+
 /// Versioned JSON wrapper used when importing or exporting custom highlight rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -399,12 +420,12 @@ pub struct CustomHighlightRuleSet {
 ///
 /// # Errors
 ///
-/// Returns [`HighlightRuleProblem`] if any rule is invalid, duplicated, or the
-/// rule count exceeds [`MAX_CUSTOM_HIGHLIGHT_RULES`].
+/// Returns [`HighlightRuleProblem`] if any rule is invalid, or if the rules of one scope
+/// share an identifier or exceed [`MAX_CUSTOM_HIGHLIGHT_RULES`].
 pub fn export_custom_highlight_rules_json(
     rules: &[CustomHighlightRule],
 ) -> Result<String, HighlightRuleProblem> {
-    check_custom_highlight_rules(rules)?;
+    check_custom_highlight_bundle(rules)?;
     let bundle = CustomHighlightRuleSet {
         version: CUSTOM_HIGHLIGHT_RULES_FORMAT_VERSION,
         rules: rules.to_vec(),
@@ -464,7 +485,7 @@ pub fn import_custom_highlight_rules_json(
     for rule in &mut bundle.rules {
         rule.name = rule.name.trim().to_owned();
     }
-    check_custom_highlight_rules(&bundle.rules)?;
+    check_custom_highlight_bundle(&bundle.rules)?;
     Ok(bundle.rules)
 }
 
@@ -643,6 +664,45 @@ mod tests {
                 max: MAX_CUSTOM_HIGHLIGHT_RULES
             })
         );
+    }
+
+    #[test]
+    fn full_global_and_session_lists_sharing_ids_round_trip_in_one_bundle() {
+        let list = |scope| -> Vec<CustomHighlightRule> {
+            (0..MAX_CUSTOM_HIGHLIGHT_RULES)
+                .map(|i| {
+                    let mut rule = CustomHighlightRule::new(
+                        format!("Rule {i}"),
+                        format!("kw{i}"),
+                        false,
+                        HighlightColorSlot::Blue,
+                        scope,
+                    )
+                    .expect("valid");
+                    rule.id = HighlightRuleId::from_uuid(Uuid::from_u128(i as u128));
+                    rule
+                })
+                .collect()
+        };
+        let mut rules = list(HighlightScope::Global);
+        rules.extend(list(HighlightScope::Session));
+        let json = export_custom_highlight_rules_json(&rules).expect("exports");
+        assert_eq!(import_custom_highlight_rules_json(&json), Ok(rules.clone()));
+
+        // One more of either is still too many, and an id is unique within its list.
+        for scope in HighlightScope::ALL {
+            let mut more = rules.clone();
+            more.push(list(scope)[0].clone());
+            assert!(matches!(
+                export_custom_highlight_rules_json(&more),
+                Err(HighlightRuleProblem::TooManyRules { .. })
+            ));
+            let twice = [list(scope)[0].clone(), list(scope)[0].clone()];
+            assert!(matches!(
+                export_custom_highlight_rules_json(&twice),
+                Err(HighlightRuleProblem::DuplicateId { .. })
+            ));
+        }
     }
 
     #[test]
