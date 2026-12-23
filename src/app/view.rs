@@ -1671,6 +1671,8 @@ pub struct ShelluneView {
     /// Last viewport height, which decides how much of the servers page header is shown
     /// above the list instead of being scrolled.
     viewport_height: gpui::Pixels,
+    /// Last display scale factor observed from the window, used by adaptive density (R1).
+    last_scale_factor: f32,
     /// Forces the file layout in a test. `None` follows the viewport.
     files_layout_override: Option<bool>,
     /// Where remembered passwords and passphrases are kept: the system credential store,
@@ -1942,14 +1944,20 @@ pub struct ShelluneView {
     terminal_right_click: terminal::TerminalRightClick,
     /// Whether terminal fonts draw their ligatures (default `false`) (R9).
     terminal_ligatures: bool,
+    /// Terminal viewport inner padding preset (`Compact` / `Regular` / `Relaxed`) (R4).
+    terminal_padding: terminal::TerminalPadding,
     /// The keyboard stop of the ligature switch on the typography card (R9).
     terminal_ligatures_focus: gpui::FocusHandle,
     /// Searchable installed-font combobox state for Primary monospace and CJK fallback (R12).
     terminal_font_picker: settings::TerminalFontPickerState,
     /// Settings text field for scrollback buffer line limit (R7).
     terminal_scrollback_field: Entity<TextField>,
-    /// Cached installed font family names from `window.text_system().all_font_names()`.
-    installed_fonts: Vec<String>,
+    /// Process-wide cached installed font family names (shared `Arc`, zero copy per window, R12).
+    installed_fonts: std::sync::Arc<Vec<String>>,
+    /// Whether `installed_fonts` has been populated from the process-wide cache.
+    installed_fonts_loaded: bool,
+    /// Whether a test explicitly injected a fake `installed_fonts` catalog.
+    installed_fonts_override: bool,
     /// Monotonic revision bumped whenever `installed_fonts` changes, invalidating font caches.
     installed_fonts_rev: u64,
     /// Suppresses observer feedback loops while programmatically syncing terminal fields.
@@ -2729,8 +2737,30 @@ impl ShelluneView {
 
     #[cfg(test)]
     pub fn set_installed_fonts_for_test(&mut self, fonts: Vec<String>) {
-        self.installed_fonts = terminal::normalize_installed_fonts(&fonts);
+        self.installed_fonts = std::sync::Arc::new(terminal::normalize_installed_fonts(&fonts));
+        self.installed_fonts_loaded = true;
+        self.installed_fonts_override = true;
         self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub fn set_ui_density_for_test(&mut self, density: theme::UiDensity, cx: &mut Context<Self>) {
+        self.set_ui_density(density, cx);
+    }
+
+    #[cfg(test)]
+    pub fn set_terminal_padding_for_test(
+        &mut self,
+        padding: terminal::TerminalPadding,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_terminal_padding(padding, cx);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn terminal_padding_for_test(&self) -> terminal::TerminalPadding {
+        self.terminal_padding
     }
 
     #[cfg(test)]
@@ -4570,6 +4600,7 @@ impl ShelluneView {
             files_rows: Rc::new(RefCell::new(Vec::new())),
             viewport_width: px(crate::app::DEFAULT_WINDOW_SIZE.0),
             viewport_height: px(crate::app::DEFAULT_WINDOW_SIZE.1),
+            last_scale_factor: 1.0,
             files_layout_override: None,
             palette: None,
             palette_query: String::new(),
@@ -4700,10 +4731,13 @@ impl ShelluneView {
             terminal_copy_on_select: false,
             terminal_right_click: terminal::TerminalRightClick::ContextMenu,
             terminal_ligatures: false,
+            terminal_padding: terminal::TerminalPadding::default(),
             terminal_ligatures_focus: cx.focus_handle().tab_stop(true),
             terminal_font_picker,
             terminal_scrollback_field,
-            installed_fonts: Vec::new(),
+            installed_fonts: std::sync::Arc::new(Vec::new()),
+            installed_fonts_loaded: false,
+            installed_fonts_override: false,
             installed_fonts_rev: 0,
             terminal_fields_syncing: false,
             highlight_output: true,
@@ -5007,10 +5041,26 @@ impl ShelluneView {
             .filter(|width| width.is_finite() && *width >= FILES_PANEL_WIDTH);
         self.files_layout_override = saved.files_dual_pane;
         self.ui_density_pref.clone_from(&saved.ui_density);
+        let density = saved
+            .ui_density
+            .as_deref()
+            .and_then(theme::UiDensity::from_id)
+            .unwrap_or_default();
+        self.workspace.set_ui_density(density);
+        self.workspace.update_viewport_density(
+            f32::from(self.viewport_width),
+            f32::from(self.viewport_height),
+            self.last_scale_factor,
+        );
         self.workbench_left_mode_pref
             .clone_from(&saved.workbench_left_mode);
         self.terminal_padding_pref
             .clone_from(&saved.terminal_padding);
+        self.terminal_padding = saved
+            .terminal_padding
+            .as_deref()
+            .and_then(terminal::TerminalPadding::from_id)
+            .unwrap_or_default();
         self.bottom_drawer_open_pref = saved.bottom_drawer_open;
         self.bottom_drawer_height_pref = saved.bottom_drawer_height;
         self.bottom_drawer_tab_pref
@@ -21135,6 +21185,7 @@ impl ShelluneView {
             copy_on_select: self.terminal_copy_on_select,
             right_click: self.terminal_right_click,
             ligatures: self.terminal_ligatures,
+            padding: self.terminal_padding,
         }
     }
 
@@ -21341,6 +21392,52 @@ impl ShelluneView {
         self.terminal_ligatures = on;
         self.repaint_terminals(cx);
         self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Sets the interface density preference (`Auto` / `Compact` / `Regular` / `Comfortable`)
+    /// independently of text scale (R1).
+    pub(super) fn set_ui_density(&mut self, choice: theme::UiDensity, cx: &mut Context<Self>) {
+        let next_pref = Some(choice.id().to_owned());
+        if self.workspace.ui_density() == choice && self.ui_density_pref == next_pref {
+            return;
+        }
+        self.workspace.set_ui_density(choice);
+        self.workspace.update_viewport_density(
+            f32::from(self.viewport_width),
+            f32::from(self.viewport_height),
+            self.last_scale_factor,
+        );
+        self.ui_density_pref = next_pref;
+        cx.notify();
+    }
+
+    /// Sets the terminal viewport inner padding preset and updates open terminals live (R4).
+    pub(super) fn set_terminal_padding(
+        &mut self,
+        padding: terminal::TerminalPadding,
+        cx: &mut Context<Self>,
+    ) {
+        let next_pref = Some(padding.id().to_owned());
+        if self.terminal_padding == padding && self.terminal_padding_pref == next_pref {
+            return;
+        }
+        self.terminal_padding = padding;
+        self.terminal_padding_pref = next_pref;
+        self.repaint_terminals(cx);
+        cx.notify();
+    }
+
+    /// Explicitly rescans system fonts, updating the process-wide cache and open terminals (R12).
+    pub(super) fn refresh_installed_fonts(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (fonts, _cache_rev) = terminal::refresh_window_installed_fonts(window);
+        self.installed_fonts = fonts;
+        self.installed_fonts_loaded = true;
+        self.installed_fonts_override = false;
+        self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            pane.update(cx, |pane, cx| pane.invalidate_font_resolution(cx));
+        }
         cx.notify();
     }
 
@@ -36395,6 +36492,7 @@ impl Render for ShelluneView {
         }
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;
+        self.last_scale_factor = window.scale_factor();
         // The system's window list, Dock and Mission Control name the tab on screen,
         // always followed by the product, so a program's title cannot pass for
         // another application's window (R2).
@@ -36478,14 +36576,21 @@ impl Render for ShelluneView {
         let appearance = self.theme_choice.appearance(system_dark);
         theme::set_appearance(appearance);
         theme::set_terminal_scheme(self.terminal_scheme, appearance);
-        if self.installed_fonts.is_empty() {
-            self.installed_fonts =
-                terminal::normalize_installed_fonts(&window.text_system().all_font_names());
+        if !self.installed_fonts_override && !self.installed_fonts_loaded {
+            let (fonts, _cache_rev) = terminal::cached_window_installed_fonts(window);
+            self.installed_fonts = fonts;
+            self.installed_fonts_loaded = true;
             self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
         }
         theme::set_motion(self.effective_motion());
         // The terminal's frame and the tooltips are drawn outside this pass; they read
-        // the text size from here instead of falling back to 100%.
+        // both text scale and resolved interface density from here (R1).
+        let effective_density = self.workspace.update_viewport_density(
+            f32::from(self.viewport_width),
+            f32::from(self.viewport_height),
+            self.last_scale_factor,
+        );
+        theme::set_density(effective_density);
         theme::set_zoom(self.workspace.zoom());
         // While the stages run the window is its start: the caption, the brand and the
         // progress, in the palette and at the text size the page will have (R3).
@@ -39168,5 +39273,43 @@ mod render_cache_tests {
         cx.refresh().expect("post-settle draw");
         let after_settle_builds = cx.update(|_window, app| view.read(app).pref_builds.get());
         assert_eq!(after_settle_builds, 1);
+
+        // Changing interface density and terminal padding each build Preferences once
+        // and settle back to zero steady-frame rebuilds (R1, R4).
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ui_density_for_test(theme::UiDensity::Compact, cx);
+            });
+        });
+        cx.refresh().expect("post-density draw");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).pref_builds.get()),
+            2,
+            "changing ui_density must trigger one unified Preferences build"
+        );
+        cx.refresh().expect("post-density steady draw");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).pref_builds.get()),
+            2,
+            "steady frames after ui_density change must not rebuild Preferences"
+        );
+
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_terminal_padding_for_test(terminal::TerminalPadding::Relaxed, cx);
+            });
+        });
+        cx.refresh().expect("post-padding draw");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).pref_builds.get()),
+            3,
+            "changing terminal_padding must trigger one unified Preferences build"
+        );
+        cx.refresh().expect("post-padding steady draw");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).pref_builds.get()),
+            3,
+            "steady frames after terminal_padding change must not rebuild Preferences"
+        );
     }
 }

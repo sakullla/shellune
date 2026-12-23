@@ -626,8 +626,8 @@ fn chip_frame(tone: Tone, metrics: Metrics) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(metrics.scale(spacing::NARROW))
-        .h(metrics.scale(CHIP_HEIGHT))
+        .gap(metrics.space(spacing::NARROW))
+        .h(metrics.text_scale(CHIP_HEIGHT))
         .px(metrics.scale(spacing::TIGHT))
         .rounded_full()
         .bg(tone.chip_background())
@@ -637,7 +637,7 @@ fn chip_frame(tone: Tone, metrics: Metrics) -> Div {
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(tone.text())
         .when(tone != Tone::Neutral, |chip| {
-            chip.child(status_mark(tone, metrics.scale(spacing::NARROW)))
+            chip.child(status_mark(tone, metrics.text_scale(spacing::NARROW)))
         })
 }
 
@@ -665,7 +665,7 @@ fn tag_frame(metrics: Metrics) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .h(metrics.scale(CHIP_HEIGHT))
+        .h(metrics.text_scale(CHIP_HEIGHT))
         .px(metrics.scale(spacing::TIGHT))
         .rounded_full()
         .bg(theme::swatch(palette::SURFACE_SELECTED))
@@ -677,7 +677,7 @@ fn tag_frame(metrics: Metrics) -> Div {
 /// The caption size a keycap's label is set in: a step under the caption, so a
 /// shortcut beside a word reads as a hint and not as a second word.
 fn kbd_text_size(metrics: Metrics) -> Pixels {
-    metrics.scale(KBD_TEXT_SIZE)
+    metrics.text_scale(KBD_TEXT_SIZE)
 }
 
 /// The keycap label's size, in logical pixels before zoom: one under the caption.
@@ -692,9 +692,9 @@ pub fn kbd(label: impl Into<SharedString>, metrics: Metrics) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .h(metrics.scale(KBD_HEIGHT))
-        .px(metrics.scale(spacing::HAIRLINE + 1.0))
-        .rounded(px(radius::SMALL))
+        .h(metrics.text_scale(KBD_HEIGHT))
+        .px(metrics.space(spacing::HAIRLINE + 1.0))
+        .rounded(metrics.radius_small())
         .bg(theme::swatch(palette::SURFACE))
         .border_1()
         .border_b_2()
@@ -722,9 +722,9 @@ pub fn badge(count: usize, tone: Tone, metrics: Metrics) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .min_w(metrics.scale(BADGE_SIZE))
-        .h(metrics.scale(BADGE_SIZE))
-        .px(metrics.scale(spacing::NARROW))
+        .min_w(metrics.text_scale(BADGE_SIZE))
+        .h(metrics.text_scale(BADGE_SIZE))
+        .px(metrics.space(spacing::NARROW))
         .rounded_full()
         .font_weight(gpui::FontWeight::MEDIUM)
         .bg(theme::swatch(background))
@@ -744,9 +744,9 @@ pub fn kind_badge(label: impl Into<SharedString>, remote: bool, metrics: Metrics
         .flex()
         .flex_none()
         .items_center()
-        .h(metrics.scale(KIND_BADGE_HEIGHT))
-        .px(metrics.scale(spacing::HAIRLINE + 1.0))
-        .rounded(px(radius::SMALL))
+        .h(metrics.text_scale(KIND_BADGE_HEIGHT))
+        .px(metrics.space(spacing::HAIRLINE + 1.0))
+        .rounded(metrics.radius_small())
         .bg(theme::swatch(background))
         .text_size(kbd_text_size(metrics))
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -763,10 +763,10 @@ fn button_frame(size: ButtonSize, face: ControlFace, metrics: Metrics) -> Div {
             .flex_none()
             .items_center()
             .justify_center()
-            .gap(metrics.scale(spacing::NARROW))
+            .gap(metrics.space(spacing::NARROW))
             .h(size.height(metrics))
             .px(size.padding(metrics))
-            .rounded(px(radius::MEDIUM))
+            .rounded(metrics.radius_medium())
             .text_size(size.text(metrics))
             .font_weight(gpui::FontWeight::MEDIUM),
         face,
@@ -916,7 +916,7 @@ pub fn icon_only_button_with_state(icon: Icon, state: ControlState, metrics: Met
                 .justify_center()
                 .w(size)
                 .h(size)
-                .rounded(px(radius::MEDIUM))
+                .rounded(metrics.radius_medium())
                 .text_color(ink)
                 .child(icons::icon(icon, metrics.small_icon_size(), ink))
         }
@@ -941,7 +941,7 @@ pub fn done_icon_button(metrics: Metrics) -> Div {
         .justify_center()
         .w(size)
         .h(size)
-        .rounded(px(radius::MEDIUM))
+        .rounded(metrics.radius_medium())
         .text_color(ink)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
@@ -969,7 +969,7 @@ pub fn variant_icon_button(
             .justify_center()
             .w(size)
             .h(size)
-            .rounded(px(radius::MEDIUM)),
+            .rounded(metrics.radius_medium()),
         face,
     )
     .child(icons::icon(icon, metrics.small_icon_size(), ink));
@@ -1012,7 +1012,7 @@ pub fn primary_icon_button(icon: Icon, metrics: Metrics) -> Div {
         .justify_center()
         .w(size)
         .h(size)
-        .rounded(px(radius::MEDIUM))
+        .rounded(metrics.radius_medium())
         .bg(resting.fill_color())
         .text_color(ink)
         .cursor_pointer()
@@ -1037,7 +1037,7 @@ pub fn toggle_icon_button(icon: Icon, on: bool, metrics: Metrics) -> Div {
         .justify_center()
         .w(size)
         .h(size)
-        .rounded(px(radius::MEDIUM))
+        .rounded(metrics.radius_medium())
         .bg(tint)
         .text_color(ink)
         .cursor_pointer()
@@ -1055,7 +1055,7 @@ fn icon_only_button_hover(icon: Icon, metrics: Metrics, hover: Rgba, hover_text:
         .justify_center()
         .w(size)
         .h(size)
-        .rounded(px(radius::MEDIUM))
+        .rounded(metrics.radius_medium())
         .text_color(resting)
         .cursor_pointer()
         .hover(move |style| style.bg(hover).text_color(hover_text))
@@ -1130,8 +1130,8 @@ pub fn icon_button(glyph: impl Into<SharedString>, metrics: Metrics) -> Div {
             .justify_center()
             .min_w(size)
             .h(size)
-            .px(metrics.scale(spacing::HAIRLINE))
-            .rounded(px(radius::MEDIUM))
+            .px(metrics.space(spacing::HAIRLINE))
+            .rounded(metrics.radius_medium())
             .text_size(metrics.caption_size())
             .cursor_pointer()
             .child(glyph.into()),
@@ -1150,8 +1150,8 @@ pub fn segment(label: impl Into<SharedString>, selected: bool, metrics: Metrics)
         .flex_none()
         .items_center()
         .h(metrics.compact_control_height())
-        .px(metrics.scale(spacing::TIGHT + spacing::HALF))
-        .rounded(px(radius::SMALL))
+        .px(metrics.space(spacing::TIGHT + spacing::HALF))
+        .rounded(metrics.radius_small())
         .text_size(metrics.label_size())
         .cursor_pointer()
         .child(label.into());
@@ -1187,9 +1187,9 @@ pub fn segmented(metrics: Metrics) -> Div {
         .items_center()
         .min_w_0()
         .max_w_full()
-        .gap(metrics.scale(spacing::HALF))
-        .p(metrics.scale(spacing::HALF))
-        .rounded(px(radius::MEDIUM))
+        .gap(metrics.space(spacing::HALF))
+        .p(metrics.space(spacing::HALF))
+        .rounded(metrics.radius_medium())
         .bg(theme::swatch(palette::SEGMENT_TRACK))
         .border_1()
         .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
@@ -1250,17 +1250,17 @@ const NARROW_LAYOUT_WIDTH: f32 = 720.0;
 pub(crate) fn settings_row_content_cap(metrics: Metrics) -> Pixels {
     let window = px(NARROW_LAYOUT_WIDTH);
     let rail = metrics.scale(ACTIVITY_RAIL_WIDTH);
-    let page_pad = metrics.scale(spacing::LOOSE + 8.0) * 2.0;
-    let row_pad = metrics.scale(spacing::BASE) * 2.0;
+    let page_pad = metrics.space(spacing::LOOSE + 8.0) * 2.0;
+    let row_pad = metrics.space(spacing::BASE) * 2.0;
     window - rail - page_pad - row_pad
 }
 
 /// Border-box floor for one [`segment`], capped so it still fits in the track.
 pub(crate) fn segment_reserved_width(label: &str, metrics: Metrics) -> Pixels {
     let text = reserved_text_width(label, metrics.label_size());
-    let padding = metrics.scale(spacing::TIGHT + spacing::HALF) * 2.0;
+    let padding = metrics.space(spacing::TIGHT + spacing::HALF) * 2.0;
     let border = px(HAIRLINE_WIDTH) * 2.0;
-    let track_pad = metrics.scale(spacing::HALF) * 2.0;
+    let track_pad = metrics.space(spacing::HALF) * 2.0;
     let track_border = px(HAIRLINE_WIDTH) * 2.0;
     let cap = settings_row_content_cap(metrics) - track_pad - track_border;
     (text + padding + border).min(cap)
@@ -1269,7 +1269,7 @@ pub(crate) fn segment_reserved_width(label: &str, metrics: Metrics) -> Pixels {
 /// Border-box floor for a [`compact_button`] label.
 pub(crate) fn compact_label_reserved_width(label: &str, metrics: Metrics) -> Pixels {
     let text = reserved_text_width(label, metrics.caption_size());
-    let padding = metrics.scale(spacing::TIGHT + 2.0) * 2.0;
+    let padding = metrics.space(spacing::TIGHT + 2.0) * 2.0;
     let border = px(HAIRLINE_WIDTH) * 2.0;
     (text + padding + border).min(settings_row_content_cap(metrics))
 }
@@ -1277,7 +1277,7 @@ pub(crate) fn compact_label_reserved_width(label: &str, metrics: Metrics) -> Pix
 /// Border-box floor for a [`kbd`].
 pub(crate) fn kbd_reserved_width(label: &str, metrics: Metrics) -> Pixels {
     let text = reserved_text_width(label, kbd_text_size(metrics));
-    let padding = metrics.scale(spacing::HAIRLINE + 1.0) * 2.0;
+    let padding = metrics.space(spacing::HAIRLINE + 1.0) * 2.0;
     let border = px(HAIRLINE_WIDTH) * 2.0;
     (text + padding + border).min(settings_row_content_cap(metrics))
 }
@@ -1303,10 +1303,10 @@ pub fn banner(tone: Tone, metrics: Metrics) -> Div {
         .flex_col()
         .flex_none()
         .w_full()
-        .gap(metrics.scale(spacing::HAIRLINE))
-        .px(metrics.scale(spacing::SNUG + 2.0))
-        .py(metrics.scale(spacing::TIGHT + 2.0))
-        .rounded(px(radius::LARGE))
+        .gap(metrics.space(spacing::HAIRLINE))
+        .px(metrics.space(spacing::SNUG + 2.0))
+        .py(metrics.space(spacing::TIGHT + 2.0))
+        .rounded(metrics.radius_large())
         .bg(tone.chip_background())
         .border_1()
         .border_color(theme::faded(tone.text(), 0.22))
@@ -1325,12 +1325,12 @@ pub fn notice(
     metrics: Metrics,
 ) -> Div {
     banner(tone, metrics)
-        .gap(metrics.scale(spacing::HAIRLINE + 1.0))
+        .gap(metrics.space(spacing::HAIRLINE + 1.0))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(status_dot(tone, metrics))
                 .child(
                     div()
@@ -1345,7 +1345,7 @@ pub fn notice(
         )
         .child(
             div()
-                .pl(metrics.scale(spacing::TIGHT + STATUS_DOT_SIZE))
+                .pl(metrics.space(spacing::TIGHT + STATUS_DOT_SIZE))
                 .whitespace_normal()
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
@@ -1361,7 +1361,7 @@ pub fn field_row(label: impl Into<SharedString>, metrics: Metrics) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(metrics.scale(spacing::SNUG))
+        .gap(metrics.space(spacing::SNUG))
         .min_w_0()
         .child(
             div()
@@ -1416,9 +1416,9 @@ pub fn field_frame(state: ControlState, metrics: Metrics) -> Div {
             .w_full()
             .min_w_0()
             .h(metrics.control_height())
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::TIGHT + 2.0))
-            .rounded(px(radius::MEDIUM)),
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::TIGHT + 2.0))
+            .rounded(metrics.radius_medium()),
         face,
     );
     if face.is_busy() {
@@ -1474,7 +1474,7 @@ pub fn state_card_with_icon(
         .items_center()
         .justify_center()
         .size(metrics.scale(STATE_EMBLEM_SIZE))
-        .rounded(px(radius::LARGE))
+        .rounded(metrics.radius_large())
         .bg(tone.chip_background())
         .border_1()
         .border_color(theme::faded(tone.text(), 0.28))
@@ -1496,7 +1496,7 @@ pub fn state_card_with_icon(
         .items_center()
         .w_full()
         .min_w_0()
-        .gap(metrics.scale(spacing::HAIRLINE + 2.0))
+        .gap(metrics.space(spacing::HAIRLINE + 2.0))
         .child(capped_text(
             cap,
             div()
@@ -1534,7 +1534,7 @@ pub fn state_card_with_icon(
                     .debug_selector(|| "state.card.step".to_owned())
                     .child(step),
             )
-            .mt(metrics.scale(spacing::HAIRLINE)),
+            .mt(metrics.space(spacing::HAIRLINE)),
         );
     }
 
@@ -1543,11 +1543,11 @@ pub fn state_card_with_icon(
         .flex()
         .flex_col()
         .items_center()
-        .gap(metrics.scale(spacing::BASE))
+        .gap(metrics.space(spacing::BASE))
         .w_full()
-        .px(metrics.scale(spacing::LOOSE))
-        .py(metrics.scale(spacing::LOOSE + 16.0))
-        .rounded(px(radius::LARGE))
+        .px(metrics.space(spacing::LOOSE))
+        .py(metrics.space(spacing::LOOSE + 16.0))
+        .rounded(metrics.radius_large())
         .bg(theme::swatch(palette::SURFACE))
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
@@ -1619,12 +1619,12 @@ pub fn row(metrics: Metrics) -> Div {
             .flex_none()
             .items_center()
             .justify_between()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
             .w_full()
-            .min_h(metrics.list_row_height() + metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::BASE - 2.0))
-            .py(metrics.scale(spacing::TIGHT + 2.0))
-            .rounded(px(radius::LARGE)),
+            .min_h(metrics.list_row_height() + metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::BASE - 2.0))
+            .py(metrics.space(spacing::TIGHT + 2.0))
+            .rounded(metrics.radius_large()),
         row_face(ControlState::Resting),
     )
     .hover(hover_style(row_face(ControlState::Hovered)))
@@ -1641,12 +1641,12 @@ pub fn row_with_state(state: ControlState, metrics: Metrics) -> Div {
             .flex_none()
             .items_center()
             .justify_between()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
             .w_full()
-            .min_h(metrics.list_row_height() + metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::BASE - 2.0))
-            .py(metrics.scale(spacing::TIGHT + 2.0))
-            .rounded(px(radius::LARGE)),
+            .min_h(metrics.list_row_height() + metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::BASE - 2.0))
+            .py(metrics.space(spacing::TIGHT + 2.0))
+            .rounded(metrics.radius_large()),
         face,
     );
     let base = match face.mark_token() {
@@ -1692,7 +1692,7 @@ pub fn menu_item_face(state: ControlState) -> ControlFace {
 /// them read as one kind of object above the page.
 pub fn popover_surface() -> Div {
     div()
-        .rounded(px(radius::LARGE))
+        .rounded(theme::metrics().radius_large())
         .bg(theme::swatch(palette::RAISED))
         .border_1()
         .border_color(theme::swatch(palette::BORDER_STRONG))
@@ -1718,7 +1718,7 @@ pub fn menu_card(selector: &'static str, metrics: Metrics) -> Div {
         .flex_col()
         .min_w(metrics.scale(MENU_MIN_WIDTH))
         .gap(px(HAIRLINE_WIDTH))
-        .p(metrics.scale(spacing::HAIRLINE))
+        .p(metrics.space(spacing::HAIRLINE))
 }
 
 /// One command of a [`menu_card`]: an optional icon and a label.
@@ -1771,12 +1771,12 @@ pub fn menu_entry_selected(
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         // A menu entry is one compact control high (28): menus list many commands,
         // and a dense, even rhythm is what makes them quick to scan (ADR-7).
         .h(metrics.compact_control_height())
-        .px(metrics.scale(spacing::TIGHT))
-        .rounded(px(radius::SMALL))
+        .px(metrics.space(spacing::TIGHT))
+        .rounded(metrics.radius_small())
         .text_size(metrics.label_size())
         .text_color(color)
         .when(enabled && !selected, |item| {
@@ -1790,9 +1790,9 @@ pub fn menu_entry_selected(
                     div()
                         .absolute()
                         .left(px(0.0))
-                        .top(metrics.scale(spacing::HAIRLINE))
-                        .bottom(metrics.scale(spacing::HAIRLINE))
-                        .w(metrics.scale(spacing::HALF))
+                        .top(metrics.space(spacing::HAIRLINE))
+                        .bottom(metrics.space(spacing::HAIRLINE))
+                        .w(metrics.space(spacing::HALF))
                         .rounded_full()
                         .bg(accent)
                         .debug_selector(move || format!("{selector}.selected")),
@@ -1825,7 +1825,7 @@ pub fn menu_entry_selected(
 pub fn menu_shortcut(label: impl Into<SharedString>, metrics: Metrics) -> Div {
     div()
         .flex_none()
-        .pl(metrics.scale(spacing::BASE))
+        .pl(metrics.space(spacing::BASE))
         .text_size(metrics.caption_size())
         .text_color(theme::swatch(palette::TEXT_MUTED))
         .child(label.into())
@@ -1835,7 +1835,7 @@ pub fn menu_shortcut(label: impl Into<SharedString>, metrics: Metrics) -> Div {
 pub fn menu_check(metrics: Metrics) -> Div {
     div()
         .flex_none()
-        .pl(metrics.scale(spacing::BASE))
+        .pl(metrics.space(spacing::BASE))
         .text_size(metrics.caption_size())
         .text_color(theme::swatch(palette::TEXT_MUTED))
         .child("\u{2713}")
@@ -1845,9 +1845,9 @@ pub fn menu_check(metrics: Metrics) -> Div {
 pub fn menu_section(label: impl Into<SharedString>, metrics: Metrics) -> Div {
     div()
         .flex_none()
-        .px(metrics.scale(spacing::TIGHT))
-        .pt(metrics.scale(spacing::NARROW))
-        .pb(metrics.scale(spacing::HALF))
+        .px(metrics.space(spacing::TIGHT))
+        .pt(metrics.space(spacing::NARROW))
+        .pb(metrics.space(spacing::HALF))
         .text_size(metrics.caption_size())
         .font_weight(metrics.medium_weight())
         .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -1879,8 +1879,8 @@ pub fn floating_bar(metrics: Metrics) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.scale(spacing::HALF))
-        .p(metrics.scale(spacing::HAIRLINE))
+        .gap(metrics.space(spacing::HALF))
+        .p(metrics.space(spacing::HAIRLINE))
 }
 
 /// The hairline between groups of [`menu_entry`]s.
@@ -1888,8 +1888,8 @@ pub fn menu_divider(metrics: Metrics) -> Div {
     div()
         .flex_none()
         .h(px(HAIRLINE_WIDTH))
-        .mx(metrics.scale(spacing::HAIRLINE))
-        .my(metrics.scale(spacing::HALF))
+        .mx(metrics.space(spacing::HAIRLINE))
+        .my(metrics.space(spacing::HALF))
         .bg(theme::swatch(palette::BORDER))
 }
 
@@ -1914,10 +1914,10 @@ pub fn menu_item(label: impl Into<SharedString>, selected: bool, metrics: Metric
             .flex_none()
             .items_center()
             .justify_between()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
             .h(metrics.compact_control_height())
-            .px(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::SMALL))
+            .px(metrics.space(spacing::TIGHT))
+            .rounded(metrics.radius_small())
             .cursor_pointer()
             .child(label.into()),
         face,
@@ -1951,7 +1951,7 @@ pub fn dialog_surface() -> Div {
         div()
             .flex()
             .flex_col()
-            .rounded(px(radius::XLARGE))
+            .rounded(theme::metrics().radius_xlarge())
             .elevation(Elevation::Overlay)
             .overflow_hidden()
             .occlude(),
@@ -1968,9 +1968,9 @@ pub fn dialog_panel(metrics: Metrics) -> Div {
             .flex_col()
             .flex_none()
             .w_full()
-            .gap(metrics.scale(spacing::BASE))
-            .p(metrics.scale(spacing::LOOSE))
-            .rounded(px(radius::XLARGE))
+            .gap(metrics.space(spacing::BASE))
+            .p(metrics.space(spacing::LOOSE))
+            .rounded(metrics.radius_xlarge())
             .elevation(Elevation::Overlay),
         dialog_face(),
     )
@@ -1987,14 +1987,14 @@ pub fn dialog_header(
         .flex()
         .items_start()
         .justify_between()
-        .gap(metrics.scale(spacing::SNUG))
+        .gap(metrics.space(spacing::SNUG))
         .w_full()
         .child(
             div()
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .gap(metrics.scale(spacing::HALF))
+                .gap(metrics.space(spacing::HALF))
                 .child(
                     div()
                         .whitespace_normal()
@@ -2105,7 +2105,7 @@ pub fn stacked(
         .flex()
         .flex_col()
         .min_w_0()
-        .gap(metrics.scale(spacing::HALF))
+        .gap(metrics.space(spacing::HALF))
         .child(
             div()
                 .text_size(metrics.body_size())
@@ -2147,8 +2147,8 @@ impl Render for Tooltip {
         // The same floating surface as a menu and a toast (ADR-7).
         popover_surface()
             .debug_selector(|| "tooltip".to_owned())
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HAIRLINE))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .child(self.text.clone())
@@ -2186,9 +2186,9 @@ pub fn card(metrics: Metrics) -> Div {
         .flex()
         .flex_col()
         .min_w_0()
-        .gap(metrics.scale(spacing::SNUG))
-        .p(metrics.scale(spacing::BASE))
-        .rounded(px(radius::LARGE))
+        .gap(metrics.space(spacing::SNUG))
+        .p(metrics.space(spacing::BASE))
+        .rounded(metrics.radius_large())
         .bg(theme::swatch(palette::CARD))
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
@@ -2206,8 +2206,8 @@ pub fn settings_section_heading(
         .flex_col()
         .w_full()
         .min_w_0()
-        .px(metrics.scale(spacing::HAIRLINE))
-        .gap(metrics.scale(spacing::HAIRLINE))
+        .px(metrics.space(spacing::HAIRLINE))
+        .gap(metrics.space(spacing::HAIRLINE))
         .child(
             div()
                 .w_full()
@@ -2239,9 +2239,9 @@ pub fn settings_surface_card(metrics: Metrics) -> Div {
         .flex_col()
         .w_full()
         .min_w_0()
-        .gap(metrics.scale(spacing::SNUG))
-        .p(metrics.scale(spacing::BASE))
-        .rounded(px(radius::LARGE))
+        .gap(metrics.space(spacing::SNUG))
+        .p(metrics.space(spacing::BASE))
+        .rounded(metrics.radius_large())
         .bg(theme::swatch(palette::CARD))
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
@@ -2264,9 +2264,9 @@ pub fn settings_pill_badge(label: impl Into<SharedString>, tone: Tone, metrics: 
         .flex()
         .flex_none()
         .items_center()
-        .px(metrics.scale(spacing::NARROW))
+        .px(metrics.space(spacing::NARROW))
         .py(px(HAIRLINE_WIDTH))
-        .rounded(px(radius::SMALL))
+        .rounded(metrics.radius_small())
         .bg(bg)
         .text_size(kbd_text_size(metrics))
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -2301,9 +2301,9 @@ pub fn status_card(
         .flex_col()
         .flex_none()
         .min_w_0()
-        .gap(metrics.scale(spacing::SNUG))
-        .p(metrics.scale(spacing::WIDE))
-        .rounded(px(radius::XLARGE))
+        .gap(metrics.space(spacing::SNUG))
+        .p(metrics.space(spacing::WIDE))
+        .rounded(metrics.radius_xlarge())
         .bg(theme::swatch(palette::RAISED))
         .border_1()
         .border_color(theme::swatch(palette::BORDER_STRONG))
@@ -2313,7 +2313,7 @@ pub fn status_card(
             div()
                 .flex()
                 .items_start()
-                .gap(metrics.scale(spacing::SNUG))
+                .gap(metrics.space(spacing::SNUG))
                 .min_w_0()
                 .child(
                     div()
@@ -2322,7 +2322,7 @@ pub fn status_card(
                         .items_center()
                         .justify_center()
                         .size(metrics.large_control_height())
-                        .rounded(px(radius::LARGE))
+                        .rounded(metrics.radius_large())
                         .bg(tone.chip_background())
                         .child(emblem),
                 )
@@ -2332,7 +2332,7 @@ pub fn status_card(
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .gap(metrics.scale(spacing::HALF))
+                        .gap(metrics.space(spacing::HALF))
                         .child(
                             title
                                 .whitespace_normal()
@@ -2427,7 +2427,7 @@ pub fn checkbox_box(checked: bool, metrics: Metrics) -> Div {
         .items_center()
         .justify_center()
         .size(metrics.scale(CHECKBOX_SIZE))
-        .rounded(px(radius::SMALL - 2.0))
+        .rounded(metrics.radius(radius::SMALL - 2.0))
         .border_1();
     if checked {
         boxed.bg(accent).border_color(accent).child(icons::icon(
@@ -2458,7 +2458,7 @@ pub fn checkbox(
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .cursor_pointer()
         .text_size(metrics.label_size())
         .text_color(theme::swatch(if checked {
@@ -2506,9 +2506,9 @@ pub fn toast_with_action(
     popover_surface()
         .flex()
         .items_start()
-        .gap(metrics.scale(spacing::TIGHT + spacing::HALF))
+        .gap(metrics.space(spacing::TIGHT + spacing::HALF))
         .w(metrics.scale(TOAST_WIDTH))
-        .p(metrics.scale(spacing::SNUG))
+        .p(metrics.space(spacing::SNUG))
         .child(
             div()
                 .flex()
@@ -2526,7 +2526,7 @@ pub fn toast_with_action(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(metrics.scale(spacing::HALF))
+                .gap(metrics.space(spacing::HALF))
                 .child(
                     title
                         .text_size(metrics.label_size())
@@ -2562,7 +2562,7 @@ pub fn toast_with_action(
                 }))
                 .children(
                     action
-                        .map(|action| div().flex().pt(metrics.scale(spacing::HALF)).child(action)),
+                        .map(|action| div().flex().pt(metrics.space(spacing::HALF)).child(action)),
                 ),
         )
 }
@@ -2701,9 +2701,9 @@ pub fn empty_state(
         .items_center()
         .w_full()
         .min_w_0()
-        .gap(metrics.scale(spacing::SNUG))
-        .px(metrics.scale(spacing::LOOSE))
-        .py(metrics.scale(spacing::LOOSE + 8.0))
+        .gap(metrics.space(spacing::SNUG))
+        .px(metrics.space(spacing::LOOSE))
+        .py(metrics.space(spacing::LOOSE + 8.0))
         .child(
             div()
                 .flex()
@@ -2711,7 +2711,7 @@ pub fn empty_state(
                 .items_center()
                 .justify_center()
                 .size(metrics.scale(EMPTY_EMBLEM_SIZE))
-                .rounded(px(radius::XLARGE))
+                .rounded(metrics.radius_xlarge())
                 .bg(theme::swatch(palette::ACCENT_TINT))
                 .child(icons::icon(
                     icon,
@@ -2745,7 +2745,7 @@ pub fn empty_state(
         .children(action.map(|action| {
             div()
                 .debug_selector(|| "empty.state.action".to_owned())
-                .mt(metrics.scale(spacing::HAIRLINE))
+                .mt(metrics.space(spacing::HAIRLINE))
                 .child(action)
         }))
 }
@@ -2829,9 +2829,9 @@ pub fn modal_footer(metrics: Metrics) -> Div {
         .items_center()
         .justify_end()
         .flex_wrap()
-        .gap(metrics.scale(spacing::TIGHT))
-        .px(metrics.scale(spacing::LOOSE))
-        .py(metrics.scale(spacing::SNUG))
+        .gap(metrics.space(spacing::TIGHT))
+        .px(metrics.space(spacing::LOOSE))
+        .py(metrics.space(spacing::SNUG))
         .border_t_1()
         .border_color(theme::swatch(palette::BORDER))
 }
@@ -2855,7 +2855,7 @@ pub fn modal_icon(icon: Icon, tone: Option<Tone>, metrics: Metrics) -> Div {
         .items_center()
         .justify_center()
         .size(metrics.scale(MODAL_ICON_TILE))
-        .rounded(px(radius::MEDIUM))
+        .rounded(metrics.radius_medium())
         .bg(fill)
         .child(icons::icon(icon, metrics.icon_size(), ink))
 }
@@ -2907,7 +2907,7 @@ pub fn modal_with(
     // The inset stays a small edge gap. Scaling it with the text turned a 200% minimum
     // window into a short dialog, and the failure's next line was drawn past the client
     // edge where it could not be read (R4).
-    let margin = metrics.scale(spacing::LOOSE).min(px(spacing::BASE));
+    let margin = metrics.space(spacing::LOOSE).min(px(spacing::BASE));
     let width = metrics.scale(width).min(viewport.width - margin * 2.0);
     let max_height = viewport.height - margin * 2.0;
     let dialog = dialog_surface()
@@ -2992,10 +2992,10 @@ pub fn search_field(
             .w_full()
             .min_w_0()
             .h(metrics.control_height())
-            .gap(metrics.scale(spacing::NARROW))
-            .pl(metrics.scale(spacing::TIGHT + spacing::HALF))
-            .pr(metrics.scale(spacing::NARROW))
-            .rounded(px(radius::MEDIUM)),
+            .gap(metrics.space(spacing::NARROW))
+            .pl(metrics.space(spacing::TIGHT + spacing::HALF))
+            .pr(metrics.space(spacing::NARROW))
+            .rounded(metrics.radius_medium()),
         field_face(state),
     )
     .child(icons::icon(
@@ -3088,7 +3088,7 @@ pub fn select_trigger(
     } else {
         palette::DISABLED_TEXT
     });
-    let gap = metrics.scale(spacing::NARROW);
+    let gap = metrics.space(spacing::NARROW);
     let primary = shrink == TriggerShrink::DetailFirst;
     let label = div().flex_shrink().min_w_0().truncate().child(label.into());
     painted(
@@ -3100,9 +3100,9 @@ pub fn select_trigger(
             .max_w_full()
             .h(metrics.compact_control_height())
             .gap(gap)
-            .pl(metrics.scale(spacing::TIGHT))
-            .pr(metrics.scale(spacing::NARROW))
-            .rounded(px(radius::MEDIUM))
+            .pl(metrics.space(spacing::TIGHT))
+            .pr(metrics.space(spacing::NARROW))
+            .rounded(metrics.radius_medium())
             .text_size(metrics.label_size()),
         face,
     )
@@ -3190,9 +3190,9 @@ pub fn list_row_frame(state: ControlState, metrics: Metrics) -> Div {
         false,
         metrics,
         metrics.scale(LIST_ROW_MIN_HEIGHT),
-        metrics.scale(spacing::NARROW),
-        metrics.scale(spacing::SNUG),
-        metrics.scale(spacing::TIGHT + spacing::HALF),
+        metrics.space(spacing::NARROW),
+        metrics.space(spacing::SNUG),
+        metrics.space(spacing::TIGHT + spacing::HALF),
     )
 }
 
@@ -3209,8 +3209,8 @@ pub fn compact_row_frame(state: ControlState, marked: bool, metrics: Metrics) ->
         metrics,
         metrics.compact_control_height(),
         px(0.0),
-        metrics.scale(spacing::TIGHT),
-        metrics.scale(spacing::NARROW),
+        metrics.space(spacing::TIGHT),
+        metrics.space(spacing::NARROW),
     )
 }
 
@@ -3236,9 +3236,9 @@ fn row_frame(
             .w_full()
             .min_w_0()
             .min_h(min_height)
-            .px(metrics.scale(spacing::SNUG))
+            .px(metrics.space(spacing::SNUG))
             .py(padding_y)
-            .rounded(px(radius::MEDIUM)),
+            .rounded(metrics.radius_medium()),
         face,
     );
     let base = match state {
@@ -3281,9 +3281,9 @@ pub fn inline_form(tone: Tone, metrics: Metrics) -> Div {
         .flex_none()
         .w_full()
         .min_w_0()
-        .gap(metrics.scale(spacing::TIGHT))
-        .p(metrics.scale(spacing::SNUG))
-        .rounded(px(radius::LARGE))
+        .gap(metrics.space(spacing::TIGHT))
+        .p(metrics.space(spacing::SNUG))
+        .rounded(metrics.radius_large())
         .bg(theme::swatch(palette::RAISED))
         .border_1()
         .border_color(edge)
@@ -3302,7 +3302,7 @@ pub fn form_heading(
     div()
         .flex()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .min_w_0()
         .child(
             div()
@@ -3311,7 +3311,7 @@ pub fn form_heading(
                 .items_center()
                 .justify_center()
                 .size(metrics.hit_target())
-                .rounded(px(radius::MEDIUM))
+                .rounded(metrics.radius_medium())
                 .bg(tone.chip_background())
                 .child(icons::icon(icon, metrics.small_icon_size(), tone.text())),
         )
@@ -3355,7 +3355,7 @@ pub fn form_row(metrics: Metrics) -> Div {
         .items_start()
         .w_full()
         .min_w_0()
-        .gap(metrics.scale(spacing::SNUG))
+        .gap(metrics.space(spacing::SNUG))
 }
 
 /// One labelled field of a form: the [`form_label`] above the control, as one cell of a
@@ -3386,7 +3386,7 @@ pub fn form_cell(share: f32, min_width: f32, metrics: Metrics) -> Div {
         .flex_basis(px(0.0))
         .min_w(metrics.scale(min_width))
         .max_w_full()
-        .gap(metrics.scale(spacing::NARROW));
+        .gap(metrics.space(spacing::NARROW));
     cell.style().flex_grow = Some(share.max(f32::EPSILON));
     cell
 }
@@ -3417,19 +3417,19 @@ pub fn form_group(icon: Icon, title: impl Into<SharedString>, metrics: Metrics) 
     div()
         .flex()
         .flex_col()
-        .gap(metrics.scale(spacing::SNUG))
+        .gap(metrics.space(spacing::SNUG))
         .w_full()
         .min_w_0()
-        .px(metrics.scale(spacing::BASE))
-        .py(metrics.scale(spacing::SNUG))
-        .rounded(px(radius::LARGE))
+        .px(metrics.space(spacing::BASE))
+        .py(metrics.space(spacing::SNUG))
+        .rounded(metrics.radius_large())
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .min_w_0()
                 .child(icons::icon(
                     icon,
@@ -3462,12 +3462,12 @@ pub fn disclosure(
     div()
         .flex()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .w_full()
         .min_w_0()
         .min_h(metrics.control_height())
-        .px(metrics.scale(spacing::TIGHT))
-        .rounded(px(radius::MEDIUM))
+        .px(metrics.space(spacing::TIGHT))
+        .rounded(metrics.radius_medium())
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
         .cursor_pointer()
@@ -3529,7 +3529,7 @@ pub fn modal_footer_noted(note: Div, actions: Div, metrics: Metrics) -> Div {
                 .ml_auto()
                 .min_w_0()
                 .max_w_full()
-                .gap(metrics.scale(spacing::TIGHT)),
+                .gap(metrics.space(spacing::TIGHT)),
         )
 }
 
@@ -3559,7 +3559,7 @@ pub fn nav_item(
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .w_full()
         .min_w_0()
         .min_h(if indented {
@@ -3567,9 +3567,9 @@ pub fn nav_item(
         } else {
             metrics.control_height()
         })
-        .pl(metrics.scale(spacing::HAIRLINE))
-        .pr(metrics.scale(spacing::TIGHT))
-        .rounded(px(radius::MEDIUM))
+        .pl(metrics.space(spacing::HAIRLINE))
+        .pr(metrics.space(spacing::TIGHT))
+        .rounded(metrics.radius_medium())
         // The edge is always there, clear until it rings, so the ring never moves the
         // words by a pixel.
         .border_1()
@@ -3626,9 +3626,9 @@ pub fn crumb(current: bool, metrics: Metrics) -> Div {
         .flex_none()
         .items_center()
         .min_w_0()
-        .px(metrics.scale(spacing::NARROW))
-        .py(metrics.scale(spacing::HALF))
-        .rounded(px(radius::SMALL))
+        .px(metrics.space(spacing::NARROW))
+        .py(metrics.space(spacing::HALF))
+        .rounded(metrics.radius_small())
         .text_size(metrics.label_size())
         .text_color(theme::swatch(if current {
             palette::TEXT_PRIMARY
@@ -3693,7 +3693,7 @@ pub fn list_row(row: ListRow, state: ControlState, metrics: Metrics) -> Div {
         .flex_col()
         .flex_1()
         .min_w_0()
-        .gap(metrics.scale(spacing::HALF))
+        .gap(metrics.space(spacing::HALF))
         // Each line is the one item of a row of its own: a line that ends in an
         // ellipsis is shaped at the width a row gives it, where a column's item was
         // shaped at a narrower pass and drew only the ellipsis.
@@ -3729,7 +3729,7 @@ pub fn list_row(row: ListRow, state: ControlState, metrics: Metrics) -> Div {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
                 .child(meta)
@@ -3739,7 +3739,7 @@ pub fn list_row(row: ListRow, state: ControlState, metrics: Metrics) -> Div {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(metrics.scale(spacing::HALF))
+                .gap(metrics.space(spacing::HALF))
                 .child(actions);
             if shown {
                 actions
@@ -3759,7 +3759,7 @@ pub fn leading_icon(icon: Icon, tone: Tone, metrics: Metrics) -> Div {
         .items_center()
         .justify_center()
         .size(metrics.control_height())
-        .rounded(px(radius::MEDIUM))
+        .rounded(metrics.radius_medium())
         .bg(tone.chip_background())
         .child(icons::icon(icon, metrics.icon_size(), tone.text()))
 }
@@ -3842,12 +3842,12 @@ pub fn sidebar_item_in(
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .w_full()
         .min_w_0()
         .h(metrics.control_height())
-        .px(metrics.scale(spacing::TIGHT))
-        .rounded(px(radius::MEDIUM))
+        .px(metrics.space(spacing::TIGHT))
+        .rounded(metrics.radius_medium())
         .when_some(fill, |item, fill| item.bg(theme::swatch(fill)))
         .text_size(metrics.label_size())
         .text_color(ink_color)
@@ -3891,7 +3891,7 @@ pub fn sidebar_icon_item(icon: Icon, selected: bool, metrics: Metrics) -> Div {
         .items_center()
         .justify_center()
         .size(size)
-        .rounded(px(radius::MEDIUM))
+        .rounded(metrics.radius_medium())
         .when(selected, |item| {
             item.bg(theme::swatch(palette::ACCENT_TINT))
         })
@@ -3923,7 +3923,7 @@ pub const RAIL_DIVIDER_WIDTH: f32 = 20.0;
 /// on the chrome surface and brighten under the pointer. The caller attaches id, selector,
 /// tooltip, badges, and click handler, then wraps it in [`activity_rail_slot`].
 pub fn activity_rail_button(icon: Icon, selected: bool, metrics: Metrics) -> Div {
-    let size = metrics.scale(RAIL_ITEM_SIZE);
+    let size = metrics.scale(RAIL_ITEM_SIZE).max(metrics.hit_target());
     let ink = theme::swatch(if selected {
         palette::ACCENT_ON_TINT
     } else {
@@ -3939,7 +3939,7 @@ pub fn activity_rail_button(icon: Icon, selected: bool, metrics: Metrics) -> Div
         .items_center()
         .justify_center()
         .size(size)
-        .rounded(px(radius::MEDIUM))
+        .rounded(metrics.radius_medium())
         .cursor_pointer()
         .text_color(ink)
         .when(selected, |item| {
@@ -3972,8 +3972,8 @@ pub fn activity_rail_slot(active: bool, button: impl IntoElement, metrics: Metri
                     .left_0()
                     .w(px(RAIL_INDICATOR_WIDTH))
                     .h(metrics.scale(RAIL_INDICATOR_HEIGHT))
-                    .rounded_tr(px(radius::SMALL))
-                    .rounded_br(px(radius::SMALL))
+                    .rounded_tr(metrics.radius_small())
+                    .rounded_br(metrics.radius_small())
                     .bg(theme::swatch(palette::ACCENT)),
             )
         })
@@ -3999,12 +3999,12 @@ pub fn toolbar_row(metrics: Metrics) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .w_full()
         .min_w_0()
         .min_h(metrics.scale(TOOLBAR_MIN_HEIGHT))
-        .px(metrics.scale(spacing::SNUG))
-        .py(metrics.scale(spacing::NARROW))
+        .px(metrics.space(spacing::SNUG))
+        .py(metrics.space(spacing::NARROW))
 }
 
 /// The bar a state is stated in above the content it is about, without covering it
@@ -4039,13 +4039,13 @@ pub fn inline_banner_frame(tone: Tone, icon: Icon, metrics: Metrics) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .w_full()
         .min_w_0()
         .min_h(metrics.large_control_height())
-        .pl(metrics.scale(spacing::SNUG))
-        .pr(metrics.scale(spacing::NARROW))
-        .py(metrics.scale(spacing::HALF))
+        .pl(metrics.space(spacing::SNUG))
+        .pr(metrics.space(spacing::NARROW))
+        .py(metrics.space(spacing::HALF))
         .bg(tone.chip_background())
         .border_b_1()
         .border_color(theme::faded(tone.text(), 0.24))
@@ -4078,7 +4078,7 @@ pub fn progress_bar(id: impl Into<ElementId>, progress: Progress, metrics: Metri
         .relative()
         .flex_none()
         .w_full()
-        .h(metrics.scale(spacing::HAIRLINE))
+        .h(metrics.space(spacing::HAIRLINE))
         .rounded_full()
         .overflow_hidden()
         .bg(theme::swatch(palette::LOADING_TRACK));
@@ -4153,7 +4153,7 @@ pub fn progress_line(
         .relative()
         .flex_none()
         .w_full()
-        .h(metrics.scale(spacing::HALF))
+        .h(metrics.space(spacing::HALF))
         .rounded_full()
         .overflow_hidden()
         .bg(theme::swatch(palette::LOADING_TRACK))
@@ -4173,7 +4173,7 @@ pub fn skeleton_text(fraction: f32, metrics: Metrics) -> Div {
         .flex_none()
         .w(gpui::relative(fraction.clamp(0.05, 1.0)))
         .h(metrics.scale(SKELETON_LINE_HEIGHT))
-        .rounded(px(radius::SMALL))
+        .rounded(metrics.radius_small())
         .bg(theme::swatch(palette::SURFACE_SELECTED))
 }
 
@@ -4189,7 +4189,7 @@ pub fn skeleton_row(id: impl Into<ElementId>, metrics: Metrics) -> AnyElement {
             div()
                 .flex_none()
                 .size(metrics.control_height())
-                .rounded(px(radius::MEDIUM))
+                .rounded(metrics.radius_medium())
                 .bg(theme::swatch(palette::SURFACE_SELECTED)),
         )
         .child(
@@ -4198,7 +4198,7 @@ pub fn skeleton_row(id: impl Into<ElementId>, metrics: Metrics) -> AnyElement {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(metrics.scale(spacing::NARROW))
+                .gap(metrics.space(spacing::NARROW))
                 .child(skeleton_text(0.4, metrics))
                 .child(skeleton_text(0.7, metrics)),
         );
@@ -4249,7 +4249,7 @@ pub fn labelled_switch(
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .min_h(metrics.hit_target())
         .cursor_pointer()
         .child(
@@ -4315,7 +4315,7 @@ mod redesign {
     /// its text and, last, its actions, which then sit at the far end. The frame is named
     /// `selector`, its bar `<selector>.bar` and its icon `<selector>.icon`.
     pub fn callout_frame(tone: Tone, selector: &'static str, metrics: Metrics) -> Div {
-        let inset = metrics.scale(spacing::NARROW);
+        let inset = metrics.space(spacing::NARROW);
         div()
             .debug_selector(move || selector.to_owned())
             .relative()
@@ -4324,12 +4324,12 @@ mod redesign {
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT + spacing::HALF))
-            .pl(inset + px(CALLOUT_BAR_WIDTH) + metrics.scale(spacing::TIGHT + spacing::HALF))
-            .pr(metrics.scale(spacing::TIGHT + spacing::HALF))
-            .py(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT + spacing::HALF))
+            .pl(inset + px(CALLOUT_BAR_WIDTH) + metrics.space(spacing::TIGHT + spacing::HALF))
+            .pr(metrics.space(spacing::TIGHT + spacing::HALF))
+            .py(metrics.space(spacing::TIGHT))
             .min_h(metrics.large_control_height())
-            .rounded(px(radius::LARGE))
+            .rounded(metrics.radius_large())
             .bg(theme::swatch(palette::CARD))
             .border_1()
             .border_color(theme::swatch(palette::BORDER))
@@ -4339,8 +4339,8 @@ mod redesign {
                     .debug_selector(move || format!("{selector}.bar"))
                     .absolute()
                     .left(inset)
-                    .top(metrics.scale(spacing::TIGHT))
-                    .bottom(metrics.scale(spacing::TIGHT))
+                    .top(metrics.space(spacing::TIGHT))
+                    .bottom(metrics.space(spacing::TIGHT))
                     .w(px(CALLOUT_BAR_WIDTH))
                     .rounded_full()
                     .bg(tone.text()),
@@ -4376,7 +4376,7 @@ mod redesign {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(metrics.scale(spacing::HALF))
+                .gap(metrics.space(spacing::HALF))
                 .child(
                     div()
                         .debug_selector(move || format!("{selector}.title"))
@@ -4589,7 +4589,7 @@ mod redesign {
     /// The width of a [`menu_card`]'s inner padding and edge, which a submenu clears so it
     /// sits just outside its parent card.
     fn submenu_card_edge(metrics: Metrics) -> Pixels {
-        metrics.scale(spacing::HAIRLINE) + px(HAIRLINE_WIDTH)
+        metrics.space(spacing::HAIRLINE) + px(HAIRLINE_WIDTH)
     }
 
     /// One row of a [`menu_card`] that opens a submenu: [`menu_entry_selected`] with a
@@ -4656,7 +4656,7 @@ mod redesign {
         // the submenu ends at the parent card's left edge instead.
         let offset = point(
             state.row_width.get() + edge * 2.0,
-            -metrics.scale(spacing::HAIRLINE) - px(HAIRLINE_WIDTH),
+            -metrics.space(spacing::HAIRLINE) - px(HAIRLINE_WIDTH),
         );
         let floating = gpui::anchored()
             .anchor(gpui::Corner::TopLeft)
@@ -4872,10 +4872,10 @@ mod redesign {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .h(metrics.compact_control_height())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::SMALL))
+                    .px(metrics.space(spacing::TIGHT))
+                    .rounded(metrics.radius_small())
                     .text_size(metrics.label_size())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .cursor_pointer()
@@ -4924,7 +4924,7 @@ mod redesign {
         .with_priority(2);
         let floating = gpui::deferred(
             gpui::anchored()
-                .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
+                .snap_to_window_with_margin(metrics.space(spacing::TIGHT))
                 .child(menu_enter(
                     list,
                     SharedString::from(format!("{selector}.enter")),
@@ -4936,7 +4936,7 @@ mod redesign {
                 .absolute()
                 .top_full()
                 .left_0()
-                .mt(metrics.scale(spacing::HALF))
+                .mt(metrics.space(spacing::HALF))
                 .child(backdrop)
                 .child(floating)
                 .into_any_element(),
@@ -5031,9 +5031,9 @@ mod redesign {
             .min_w_0()
             .when_some(max_height, |scroller, height| scroller.max_h(height))
             .overflow_y_scroll()
-            .py(metrics.scale(spacing::TIGHT))
-            .pl(metrics.scale(spacing::SNUG))
-            .pr(metrics.hit_target() + metrics.scale(spacing::HAIRLINE))
+            .py(metrics.space(spacing::TIGHT))
+            .pl(metrics.space(spacing::SNUG))
+            .pr(metrics.hit_target() + metrics.space(spacing::HAIRLINE))
             .child(
                 div()
                     .debug_selector(move || format!("{selector}.text"))
@@ -5051,7 +5051,7 @@ mod redesign {
             .flex_col()
             .w_full()
             .min_w_0()
-            .rounded(px(radius::MEDIUM))
+            .rounded(metrics.radius_medium())
             .bg(theme::swatch(palette::SURFACE_SUNKEN))
             .border_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
@@ -5067,8 +5067,8 @@ mod redesign {
             .child(
                 div()
                     .absolute()
-                    .top(metrics.scale(spacing::HALF))
-                    .right(metrics.scale(spacing::HALF))
+                    .top(metrics.space(spacing::HALF))
+                    .right(metrics.space(spacing::HALF))
                     .child(button),
             )
     }
@@ -5087,7 +5087,7 @@ mod redesign {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .child(
                 settings_section_heading(title, subtitle, metrics)
                     .debug_selector(move || format!("{selector}.heading")),
@@ -5108,7 +5108,7 @@ mod redesign {
             .flex_col()
             .w_full()
             .min_w_0()
-            .rounded(px(radius::LARGE))
+            .rounded(metrics.radius_large())
             .bg(theme::swatch(palette::CARD))
             .border_1()
             .border_color(theme::swatch(palette::BORDER));
@@ -5118,8 +5118,8 @@ mod redesign {
                     .debug_selector(move || format!("{selector}.row.{index}"))
                     .w_full()
                     .min_w_0()
-                    .px(metrics.scale(spacing::BASE))
-                    .py(metrics.scale(spacing::SNUG))
+                    .px(metrics.space(spacing::BASE))
+                    .py(metrics.space(spacing::SNUG))
                     .when(index > 0, |row| row.border_t_1().border_color(subtle))
                     .child(row),
             );
@@ -5139,14 +5139,14 @@ mod redesign {
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::HALF))
+                    .gap(metrics.space(spacing::HALF))
                     .child(
                         div()
                             .min_w_0()
@@ -5179,9 +5179,9 @@ mod redesign {
             .min_w_0()
             .max_w_full()
             .overflow_x_scroll()
-            .gap(metrics.scale(spacing::HALF))
-            .p(metrics.scale(spacing::HALF))
-            .rounded(px(radius::MEDIUM))
+            .gap(metrics.space(spacing::HALF))
+            .p(metrics.space(spacing::HALF))
+            .rounded(metrics.radius_medium())
             .bg(theme::swatch(palette::SEGMENT_TRACK))
             .border_1()
             .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
@@ -5467,8 +5467,10 @@ mod tests {
         // strong edge and the card radius (8). Each one is built here and its own style
         // read back, so a menu drawn with a radius or a fill of its own fails.
         theme::set_motion(theme::Motion::Reduced);
+        theme::set_zoom(theme::Zoom::Regular);
+        theme::set_density(theme::EffectiveDensity::Regular);
         let metrics = Metrics::default();
-        let radius_8 = Some(gpui::AbsoluteLength::Pixels(px(radius::LARGE)));
+        let radius_8 = Some(gpui::AbsoluteLength::Pixels(metrics.radius_large()));
         let raised = Some(gpui::Fill::from(theme::swatch(palette::RAISED)));
         let edge = Some(gpui::Hsla::from(theme::swatch(palette::BORDER_STRONG)));
         for (name, mut layer) in [
@@ -5777,7 +5779,7 @@ mod tests {
                 "row",
                 line(metrics.body_size())
                     + line(metrics.caption_size())
-                    + metrics.scale(spacing::NARROW + spacing::HALF) * 2.0,
+                    + metrics.space(spacing::NARROW + spacing::HALF) * 2.0,
             ),
             ("banner", metrics.scale(36.0) + px(1.0)),
         ] {

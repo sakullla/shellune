@@ -1,0 +1,201 @@
+//! Unified bilingual copy for the IDE-style adaptive workbench redesign (R1–R10).
+//!
+//! Centralizes strings for adaptive interface density (R1), unified left workbench
+//! sidebar & quick host tree (R2), concurrent right dock & bottom drawer (R3),
+//! terminal workspace polish & padding (R4), AI mentions/context meter (R5),
+//! execution plan & multi-file Diff review (R6), external MCP client (R7),
+//! interactive monitor charts & telemetry pill (R8), extended zero-invasive
+//! monitor diagnostics (R9), and cross-module monitor linkage (R10).
+
+use super::Locale;
+
+locale_table! {
+    /// Bilingual UI copy for the R1–R10 workbench redesign.
+    WorkbenchUxStrings, ENGLISH_WORKBENCH_UX, CHINESE_WORKBENCH_UX {
+        // R1: Adaptive screen density & independent text scale
+        density_label: "Interface density", "界面密度";
+        density_hint: "Controls bar height, row height, padding, and corner radii independently of text size.", "独立于文字大小，控制顶底栏高度、列表行高、留白与圆角比例。";
+        density_auto: "Auto", "自动";
+        density_auto_resolved: "Auto ({resolved})", "自动（{resolved}）";
+        density_compact: "Compact", "紧凑";
+        density_regular: "Regular", "标准";
+        density_comfortable: "Comfortable", "宽松";
+
+        // R2: Unified collapsible left workbench sidebar & quick host tree
+        sidebar_toggle_tooltip: "Toggle workbench sidebar", "切换左侧工作台栏";
+        sidebar_expand: "Expand sidebar", "展开左侧栏";
+        sidebar_collapse_rail: "Collapse to icon rail", "折叠为图标栏";
+        sidebar_hide: "Hide sidebar", "隐藏左侧栏";
+        sidebar_hosts_title: "Quick hosts", "快速主机";
+        sidebar_quick_search_placeholder: "Filter hosts, groups, or shells…", "搜索主机、分组或本地 Shell…";
+        sidebar_recent_group: "Recent", "最近连接";
+        sidebar_local_shells_group: "Local shells", "本地 Shell";
+        sidebar_all_hosts_group: "Saved hosts", "已保存主机";
+        sidebar_empty_hosts: "No saved hosts yet", "暂无已保存主机";
+        sidebar_vault_locked_hint: "Vault is locked. Unlock to use stored credentials.", "保险库已锁定，解锁后可使用保存的凭据。";
+        sidebar_open_tab: "Open in new tab", "在新标签中打开";
+        sidebar_open_split: "Open in split pane", "在分屏中打开";
+
+        // R3: Concurrent multi-panel right dock & collapsible bottom drawer
+        right_dock_split_hint: "Side-by-side panels", "双面板并排显示";
+        right_dock_stacked_hint: "Stacked panels", "双面板上下分栏";
+        right_dock_single_hint: "Tabbed view (narrow window)", "窄窗口自动折叠为页签";
+        right_dock_close_panel: "Close panel", "关闭面板";
+        drawer_toggle_tooltip: "Toggle bottom drawer", "切换底部工作抽屉";
+        drawer_title: "Workbench drawer", "工作抽屉";
+        drawer_tab_transfers: "Transfers", "传输队列";
+        drawer_tab_forwards: "Forwards", "端口转发";
+        drawer_tab_blocks: "Command blocks", "命令块";
+        drawer_tab_history: "Command history", "命令历史";
+        drawer_maximize: "Expand drawer height", "展开抽屉高度";
+        drawer_restore: "Restore drawer height", "恢复抽屉高度";
+        drawer_close: "Collapse drawer", "收起抽屉";
+        drawer_ssh_required_hint: "Port forwarding is available for active SSH sessions.", "端口转发仅适用于活动中的 SSH 会话。";
+
+        // R4: Terminal workspace polish, padding & cross-feature quick actions
+        terminal_padding_label: "Terminal padding", "终端内边距";
+        terminal_padding_hint: "Controls the breathing room around the terminal grid without changing font size.", "调整终端字符网格四周的留白，不改变终端字号。";
+        terminal_padding_compact: "Compact", "紧凑";
+        terminal_padding_regular: "Regular", "标准";
+        terminal_padding_relaxed: "Relaxed", "宽松";
+        terminal_font_refresh: "Refresh fonts", "刷新字体";
+        terminal_font_refresh_tooltip: "Rescan installed system fonts", "重新扫描系统已安装字体";
+        terminal_bar_find: "Find", "查找";
+        terminal_bar_split_h: "Split right", "向右分屏";
+        terminal_bar_split_v: "Split down", "向下分屏";
+        terminal_bar_broadcast: "Broadcast", "广播输入";
+        terminal_bar_blocks: "Blocks", "命令块";
+        terminal_bar_history: "History", "历史";
+        terminal_bar_highlights: "Highlights", "高亮";
+        terminal_bar_snippets: "Snippets", "片段";
+        terminal_bar_more: "More tools", "更多工具";
+        history_ask_ai: "Ask AI to explain or fix", "交给 AI 解释/修复";
+        history_save_snippet: "Save as snippet", "保存为片段";
+        history_save_note: "Save to note", "写入笔记";
+        sftp_attach_to_ai: "Attach to AI chat", "附加到 AI 对话";
+
+        // R5: Built-in AI @file / @monitor / @snippet mentions & context budget
+        ai_mention_file: "File", "文件";
+        ai_mention_monitor: "Monitor snapshot", "监控快照";
+        ai_mention_snippet: "Snippet", "命令片段";
+        ai_attach_menu: "Attach context", "附加上下文";
+        ai_context_usage: "Context ~{used} / {limit} ({pct}%)", "上下文约 {used} / {limit}（{pct}%）";
+        ai_context_usage_warn: "Context nearing limit ({pct}%)", "上下文接近上限（{pct}%）";
+        ai_context_attached_count: "{count} attached", "已附加 {count} 项";
+        ai_file_binary_rejected: "Binary files cannot be attached as text context.", "二进制文件不可作为文本上下文附加。";
+        ai_file_truncated_notice: "File truncated to stay within context budget.", "文件已截断以控制上下文占用。";
+        ai_file_too_large: "File exceeds the maximum attachment size.", "文件超出允许附加的大小上限。";
+        ai_monitor_unavailable: "No active monitor data for the current session.", "当前会话暂无可用的监控快照。";
+        ai_chip_preview_redacted: "Preview redacted context", "预览脱敏上下文";
+        ai_chip_remove: "Remove attachment", "移除附件";
+
+        // R6: Multi-step execution plan & multi-file Diff review
+        ai_plan_title: "Execution plan", "执行计划";
+        ai_plan_progress: "{done}/{total} steps", "已完成 {done}/{total} 步";
+        ai_plan_cancel_remaining: "Cancel remaining", "中止剩余步骤";
+        ai_plan_step_pending: "Pending", "待执行";
+        ai_plan_step_running: "Running", "执行中";
+        ai_plan_step_awaiting: "Awaiting approval", "待审批";
+        ai_plan_step_completed: "Completed", "已完成";
+        ai_plan_step_skipped: "Skipped", "已跳过";
+        ai_plan_step_failed: "Failed", "失败";
+        ai_diff_review_title: "Review file changes", "审阅文件变更";
+        ai_diff_files_count: "{count} files", "{count} 个文件";
+        ai_diff_approve_file: "Approve file", "批准此文件";
+        ai_diff_reject_file: "Reject file", "拒绝此文件";
+        ai_diff_approve_all: "Approve all", "全部批准";
+        ai_diff_reject_all: "Reject all", "全部拒绝";
+        ai_diff_apply_selected: "Apply approved ({count})", "应用已批准（{count}）";
+        ai_diff_edit_content: "Edit content", "编辑待写入内容";
+        ai_diff_binary_notice: "Binary file change: previewing metadata only.", "二进制文件变更：仅展示元信息。";
+        ai_diff_large_notice: "Large file change: diff preview truncated for safety.", "大文件变更：已截断差异预览以保证流畅。";
+
+        // R7: External MCP Client
+        ext_mcp_title: "External MCP servers", "外部 MCP 服务";
+        ext_mcp_subtitle: "Connect external stdio or Streamable HTTP MCP servers for built-in AI Assistant mode.", "接入外部 stdio 或 Streamable HTTP MCP 服务，供内置 AI 助手模式调用。";
+        ext_mcp_add: "Add server", "添加服务";
+        ext_mcp_edit: "Edit", "编辑";
+        ext_mcp_remove: "Remove", "移除";
+        ext_mcp_enable: "Enable", "启用";
+        ext_mcp_disable: "Disable", "停用";
+        ext_mcp_test: "Test connection", "测试连接";
+        ext_mcp_reconnect: "Reconnect", "重连";
+        ext_mcp_view_error: "View error", "查看错误";
+        ext_mcp_empty: "No external MCP servers configured.", "尚未配置外部 MCP 服务。";
+        ext_mcp_transport_stdio: "Local process (stdio)", "本地子进程（stdio）";
+        ext_mcp_transport_http: "Streamable HTTP", "流式 HTTP（Streamable HTTP）";
+        ext_mcp_status_connected: "Connected", "已连接";
+        ext_mcp_status_connecting: "Connecting", "连接中";
+        ext_mcp_status_disconnected: "Disconnected", "未连接";
+        ext_mcp_status_error: "Error", "异常";
+        ext_mcp_tools_count: "{count} tools", "{count} 个工具";
+        ext_mcp_policy_label: "Approval policy", "审批策略";
+        ext_mcp_policy_ask: "Ask every time", "每次询问";
+        ext_mcp_policy_allow: "Allow automatically", "自动允许";
+        ext_mcp_policy_deny: "Disabled", "禁用";
+        ext_mcp_vault_secret_hint: "Secret values are stored encrypted in the Vault and never shown in logs.", "敏感环境变量与认证凭据加密保存于保险库，不在日志或界面明文显示。";
+        ext_mcp_source_server: "External MCP: {server}", "外部 MCP：{server}";
+
+        // R8: Interactive monitor charts & bottom-bar live telemetry pill
+        monitor_window_1m: "1m", "1 分钟";
+        monitor_window_5m: "5m", "5 分钟";
+        monitor_window_15m: "15m", "15 分钟";
+        monitor_stat_now: "Now", "当前";
+        monitor_stat_peak: "Peak", "峰值";
+        monitor_stat_avg: "Avg", "均值";
+        monitor_hover_time: "Sample at {time}", "采样时间 {time}";
+        monitor_pill_toggle_label: "Status bar telemetry pill", "底栏实时指标胶囊";
+        monitor_pill_toggle_hint: "Show live CPU, memory, and network rate in the terminal status bar when Monitor is closed.", "监控面板收起时，在终端底栏显示轻量 CPU、内存与网络速率。";
+        monitor_pill_tooltip: "Live session telemetry — click to open System Monitor", "会话实时指标 — 点击打开系统监控";
+        monitor_pill_cpu: "CPU", "处理器";
+        monitor_pill_mem: "MEM", "内存";
+        monitor_pill_net: "NET", "网络";
+
+        // R9: Zero-invasive core diagnostics
+        monitor_per_core_expand: "Per-core CPU", "展开每核 CPU";
+        monitor_per_core_collapse: "Hide per-core CPU", "收起每核 CPU";
+        monitor_disk_io_read: "Read", "读取";
+        monitor_disk_io_write: "Write", "写入";
+        monitor_disk_io_label: "Disk I/O", "磁盘 I/O";
+        monitor_tab_ports: "Ports", "端口";
+        monitor_tab_services: "Services", "服务";
+        monitor_process_view_table: "Table", "列表";
+        monitor_process_view_tree: "Tree", "进程树";
+        monitor_ports_filter_placeholder: "Filter port, address, or process…", "筛选端口、地址或进程…";
+        monitor_ports_empty: "No listening ports matched", "未匹配到监听端口";
+        monitor_ports_unavailable: "Port inspection is unavailable on this target.", "当前目标不支持或无权限采集监听端口。";
+        monitor_services_filter_all: "All", "全部";
+        monitor_services_filter_active: "Active", "运行中";
+        monitor_services_filter_failed: "Failed", "异常";
+        monitor_services_empty: "No system services matched", "未匹配到系统服务";
+        monitor_services_unavailable: "Service status is unavailable on this target.", "当前目标无可用的系统服务管理器。";
+        monitor_services_view_logs: "View logs in terminal", "在终端查看日志";
+        monitor_container_stats_label: "Live stats", "实时资源";
+        monitor_container_ports_label: "Port mappings", "端口映射";
+        monitor_container_mounts_label: "Mounts", "挂载卷";
+
+        // R10: Cross-module monitor linkage
+        monitor_open_in_sftp: "Open in SFTP", "在 SFTP 中打开";
+        monitor_forward_port: "Forward port", "建立端口转发";
+        monitor_ask_ai_process: "Ask AI about process", "让 AI 分析此进程";
+        monitor_ask_ai_container: "Ask AI about container", "让 AI 分析此容器";
+        monitor_ask_ai_port: "Ask AI about port", "让 AI 分析此端口";
+        monitor_ask_ai_service: "Ask AI about service", "让 AI 分析此服务";
+        monitor_background_polling_badge: "Sampling in background", "后台持续采样中";
+    }
+}
+
+/// Returns the R1–R10 workbench copy table for `locale`.
+#[must_use]
+pub fn workbench_ux_for(locale: Locale) -> &'static WorkbenchUxStrings {
+    match locale {
+        Locale::English => &ENGLISH_WORKBENCH_UX,
+        Locale::Chinese => &CHINESE_WORKBENCH_UX,
+    }
+}
+
+/// Returns the R1–R10 workbench copy table for the active window locale.
+#[must_use]
+pub fn workbench_ux() -> &'static WorkbenchUxStrings {
+    workbench_ux_for(Locale::current())
+}

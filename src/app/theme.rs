@@ -1071,6 +1071,8 @@ thread_local! {
     static MOTION: std::cell::Cell<Motion> = const { std::cell::Cell::new(Motion::Full) };
     /// The text size of the window being drawn.
     static ZOOM: std::cell::Cell<Zoom> = const { std::cell::Cell::new(Zoom::Regular) };
+    /// The effective interface density of the window being drawn.
+    static DENSITY: std::cell::Cell<EffectiveDensity> = const { std::cell::Cell::new(EffectiveDensity::Regular) };
 }
 
 /// The palette the window is drawn in now.
@@ -1281,15 +1283,30 @@ mod system_motion {
 
 /// The metrics of the window being drawn, for the pieces drawn outside the window's own
 /// render pass - the terminal's frame and a tooltip - which would otherwise fall back to
-/// 100% and ignore the user's text size.
+/// 100% and ignore the user's text size and interface density.
 #[must_use]
 pub fn metrics() -> Metrics {
-    Metrics::new(ZOOM.with(std::cell::Cell::get))
+    Metrics::with_density(
+        ZOOM.with(std::cell::Cell::get),
+        DENSITY.with(std::cell::Cell::get),
+    )
 }
 
 /// Sets the zoom the next draws use; the window calls it before drawing.
 pub fn set_zoom(zoom: Zoom) {
     ZOOM.with(|current| current.set(zoom));
+}
+
+/// The effective interface density of the window being drawn now.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn density() -> EffectiveDensity {
+    DENSITY.with(std::cell::Cell::get)
+}
+
+/// Sets the effective interface density the next draws use; the window calls it before drawing.
+pub fn set_density(density: EffectiveDensity) {
+    DENSITY.with(|current| current.set(density));
 }
 
 /// How an object arrives on screen.
@@ -1815,70 +1832,324 @@ impl Zoom {
     }
 }
 
-/// Zoom-aware length helpers.
+/// User-selectable interface density preference, decoupled from [`Zoom`] text scale (R1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UiDensity {
+    /// Adapts automatically to viewport logical size and display scale factor.
+    #[default]
+    Auto,
+    /// Tighter chrome, row heights, spacing, and crisp corners while keeping body text intact.
+    Compact,
+    /// Balanced desktop density (e.g. 1920x1080 @ 100%).
+    Regular,
+    /// Roomier chrome, spacing, and corner radii for large / HiDPI displays.
+    Comfortable,
+}
+
+impl UiDensity {
+    /// Every density preference in display order.
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Compact, Self::Regular, Self::Comfortable];
+
+    /// Stable preference identifier stored in `preferences.json`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Compact => "compact",
+            Self::Regular => "regular",
+            Self::Comfortable => "comfortable",
+        }
+    }
+
+    /// Parses a stored preference identifier into a [`UiDensity`].
+    #[must_use]
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value.trim() {
+            "auto" => Some(Self::Auto),
+            "compact" => Some(Self::Compact),
+            "regular" => Some(Self::Regular),
+            "comfortable" => Some(Self::Comfortable),
+            _ => None,
+        }
+    }
+}
+
+/// Resolved concrete interface density driving chrome heights, spacing, and corner radii (R1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EffectiveDensity {
+    /// Tighter chrome, row heights, padding, and crisp corners.
+    Compact,
+    /// Balanced standard desktop density.
+    #[default]
+    Regular,
+    /// Spacious density for large / HiDPI displays.
+    Comfortable,
+}
+
+impl EffectiveDensity {
+    /// All resolved density levels, tightest first.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Regular, Self::Comfortable];
+
+    /// Multiplier for chrome bars, row heights, and control heights.
+    #[must_use]
+    pub const fn chrome_factor(self) -> f32 {
+        match self {
+            Self::Compact => 0.85,
+            Self::Regular => 1.0,
+            Self::Comfortable => 1.12,
+        }
+    }
+
+    /// Multiplier for gaps, panel padding, and interior layout spacing.
+    #[must_use]
+    pub const fn spacing_factor(self) -> f32 {
+        match self {
+            Self::Compact => 0.80,
+            Self::Regular => 1.0,
+            Self::Comfortable => 1.15,
+        }
+    }
+
+    /// Multiplier for corner radii so compact/regular desktops stay crisp.
+    #[must_use]
+    pub const fn radius_factor(self) -> f32 {
+        match self {
+            Self::Compact => 0.65,
+            Self::Regular => 0.80,
+            Self::Comfortable => 1.0,
+        }
+    }
+}
+
+const DEFAULT_AUTO_VIEWPORT_W: f32 = 1280.0;
+const DEFAULT_AUTO_VIEWPORT_H: f32 = 800.0;
+const AUTO_COMPACT_MAX_W: f32 = 960.0;
+const AUTO_COMPACT_MAX_H: f32 = 620.0;
+const AUTO_HIDPI_LAPTOP_SCALE: f32 = 1.2;
+const AUTO_RETINA_SCALE: f32 = 1.75;
+const AUTO_LAPTOP_MAX_W: f32 = 1600.0;
+const AUTO_LAPTOP_MAX_H: f32 = 920.0;
+const AUTO_COMFORTABLE_MIN_W: f32 = 2200.0;
+const AUTO_COMFORTABLE_MIN_H: f32 = 1200.0;
+const AUTO_RETINA_COMFORTABLE_MIN_W: f32 = 1680.0;
+const AUTO_RETINA_COMFORTABLE_MIN_H: f32 = 1000.0;
+
+/// Resolves the effective layout density from the user's choice, logical viewport size,
+/// and display scale factor (R1).
 ///
-/// Views ask for a named metric instead of writing `px(...)` so that zooming and
-/// small windows go through one code path.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// * Narrow or short viewports (such as 720×480) and 1080p laptops at 125%/150% DPI
+///   (e.g. 1536×864 @ 1.25×, 1280×720 @ 1.5×) resolve to [`EffectiveDensity::Compact`].
+/// * Standard 1080p desktops (1920×1080 @ 1.0×) and mid-size windows resolve to
+///   [`EffectiveDensity::Regular`].
+/// * Large QHD/4K displays (2560×1440 or HiDPI ≥ 1.75× with generous logical area)
+///   resolve to [`EffectiveDensity::Comfortable`].
+#[must_use]
+pub fn resolve_effective_density(
+    choice: UiDensity,
+    viewport_w: f32,
+    viewport_h: f32,
+    scale_factor: f32,
+) -> EffectiveDensity {
+    match choice {
+        UiDensity::Compact => EffectiveDensity::Compact,
+        UiDensity::Regular => EffectiveDensity::Regular,
+        UiDensity::Comfortable => EffectiveDensity::Comfortable,
+        UiDensity::Auto => {
+            let w = if viewport_w.is_finite() && viewport_w > 0.0 {
+                viewport_w
+            } else {
+                DEFAULT_AUTO_VIEWPORT_W
+            };
+            let h = if viewport_h.is_finite() && viewport_h > 0.0 {
+                viewport_h
+            } else {
+                DEFAULT_AUTO_VIEWPORT_H
+            };
+            let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor
+            } else {
+                1.0
+            };
+            if w <= AUTO_COMPACT_MAX_W
+                || h <= AUTO_COMPACT_MAX_H
+                || ((AUTO_HIDPI_LAPTOP_SCALE..AUTO_RETINA_SCALE).contains(&scale)
+                    && (w <= AUTO_LAPTOP_MAX_W || h <= AUTO_LAPTOP_MAX_H))
+            {
+                EffectiveDensity::Compact
+            } else if (w >= AUTO_COMFORTABLE_MIN_W && h >= AUTO_COMFORTABLE_MIN_H)
+                || (scale >= AUTO_RETINA_SCALE
+                    && w >= AUTO_RETINA_COMFORTABLE_MIN_W
+                    && h >= AUTO_RETINA_COMFORTABLE_MIN_H)
+            {
+                EffectiveDensity::Comfortable
+            } else {
+                EffectiveDensity::Regular
+            }
+        }
+    }
+}
+
+/// Decoupled text-scale ([`Zoom`]) and interface-density ([`EffectiveDensity`]) length helpers.
+///
+/// Views ask for a named metric instead of writing `px(...)` so that adaptive density,
+/// text scaling, and small windows go through one code path (R1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metrics {
     zoom: Zoom,
+    density: EffectiveDensity,
 }
 
 /// Smallest edge a primary pointer target may have, in logical pixels (R4).
 ///
-/// A target is not allowed to shrink below this when the text size is reduced: the
-/// point of the minimum is the pointer, which does not scale with the interface.
+/// A target is not allowed to shrink below this when the text size or density is
+/// reduced: the point of the minimum is the pointer, which does not scale with the
+/// interface.
 pub const HIT_TARGET: f32 = 24.0;
 
+const RAIL_WIDTH_BASE: f32 = 208.0;
+const HEADER_HEIGHT_BASE: f32 = 38.0;
+const HEADER_MIN_EXTRA: f32 = 4.0;
+const LIST_ROW_HEIGHT_BASE: f32 = 52.0;
+const ICON_SIZE_BASE: f32 = 16.0;
+const SMALL_ICON_SIZE_BASE: f32 = 14.0;
+const CONTROL_HEIGHT_BASE: f32 = 32.0;
+const COMPACT_CONTROL_HEIGHT_BASE: f32 = 28.0;
+const LARGE_CONTROL_HEIGHT_BASE: f32 = 36.0;
+const TAB_HEIGHT_BASE: f32 = 28.0;
+const TAB_MIN_WIDTH_BASE: f32 = 104.0;
+const TAB_COMPACT_MIN_WIDTH_BASE: f32 = 80.0;
+const NAME_MIN_WIDTH_BASE: f32 = 96.0;
+const TAB_MAX_WIDTH_BASE: f32 = 220.0;
+const RADIUS_MIN: f32 = 2.0;
+
 impl Metrics {
-    /// Metrics for a zoom level.
+    /// Metrics for a zoom level at [`EffectiveDensity::Regular`].
+    #[must_use]
     pub fn new(zoom: Zoom) -> Self {
-        Self { zoom }
+        Self::with_density(zoom, EffectiveDensity::Regular)
     }
 
-    /// Scales one logical length by the zoom factor.
+    /// Metrics with independent [`Zoom`] text scale and [`EffectiveDensity`] layout density.
+    #[must_use]
+    pub const fn with_density(zoom: Zoom, density: EffectiveDensity) -> Self {
+        Self { zoom, density }
+    }
+
+    /// Active text scale preference.
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn zoom(self) -> Zoom {
+        self.zoom
+    }
+
+    /// Active resolved interface density.
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn density(self) -> EffectiveDensity {
+        self.density
+    }
+
+    /// Scales a container or breakpoint length strictly by [`Zoom`], preserving responsive
+    /// viewport breakpoints across interface densities.
+    #[must_use]
     pub fn scale(self, base: f32) -> Pixels {
         px(base * self.zoom.factor())
     }
 
+    /// Scales a spacing length (padding, margin, gap) by [`EffectiveDensity::spacing_factor`]
+    /// and [`Zoom`], tightening interior rhythm in Compact and breathing in Comfortable (R1).
+    #[must_use]
+    pub fn space(self, base: f32) -> Pixels {
+        px(base * self.density.spacing_factor() * self.zoom.factor())
+    }
+
+    /// Scales a typography or glyph size strictly by [`Zoom`], unaffected by density.
+    #[must_use]
+    pub fn text_scale(self, base: f32) -> Pixels {
+        px(base * self.zoom.factor())
+    }
+
+    /// Scales a chrome or row length by [`EffectiveDensity::chrome_factor`] and [`Zoom`].
+    #[must_use]
+    fn chrome_scale(self, base: f32) -> Pixels {
+        px(base * self.density.chrome_factor() * self.zoom.factor())
+    }
+
+    /// Scales a corner radius token by [`EffectiveDensity::radius_factor`], rounded to
+    /// crisp logical pixels.
+    #[must_use]
+    pub fn radius(self, base: f32) -> Pixels {
+        px((base * self.density.radius_factor())
+            .round()
+            .max(RADIUS_MIN))
+    }
+
+    /// Scaled corner radius for small elements (tags, badges, keycaps, checkboxes).
+    #[must_use]
+    pub fn radius_small(self) -> Pixels {
+        self.radius(radius::SMALL)
+    }
+
+    /// Scaled corner radius for standard controls (buttons, inputs, rows, menu entries).
+    #[must_use]
+    pub fn radius_medium(self) -> Pixels {
+        self.radius(radius::MEDIUM)
+    }
+
+    /// Scaled corner radius for cards, floating menus, toasts, and panels.
+    #[must_use]
+    pub fn radius_large(self) -> Pixels {
+        self.radius(radius::LARGE)
+    }
+
+    /// Scaled corner radius for dialogs, the command palette, and splash marks.
+    #[must_use]
+    pub fn radius_xlarge(self) -> Pixels {
+        self.radius(radius::XLARGE)
+    }
+
     /// Width of the navigation rail.
     pub fn rail_width(self) -> Pixels {
-        self.scale(208.0)
+        self.chrome_scale(RAIL_WIDTH_BASE)
     }
 
     /// Height of the header that names the current object.
     pub fn header_height(self) -> Pixels {
-        self.scale(38.0)
+        self.chrome_scale(HEADER_HEIGHT_BASE)
+            .max(px(HIT_TARGET + HEADER_MIN_EXTRA))
     }
 
     /// Height of one list row.
     pub fn list_row_height(self) -> Pixels {
-        self.scale(52.0)
+        self.chrome_scale(LIST_ROW_HEIGHT_BASE)
     }
 
-    /// Edge length of a navigation or inline icon.
+    /// Edge length of a navigation or inline icon (scales with text, not density).
     pub fn icon_size(self) -> Pixels {
-        self.scale(16.0)
+        self.text_scale(ICON_SIZE_BASE)
     }
 
-    /// Edge length of a small icon inside a compact control.
+    /// Edge length of a small icon inside a compact control (scales with text, not density).
     pub fn small_icon_size(self) -> Pixels {
-        self.scale(14.0)
+        self.text_scale(SMALL_ICON_SIZE_BASE)
     }
 
     /// Height of a standard button, input or segmented control.
     pub fn control_height(self) -> Pixels {
-        self.scale(32.0)
+        self.chrome_scale(CONTROL_HEIGHT_BASE).max(px(HIT_TARGET))
     }
 
-    /// Height of a compact control inside a toolbar: 28.
+    /// Height of a compact control inside a toolbar: 28 at Regular 100%, floored at [`HIT_TARGET`].
     pub fn compact_control_height(self) -> Pixels {
-        self.scale(28.0)
+        self.chrome_scale(COMPACT_CONTROL_HEIGHT_BASE)
+            .max(px(HIT_TARGET))
     }
 
-    /// Height of a large control: the one call to action of an empty page. 36.
+    /// Height of a large control: the one call to action of an empty page. 36 at Regular 100%.
     pub fn large_control_height(self) -> Pixels {
-        self.scale(36.0)
+        self.chrome_scale(LARGE_CONTROL_HEIGHT_BASE)
+            .max(px(HIT_TARGET))
     }
 
     /// Edge length of a square icon control.
@@ -1890,17 +2161,17 @@ impl Metrics {
         self.compact_control_height().max(px(HIT_TARGET))
     }
 
-    /// Height of one tab of the strip: 28, the compact controls' height (ADR-7).
+    /// Height of one tab of the strip: 28 at Regular 100%, floored at [`HIT_TARGET`] (ADR-7).
     ///
     /// The tabs stand in the middle of the head, so the head's own height leaves an
     /// even margin above and below the current tab's raised pill.
     pub fn tab_height(self) -> Pixels {
-        self.scale(28.0)
+        self.chrome_scale(TAB_HEIGHT_BASE).max(px(HIT_TARGET))
     }
 
     /// The narrowest a tab of the strip becomes before the strip scrolls instead (R2).
     pub fn tab_min_width(self) -> Pixels {
-        self.scale(104.0)
+        self.chrome_scale(TAB_MIN_WIDTH_BASE)
     }
 
     /// The narrowest the one tab a compact top row shows becomes (R2, R9).
@@ -1910,55 +2181,55 @@ impl Metrics {
     /// only the current tab and lets it go this narrow: the state dot, a few letters
     /// of the title and the close button still fit.
     pub fn tab_compact_min_width(self) -> Pixels {
-        self.scale(80.0)
+        self.chrome_scale(TAB_COMPACT_MIN_WIDTH_BASE)
     }
 
     /// The narrowest a name beside a group of tools becomes before the tools wrap
     /// onto a line of their own, rather than squeezing the name to nothing (R4).
     pub fn name_min_width(self) -> Pixels {
-        self.scale(96.0)
+        self.chrome_scale(NAME_MIN_WIDTH_BASE)
     }
 
     /// The widest a tab of the strip grows when there is room (R2).
     pub fn tab_max_width(self) -> Pixels {
-        self.scale(220.0)
+        self.chrome_scale(TAB_MAX_WIDTH_BASE)
     }
 
-    /// Body text size.
+    /// Body text size (governed solely by [`Zoom`]).
     pub fn body_size(self) -> Pixels {
-        self.scale(type_scale::BODY)
+        self.text_scale(type_scale::BODY)
     }
 
     /// The label of a control - a button, a field, a menu entry - and of a form row:
-    /// body size, 14.
+    /// body size, 14 at 100% text scale.
     pub fn label_size(self) -> Pixels {
-        self.scale(type_scale::BODY)
+        self.text_scale(type_scale::BODY)
     }
 
     /// Emphasised body size: a banner's or a card's headline.
     #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
     pub fn emphasis_size(self) -> Pixels {
-        self.scale(type_scale::EMPHASIS)
+        self.text_scale(type_scale::EMPHASIS)
     }
 
     /// Caption text size.
     pub fn caption_size(self) -> Pixels {
-        self.scale(type_scale::CAPTION)
+        self.text_scale(type_scale::CAPTION)
     }
 
     /// Panel title size.
     pub fn title_size(self) -> Pixels {
-        self.scale(type_scale::TITLE)
+        self.text_scale(type_scale::TITLE)
     }
 
     /// Destination heading size.
     pub fn heading_size(self) -> Pixels {
-        self.scale(type_scale::HEADING)
+        self.text_scale(type_scale::HEADING)
     }
 
     /// Welcome title size.
     pub fn hero_size(self) -> Pixels {
-        self.scale(type_scale::HERO)
+        self.text_scale(type_scale::HERO)
     }
 
     /// Weight for body copy.
@@ -3236,5 +3507,155 @@ mod tests {
                 "ANSI[{white}] on ANSI[{black}] is Lc {lc:.1} in the light terminal"
             );
         }
+    }
+
+    #[test]
+    fn resolve_effective_density_adapts_across_viewports_and_overrides() {
+        use super::{EffectiveDensity, UiDensity, resolve_effective_density};
+
+        // 1920x1080 @ 100% -> Regular desktop density
+        assert_eq!(
+            resolve_effective_density(UiDensity::Auto, 1920.0, 1080.0, 1.0),
+            EffectiveDensity::Regular
+        );
+        // 1536x864 @ 125% (1080p laptop @125%) -> Compact
+        assert_eq!(
+            resolve_effective_density(UiDensity::Auto, 1536.0, 864.0, 1.25),
+            EffectiveDensity::Compact
+        );
+        // 1280x720 @ 150% (1080p laptop @150%) -> Compact
+        assert_eq!(
+            resolve_effective_density(UiDensity::Auto, 1280.0, 720.0, 1.5),
+            EffectiveDensity::Compact
+        );
+        // 720x480 narrow window -> Compact
+        assert_eq!(
+            resolve_effective_density(UiDensity::Auto, 720.0, 480.0, 1.0),
+            EffectiveDensity::Compact
+        );
+        // 2560x1440 QHD and HiDPI 4K (1920x1080 @ 2.0) -> Comfortable
+        assert_eq!(
+            resolve_effective_density(UiDensity::Auto, 2560.0, 1440.0, 1.0),
+            EffectiveDensity::Comfortable
+        );
+        assert_eq!(
+            resolve_effective_density(UiDensity::Auto, 2560.0, 1440.0, 2.0),
+            EffectiveDensity::Comfortable
+        );
+        assert_eq!(
+            resolve_effective_density(UiDensity::Auto, 1920.0, 1080.0, 2.0),
+            EffectiveDensity::Comfortable
+        );
+
+        // Manual overrides ignore viewport & scale factor.
+        for (choice, expected) in [
+            (UiDensity::Compact, EffectiveDensity::Compact),
+            (UiDensity::Regular, EffectiveDensity::Regular),
+            (UiDensity::Comfortable, EffectiveDensity::Comfortable),
+        ] {
+            assert_eq!(
+                resolve_effective_density(choice, 2560.0, 1440.0, 2.0),
+                expected
+            );
+            assert_eq!(
+                resolve_effective_density(choice, 720.0, 480.0, 1.0),
+                expected
+            );
+            assert_eq!(UiDensity::from_id(choice.id()), Some(choice));
+        }
+        assert_eq!(UiDensity::from_id("auto"), Some(UiDensity::Auto));
+        assert_eq!(UiDensity::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn density_decouples_chrome_and_spacing_from_text_scale() {
+        use super::{EffectiveDensity, Metrics, Zoom};
+
+        let compact = Metrics::with_density(Zoom::Regular, EffectiveDensity::Compact);
+        let regular = Metrics::with_density(Zoom::Regular, EffectiveDensity::Regular);
+        let comfortable = Metrics::with_density(Zoom::Regular, EffectiveDensity::Comfortable);
+
+        // Typography stays identical across densities at the same text scale (100%).
+        assert_eq!(compact.body_size(), regular.body_size());
+        assert_eq!(regular.body_size(), comfortable.body_size());
+        assert_eq!(compact.label_size(), regular.label_size());
+        assert_eq!(compact.caption_size(), regular.caption_size());
+        assert_eq!(compact.title_size(), regular.title_size());
+        assert_eq!(compact.heading_size(), regular.heading_size());
+        assert_eq!(compact.icon_size(), regular.icon_size());
+
+        // Chrome, row heights, and spacing visibly tighten in Compact and expand in Comfortable.
+        assert!(compact.header_height() < regular.header_height());
+        assert!(regular.header_height() < comfortable.header_height());
+        assert!(compact.list_row_height() < regular.list_row_height());
+        assert!(regular.list_row_height() < comfortable.list_row_height());
+        assert!(compact.control_height() < regular.control_height());
+        assert!(regular.control_height() < comfortable.control_height());
+        assert!(compact.space(spacing::BASE) < regular.space(spacing::BASE));
+        assert!(regular.space(spacing::BASE) < comfortable.space(spacing::BASE));
+        assert_eq!(compact.scale(spacing::BASE), regular.scale(spacing::BASE));
+
+        // Thread-local density accessor tracks `set_density`.
+        super::set_density(EffectiveDensity::Compact);
+        assert_eq!(super::density(), EffectiveDensity::Compact);
+        assert_eq!(super::metrics().density(), EffectiveDensity::Compact);
+        super::set_density(EffectiveDensity::Regular);
+
+        // Text scale independently scales typography without altering density.
+        let small_text = Metrics::with_density(Zoom::Compact, EffectiveDensity::Compact);
+        let large_text = Metrics::with_density(Zoom::Comfortable, EffectiveDensity::Compact);
+        assert!(small_text.body_size() < compact.body_size());
+        assert!(compact.body_size() < large_text.body_size());
+        assert_eq!(small_text.zoom(), Zoom::Compact);
+        assert_eq!(large_text.zoom(), Zoom::Comfortable);
+        assert_eq!(small_text.density(), EffectiveDensity::Compact);
+        assert_eq!(large_text.density(), EffectiveDensity::Compact);
+    }
+
+    #[test]
+    fn hit_target_floor_and_scaled_radii_hold_across_all_density_and_zoom_pairs() {
+        use super::{EffectiveDensity, HIT_TARGET, Metrics, Zoom};
+
+        for density in EffectiveDensity::ALL {
+            for zoom in Zoom::ALL {
+                let m = Metrics::with_density(zoom, density);
+                assert!(
+                    m.hit_target() >= px(HIT_TARGET),
+                    "hit_target below floor for ({zoom:?}, {density:?}): {:?}",
+                    m.hit_target()
+                );
+                assert!(
+                    m.compact_control_height() >= px(HIT_TARGET),
+                    "compact_control_height below floor for ({zoom:?}, {density:?}): {:?}",
+                    m.compact_control_height()
+                );
+                assert!(
+                    m.control_height() >= px(HIT_TARGET),
+                    "control_height below floor for ({zoom:?}, {density:?}): {:?}",
+                    m.control_height()
+                );
+                assert!(
+                    m.tab_height() >= px(HIT_TARGET),
+                    "tab_height below floor for ({zoom:?}, {density:?}): {:?}",
+                    m.tab_height()
+                );
+                // Scaled radii remain strictly ordered within each density.
+                assert!(m.radius_small() < m.radius_medium());
+                assert!(m.radius_medium() < m.radius_large());
+                assert!(m.radius_large() < m.radius_xlarge());
+            }
+        }
+
+        let compact = Metrics::with_density(Zoom::Regular, EffectiveDensity::Compact);
+        let regular = Metrics::with_density(Zoom::Regular, EffectiveDensity::Regular);
+        let comfortable = Metrics::with_density(Zoom::Regular, EffectiveDensity::Comfortable);
+        assert!(compact.radius_small() < regular.radius_small());
+        assert!(regular.radius_small() < comfortable.radius_small());
+        assert!(compact.radius_medium() < regular.radius_medium());
+        assert!(regular.radius_medium() < comfortable.radius_medium());
+        assert!(compact.radius_large() < regular.radius_large());
+        assert!(regular.radius_large() < comfortable.radius_large());
+        assert!(compact.radius_xlarge() < regular.radius_xlarge());
+        assert!(regular.radius_xlarge() < comfortable.radius_xlarge());
     }
 }

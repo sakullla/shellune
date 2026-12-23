@@ -10376,6 +10376,8 @@ pub mod terminal_linkage_ux;
 pub mod terminal_ops_ux;
 pub mod terminal_pane_ux;
 pub mod tool_policy_ux;
+#[allow(dead_code)]
+pub mod workbench_ux;
 
 // ---------------------------------------------------------------------------
 // Local MCP Server & Window Approval Banner (R1, R7, R8, R10, R11)
@@ -11395,6 +11397,7 @@ mod ux_tests {
             terminal_linkage_ux::terminal_linkage_for,
             terminal_pane_ux::terminal_pane_ux_for,
             tool_policy_ux::tool_policy_for,
+            workbench_ux::workbench_ux_for,
         );
     }
 

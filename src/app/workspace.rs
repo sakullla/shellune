@@ -26,7 +26,9 @@ use crate::app::layout::SessionLayout;
 
 use crate::app::copy::{self, Locale, Strings};
 use crate::app::nav::Destination;
-use crate::app::theme::{Metrics, Motion, Tone, Zoom};
+use crate::app::theme::{
+    EffectiveDensity, Metrics, Motion, Tone, UiDensity, Zoom, resolve_effective_density,
+};
 
 /// What the user can do about a failure.
 ///
@@ -778,6 +780,8 @@ pub struct Workspace {
     destination: Destination,
     locale: Locale,
     zoom: Zoom,
+    ui_density: UiDensity,
+    effective_density: EffectiveDensity,
     motion: Motion,
     sessions: Section<Session>,
     connection_waits: BTreeMap<SessionId, super::ConnectionWait>,
@@ -845,6 +849,8 @@ impl Workspace {
             destination: Destination::LocalShells,
             locale: Locale::default(),
             zoom: Zoom::default(),
+            ui_density: UiDensity::default(),
+            effective_density: EffectiveDensity::default(),
             motion: Motion::default(),
             // The local terminal is implemented, so its section starts as a real,
             // empty result instead of unread work. Which shell can be started is
@@ -1254,6 +1260,45 @@ impl Workspace {
         self.zoom = zoom;
     }
 
+    /// The user's interface density preference (R1).
+    #[must_use]
+    pub fn ui_density(&self) -> UiDensity {
+        self.ui_density
+    }
+
+    /// The resolved effective interface density currently in use (R1).
+    #[must_use]
+    pub fn effective_density(&self) -> EffectiveDensity {
+        self.effective_density
+    }
+
+    /// Sets the user's interface density preference (R1).
+    ///
+    /// Manual presets take effect immediately; [`UiDensity::Auto`] resolves on the next
+    /// [`Self::update_viewport_density`] call.
+    pub fn set_ui_density(&mut self, density: UiDensity) {
+        self.ui_density = density;
+        match density {
+            UiDensity::Auto => {}
+            UiDensity::Compact => self.effective_density = EffectiveDensity::Compact,
+            UiDensity::Regular => self.effective_density = EffectiveDensity::Regular,
+            UiDensity::Comfortable => self.effective_density = EffectiveDensity::Comfortable,
+        }
+    }
+
+    /// Recomputes [`EffectiveDensity`] for the current logical viewport and display scale factor (R1).
+    pub fn update_viewport_density(
+        &mut self,
+        viewport_w: f32,
+        viewport_h: f32,
+        scale_factor: f32,
+    ) -> EffectiveDensity {
+        let resolved =
+            resolve_effective_density(self.ui_density, viewport_w, viewport_h, scale_factor);
+        self.effective_density = resolved;
+        resolved
+    }
+
     /// Sets the motion setting, as restored from the saved preferences.
     pub fn set_motion(&mut self, motion: Motion) {
         self.motion = motion;
@@ -1264,9 +1309,9 @@ impl Workspace {
         self.zoom
     }
 
-    /// Metrics derived from the current zoom.
+    /// Metrics derived from the current text scale and effective interface density.
     pub fn metrics(&self) -> Metrics {
-        Metrics::new(self.zoom)
+        Metrics::with_density(self.zoom, self.effective_density)
     }
 
     /// Cycles the text size through 90%, 100%, 115% and 200%.

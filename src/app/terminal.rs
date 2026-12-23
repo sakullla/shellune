@@ -832,6 +832,78 @@ impl TerminalRightClick {
     }
 }
 
+/// Terminal grid inner viewport padding preset (R4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TerminalPadding {
+    /// Tighter padding around the terminal grid for maximum rows/columns.
+    Compact,
+    /// Balanced default padding.
+    #[default]
+    Regular,
+    /// Generous breathing room around the terminal grid.
+    Relaxed,
+}
+
+/// Logical pixel margins (before metrics scaling) around the terminal grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerminalGridMargins {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+impl TerminalPadding {
+    /// All padding presets in display order.
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Regular, Self::Relaxed];
+
+    /// Stable preference identifier stored in `preferences.json`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Regular => "regular",
+            Self::Relaxed => "relaxed",
+        }
+    }
+
+    /// Parses a stored preference identifier into a [`TerminalPadding`].
+    #[must_use]
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value.trim() {
+            "compact" => Some(Self::Compact),
+            "regular" => Some(Self::Regular),
+            "relaxed" => Some(Self::Relaxed),
+            _ => None,
+        }
+    }
+
+    /// Logical pixel margins around the terminal grid for this preset.
+    #[must_use]
+    pub const fn margins(self) -> TerminalGridMargins {
+        match self {
+            Self::Compact => TerminalGridMargins {
+                left: spacing::TIGHT,
+                right: spacing::HAIRLINE,
+                top: spacing::NARROW,
+                bottom: spacing::HAIRLINE,
+            },
+            Self::Regular => TerminalGridMargins {
+                left: GRID_MARGIN_LEFT,
+                right: GRID_MARGIN_RIGHT,
+                top: GRID_MARGIN_TOP,
+                bottom: GRID_MARGIN_BOTTOM,
+            },
+            Self::Relaxed => TerminalGridMargins {
+                left: spacing::LOOSE,
+                right: spacing::SNUG,
+                top: spacing::WIDE,
+                bottom: spacing::SNUG,
+            },
+        }
+    }
+}
+
 /// Live personalization and clipboard policy applied to every [`TerminalPane`] (R7).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerminalStyleConfig {
@@ -855,6 +927,8 @@ pub struct TerminalStyleConfig {
     pub right_click: TerminalRightClick,
     /// Whether the font's ligatures (`liga`, `clig`, `calt`) are drawn (default `false`) (R9).
     pub ligatures: bool,
+    /// Inner viewport padding preset around the terminal grid (R4).
+    pub padding: TerminalPadding,
 }
 
 impl Default for TerminalStyleConfig {
@@ -870,6 +944,7 @@ impl Default for TerminalStyleConfig {
             copy_on_select: false,
             right_click: TerminalRightClick::ContextMenu,
             ligatures: false,
+            padding: TerminalPadding::Regular,
         }
     }
 }
@@ -1132,6 +1207,109 @@ pub fn normalize_installed_fonts(installed: &[String]) -> Vec<String> {
             .then_with(|| a.cmp(b))
     });
     unique
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstalledFontsSnapshot {
+    fonts: std::sync::Arc<Vec<String>>,
+    rev: u64,
+}
+
+/// Process-wide cache for normalized OS font family names (R12).
+///
+/// Enumerating system fonts via DirectWrite/CoreText/Fontconfig is expensive on
+/// every window or test bootstrap. Caching the normalized list process-wide keeps
+/// repeated windows and terminal panes O(1) while exposing [`Self::refresh`] for
+/// explicit user-triggered rescans when new fonts are installed.
+struct InstalledFontsCache {
+    state: std::sync::RwLock<Option<InstalledFontsSnapshot>>,
+    next_rev: std::sync::atomic::AtomicU64,
+}
+
+impl InstalledFontsCache {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::RwLock::new(None),
+            next_rev: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn get_or_init(
+        &self,
+        enumerate: impl FnOnce() -> Vec<String>,
+    ) -> (std::sync::Arc<Vec<String>>, u64) {
+        if let Ok(guard) = self.state.read()
+            && let Some(snapshot) = guard.as_ref()
+        {
+            return (std::sync::Arc::clone(&snapshot.fonts), snapshot.rev);
+        }
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = guard.as_ref() {
+            return (std::sync::Arc::clone(&snapshot.fonts), snapshot.rev);
+        }
+        let normalized = std::sync::Arc::new(normalize_installed_fonts(&enumerate()));
+        let rev = self
+            .next_rev
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *guard = Some(InstalledFontsSnapshot {
+            fonts: std::sync::Arc::clone(&normalized),
+            rev,
+        });
+        (normalized, rev)
+    }
+
+    fn refresh(
+        &self,
+        enumerate: impl FnOnce() -> Vec<String>,
+    ) -> (std::sync::Arc<Vec<String>>, u64) {
+        let normalized = std::sync::Arc::new(normalize_installed_fonts(&enumerate()));
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rev = self
+            .next_rev
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *guard = Some(InstalledFontsSnapshot {
+            fonts: std::sync::Arc::clone(&normalized),
+            rev,
+        });
+        (normalized, rev)
+    }
+}
+
+static GLOBAL_INSTALLED_FONTS: InstalledFontsCache = InstalledFontsCache::new();
+
+/// Returns the process-wide cached normalized installed fonts, enumerating at most once
+/// until [`refresh_installed_fonts`] is called (R12).
+#[must_use]
+pub fn cached_installed_fonts(
+    enumerate: impl FnOnce() -> Vec<String>,
+) -> (std::sync::Arc<Vec<String>>, u64) {
+    GLOBAL_INSTALLED_FONTS.get_or_init(enumerate)
+}
+
+/// Explicitly re-enumerates OS fonts, updates the process-wide cache, and bumps its revision (R12).
+#[must_use]
+pub fn refresh_installed_fonts(
+    enumerate: impl FnOnce() -> Vec<String>,
+) -> (std::sync::Arc<Vec<String>>, u64) {
+    GLOBAL_INSTALLED_FONTS.refresh(enumerate)
+}
+
+/// Returns the process-wide cached installed fonts for `window` without re-enumerating OS fonts (R12).
+#[must_use]
+pub fn cached_window_installed_fonts(window: &Window) -> (std::sync::Arc<Vec<String>>, u64) {
+    cached_installed_fonts(|| window.text_system().all_font_names())
+}
+
+/// Explicitly rescans `window`'s text system for installed fonts and refreshes the global cache (R12).
+#[must_use]
+pub fn refresh_window_installed_fonts(window: &Window) -> (std::sync::Arc<Vec<String>>, u64) {
+    refresh_installed_fonts(|| window.text_system().all_font_names())
 }
 
 /// Returns whether a font family name matches common monospace, coding, or Nerd Font families (R12).
@@ -5540,6 +5718,7 @@ impl TerminalPane {
         self.resolved_font.ligatures = config.ligatures;
         let line_height_changed =
             (self.style_config.line_height - config.line_height).abs() >= f32::EPSILON;
+        let padding_changed = self.style_config.padding != config.padding;
 
         if fonts_changed {
             self.font_validated = false;
@@ -5575,7 +5754,16 @@ impl TerminalPane {
             if let Some(bounds) = self.viewport {
                 self.resize_grid(bounds.size, cx);
             }
+        } else if padding_changed && let Some(bounds) = self.viewport {
+            self.resize_grid(bounds.size, cx);
         }
+        cx.notify();
+    }
+
+    /// Forces font validation to re-run against the refreshed process-wide font cache (R12).
+    pub fn invalidate_font_resolution(&mut self, cx: &mut Context<Self>) {
+        self.font_validated = false;
+        self.measured_cell_key = None;
         cx.notify();
     }
 
@@ -11402,7 +11590,7 @@ impl TerminalPane {
         if self.font_validated {
             return;
         }
-        let installed = window.text_system().all_font_names();
+        let (installed, _rev) = cached_window_installed_fonts(window);
         self.resolved_font = resolve_terminal_font(
             self.style_config.font_family.as_deref(),
             self.style_config.cjk_font_family.as_deref(),
@@ -14854,13 +15042,14 @@ impl TerminalPane {
     /// can leave a fraction of a row unused; the character grid is the first-frame
     /// fallback only.
     fn overlay_frame_size(&self, metrics: Metrics) -> (f32, f32) {
-        let horizontal = f32::from(metrics.scale(GRID_MARGIN_LEFT + GRID_MARGIN_RIGHT));
-        let vertical = f32::from(metrics.scale(GRID_MARGIN_TOP + GRID_MARGIN_BOTTOM));
+        let margins = self.style_config.padding.margins();
+        let horizontal = f32::from(metrics.space(margins.left + margins.right));
+        let vertical = f32::from(metrics.space(margins.top + margins.bottom));
         if let Some(viewport) = self.viewport {
             // The viewport was measured under the bottom padding of the frame that
             // drew it, which is the failure hint's strip while the hint was shown.
             let vertical = self.failure_hint_strip.map_or(vertical, |strip| {
-                f32::from(metrics.scale(GRID_MARGIN_TOP)) + strip
+                f32::from(metrics.space(margins.top)) + strip
             });
             (
                 f32::from(viewport.size.width) + horizontal,
@@ -14922,10 +15111,11 @@ impl TerminalPane {
         // The horizontal span only decides where the scroll-to-bottom pill may sit,
         // so it is mapped only when the pill is part of the frame at all. The panel
         // spans the full width either way and reads the row exactly as before.
+        let margins = self.style_config.padding.margins();
         let pill_visible = !self.alternate_screen() && self.core.display_offset() != 0;
         let current_match_span = if pill_visible && current_match_row.is_some() {
             self.current_match_columns().map(|(first, last)| {
-                let left = f32::from(metrics.scale(GRID_MARGIN_LEFT));
+                let left = f32::from(metrics.space(margins.left));
                 let cell = self.cell.sanitized().width;
                 (left + first as f32 * cell, left + (last + 1) as f32 * cell)
             })
@@ -14945,7 +15135,7 @@ impl TerminalPane {
             current_match_row,
             current_match_span,
             row_height: self.cell.height,
-            grid_top: f32::from(metrics.scale(GRID_MARGIN_TOP)),
+            grid_top: f32::from(metrics.space(margins.top)),
             pill_visible: !self.alternate_screen() && self.core.display_offset() != 0,
             // The pill asks for what its words, count and key measure; the layout
             // caps that at the frame, and the pill gives up pieces to fit what it
@@ -18364,9 +18554,10 @@ impl Render for TerminalPane {
                 f32::from(metrics.hit_target()),
             )
         });
+        let grid_margins = self.style_config.padding.margins();
         let grid_bottom = self
             .failure_hint_strip
-            .map_or(metrics.scale(GRID_MARGIN_BOTTOM), px);
+            .map_or(metrics.space(grid_margins.bottom), px);
         self.overlay_panel_side.set(overlay_layout.panel_side);
         if show_blocks {
             self.block_filters_folded
@@ -18439,9 +18630,9 @@ impl Render for TerminalPane {
                     // A breathing margin, wider at the start of a line than at its
                     // end where the scrollback thumb lives: text that touches the frame
                     // reads as cramped, not as more room.
-                    .pl(metrics.scale(GRID_MARGIN_LEFT))
-                    .pr(metrics.scale(GRID_MARGIN_RIGHT))
-                    .pt(metrics.scale(GRID_MARGIN_TOP))
+                    .pl(metrics.space(grid_margins.left))
+                    .pr(metrics.space(grid_margins.right))
+                    .pt(metrics.space(grid_margins.top))
                     .pb(grid_bottom)
                     .bg(color_of(palette::BACKGROUND))
                     .child(self.viewport(window, cx))
@@ -21142,6 +21333,74 @@ mod search_isolation_tests {
                 "PingFang SC".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn font_cache_reuses_snapshot_and_updates_on_explicit_refresh() {
+        let cache = InstalledFontsCache::new();
+        let calls = std::cell::Cell::new(0usize);
+
+        let (first, rev1) = cache.get_or_init(|| {
+            calls.set(calls.get() + 1);
+            vec!["  JetBrains Mono ".to_owned(), "arial".to_owned()]
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(rev1, 1);
+        assert_eq!(
+            *first,
+            vec!["arial".to_owned(), "JetBrains Mono".to_owned()]
+        );
+
+        // Repeated calls reuse the cached Arc without re-enumerating OS fonts.
+        let (second, rev2) = cache.get_or_init(|| {
+            calls.set(calls.get() + 1);
+            vec!["Should Not Run".to_owned()]
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(rev2, rev1);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        // Explicit refresh re-enumerates OS fonts, updates the list, and advances revision.
+        let (refreshed, rev3) = cache.refresh(|| {
+            calls.set(calls.get() + 1);
+            vec![
+                "JetBrains Mono".to_owned(),
+                "Cascadia Code".to_owned(),
+                "cascadia code".to_owned(),
+            ]
+        });
+        assert_eq!(calls.get(), 2);
+        assert!(rev3 > rev1);
+        assert!(!std::sync::Arc::ptr_eq(&first, &refreshed));
+        assert_eq!(
+            *refreshed,
+            vec!["Cascadia Code".to_owned(), "JetBrains Mono".to_owned()]
+        );
+
+        // Subsequent reads reuse the refreshed snapshot.
+        let (third, rev4) = cache.get_or_init(|| {
+            calls.set(calls.get() + 1);
+            vec![]
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(rev4, rev3);
+        assert!(std::sync::Arc::ptr_eq(&refreshed, &third));
+    }
+
+    #[test]
+    fn terminal_padding_round_trips_and_scales_margins() {
+        for preset in TerminalPadding::ALL {
+            assert_eq!(TerminalPadding::from_id(preset.id()), Some(preset));
+        }
+        assert_eq!(TerminalPadding::from_id("unknown"), None);
+
+        let compact = TerminalPadding::Compact.margins();
+        let regular = TerminalPadding::Regular.margins();
+        let relaxed = TerminalPadding::Relaxed.margins();
+        assert!(compact.left < regular.left && regular.left < relaxed.left);
+        assert!(compact.top < regular.top && regular.top < relaxed.top);
+        assert!(compact.right < regular.right && regular.right < relaxed.right);
+        assert!(compact.bottom < regular.bottom && regular.bottom < relaxed.bottom);
     }
 
     #[test]
