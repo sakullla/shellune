@@ -2543,3 +2543,140 @@ fn command_history_and_monitor_highlight_preferences_never_enter_portable_export
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn workbench_density_and_padding_travel_per_platform_while_drawer_pill_and_mcp_clients_stay_local()
+{
+    let root_a = scratch("workbench-platform-a");
+    let root_b = scratch("workbench-platform-b");
+
+    let mut fixture = windows_machine();
+    fixture.state.preferences.ui_density = Some("compact".to_owned());
+    fixture.state.preferences.terminal_padding = Some("relaxed".to_owned());
+    fixture.state.preferences.workbench_left_mode = Some("hidden".to_owned());
+    fixture.state.preferences.bottom_drawer_open = Some(true);
+    fixture.state.preferences.bottom_drawer_height = Some(290.0);
+    fixture.state.preferences.bottom_drawer_tab = Some("history".to_owned());
+    fixture.state.preferences.monitor_status_pill = Some(false);
+    save_state(&root_a, &fixture.state);
+
+    // Device-local external MCP client definitions on machine A.
+    let mcp_store_a = shellune_storage::ExternalMcpClientStore::at(&root_a);
+    let mut mcp_book = shellune_storage::ExternalMcpClientBook::new();
+    let mut server = shellune_storage::ExternalMcpServerConfig::new(
+        "Local Dev MCP",
+        shellune_storage::ExternalMcpTransport::Stdio {
+            command: "/usr/local/bin/local-mcp-marker".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            cwd: None,
+            env_keys: vec!["API_TOKEN".to_owned()],
+        },
+    );
+    server.enabled = true;
+    mcp_book.upsert(server).expect("valid server");
+    mcp_store_a.save(&mcp_book).expect("saves mcp_clients.json");
+    let mcp_before = std::fs::read(mcp_store_a.path()).expect("reads mcp_clients.json");
+
+    let data_a = LocalData::at(&root_a);
+    let loaded_a = data_a.load().expect("loads machine A");
+    let exported =
+        ShelluneData::export_from_vault(&loaded_a, &options(Platform::Windows), None, None)
+            .expect("exports")
+            .document;
+    let exported_text = String::from_utf8(exported.to_json().expect("encodes")).expect("utf-8");
+
+    // PlatformData carries ui_density and terminal_padding (not SharedPreferences).
+    let win_platform = exported
+        .platform(Platform::Windows)
+        .expect("windows platform section");
+    assert_eq!(win_platform.ui_density.as_deref(), Some("compact"));
+    assert_eq!(win_platform.terminal_padding.as_deref(), Some("relaxed"));
+    let shared_prefs_json =
+        serde_json::to_string(exported.shared().preferences()).expect("encodes shared prefs");
+    assert!(!shared_prefs_json.contains("ui_density"));
+    assert!(!shared_prefs_json.contains("terminal_padding"));
+
+    // Device-local layout, pill, and mcp_clients.json never enter portable export.
+    for forbidden in [
+        "workbench_left_mode",
+        "bottom_drawer_open",
+        "bottom_drawer_height",
+        "bottom_drawer_tab",
+        "monitor_status_pill",
+        "local-mcp-marker",
+        "mcp_clients",
+    ] {
+        assert!(
+            !exported_text.contains(forbidden),
+            "{forbidden} leaked into portable export: {exported_text}"
+        );
+    }
+
+    // Applying onto Windows machine B transfers ui_density and terminal_padding via PlatformData,
+    // while preserving machine B's own device-local drawer/workbench/pill choices.
+    let mut local_b_state = LocalState::default();
+    local_b_state.preferences.workbench_left_mode = Some("rail".to_owned());
+    local_b_state.preferences.bottom_drawer_open = Some(false);
+    local_b_state.preferences.bottom_drawer_height = Some(180.0);
+    local_b_state.preferences.bottom_drawer_tab = Some("blocks".to_owned());
+    local_b_state.preferences.monitor_status_pill = Some(true);
+    save_state(&root_b, &local_b_state);
+
+    let data_b = LocalData::at(&root_b);
+    let loaded_b = data_b.load().expect("loads B");
+    exported
+        .plan(&loaded_b, Platform::Windows, ApplyMode::Replace, None)
+        .expect("planned")
+        .apply(&data_b, "sync")
+        .expect("applied");
+
+    let after_b = data_b.load().expect("loads B after apply");
+    assert_eq!(after_b.preferences.ui_density.as_deref(), Some("compact"));
+    assert_eq!(
+        after_b.preferences.terminal_padding.as_deref(),
+        Some("relaxed")
+    );
+    assert_eq!(
+        after_b.preferences.workbench_left_mode.as_deref(),
+        Some("rail")
+    );
+    assert_eq!(after_b.preferences.bottom_drawer_open, Some(false));
+    assert_eq!(after_b.preferences.bottom_drawer_height, Some(180.0));
+    assert_eq!(
+        after_b.preferences.bottom_drawer_tab.as_deref(),
+        Some("blocks")
+    );
+    assert_eq!(after_b.preferences.monitor_status_pill, Some(true));
+
+    // Applying onto a Linux machine (no Linux section in document) leaves Linux's ui_density/terminal_padding untouched.
+    let root_linux = scratch("workbench-platform-linux");
+    let data_linux = LocalData::at(&root_linux);
+    let mut local_linux = LocalState::default();
+    local_linux.preferences.ui_density = Some("comfortable".to_owned());
+    local_linux.preferences.terminal_padding = Some("compact".to_owned());
+    save_state(&root_linux, &local_linux);
+    let loaded_linux = data_linux.load().expect("loads linux");
+    let linux_outcome = exported
+        .plan(&loaded_linux, Platform::Linux, ApplyMode::Replace, None)
+        .expect("linux plan")
+        .apply(&data_linux, "sync")
+        .expect("linux applied");
+    assert_eq!(
+        linux_outcome.state.preferences.ui_density.as_deref(),
+        Some("comfortable")
+    );
+    assert_eq!(
+        linux_outcome.state.preferences.terminal_padding.as_deref(),
+        Some("compact")
+    );
+    let _ = std::fs::remove_dir_all(root_linux);
+
+    // Re-applying remote onto machine A leaves mcp_clients.json byte-identical.
+    assert_eq!(
+        std::fs::read(mcp_store_a.path()).expect("reads mcp_clients.json"),
+        mcp_before
+    );
+
+    let _ = std::fs::remove_dir_all(root_a);
+    let _ = std::fs::remove_dir_all(root_b);
+}

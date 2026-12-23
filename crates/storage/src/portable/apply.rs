@@ -1360,6 +1360,14 @@ fn plan_preferences(
         if !merge || section.text_size.is_some() {
             preferences.text_size = section.text_size;
         }
+        if !merge || section.ui_density.is_some() {
+            preferences.ui_density.clone_from(&section.ui_density);
+        }
+        if !merge || section.terminal_padding.is_some() {
+            preferences
+                .terminal_padding
+                .clone_from(&section.terminal_padding);
+        }
         if !merge || section.sidebar_collapsed.is_some() {
             preferences.sidebar_collapsed = section.sidebar_collapsed;
         }

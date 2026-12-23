@@ -43,15 +43,18 @@ mod vault;
 mod workspace;
 
 pub use ai::{
-    AI_PROVIDERS_FORMAT_VERSION, AiBookProblem, AiHostRule, AiProtocol, AiProviderBook,
-    AiProviderConfig, AiProviderProblem, AiReasoningEffort, AiSlashTemplate, MAX_AI_BASE_URL_CHARS,
+    AI_PROVIDERS_FORMAT_VERSION, AiBookProblem, AiContextWindowProblem, AiHostRule, AiProtocol,
+    AiProviderBook, AiProviderConfig, AiProviderProblem, AiReasoningEffort, AiSlashTemplate,
+    DEFAULT_AI_CONTEXT_WINDOW_TOKENS, MAX_AI_BASE_URL_CHARS, MAX_AI_CONTEXT_WINDOW_TOKENS,
     MAX_AI_HOST_RULES, MAX_AI_MODEL_CHARS, MAX_AI_MODELS_PER_PROVIDER, MAX_AI_OUTPUT_LIMIT,
     MAX_AI_PROVIDER_NAME_CHARS, MAX_AI_SLASH_COMMAND_CHARS, MAX_AI_SLASH_PROMPT_CHARS,
     MAX_AI_SLASH_TEMPLATES, MAX_AI_SLASH_TITLE_CHARS, MAX_AI_SYSTEM_PROMPT_CHARS,
     MAX_AI_TEMPERATURE, MIN_AI_TEMPERATURE, ai_requires_insecure_http_confirmation,
-    check_base_url as check_ai_base_url, check_model as check_ai_model,
+    check_base_url as check_ai_base_url,
+    check_context_window_tokens as check_ai_context_window_tokens, check_model as check_ai_model,
     check_output_limit as check_ai_output_limit, check_provider_name as check_ai_provider_name,
     check_system_prompt as check_ai_system_prompt, check_temperature as check_ai_temperature,
+    estimated_context_window_tokens as estimated_ai_context_window_tokens,
     is_loopback_host as is_ai_loopback_host, normalize_slash_command as normalize_ai_slash_command,
 };
 pub use auth::{AuthMethod, AuthMethodKind};
@@ -114,8 +117,8 @@ pub use host::{
     connection_jump_fault, jump_faults, normalize_host_tags,
 };
 pub use ids::{
-    AiProviderId, CredentialId, ForwardId, HostId, KeyId, NoteId, PaneId, SessionId, TabId,
-    TransferId,
+    AiProviderId, CredentialId, ExternalMcpServerId, ForwardId, HostId, KeyId, NoteId, PaneId,
+    SessionId, TabId, TransferId,
 };
 pub use markdown::{
     CalloutKind, MdBlock, MdInline, TableAlign, inline_plain_text, is_safe_image_url,

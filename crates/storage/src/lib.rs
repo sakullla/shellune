@@ -81,6 +81,7 @@ mod forwarding;
 mod group;
 pub mod import;
 mod mcp;
+mod mcp_clients;
 mod notes;
 mod platforms;
 mod portable;
@@ -96,12 +97,13 @@ mod vault;
 mod workspace;
 
 pub use ai_history::{
-    AI_HISTORY_FORMAT_VERSION, AiConversation, AiHistoryBook, AiHistoryMessage, AiHistoryStore,
-    AiMessageRole, AiStoredToolRecord, AiStoredUsage, FILE_NAME as AI_HISTORY_FILE_NAME,
-    MAX_AI_CONTEXT_LABEL_CHARS, MAX_AI_CONTEXT_LABELS, MAX_AI_CONVERSATIONS,
-    MAX_AI_FINISH_REASON_CHARS, MAX_AI_MESSAGE_CHARS, MAX_AI_MESSAGES_PER_CONVERSATION,
-    MAX_AI_THREAD_TITLE_CHARS, MAX_AI_TOOL_LABEL_CHARS, MAX_AI_TOOL_RECORDS,
-    MAX_AI_TOOL_STATUS_CHARS, MAX_AI_TOOL_SUMMARY_CHARS,
+    AI_HISTORY_FORMAT_VERSION, AiConversation, AiExecutionPlan, AiHistoryBook, AiHistoryMessage,
+    AiHistoryStore, AiMessageRole, AiPlanStep, AiPlanStepStatus, AiStoredToolRecord, AiStoredUsage,
+    FILE_NAME as AI_HISTORY_FILE_NAME, MAX_AI_CONTEXT_LABEL_CHARS, MAX_AI_CONTEXT_LABELS,
+    MAX_AI_CONVERSATIONS, MAX_AI_FINISH_REASON_CHARS, MAX_AI_MESSAGE_CHARS,
+    MAX_AI_MESSAGES_PER_CONVERSATION, MAX_AI_PLAN_STEPS, MAX_AI_PLAN_SUMMARY_CHARS,
+    MAX_AI_PLAN_TITLE_CHARS, MAX_AI_THREAD_TITLE_CHARS, MAX_AI_TOOL_LABEL_CHARS,
+    MAX_AI_TOOL_RECORDS, MAX_AI_TOOL_STATUS_CHARS, MAX_AI_TOOL_SUMMARY_CHARS,
 };
 pub use ai_providers::{AiProviderStore, FILE_NAME as AI_PROVIDERS_FILE_NAME};
 pub use audit::{CONFIG_KEYS, LOG_FIELDS, StoreEvent};
@@ -147,6 +149,15 @@ pub use mcp::{
     McpAuditLog, McpAuditRecord, McpAuditRecordOutcome, McpAuditStore, McpSettings,
     McpSettingsStore,
 };
+pub use mcp_clients::{
+    DEFAULT_EXTERNAL_MCP_TIMEOUT_SECS, ExternalMcpClientBook, ExternalMcpClientStore,
+    ExternalMcpServerConfig, ExternalMcpToolOverride, ExternalMcpTransport,
+    FILE_NAME as MCP_CLIENTS_FILE_NAME, MAX_EXTERNAL_MCP_ARG_CHARS, MAX_EXTERNAL_MCP_ARGS,
+    MAX_EXTERNAL_MCP_COMMAND_CHARS, MAX_EXTERNAL_MCP_CWD_CHARS, MAX_EXTERNAL_MCP_KEY_NAME_CHARS,
+    MAX_EXTERNAL_MCP_KEYS_PER_SERVER, MAX_EXTERNAL_MCP_NAME_CHARS, MAX_EXTERNAL_MCP_SERVERS,
+    MAX_EXTERNAL_MCP_TIMEOUT_SECS, MAX_EXTERNAL_MCP_TOOL_NAME_CHARS,
+    MAX_EXTERNAL_MCP_TOOL_OVERRIDES, MCP_CLIENTS_FORMAT_VERSION, MIN_EXTERNAL_MCP_TIMEOUT_SECS,
+};
 pub use notes::{FILE_NAME as NOTES_FILE_NAME, NoteStore};
 pub use platforms::{FILE_NAME as PLATFORMS_FILE_NAME, PlatformStore};
 pub use portable::{
@@ -158,13 +169,14 @@ pub use portable::{
     TrustConflict, merge_documents, merge_recent_connections, rebase_state,
 };
 pub use preferences::{
-    DEFAULT_HISTORY_SUGGEST_MAX_LEN, DEFAULT_HISTORY_SUGGEST_MIN_LEN,
+    DEFAULT_BOTTOM_DRAWER_HEIGHT, DEFAULT_HISTORY_SUGGEST_MAX_LEN, DEFAULT_HISTORY_SUGGEST_MIN_LEN,
     DEFAULT_MONITOR_INTERVAL_SECS, DEFAULT_TERMINAL_LINE_HEIGHT, DEFAULT_TERMINAL_SCROLLBACK,
-    FILE_NAME as PREFERENCES_FILE_NAME, KeymapEntry, KeymapPreferences,
+    FILE_NAME as PREFERENCES_FILE_NAME, KeymapEntry, KeymapPreferences, MAX_BOTTOM_DRAWER_HEIGHT,
     MAX_HISTORY_SUGGEST_MAX_LEN, MAX_HISTORY_SUGGEST_MIN_LEN, MAX_MONITOR_INTERVAL_SECS,
-    MAX_TERMINAL_LINE_HEIGHT, MAX_TERMINAL_SCROLLBACK, MIN_HISTORY_SUGGEST_MAX_LEN,
-    MIN_HISTORY_SUGGEST_MIN_LEN, MIN_MONITOR_INTERVAL_SECS, MIN_TERMINAL_LINE_HEIGHT,
-    MIN_TERMINAL_SCROLLBACK, Preferences, PreferencesProblem, PreferencesStore,
+    MAX_TERMINAL_LINE_HEIGHT, MAX_TERMINAL_SCROLLBACK, MIN_BOTTOM_DRAWER_HEIGHT,
+    MIN_HISTORY_SUGGEST_MAX_LEN, MIN_HISTORY_SUGGEST_MIN_LEN, MIN_MONITOR_INTERVAL_SECS,
+    MIN_TERMINAL_LINE_HEIGHT, MIN_TERMINAL_SCROLLBACK, Preferences, PreferencesProblem,
+    PreferencesStore,
 };
 pub use security::{
     DEFAULT_IDLE_LOCK_MINUTES, FILE_NAME as SECURITY_FILE_NAME, LockPolicy, SecurityProblem,
@@ -186,9 +198,10 @@ pub use trust::{
 pub use vault::{
     AiSecretState, HostReference, HostSecretState, KeySource, LOCAL_MASTER_FILE_NAME,
     LOCAL_MASTER_FORMAT, LOCAL_MASTER_FORMAT_VERSION, LocalMasterStore, MigrationReport,
-    PassphrasePurpose, UnsealSource, VAULT_BASE_FORMAT_VERSION, VAULT_FILE_NAME, VAULT_FORMAT,
-    VAULT_FORMAT_VERSION, VAULT_HOST_SECRET_FORMAT_VERSION, VaultAiSecretRecord, VaultCipher,
-    VaultContent, VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultStore,
-    VaultStoreError, WrapRecord, default_local_master_kdf,
+    PassphrasePurpose, UnsealSource, VAULT_AI_SECRET_FORMAT_VERSION, VAULT_BASE_FORMAT_VERSION,
+    VAULT_FILE_NAME, VAULT_FORMAT, VAULT_FORMAT_VERSION, VAULT_HOST_SECRET_FORMAT_VERSION,
+    VAULT_MCP_CLIENT_SECRET_FORMAT_VERSION, VaultAiSecretRecord, VaultCipher, VaultContent,
+    VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultMcpClientSecretRecord,
+    VaultStore, VaultStoreError, WrapRecord, default_local_master_kdf,
 };
 pub use workspace::{FILE_NAME as WORKSPACE_FILE_NAME, WorkspaceStore};

@@ -102,6 +102,11 @@ define_id! {
     AiProviderId
 }
 
+define_id! {
+    /// Identifies one configured external MCP server client.
+    ExternalMcpServerId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

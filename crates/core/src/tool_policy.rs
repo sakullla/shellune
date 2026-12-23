@@ -105,6 +105,72 @@ impl std::fmt::Display for Capability {
     }
 }
 
+/// Namespace prefix for every external MCP client tool (`mcp__<slug>__<tool>`).
+pub const EXTERNAL_MCP_TOOL_PREFIX: &str = "mcp__";
+
+/// Whether `tool_name` belongs to an external MCP server (`mcp__<slug>__<tool>`).
+#[must_use]
+pub fn is_external_mcp_tool(tool_name: &str) -> bool {
+    tool_name.starts_with(EXTERNAL_MCP_TOOL_PREFIX)
+}
+
+/// Authorization mode for an external MCP server or one of its tools (R7).
+///
+/// Defaults to [`Self::Ask`] so external MCP tools never auto-run without
+/// explicit user opt-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalMcpGrant {
+    /// Refuse calls to this external server or tool without prompting.
+    Never,
+    /// Prompt the user to approve every call (default).
+    #[default]
+    Ask,
+    /// Allow calls without prompting unless the call is flagged high risk.
+    Always,
+}
+
+impl ExternalMcpGrant {
+    /// Every grant option, in the order settings controls show them.
+    pub const ALL: [Self; 3] = [Self::Never, Self::Ask, Self::Always];
+
+    /// Stable identifier string used in storage and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Ask => "ask",
+            Self::Always => "always",
+        }
+    }
+
+    /// Resolves an external MCP tool call under this grant.
+    ///
+    /// [`Self::Never`] always denies; `high_risk` always asks (even under
+    /// [`Self::Always`]); [`Self::Ask`] always asks; [`Self::Always`] runs
+    /// only when `!high_risk`.
+    #[must_use]
+    pub const fn decide(self, high_risk: bool) -> ExternalMcpDecision {
+        match self {
+            Self::Never => ExternalMcpDecision::Deny,
+            Self::Ask => ExternalMcpDecision::Ask,
+            Self::Always if high_risk => ExternalMcpDecision::Ask,
+            Self::Always => ExternalMcpDecision::Run,
+        }
+    }
+}
+
+/// Outcome of evaluating an external MCP tool call against [`ExternalMcpGrant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalMcpDecision {
+    /// Refuse the external MCP tool call without prompting.
+    Deny,
+    /// Run without prompting.
+    Run,
+    /// Prompt the user to approve this call.
+    Ask,
+}
+
 /// How a capability is authorized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -293,6 +359,11 @@ impl ToolPolicy {
         high_risk: bool,
     ) -> PolicyDecision {
         let Some(capability) = Capability::for_tool(tool_name) else {
+            // External MCP tools (`mcp__<slug>__<tool>`) are never built-in
+            // read-only tools and must never fall through to `PolicyDecision::Run`.
+            if is_external_mcp_tool(tool_name) {
+                return PolicyDecision::Ask;
+            }
             return PolicyDecision::Run;
         };
         if let Some(command) = command
@@ -318,6 +389,25 @@ impl ToolPolicy {
             return PolicyDecision::Run;
         }
         PolicyDecision::Ask
+    }
+
+    /// Decides whether an external MCP tool call runs, asks, or is refused
+    /// under per-server and optional per-tool [`ExternalMcpGrant`] overrides.
+    ///
+    /// When neither is specified, defaults safely to [`ExternalMcpGrant::Ask`].
+    /// A per-tool override takes precedence over the server default, and a
+    /// `high_risk` call always requires approval unless explicitly denied.
+    #[must_use]
+    pub fn decide_external_mcp(
+        &self,
+        server_grant: Option<ExternalMcpGrant>,
+        tool_override: Option<ExternalMcpGrant>,
+        high_risk: bool,
+    ) -> ExternalMcpDecision {
+        let effective = tool_override
+            .or(server_grant)
+            .unwrap_or(ExternalMcpGrant::Ask);
+        effective.decide(high_risk)
     }
 
     /// Returns the first matching deny-list entry for `command`, if any.
@@ -1041,5 +1131,95 @@ mod tests {
             Some("rm -rf")
         );
         assert_eq!(policy.matches_deny_list("git status"), None);
+    }
+
+    #[test]
+    fn external_mcp_grant_defaults_to_ask_and_never_falls_through_to_run() {
+        assert_eq!(ExternalMcpGrant::default(), ExternalMcpGrant::Ask);
+        assert_eq!(ExternalMcpGrant::Never.as_str(), "never");
+        assert_eq!(ExternalMcpGrant::Ask.as_str(), "ask");
+        assert_eq!(ExternalMcpGrant::Always.as_str(), "always");
+
+        let mut policy = ToolPolicy::default();
+        for cap in Capability::ALL {
+            policy.set_grant(cap, Grant::Always);
+        }
+
+        // External MCP tools have Capability::for_tool() == None, yet ToolPolicy::decide
+        // must never fall through to PolicyDecision::Run — even when all built-in
+        // capabilities are granted Always.
+        for external_tool in [
+            "mcp__github__create_issue",
+            "mcp__fs__read_file",
+            "mcp__k8s__delete_pod",
+            "mcp__custom__status",
+        ] {
+            assert!(is_external_mcp_tool(external_tool), "{external_tool}");
+            assert_eq!(Capability::for_tool(external_tool), None, "{external_tool}");
+            assert_eq!(
+                ToolPolicy::default().decide(external_tool, None, false),
+                PolicyDecision::Ask,
+                "default policy must ask for {external_tool}"
+            );
+            assert_eq!(
+                policy.decide(external_tool, Some("ls"), false),
+                PolicyDecision::Ask,
+                "even all-Always built-in policy must ask for {external_tool}"
+            );
+            assert_eq!(
+                policy.decide(external_tool, None, true),
+                PolicyDecision::Ask,
+                "high-risk external tool must ask for {external_tool}"
+            );
+        }
+        assert!(!is_external_mcp_tool("list_hosts"));
+        assert!(!is_external_mcp_tool("sftp_read_file"));
+
+        // Explicit ExternalMcpGrant resolution: default Ask, Never denies, Always respects high_risk,
+        // and per-tool overrides take precedence over server defaults.
+        assert_eq!(
+            policy.decide_external_mcp(None, None, false),
+            ExternalMcpDecision::Ask
+        );
+        assert_eq!(
+            policy.decide_external_mcp(Some(ExternalMcpGrant::Ask), None, false),
+            ExternalMcpDecision::Ask
+        );
+        assert_eq!(
+            policy.decide_external_mcp(Some(ExternalMcpGrant::Never), None, false),
+            ExternalMcpDecision::Deny
+        );
+        assert_eq!(
+            policy.decide_external_mcp(Some(ExternalMcpGrant::Always), None, false),
+            ExternalMcpDecision::Run
+        );
+        assert_eq!(
+            policy.decide_external_mcp(Some(ExternalMcpGrant::Always), None, true),
+            ExternalMcpDecision::Ask
+        );
+        assert_eq!(
+            policy.decide_external_mcp(
+                Some(ExternalMcpGrant::Always),
+                Some(ExternalMcpGrant::Never),
+                false
+            ),
+            ExternalMcpDecision::Deny
+        );
+        assert_eq!(
+            policy.decide_external_mcp(
+                Some(ExternalMcpGrant::Ask),
+                Some(ExternalMcpGrant::Always),
+                false
+            ),
+            ExternalMcpDecision::Run
+        );
+        assert_eq!(
+            policy.decide_external_mcp(
+                Some(ExternalMcpGrant::Ask),
+                Some(ExternalMcpGrant::Always),
+                true
+            ),
+            ExternalMcpDecision::Ask
+        );
     }
 }

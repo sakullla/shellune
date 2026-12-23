@@ -54,6 +54,12 @@ pub const DEFAULT_HISTORY_SUGGEST_MAX_LEN: u16 = 256;
 pub const MIN_HISTORY_SUGGEST_MAX_LEN: u16 = 16;
 /// Maximum configurable upper bound for history suggestion length filtering (R5).
 pub const MAX_HISTORY_SUGGEST_MAX_LEN: u16 = 2_048;
+/// Default collapsible bottom drawer height in logical pixels (R3).
+pub const DEFAULT_BOTTOM_DRAWER_HEIGHT: f32 = 220.0;
+/// Minimum allowed collapsible bottom drawer height in logical pixels (R3).
+pub const MIN_BOTTOM_DRAWER_HEIGHT: f32 = 120.0;
+/// Maximum allowed collapsible bottom drawer height in logical pixels (R3).
+pub const MAX_BOTTOM_DRAWER_HEIGHT: f32 = 640.0;
 
 const LABEL: &str = "preferences";
 
@@ -158,12 +164,21 @@ pub struct Preferences {
     /// Interface text size in percent: 90, 100, 115 or 200.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_size: Option<u16>,
+    /// Interface density mode: `"auto"` (default), `"compact"`, `"regular"`, or
+    /// `"comfortable"` (R1). Stored in `PlatformData` beside `text_size`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_density: Option<String>,
     /// `full` or `reduced`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion: Option<String>,
     /// Whether the user collapsed the sidebar to its icons.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_collapsed: Option<bool>,
+    /// Unified left workbench sidebar mode: `"expanded"` (default), `"rail"`, or
+    /// `"hidden"` (R2). Local to this computer: excluded from `SharedPreferences`
+    /// and `PlatformData`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workbench_left_mode: Option<String>,
     /// How the hosts page lays out its records: `grid` or `list`. Absent means grid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_layout: Option<String>,
@@ -394,6 +409,26 @@ pub struct Preferences {
     /// Local to this computer: excluded from `SharedPreferences` and sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_highlight_rules: Option<Vec<CustomHighlightRule>>,
+    /// Terminal viewport inner padding preset: `"compact"`, `"regular"` (default),
+    /// or `"relaxed"` (R4). Stored in `PlatformData` beside `ui_density`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_padding: Option<String>,
+    /// Whether the collapsible bottom workbench drawer is open (R3). Absent means `false`.
+    /// Local to this computer: excluded from `SharedPreferences` and `PlatformData`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_drawer_open: Option<bool>,
+    /// Height in logical pixels of the collapsible bottom workbench drawer (R3).
+    /// Absent means [`DEFAULT_BOTTOM_DRAWER_HEIGHT`]. Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_drawer_height: Option<f32>,
+    /// Active tab in the collapsible bottom workbench drawer: `"transfers"` (default),
+    /// `"forwards"`, `"blocks"`, or `"history"` (R3). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_drawer_tab: Option<String>,
+    /// Whether the terminal unified bottom bar displays the live telemetry status pill
+    /// when the monitor panel is closed (R8). Absent means `true`. Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_status_pill: Option<bool>,
 }
 
 impl Preferences {
@@ -622,6 +657,75 @@ impl Preferences {
     pub fn custom_highlight_rules(&self) -> &[CustomHighlightRule] {
         self.custom_highlight_rules.as_deref().unwrap_or_default()
     }
+
+    /// Effective interface density mode (defaults to `"auto"`, R1).
+    #[must_use]
+    pub fn ui_density(&self) -> &str {
+        match self.ui_density.as_deref() {
+            Some("compact") => "compact",
+            Some("regular") => "regular",
+            Some("comfortable") => "comfortable",
+            _ => "auto",
+        }
+    }
+
+    /// Effective unified left workbench sidebar mode (defaults to `"expanded"`,
+    /// or `"rail"` if legacy `sidebar_collapsed == Some(true)`, R2).
+    #[must_use]
+    pub fn workbench_left_mode(&self) -> &str {
+        match self.workbench_left_mode.as_deref() {
+            Some("expanded") => "expanded",
+            Some("rail") => "rail",
+            Some("hidden") => "hidden",
+            _ if self.sidebar_collapsed == Some(true) => "rail",
+            _ => "expanded",
+        }
+    }
+
+    /// Effective terminal inner padding preset (defaults to `"regular"`, R4).
+    #[must_use]
+    pub fn terminal_padding(&self) -> &str {
+        match self.terminal_padding.as_deref() {
+            Some("compact") => "compact",
+            Some("relaxed") => "relaxed",
+            _ => "regular",
+        }
+    }
+
+    /// Whether the collapsible bottom workbench drawer is open (defaults to `false`, R3).
+    #[must_use]
+    pub fn bottom_drawer_open(&self) -> bool {
+        self.bottom_drawer_open.unwrap_or(false)
+    }
+
+    /// Effective collapsible bottom drawer height, clamped to
+    /// `MIN_BOTTOM_DRAWER_HEIGHT..=MAX_BOTTOM_DRAWER_HEIGHT` (defaults to `220.0`, R3).
+    #[must_use]
+    pub fn bottom_drawer_height(&self) -> f32 {
+        match self.bottom_drawer_height {
+            Some(value) if value.is_finite() => {
+                value.clamp(MIN_BOTTOM_DRAWER_HEIGHT, MAX_BOTTOM_DRAWER_HEIGHT)
+            }
+            _ => DEFAULT_BOTTOM_DRAWER_HEIGHT,
+        }
+    }
+
+    /// Effective active tab in the collapsible bottom drawer (defaults to `"transfers"`, R3).
+    #[must_use]
+    pub fn bottom_drawer_tab(&self) -> &str {
+        match self.bottom_drawer_tab.as_deref() {
+            Some("forwards") => "forwards",
+            Some("blocks") => "blocks",
+            Some("history") => "history",
+            _ => "transfers",
+        }
+    }
+
+    /// Whether the terminal bottom bar shows the live telemetry status pill (defaults to `true`, R8).
+    #[must_use]
+    pub fn monitor_status_pill(&self) -> bool {
+        self.monitor_status_pill.unwrap_or(true)
+    }
 }
 
 /// A preferences file at a known location.
@@ -715,8 +819,10 @@ mod tests {
             theme: Some("dark".to_owned()),
             language: Some("zh".to_owned()),
             text_size: Some(115),
+            ui_density: Some("compact".to_owned()),
             motion: Some("reduced".to_owned()),
             sidebar_collapsed: Some(true),
+            workbench_left_mode: Some("rail".to_owned()),
             host_layout: Some("list".to_owned()),
             terminal_font_size: Some(15.0),
             terminal_scheme: Some("dark".to_owned()),
@@ -803,6 +909,11 @@ mod tests {
                 )
                 .expect("valid rule"),
             ]),
+            terminal_padding: Some("compact".to_owned()),
+            bottom_drawer_open: Some(true),
+            bottom_drawer_height: Some(280.0),
+            bottom_drawer_tab: Some("forwards".to_owned()),
+            monitor_status_pill: Some(false),
         };
         store.save(&preferences).expect("saves");
         assert_eq!(store.load(), preferences);
@@ -1370,6 +1481,124 @@ mod tests {
             assert_eq!(
                 applied.custom_highlight_rules(),
                 std::slice::from_ref(&rule)
+            );
+        }
+    }
+
+    #[test]
+    fn workbench_density_drawer_and_pill_preferences_default_preserve_legacy_and_classify_correctly()
+     {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.ui_density(), "auto");
+        assert_eq!(defaults.workbench_left_mode(), "expanded");
+        assert_eq!(defaults.terminal_padding(), "regular");
+        assert!(!defaults.bottom_drawer_open());
+        assert!((defaults.bottom_drawer_height() - DEFAULT_BOTTOM_DRAWER_HEIGHT).abs() < 1e-6);
+        assert_eq!(defaults.bottom_drawer_tab(), "transfers");
+        assert!(defaults.monitor_status_pill());
+
+        // Clamping and legacy sidebar_collapsed fallback.
+        let clamped = Preferences {
+            sidebar_collapsed: Some(true),
+            bottom_drawer_height: Some(10.0),
+            ..Preferences::default()
+        };
+        assert_eq!(clamped.workbench_left_mode(), "rail");
+        assert!((clamped.bottom_drawer_height() - MIN_BOTTOM_DRAWER_HEIGHT).abs() < 1e-6);
+
+        let too_tall = Preferences {
+            bottom_drawer_height: Some(9_999.0),
+            ..Preferences::default()
+        };
+        assert!((too_tall.bottom_drawer_height() - MAX_BOTTOM_DRAWER_HEIGHT).abs() < 1e-6);
+
+        // Existing Preferences JSON without the 7 new fields loads cleanly and preserves text_size.
+        let dir = scratch("workbench-legacy");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = PreferencesStore::at(&dir);
+        let legacy =
+            "{\n  \"theme\": \"dark\",\n  \"text_size\": 115,\n  \"sidebar_collapsed\": true\n}";
+        std::fs::write(store.path(), legacy).expect("writes legacy");
+        let (loaded, problem) = store.load_reported();
+        assert_eq!(problem, None);
+        assert_eq!(loaded.text_size, Some(115));
+        assert_eq!(loaded.ui_density, None);
+        assert_eq!(loaded.ui_density(), "auto");
+        assert_eq!(loaded.workbench_left_mode, None);
+        assert_eq!(loaded.workbench_left_mode(), "rail");
+        assert_eq!(loaded.terminal_padding, None);
+        assert_eq!(loaded.terminal_padding(), "regular");
+        assert_eq!(loaded.bottom_drawer_open, None);
+        assert_eq!(loaded.bottom_drawer_height, None);
+        assert_eq!(loaded.bottom_drawer_tab, None);
+        assert_eq!(loaded.monitor_status_pill, None);
+        assert!(loaded.monitor_status_pill());
+        store.save(&loaded).expect("rewrites unchanged");
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("reads"),
+            legacy
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Portable vs device-local classification:
+        // - ui_density and terminal_padding travel in PlatformData (not SharedPreferences).
+        // - workbench_left_mode, bottom_drawer_*, monitor_status_pill stay device-local
+        //   (excluded from both SharedPreferences and PlatformData).
+        let remote = Preferences {
+            theme: Some("dark".to_owned()),
+            text_size: Some(115),
+            ui_density: Some("compact".to_owned()),
+            terminal_padding: Some("relaxed".to_owned()),
+            workbench_left_mode: Some("hidden".to_owned()),
+            bottom_drawer_open: Some(true),
+            bottom_drawer_height: Some(300.0),
+            bottom_drawer_tab: Some("history".to_owned()),
+            monitor_status_pill: Some(false),
+            ..Preferences::default()
+        };
+        let shared = crate::portable::SharedPreferences::from_preferences(&remote);
+        let shared_json = serde_json::to_string(&shared).expect("encodes shared");
+        for field in [
+            "ui_density",
+            "terminal_padding",
+            "workbench_left_mode",
+            "bottom_drawer_open",
+            "bottom_drawer_height",
+            "bottom_drawer_tab",
+            "monitor_status_pill",
+        ] {
+            assert!(
+                !shared_json.contains(field),
+                "{field} leaked into SharedPreferences: {shared_json}"
+            );
+        }
+
+        let platform_state = crate::portable::LocalState {
+            preferences: remote.clone(),
+            ..crate::portable::LocalState::default()
+        };
+        let platform = crate::portable::PlatformData::from_local(
+            &platform_state,
+            crate::portable::Platform::Windows,
+        );
+        assert_eq!(platform.ui_density.as_deref(), Some("compact"));
+        assert_eq!(platform.terminal_padding.as_deref(), Some("relaxed"));
+        let platform_json = serde_json::to_string(&platform).expect("encodes platform");
+        assert!(platform_json.contains("ui_density"), "{platform_json}");
+        assert!(
+            platform_json.contains("terminal_padding"),
+            "{platform_json}"
+        );
+        for device_local in [
+            "workbench_left_mode",
+            "bottom_drawer_open",
+            "bottom_drawer_height",
+            "bottom_drawer_tab",
+            "monitor_status_pill",
+        ] {
+            assert!(
+                !platform_json.contains(device_local),
+                "{device_local} leaked into PlatformData: {platform_json}"
             );
         }
     }

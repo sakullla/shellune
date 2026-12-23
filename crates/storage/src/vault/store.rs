@@ -57,18 +57,26 @@ pub const VAULT_FORMAT: &str = "shellune-vault";
 /// refuses it instead. A vault without any stays at
 /// [`VAULT_BASE_FORMAT_VERSION`], so a machine that never remembered a host
 /// password in the vault can still go back to an older build. Both are read.
-/// Format 4 adds syncable AI provider API keys (`ai_secrets`) in the sealed
-/// body. A vault writes format 4 only when it holds an AI API key record (live
-/// or tombstoned), format 3 when it holds host passwords without AI keys, and
+/// Format 5 adds device-local external MCP client env/header secrets
+/// (`mcp_client_secrets`) in the sealed body. A vault writes format 5 only when
+/// it holds at least one external MCP client secret record, format 4 when it
+/// holds AI API key records without external MCP secrets, format 3 when it
+/// holds host passwords without AI/MCP secrets, and
 /// [`VAULT_BASE_FORMAT_VERSION`] (2) otherwise, preserving backward
-/// compatibility with earlier builds. Formats 2, 3, and 4 are all read.
-pub const VAULT_FORMAT_VERSION: u32 = 4;
+/// compatibility with earlier builds. Formats 2, 3, 4, and 5 are all read.
+pub const VAULT_FORMAT_VERSION: u32 = 5;
 
-/// Format version written for a vault that holds host passwords but no AI API keys.
+/// Format version written for a vault that holds external MCP client secrets.
+pub const VAULT_MCP_CLIENT_SECRET_FORMAT_VERSION: u32 = 5;
+
+/// Format version written for a vault that holds AI provider API keys without external MCP secrets.
+pub const VAULT_AI_SECRET_FORMAT_VERSION: u32 = 4;
+
+/// Format version written for a vault that holds host passwords without AI or external MCP secrets.
 pub const VAULT_HOST_SECRET_FORMAT_VERSION: u32 = 3;
 
 /// The oldest format this build reads, and the one it still writes for a vault
-/// that holds neither host passwords nor AI API keys.
+/// that holds none of host passwords, AI API keys, or external MCP secrets.
 pub const VAULT_BASE_FORMAT_VERSION: u32 = 2;
 
 /// The snapshot reason of a vault save, so the copies are named in the folder
@@ -720,12 +728,15 @@ impl VaultStore {
     }
 }
 
-/// The format a save of `content` writes: 4 when it holds an AI provider API
-/// key record (live or deleted), 3 when it holds a host password record, and 2
-/// otherwise (see [`VAULT_FORMAT_VERSION`]).
+/// The format a save of `content` writes: 5 when it holds an external MCP
+/// client secret record, 4 when it holds an AI provider API key record (live or
+/// deleted), 3 when it holds a host password record, and 2 otherwise (see
+/// [`VAULT_FORMAT_VERSION`]).
 fn format_version_for(content: &VaultContent) -> u32 {
-    if content.has_ai_secret_records() {
-        VAULT_FORMAT_VERSION
+    if content.has_mcp_client_secret_records() {
+        VAULT_MCP_CLIENT_SECRET_FORMAT_VERSION
+    } else if content.has_ai_secret_records() {
+        VAULT_AI_SECRET_FORMAT_VERSION
     } else if content.has_host_secret_records() {
         VAULT_HOST_SECRET_FORMAT_VERSION
     } else {

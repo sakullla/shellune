@@ -2214,4 +2214,50 @@ mod tests {
         assert_eq!(downgraded.shared().forwards().version(), 1);
         assert_eq!(downgraded.shared().forwards().effective_version(), 1);
     }
+
+    #[test]
+    fn platform_ui_density_and_terminal_padding_merge_disjointly_and_conflict_explicitly() {
+        let mut base_state = LocalState::default();
+        base_state.preferences.ui_density = Some("auto".to_owned());
+        base_state.preferences.terminal_padding = Some("regular".to_owned());
+
+        let mut local_state = base_state.clone();
+        local_state.preferences.ui_density = Some("compact".to_owned());
+
+        let mut remote_state = base_state.clone();
+        remote_state.preferences.terminal_padding = Some("relaxed".to_owned());
+
+        let base = document_from_state(base_state.clone());
+        let local = document_from_state(local_state);
+        let remote = document_from_state(remote_state);
+
+        // Disjoint edits to ui_density (local) and terminal_padding (remote) merge cleanly.
+        let merged = merge_documents(&base, &local, &remote, Platform::Linux, &BTreeMap::new())
+            .expect("merges cleanly");
+        assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+        let section = merged
+            .document
+            .expect("document")
+            .platform(Platform::Linux)
+            .expect("linux section");
+        assert_eq!(section.ui_density.as_deref(), Some("compact"));
+        assert_eq!(section.terminal_padding.as_deref(), Some("relaxed"));
+
+        // Conflicting edits to ui_density emit a ThisPlatform conflict.
+        let mut remote_conflict_state = base_state;
+        remote_conflict_state.preferences.ui_density = Some("comfortable".to_owned());
+        let remote_conflict = document_from_state(remote_conflict_state);
+        let open = merge_documents(
+            &base,
+            &local,
+            &remote_conflict,
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("detects conflict");
+        assert!(open.document.is_none());
+        assert_eq!(open.conflicts.len(), 1);
+        assert_eq!(open.conflicts[0].section, ConflictSection::ThisPlatform);
+        assert_eq!(open.conflicts[0].field, "ui_density");
+    }
 }

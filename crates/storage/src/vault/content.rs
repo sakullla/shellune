@@ -24,8 +24,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shellune_core::{
     AiProviderConfig, AiProviderId, AiSecretMeta, AuthMethodKind, ConnectionRecord, CredentialId,
-    CredentialMeta, HostConfig, HostId, HostSecretMeta, KeyId, ManagedKeyMeta, SecretString,
-    VaultCatalog, VaultRecordVersion, VaultTombstone,
+    CredentialMeta, ExternalMcpServerId, HostConfig, HostId, HostSecretMeta, KeyId, ManagedKeyMeta,
+    SecretString, VaultCatalog, VaultRecordVersion, VaultTombstone,
 };
 use zeroize::Zeroize as _;
 use zeroize::Zeroizing;
@@ -183,6 +183,93 @@ pub enum AiSecretState {
     Absent,
 }
 
+/// Device-local encrypted environment variable and HTTP header values for one
+/// external MCP server (R7, Vault format 5).
+///
+/// Every value is stored in a [`SecretString`], zeroized on drop, and omitted
+/// from `Debug` output.
+#[derive(Clone, Debug, Default)]
+pub struct VaultMcpClientSecretRecord {
+    env: BTreeMap<String, SecretString>,
+    headers: BTreeMap<String, SecretString>,
+}
+
+impl VaultMcpClientSecretRecord {
+    /// Creates a secret record with the given env and HTTP header maps.
+    #[must_use]
+    pub fn new(
+        env: BTreeMap<String, SecretString>,
+        headers: BTreeMap<String, SecretString>,
+    ) -> Self {
+        Self { env, headers }
+    }
+
+    /// Encrypted environment variable values, keyed by env var name.
+    #[must_use]
+    pub fn env(&self) -> &BTreeMap<String, SecretString> {
+        &self.env
+    }
+
+    /// Encrypted HTTP header values, keyed by header name.
+    #[must_use]
+    pub fn headers(&self) -> &BTreeMap<String, SecretString> {
+        &self.headers
+    }
+
+    /// Looks up one environment variable secret value.
+    #[must_use]
+    pub fn env_value(&self, key: &str) -> Option<&SecretString> {
+        self.env.get(key)
+    }
+
+    /// Looks up one HTTP header secret value.
+    #[must_use]
+    pub fn header_value(&self, key: &str) -> Option<&SecretString> {
+        self.headers.get(key)
+    }
+
+    /// Sets an environment variable secret value.
+    pub fn set_env(&mut self, key: impl Into<String>, value: SecretString) {
+        self.env.insert(key.into(), value);
+    }
+
+    /// Removes one environment variable secret value, returning whether it existed.
+    pub fn remove_env(&mut self, key: &str) -> bool {
+        self.env.remove(key).is_some()
+    }
+
+    /// Sets an HTTP header secret value.
+    pub fn set_header(&mut self, key: impl Into<String>, value: SecretString) {
+        self.headers.insert(key.into(), value);
+    }
+
+    /// Removes one HTTP header secret value, returning whether it existed.
+    pub fn remove_header(&mut self, key: &str) -> bool {
+        self.headers.remove(key).is_some()
+    }
+
+    /// Whether neither environment variables nor HTTP headers hold any secret values.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.env.is_empty() && self.headers.is_empty()
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.env.len() == other.env.len()
+            && self.headers.len() == other.headers.len()
+            && self
+                .env
+                .iter()
+                .all(|(k, v)| other.env.get(k).is_some_and(|ov| ov.expose() == v.expose()))
+            && self.headers.iter().all(|(k, v)| {
+                other
+                    .headers
+                    .get(k)
+                    .is_some_and(|ov| ov.expose() == v.expose())
+            })
+    }
+}
+
 /// The mirror of one host's vault references.
 ///
 /// This is the vault's copy of what the host book says, taken as a whole
@@ -304,6 +391,7 @@ pub struct VaultContent {
     credentials: BTreeMap<CredentialId, VaultCredentialRecord>,
     host_secrets: BTreeMap<HostId, VaultHostSecretRecord>,
     ai_secrets: BTreeMap<AiProviderId, VaultAiSecretRecord>,
+    mcp_client_secrets: BTreeMap<ExternalMcpServerId, VaultMcpClientSecretRecord>,
     references: Vec<HostReference>,
     trust: HostTrust,
 }
@@ -729,6 +817,92 @@ impl VaultContent {
         !self.ai_secrets.is_empty()
     }
 
+    /// Every device-local external MCP client secret record, ordered by server id.
+    pub fn mcp_client_secret_records(
+        &self,
+    ) -> impl Iterator<Item = (ExternalMcpServerId, &VaultMcpClientSecretRecord)> {
+        self.mcp_client_secrets
+            .iter()
+            .map(|(id, record)| (*id, record))
+    }
+
+    /// The encrypted env/header secret record for external MCP server `server`, if any.
+    #[must_use]
+    pub fn mcp_client_secret(
+        &self,
+        server: ExternalMcpServerId,
+    ) -> Option<&VaultMcpClientSecretRecord> {
+        self.mcp_client_secrets.get(&server)
+    }
+
+    /// Adds an external MCP client secret record as-is (for decoder).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultStoreError::Invalid`] if the vault already holds a record
+    /// for `server`.
+    pub fn insert_mcp_client_secret(
+        &mut self,
+        server: ExternalMcpServerId,
+        record: VaultMcpClientSecretRecord,
+    ) -> Result<(), VaultStoreError> {
+        if self.mcp_client_secrets.contains_key(&server) {
+            return Err(VaultStoreError::Invalid {
+                reason: format!(
+                    "the vault already holds credentials for external MCP server {server}"
+                ),
+            });
+        }
+        if !record.is_empty() {
+            self.mcp_client_secrets.insert(server, record);
+        }
+        Ok(())
+    }
+
+    /// Sets or replaces the encrypted env/header secrets for `server`.
+    /// Passing an empty record removes the entry. Returns whether anything changed.
+    pub fn set_mcp_client_secret(
+        &mut self,
+        server: ExternalMcpServerId,
+        record: VaultMcpClientSecretRecord,
+    ) -> bool {
+        if record.is_empty() {
+            return self.mcp_client_secrets.remove(&server).is_some();
+        }
+        if self
+            .mcp_client_secrets
+            .get(&server)
+            .is_some_and(|existing| existing.matches(&record))
+        {
+            return false;
+        }
+        self.mcp_client_secrets.insert(server, record);
+        true
+    }
+
+    /// Removes all stored secrets for external MCP server `server`.
+    /// Returns whether a record was removed.
+    pub fn remove_mcp_client_secret(&mut self, server: ExternalMcpServerId) -> bool {
+        self.mcp_client_secrets.remove(&server).is_some()
+    }
+
+    /// Removes stored secrets for any external MCP server id not present in `active_servers`.
+    /// Returns how many records were removed.
+    pub fn prune_mcp_client_secrets(&mut self, active_servers: &[ExternalMcpServerId]) -> usize {
+        let wanted: std::collections::BTreeSet<ExternalMcpServerId> =
+            active_servers.iter().copied().collect();
+        let before = self.mcp_client_secrets.len();
+        self.mcp_client_secrets.retain(|id, _| wanted.contains(id));
+        before.saturating_sub(self.mcp_client_secrets.len())
+    }
+
+    /// Whether the vault holds any external MCP client secret records,
+    /// which bumps the vault file format to version 5.
+    #[must_use]
+    pub fn has_mcp_client_secret_records(&self) -> bool {
+        !self.mcp_client_secrets.is_empty()
+    }
+
     /// The reference snapshot the vault holds.
     #[must_use]
     pub fn references(&self) -> &[HostReference] {
@@ -912,6 +1086,30 @@ struct WireBody {
     /// bodies and omitted when empty so format 2/3 bodies remain unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ai_secrets: Vec<WireAiSecret>,
+    /// Device-local external MCP client env/header secrets, added with format 5.
+    /// Absent in older bodies and omitted when empty so format 2/3/4 bodies remain unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mcp_client_secrets: Vec<WireMcpClientSecret>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireMcpClientSecret {
+    server_id: ExternalMcpServerId,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    headers: BTreeMap<String, String>,
+}
+
+impl Drop for WireMcpClientSecret {
+    fn drop(&mut self) {
+        for value in self.env.values_mut() {
+            value.zeroize();
+        }
+        for value in self.headers.values_mut() {
+            value.zeroize();
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1025,6 +1223,24 @@ pub(super) fn encode(content: &VaultContent) -> Result<Zeroizing<Vec<u8>>, Vault
                 },
             })
             .collect(),
+        mcp_client_secrets: content
+            .mcp_client_secrets
+            .iter()
+            .filter(|(_, record)| !record.is_empty())
+            .map(|(server_id, record)| WireMcpClientSecret {
+                server_id: *server_id,
+                env: record
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.expose().to_owned()))
+                    .collect(),
+                headers: record
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.expose().to_owned()))
+                    .collect(),
+            })
+            .collect(),
     };
     let outcome = serde_json::to_vec(&wire);
     for key in &mut wire.keys {
@@ -1092,6 +1308,26 @@ pub(super) fn decode(bytes: &mut [u8]) -> Result<VaultContent, VaultStoreError> 
             let secret = SecretString::new(std::mem::take(&mut ai_secret.secret));
             content
                 .insert_ai_secret(VaultAiSecretRecord::new(ai_secret.meta.clone(), secret))
+                .map_err(|error| match error {
+                    VaultStoreError::Invalid { reason } => corrupt(reason),
+                    other => other,
+                })?;
+        }
+        for mut mcp_secret in wire.mcp_client_secrets {
+            // Moved out, not destructured: `WireMcpClientSecret` wipes on drop.
+            let env = std::mem::take(&mut mcp_secret.env)
+                .into_iter()
+                .map(|(k, v)| (k, SecretString::new(v)))
+                .collect();
+            let headers = std::mem::take(&mut mcp_secret.headers)
+                .into_iter()
+                .map(|(k, v)| (k, SecretString::new(v)))
+                .collect();
+            content
+                .insert_mcp_client_secret(
+                    mcp_secret.server_id,
+                    VaultMcpClientSecretRecord::new(env, headers),
+                )
                 .map_err(|error| match error {
                     VaultStoreError::Invalid { reason } => corrupt(reason),
                     other => other,
@@ -1670,6 +1906,7 @@ mod tests {
         assert!(std::mem::needs_drop::<WireCredential>());
         assert!(std::mem::needs_drop::<WireHostSecret>());
         assert!(std::mem::needs_drop::<WireAiSecret>());
+        assert!(std::mem::needs_drop::<WireMcpClientSecret>());
 
         // Duplicate key id fails mid-decode; the plaintext buffer is wiped and
         // remaining WireKey/WireCredential entries drop cleanly through Drop.

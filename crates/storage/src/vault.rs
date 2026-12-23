@@ -46,7 +46,7 @@ mod store;
 
 pub use content::{
     AiSecretState, HostReference, HostSecretState, VaultAiSecretRecord, VaultContent,
-    VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord,
+    VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultMcpClientSecretRecord,
 };
 pub use crypto::{KeySource, PassphrasePurpose, VaultCipher, WrapRecord};
 pub use local_master::{
@@ -54,6 +54,7 @@ pub use local_master::{
     default_local_master_kdf,
 };
 pub use store::{
-    MigrationReport, UnsealSource, VAULT_BASE_FORMAT_VERSION, VAULT_FILE_NAME, VAULT_FORMAT,
-    VAULT_FORMAT_VERSION, VAULT_HOST_SECRET_FORMAT_VERSION, VaultStore, VaultStoreError,
+    MigrationReport, UnsealSource, VAULT_AI_SECRET_FORMAT_VERSION, VAULT_BASE_FORMAT_VERSION,
+    VAULT_FILE_NAME, VAULT_FORMAT, VAULT_FORMAT_VERSION, VAULT_HOST_SECRET_FORMAT_VERSION,
+    VAULT_MCP_CLIENT_SECRET_FORMAT_VERSION, VaultStore, VaultStoreError,
 };

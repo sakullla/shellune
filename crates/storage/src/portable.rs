@@ -631,6 +631,12 @@ pub struct PlatformData {
     /// Interface text size in percent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_size: Option<u16>,
+    /// Interface density mode (`auto`, `compact`, `regular`, or `comfortable`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_density: Option<String>,
+    /// Terminal inner padding preset (`compact`, `regular`, or `relaxed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_padding: Option<String>,
     /// Whether the sidebar is collapsed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_collapsed: Option<bool>,
@@ -1342,6 +1348,8 @@ impl PlatformData {
         Self {
             keymap: Some(keymap),
             text_size: preferences.text_size,
+            ui_density: preferences.ui_density.clone(),
+            terminal_padding: preferences.terminal_padding.clone(),
             sidebar_collapsed: preferences.sidebar_collapsed,
             hosts,
         }

@@ -1408,6 +1408,20 @@ pub struct ShelluneView {
     compiled_global_highlights: std::sync::Arc<shellune_terminal::CompiledCustomRules>,
     /// Active custom keyword highlight rules manager modal (R5).
     custom_highlights_modal: Option<CustomHighlightsModal>,
+    /// Persisted interface density mode (`auto` | `compact` | `regular` | `comfortable`, R1).
+    ui_density_pref: Option<String>,
+    /// Persisted unified left workbench sidebar mode (`expanded` | `rail` | `hidden`, R2).
+    workbench_left_mode_pref: Option<String>,
+    /// Persisted terminal viewport inner padding preset (`compact` | `regular` | `relaxed`, R4).
+    terminal_padding_pref: Option<String>,
+    /// Persisted open state of the collapsible bottom drawer (R3).
+    bottom_drawer_open_pref: Option<bool>,
+    /// Persisted logical pixel height of the collapsible bottom drawer (R3).
+    bottom_drawer_height_pref: Option<f32>,
+    /// Persisted active tab of the collapsible bottom drawer (R3).
+    bottom_drawer_tab_pref: Option<String>,
+    /// Persisted visibility toggle for the bottom-bar live telemetry status pill (R8).
+    monitor_status_pill_pref: Option<bool>,
     /// The allow and deny list fields of the AI action permissions page (R4).
     tool_policy_fields: tool_policy::ToolPolicyFields,
     /// What clicked local paths would have opened, instead of opening them (R6).
@@ -4433,6 +4447,13 @@ impl ShelluneView {
                 shellune_terminal::CompiledCustomRules::empty(),
             ),
             custom_highlights_modal: None,
+            ui_density_pref: None,
+            workbench_left_mode_pref: None,
+            terminal_padding_pref: None,
+            bottom_drawer_open_pref: None,
+            bottom_drawer_height_pref: None,
+            bottom_drawer_tab_pref: None,
+            monitor_status_pill_pref: None,
             tool_policy_fields,
             #[cfg(test)]
             opened_paths: Vec::new(),
@@ -4985,6 +5006,16 @@ impl ShelluneView {
             .files_dock_width
             .filter(|width| width.is_finite() && *width >= FILES_PANEL_WIDTH);
         self.files_layout_override = saved.files_dual_pane;
+        self.ui_density_pref.clone_from(&saved.ui_density);
+        self.workbench_left_mode_pref
+            .clone_from(&saved.workbench_left_mode);
+        self.terminal_padding_pref
+            .clone_from(&saved.terminal_padding);
+        self.bottom_drawer_open_pref = saved.bottom_drawer_open;
+        self.bottom_drawer_height_pref = saved.bottom_drawer_height;
+        self.bottom_drawer_tab_pref
+            .clone_from(&saved.bottom_drawer_tab);
+        self.monitor_status_pill_pref = saved.monitor_status_pill;
         self.files
             .set_default_show_hidden(saved.local_show_hidden(), saved.remote_show_hidden());
         self.auto_reconnect_pref = saved.auto_reconnect;
@@ -5068,8 +5099,10 @@ impl ShelluneView {
             theme,
             language,
             text_size,
+            ui_density,
             motion,
             sidebar_collapsed,
+            workbench_left_mode,
             host_layout,
             terminal_font_size,
             terminal_scheme,
@@ -5123,6 +5156,11 @@ impl ShelluneView {
             history_suggest_min_len,
             history_suggest_max_len,
             custom_highlight_rules,
+            terminal_padding,
+            bottom_drawer_open,
+            bottom_drawer_height,
+            bottom_drawer_tab,
+            monitor_status_pill,
         } = prefs;
         let expected_theme = match self.theme_choice {
             theme::ThemeChoice::System => "system",
@@ -5166,8 +5204,10 @@ impl ShelluneView {
         theme.as_deref() == Some(expected_theme)
             && language.as_deref() == Some(expected_language)
             && *text_size == Some(zoom_percent(self.workspace.zoom()))
+            && *ui_density == self.ui_density_pref
             && motion.as_deref() == Some(expected_motion)
             && *sidebar_collapsed == self.home_sidebar_fold
+            && *workbench_left_mode == self.workbench_left_mode_pref
             && host_layout.as_deref() == expected_host_layout
             && *terminal_font_size == Some(self.workspace.local_font_size())
             && terminal_scheme.as_deref() == Some(self.terminal_scheme.id())
@@ -5222,6 +5262,11 @@ impl ShelluneView {
             && *custom_highlight_rules
                 == (!self.custom_highlight_rules.is_empty())
                     .then(|| self.custom_highlight_rules.clone())
+            && *terminal_padding == self.terminal_padding_pref
+            && *bottom_drawer_open == self.bottom_drawer_open_pref
+            && *bottom_drawer_height == self.bottom_drawer_height_pref
+            && *bottom_drawer_tab == self.bottom_drawer_tab_pref
+            && *monitor_status_pill == self.monitor_status_pill_pref
     }
 
     /// The preferences as they stand now.
@@ -5245,6 +5290,7 @@ impl ShelluneView {
                 .to_owned(),
             ),
             text_size: Some(zoom_percent(self.workspace.zoom())),
+            ui_density: self.ui_density_pref.clone(),
             motion: Some(
                 if self.workspace.motion().allows_animation() {
                     "full"
@@ -5254,6 +5300,7 @@ impl ShelluneView {
                 .to_owned(),
             ),
             sidebar_collapsed: self.home_sidebar_fold,
+            workbench_left_mode: self.workbench_left_mode_pref.clone(),
             // Cards are the default, so only the dense rows are written down.
             host_layout: (self.host_layout == home::HostLayout::List).then(|| "list".to_owned()),
             terminal_font_size: Some(self.workspace.local_font_size()),
@@ -5357,6 +5404,11 @@ impl ShelluneView {
             history_suggest_max_len: self.history_suggest_max_len,
             custom_highlight_rules: (!self.custom_highlight_rules.is_empty())
                 .then(|| self.custom_highlight_rules.clone()),
+            terminal_padding: self.terminal_padding_pref.clone(),
+            bottom_drawer_open: self.bottom_drawer_open_pref,
+            bottom_drawer_height: self.bottom_drawer_height_pref,
+            bottom_drawer_tab: self.bottom_drawer_tab_pref.clone(),
+            monitor_status_pill: self.monitor_status_pill_pref,
         }
     }
 

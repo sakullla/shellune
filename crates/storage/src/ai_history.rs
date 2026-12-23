@@ -52,6 +52,15 @@ pub const MAX_AI_TOOL_STATUS_CHARS: usize = 64;
 /// Maximum characters for a stored redacted tool input or result summary.
 pub const MAX_AI_TOOL_SUMMARY_CHARS: usize = 2_000;
 
+/// Maximum number of tracked steps in one stored AI execution plan (R6).
+pub const MAX_AI_PLAN_STEPS: usize = 32;
+
+/// Maximum characters for a stored execution plan or step title (R6).
+pub const MAX_AI_PLAN_TITLE_CHARS: usize = 160;
+
+/// Maximum characters for a stored execution plan step summary (R6).
+pub const MAX_AI_PLAN_SUMMARY_CHARS: usize = 512;
+
 const AUTO_TITLE_MAX_CHARS: usize = 60;
 
 const LABEL: &str = "AI conversation history";
@@ -144,6 +153,37 @@ fn normalize_tool_record(mut record: AiStoredToolRecord) -> Option<AiStoredToolR
     Some(record)
 }
 
+fn normalize_plan_step(mut step: AiPlanStep) -> Option<AiPlanStep> {
+    step.call_id = step
+        .call_id
+        .map(|value| sanitize_single_line(&value, MAX_AI_TOOL_LABEL_CHARS))
+        .filter(|value| !value.is_empty());
+    step.tool_name = sanitize_single_line(&step.tool_name, MAX_AI_TOOL_LABEL_CHARS);
+    step.title = sanitize_single_line(&step.title, MAX_AI_PLAN_TITLE_CHARS);
+    if step.tool_name.is_empty() || step.title.is_empty() {
+        return None;
+    }
+    step.summary = step
+        .summary
+        .map(|value| clamp_chars(&value, MAX_AI_PLAN_SUMMARY_CHARS))
+        .filter(|value| !value.is_empty());
+    Some(step)
+}
+
+fn normalize_execution_plan(mut plan: AiExecutionPlan) -> Option<AiExecutionPlan> {
+    plan.title = plan
+        .title
+        .map(|value| sanitize_single_line(&value, MAX_AI_PLAN_TITLE_CHARS))
+        .filter(|value| !value.is_empty());
+    plan.steps = plan
+        .steps
+        .into_iter()
+        .filter_map(normalize_plan_step)
+        .take(MAX_AI_PLAN_STEPS)
+        .collect();
+    (!plan.steps.is_empty()).then_some(plan)
+}
+
 fn normalize_message(mut message: AiHistoryMessage) -> AiHistoryMessage {
     if message.content.chars().count() > MAX_AI_MESSAGE_CHARS {
         message.content = message.content.chars().take(MAX_AI_MESSAGE_CHARS).collect();
@@ -178,6 +218,7 @@ fn normalize_message(mut message: AiHistoryMessage) -> AiHistoryMessage {
             .take(MAX_AI_TOOL_RECORDS)
             .collect();
     }
+    message.plan = message.plan.and_then(normalize_execution_plan);
     message
 }
 
@@ -233,6 +274,61 @@ pub struct AiStoredToolRecord {
     pub duration_ms: Option<u64>,
 }
 
+/// Lifecycle state of one step inside a stored multi-step AI execution plan (R6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiPlanStepStatus {
+    /// Queued and not yet started.
+    #[default]
+    Pending,
+    /// Currently executing.
+    Running,
+    /// Waiting for explicit user approval.
+    AwaitingApproval,
+    /// Finished successfully.
+    Completed,
+    /// Explicitly denied by the user or policy.
+    Denied,
+    /// Failed during validation or execution.
+    Failed,
+    /// Not executed because remaining steps were cancelled or an earlier step aborted.
+    Skipped,
+}
+
+/// One tracked step inside a stored multi-step AI execution plan (R6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiPlanStep {
+    /// Optional tool call identifier correlating this step with an assistant tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// Invoked tool name for this step.
+    pub tool_name: String,
+    /// Short single-line summary of the step's intent.
+    pub title: String,
+    /// Current or final step lifecycle state.
+    #[serde(default)]
+    pub status: AiPlanStepStatus,
+    /// Optional bounded redacted outcome or failure summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Collapsible multi-step execution plan recorded alongside an assistant reply (R6).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiExecutionPlan {
+    /// Optional short heading summarizing the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Ordered execution steps.
+    #[serde(default)]
+    pub steps: Vec<AiPlanStep>,
+    /// Whether the user cancelled remaining unexecuted steps.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancelled_remaining: bool,
+}
+
 /// One persisted message inside a local AI conversation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -268,6 +364,9 @@ pub struct AiHistoryMessage {
     /// Bounded reasoning/thinking text captured for this assistant reply, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Optional structured multi-step execution plan recorded for this assistant reply (R6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<AiExecutionPlan>,
 }
 
 impl AiHistoryMessage {
@@ -286,6 +385,7 @@ impl AiHistoryMessage {
             usage: None,
             tool_records: Vec::new(),
             thinking: None,
+            plan: None,
         }
     }
 
@@ -362,6 +462,13 @@ impl AiHistoryMessage {
         } else {
             self.thinking = Some(trimmed.to_owned());
         }
+        self
+    }
+
+    /// Attaches a structured multi-step execution plan to this assistant reply (R6).
+    #[must_use]
+    pub fn with_plan(mut self, plan: AiExecutionPlan) -> Self {
+        self.plan = normalize_execution_plan(plan);
         self
     }
 }
@@ -1001,6 +1108,61 @@ impl AiHistoryBook {
                         ));
                     }
                 }
+                if let Some(plan) = message.plan.as_ref() {
+                    if let Some(title) = plan.title.as_deref()
+                        && (title.chars().any(char::is_control)
+                            || title.chars().count() > MAX_AI_PLAN_TITLE_CHARS)
+                    {
+                        return Err(format!(
+                            "an execution plan in AI conversation \"{}\" has an unusable title",
+                            conv.id
+                        ));
+                    }
+                    if plan.steps.len() > MAX_AI_PLAN_STEPS {
+                        return Err(format!(
+                            "an execution plan in AI conversation \"{}\" has {} steps, exceeding {MAX_AI_PLAN_STEPS}",
+                            conv.id,
+                            plan.steps.len()
+                        ));
+                    }
+                    for step in &plan.steps {
+                        if let Some(call_id) = step.call_id.as_deref()
+                            && (call_id.chars().any(char::is_control)
+                                || call_id.chars().count() > MAX_AI_TOOL_LABEL_CHARS)
+                        {
+                            return Err(format!(
+                                "an execution plan step in AI conversation \"{}\" has an unusable call_id",
+                                conv.id
+                            ));
+                        }
+                        if step.tool_name.trim().is_empty()
+                            || step.tool_name.chars().any(char::is_control)
+                            || step.tool_name.chars().count() > MAX_AI_TOOL_LABEL_CHARS
+                        {
+                            return Err(format!(
+                                "an execution plan step in AI conversation \"{}\" has an unusable tool_name",
+                                conv.id
+                            ));
+                        }
+                        if step.title.trim().is_empty()
+                            || step.title.chars().any(char::is_control)
+                            || step.title.chars().count() > MAX_AI_PLAN_TITLE_CHARS
+                        {
+                            return Err(format!(
+                                "an execution plan step in AI conversation \"{}\" has an unusable title",
+                                conv.id
+                            ));
+                        }
+                        if let Some(summary) = step.summary.as_deref()
+                            && summary.chars().count() > MAX_AI_PLAN_SUMMARY_CHARS
+                        {
+                            return Err(format!(
+                                "an execution plan step in AI conversation \"{}\" exceeds summary limit",
+                                conv.id
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1480,5 +1642,90 @@ mod tests {
         );
         let c3 = book.get("conv-retry").expect("c3");
         assert_eq!(c3.messages[1].id, Some(2));
+    }
+
+    #[test]
+    fn execution_plan_persists_with_backward_compatibility_for_existing_history() {
+        let dir = scratch("execution-plan");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = AiHistoryStore::at(&dir);
+
+        // Existing ai_history.json without `plan` loads cleanly and stays unchanged on re-encode.
+        let legacy = r#"{
+  "version": 1,
+  "conversations": [
+    {
+      "id": "global",
+      "updated_unix": 100,
+      "messages": [
+        {
+          "role": "user",
+          "content": "check nginx",
+          "created_unix": 99
+        },
+        {
+          "role": "assistant",
+          "content": "nginx is healthy",
+          "created_unix": 100
+        }
+      ]
+    }
+  ]
+}"#;
+        std::fs::write(store.path(), legacy).expect("write legacy");
+        let mut book = store.load().expect("legacy loads");
+        assert_eq!(book.get("global").expect("conv").messages[1].plan, None);
+        let legacy_json = serde_json::to_string(&book).expect("encodes");
+        assert!(!legacy_json.contains("\"plan\""), "{legacy_json}");
+
+        // Messages with structured execution plans round-trip cleanly.
+        let plan = AiExecutionPlan {
+            title: Some("Diagnose high CPU".to_owned()),
+            steps: vec![
+                AiPlanStep {
+                    call_id: Some("call_1".to_owned()),
+                    tool_name: "read_monitor_metrics".to_owned(),
+                    title: "Inspect CPU and memory snapshot".to_owned(),
+                    status: AiPlanStepStatus::Completed,
+                    summary: Some("CPU 94%, Mem 68%".to_owned()),
+                },
+                AiPlanStep {
+                    call_id: Some("call_2".to_owned()),
+                    tool_name: "list_monitor_processes".to_owned(),
+                    title: "List top CPU processes".to_owned(),
+                    status: AiPlanStepStatus::Completed,
+                    summary: Some("java (pid 1421) at 89%".to_owned()),
+                },
+                AiPlanStep {
+                    call_id: Some("call_3".to_owned()),
+                    tool_name: "execute_terminal_command".to_owned(),
+                    title: "Capture thread dump".to_owned(),
+                    status: AiPlanStepStatus::Skipped,
+                    summary: Some("Cancelled by user".to_owned()),
+                },
+            ],
+            cancelled_remaining: true,
+        };
+        book.push_message(
+            "global",
+            None,
+            AiHistoryMessage::assistant("Done inspecting CPU.", 200, false).with_plan(plan.clone()),
+        );
+        store.save(&book).expect("saves with plan");
+        let loaded = store.load().expect("reloads with plan");
+        let saved_plan = loaded
+            .get("global")
+            .expect("conv")
+            .messages
+            .last()
+            .expect("last msg")
+            .plan
+            .as_ref()
+            .expect("plan persisted");
+        assert_eq!(saved_plan, &plan);
+        assert!(saved_plan.cancelled_remaining);
+        assert_eq!(saved_plan.steps[2].status, AiPlanStepStatus::Skipped);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

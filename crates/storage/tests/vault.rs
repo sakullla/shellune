@@ -1062,7 +1062,9 @@ fn host_passwords_round_trip_and_make_the_file_format_three() {
         u64::from(shellune_storage::VAULT_HOST_SECRET_FORMAT_VERSION)
     );
     assert_eq!(shellune_storage::VAULT_HOST_SECRET_FORMAT_VERSION, 3);
-    assert_eq!(VAULT_FORMAT_VERSION, 4);
+    assert_eq!(shellune_storage::VAULT_AI_SECRET_FORMAT_VERSION, 4);
+    assert_eq!(shellune_storage::VAULT_MCP_CLIENT_SECRET_FORMAT_VERSION, 5);
+    assert_eq!(VAULT_FORMAT_VERSION, 5);
     let text = file_text(&store);
     assert!(!text.contains("db-password"), "no password in the clear");
 
@@ -1437,7 +1439,10 @@ fn ai_api_keys_bump_vault_to_v4_only_when_present_and_support_tombstones_and_pru
             &secrets,
         )
         .expect("v4 save");
-    assert_eq!(file_version(&store), u64::from(VAULT_FORMAT_VERSION));
+    assert_eq!(
+        file_version(&store),
+        u64::from(shellune_storage::VAULT_AI_SECRET_FORMAT_VERSION)
+    );
     assert_eq!(file_version(&store), 4);
     let raw = file_text(&store);
     assert!(!raw.contains("sk-test-openai-secret"), "never plaintext");
@@ -1487,6 +1492,144 @@ fn ai_api_keys_bump_vault_to_v4_only_when_present_and_support_tombstones_and_pru
             .ai_secret(provider_a.id())
             .map(SecretString::expose),
         Some("sk-test-openai-secret")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn external_mcp_client_secrets_use_dynamic_v5_only_when_non_empty() {
+    use shellune_core::{AiProviderId, ExternalMcpServerId};
+    use shellune_storage::{
+        VAULT_AI_SECRET_FORMAT_VERSION, VAULT_HOST_SECRET_FORMAT_VERSION,
+        VAULT_MCP_CLIENT_SECRET_FORMAT_VERSION, VaultMcpClientSecretRecord,
+    };
+
+    let root = scratch("mcp-client-secrets-v5");
+    let store = VaultStore::at(&root);
+    let secrets = MemorySecrets::new();
+
+    // Empty vault stays v2.
+    let mut vault = VaultContent::new();
+    store
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("v2 save");
+    assert_eq!(file_version(&store), u64::from(VAULT_BASE_FORMAT_VERSION));
+
+    // Host secret -> v3.
+    vault.set_host_secret(HostId::new(), SecretString::new("host-pw"), "device-a");
+    store
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("v3 save");
+    assert_eq!(
+        file_version(&store),
+        u64::from(VAULT_HOST_SECRET_FORMAT_VERSION)
+    );
+
+    // AI secret -> v4.
+    vault.set_ai_secret(
+        AiProviderId::new(),
+        SecretString::new("sk-ai-key"),
+        "device-a",
+    );
+    store
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("v4 save");
+    assert_eq!(
+        file_version(&store),
+        u64::from(VAULT_AI_SECRET_FORMAT_VERSION)
+    );
+
+    // Adding an external MCP server secret bumps vault to v5.
+    let server_a = ExternalMcpServerId::new();
+    let server_b = ExternalMcpServerId::new();
+    let mut rec_a = VaultMcpClientSecretRecord::default();
+    rec_a.set_env("GITHUB_TOKEN", SecretString::new("ghp_super_secret_value"));
+    rec_a.set_header(
+        "Authorization",
+        SecretString::new("Bearer mcp-header-secret"),
+    );
+    assert!(vault.set_mcp_client_secret(server_a, rec_a.clone()));
+    assert!(
+        !vault.set_mcp_client_secret(server_a, rec_a),
+        "identical secret record is a no-op"
+    );
+
+    let mut rec_b = VaultMcpClientSecretRecord::default();
+    rec_b.set_env("API_KEY", SecretString::new("orphan-mcp-key"));
+    assert!(vault.set_mcp_client_secret(server_b, rec_b));
+
+    store
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("v5 save");
+    assert_eq!(
+        file_version(&store),
+        u64::from(VAULT_MCP_CLIENT_SECRET_FORMAT_VERSION)
+    );
+    assert_eq!(file_version(&store), 5);
+    let raw = file_text(&store);
+    assert!(!raw.contains("ghp_super_secret_value"), "never plaintext");
+    assert!(!raw.contains("mcp-header-secret"), "never plaintext");
+    assert!(!raw.contains("orphan-mcp-key"), "never plaintext");
+
+    let mut opened = store
+        .open(&UnsealSource::LocalMachine, &secrets)
+        .expect("v5 opens");
+    let loaded_a = opened
+        .mcp_client_secret(server_a)
+        .expect("server_a present");
+    assert_eq!(
+        loaded_a.env_value("GITHUB_TOKEN").map(SecretString::expose),
+        Some("ghp_super_secret_value")
+    );
+    assert_eq!(
+        loaded_a
+            .header_value("Authorization")
+            .map(SecretString::expose),
+        Some("Bearer mcp-header-secret")
+    );
+
+    // Pruning drops removed servers; removing the last one drops the envelope back to v4.
+    assert_eq!(opened.prune_mcp_client_secrets(&[server_a]), 1);
+    assert!(opened.mcp_client_secret(server_b).is_none());
+    assert!(opened.remove_mcp_client_secret(server_a));
+    assert!(!opened.has_mcp_client_secret_records());
+
+    store
+        .save(
+            &opened,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("reverts cleanly to v4 when mcp_client_secrets is empty");
+    assert_eq!(
+        file_version(&store),
+        u64::from(VAULT_AI_SECRET_FORMAT_VERSION)
     );
     let _ = std::fs::remove_dir_all(&root);
 }

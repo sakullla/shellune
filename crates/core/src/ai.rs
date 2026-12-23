@@ -38,6 +38,12 @@ pub const MAX_AI_TEMPERATURE: f32 = 2.0;
 /// Maximum allowed output budget (`max_output_limit`) for a provider.
 pub const MAX_AI_OUTPUT_LIMIT: u32 = 1_000_000;
 
+/// Default estimated context window size (in tokens) when a model family is unknown.
+pub const DEFAULT_AI_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+
+/// Maximum allowed explicit context window size (`context_window_tokens`) for a provider.
+pub const MAX_AI_CONTEXT_WINDOW_TOKENS: u64 = 10_000_000;
+
 /// Maximum length of a global or per-host system prompt, in characters.
 pub const MAX_AI_SYSTEM_PROMPT_CHARS: usize = 8_000;
 
@@ -471,6 +477,95 @@ pub fn check_output_limit(limit: u32) -> Result<(), AiBookProblem> {
     Ok(())
 }
 
+/// Why an AI provider's explicit `context_window_tokens` setting could not be updated.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AiContextWindowProblem {
+    /// Context window size is zero or exceeds [`MAX_AI_CONTEXT_WINDOW_TOKENS`].
+    #[error("the AI context window must be between 1 and {max} tokens")]
+    OutOfRange {
+        /// The upper bound that applies.
+        max: u64,
+    },
+    /// The referenced provider does not exist in the book.
+    #[error("the AI provider {id} is not configured")]
+    UnknownProvider {
+        /// The missing identifier.
+        id: AiProviderId,
+    },
+}
+
+/// Checks an optional context window capacity (`1..=MAX_AI_CONTEXT_WINDOW_TOKENS`).
+///
+/// # Errors
+///
+/// Returns [`AiContextWindowProblem::OutOfRange`] when zero or above
+/// [`MAX_AI_CONTEXT_WINDOW_TOKENS`].
+pub fn check_context_window_tokens(tokens: u64) -> Result<(), AiContextWindowProblem> {
+    if tokens == 0 || tokens > MAX_AI_CONTEXT_WINDOW_TOKENS {
+        return Err(AiContextWindowProblem::OutOfRange {
+            max: MAX_AI_CONTEXT_WINDOW_TOKENS,
+        });
+    }
+    Ok(())
+}
+
+/// Estimates a default context window capacity (in tokens) from a model identifier
+/// and wire protocol when no explicit `context_window_tokens` override is configured.
+#[must_use]
+pub fn estimated_context_window_tokens(model: &str, protocol: AiProtocol) -> u64 {
+    let trimmed = model.trim().to_ascii_lowercase();
+    let base = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    if base.starts_with("claude-") {
+        return 200_000;
+    }
+    if base.starts_with("gemini-1.5") || base.starts_with("gemini-2") {
+        return 1_000_000;
+    }
+    if base.starts_with("gpt-4.1") {
+        return 1_047_576;
+    }
+    if base.starts_with("gpt-5") {
+        return 400_000;
+    }
+    if base.starts_with("o1") || base.starts_with("o3") || base.starts_with("o4") {
+        return 200_000;
+    }
+    if base.starts_with("gpt-4o")
+        || base.starts_with("gpt-4-turbo")
+        || base.starts_with("gpt-4-0125")
+        || base.starts_with("gpt-4-1106")
+    {
+        return 128_000;
+    }
+    if base == "gpt-4" || base.starts_with("gpt-4-0613") {
+        return 8_192;
+    }
+    if base.starts_with("gpt-3.5") {
+        return 16_385;
+    }
+    if base.starts_with("deepseek") || base.starts_with("qwen") {
+        return 128_000;
+    }
+    if base.starts_with("llama-3.1")
+        || base.starts_with("llama-3.2")
+        || base.starts_with("llama-3.3")
+        || base.starts_with("llama3.1")
+        || base.starts_with("llama3.2")
+        || base.starts_with("llama3.3")
+    {
+        return 128_000;
+    }
+    if base.starts_with("llama-3") || base.starts_with("llama3") {
+        return 8_192;
+    }
+    match protocol {
+        AiProtocol::Anthropic => 200_000,
+        AiProtocol::OpenAiCompatible | AiProtocol::OpenAiResponses => {
+            DEFAULT_AI_CONTEXT_WINDOW_TOKENS
+        }
+    }
+}
+
 /// Checks a global or host-specific system prompt length.
 ///
 /// # Errors
@@ -573,6 +668,8 @@ pub struct AiProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_output_limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_window_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<AiReasoningEffort>,
     #[serde(default, skip_serializing_if = "is_false")]
     allow_insecure_http: bool,
@@ -610,6 +707,7 @@ impl AiProviderConfig {
             models: Vec::new(),
             temperature: None,
             max_output_limit: None,
+            context_window_tokens: None,
             reasoning_effort: None,
             allow_insecure_http,
             has_api_key,
@@ -680,6 +778,37 @@ impl AiProviderConfig {
     #[must_use]
     pub fn max_output_limit(&self) -> Option<u32> {
         self.max_output_limit
+    }
+
+    /// Optional explicit context window capacity in tokens (`1..=MAX_AI_CONTEXT_WINDOW_TOKENS`).
+    #[must_use]
+    pub fn context_window_tokens(&self) -> Option<u64> {
+        self.context_window_tokens
+    }
+
+    /// Effective context window capacity in tokens for `model` (or this provider's
+    /// default model), falling back to [`estimated_context_window_tokens`] when unset.
+    #[must_use]
+    pub fn effective_context_window_tokens(&self, model: Option<&str>) -> u64 {
+        self.context_window_tokens.unwrap_or_else(|| {
+            estimated_context_window_tokens(model.unwrap_or(&self.model), self.protocol)
+        })
+    }
+
+    /// Updates the optional context window capacity override (`1..=MAX_AI_CONTEXT_WINDOW_TOKENS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiContextWindowProblem::OutOfRange`] when zero or above the maximum.
+    pub fn set_context_window_tokens(
+        &mut self,
+        tokens: Option<u64>,
+    ) -> Result<(), AiContextWindowProblem> {
+        if let Some(tokens) = tokens {
+            check_context_window_tokens(tokens)?;
+        }
+        self.context_window_tokens = tokens;
+        Ok(())
     }
 
     /// Optional reasoning effort hint for reasoning-capable models.
@@ -989,6 +1118,27 @@ impl AiProviderBook {
         Ok(())
     }
 
+    /// Updates the optional context window size override (`context_window_tokens`)
+    /// for an existing provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiContextWindowProblem`] if `id` is missing or `context_window_tokens` is out of range.
+    pub fn set_provider_context_window(
+        &mut self,
+        id: AiProviderId,
+        context_window_tokens: Option<u64>,
+    ) -> Result<(), AiContextWindowProblem> {
+        if let Some(tokens) = context_window_tokens {
+            check_context_window_tokens(tokens)?;
+        }
+        let Some(provider) = self.providers.iter_mut().find(|provider| provider.id == id) else {
+            return Err(AiContextWindowProblem::UnknownProvider { id });
+        };
+        provider.context_window_tokens = context_window_tokens;
+        Ok(())
+    }
+
     /// Global operational system rule applied across AI conversations, if configured.
     #[must_use]
     pub fn global_system_prompt(&self) -> Option<&str> {
@@ -1215,6 +1365,11 @@ impl AiProviderBook {
             provider.validate_options().map_err(|problem| {
                 format!("the AI provider {} is not valid: {problem}", provider.id)
             })?;
+            if let Some(tokens) = provider.context_window_tokens {
+                check_context_window_tokens(tokens).map_err(|problem| {
+                    format!("the AI provider {} is not valid: {problem}", provider.id)
+                })?;
+            }
             if !seen.insert(provider.id) {
                 return Err(format!(
                     "two AI providers share the id {}; the file was not loaded",
@@ -1582,6 +1737,97 @@ mod tests {
         assert_eq!(
             decoded.host_system_prompt(host_id),
             Some("Production DB: read-only checks first.")
+        );
+    }
+
+    #[test]
+    fn context_window_tokens_is_optional_validated_and_estimates_known_models() {
+        let mut book = AiProviderBook::new();
+        let openai = book
+            .create(
+                "OpenAI",
+                AiProtocol::OpenAiCompatible,
+                "https://api.openai.com/v1",
+                "gpt-4o",
+                false,
+                true,
+            )
+            .expect("created");
+        let anthropic = book
+            .create(
+                "Anthropic",
+                AiProtocol::Anthropic,
+                "https://api.anthropic.com",
+                "claude-sonnet-4-20250514",
+                false,
+                true,
+            )
+            .expect("created");
+
+        // Unset by default and omitted from serialized JSON.
+        assert_eq!(
+            book.get(openai).expect("exists").context_window_tokens(),
+            None
+        );
+        assert_eq!(
+            book.get(openai)
+                .expect("exists")
+                .effective_context_window_tokens(None),
+            128_000
+        );
+        assert_eq!(
+            book.get(openai)
+                .expect("exists")
+                .effective_context_window_tokens(Some("gpt-4.1")),
+            1_047_576
+        );
+        assert_eq!(
+            book.get(anthropic)
+                .expect("exists")
+                .effective_context_window_tokens(None),
+            200_000
+        );
+        assert_eq!(
+            estimated_context_window_tokens("google/gemini-2.5-pro", AiProtocol::OpenAiCompatible),
+            1_000_000
+        );
+        let default_json = serde_json::to_string(&book).expect("encodes");
+        assert!(
+            !default_json.contains("context_window_tokens"),
+            "{default_json}"
+        );
+
+        // Explicit override persists and wins over model estimation.
+        book.set_provider_context_window(openai, Some(256_000))
+            .expect("sets context window");
+        assert_eq!(
+            book.get(openai).expect("exists").context_window_tokens(),
+            Some(256_000)
+        );
+        assert_eq!(
+            book.get(openai)
+                .expect("exists")
+                .effective_context_window_tokens(Some("gpt-4.1")),
+            256_000
+        );
+        let json = serde_json::to_string(&book).expect("encodes");
+        assert!(json.contains("\"context_window_tokens\":256000"), "{json}");
+        let decoded: AiProviderBook = serde_json::from_str(&json).expect("decodes");
+        assert_eq!(decoded, book);
+        assert_eq!(decoded.validate(), Ok(()));
+
+        // Zero and over-max values are rejected.
+        assert_eq!(
+            book.set_provider_context_window(openai, Some(0)),
+            Err(AiContextWindowProblem::OutOfRange {
+                max: MAX_AI_CONTEXT_WINDOW_TOKENS
+            })
+        );
+        assert_eq!(
+            book.set_provider_context_window(openai, Some(MAX_AI_CONTEXT_WINDOW_TOKENS + 1)),
+            Err(AiContextWindowProblem::OutOfRange {
+                max: MAX_AI_CONTEXT_WINDOW_TOKENS
+            })
         );
     }
 }
