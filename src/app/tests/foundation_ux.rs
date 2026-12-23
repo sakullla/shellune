@@ -1278,3 +1278,113 @@ async fn layout_templates_share_the_hosts_more_menu_at_large_text(app_cx: &mut T
         close_test_windows(app_cx);
     }
 }
+
+/// Holds `text` in the function that measures it, as a text element holds its shaped lines.
+struct Measured(Option<std::rc::Rc<()>>);
+
+impl IntoElement for Measured {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for Measured {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        _cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        let text = self.0.take();
+        let measure = move |_, _, _: &mut Window, _: &mut gpui::App| {
+            assert!(text.is_some());
+            size(px(10.0), px(10.0))
+        };
+        (
+            window.request_measured_layout(gpui::Style::default(), measure),
+            (),
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<Pixels>,
+        _state: &mut (),
+        _window: &mut Window,
+        _cx: &mut gpui::App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<Pixels>,
+        _state: &mut (),
+        _prepaint: &mut (),
+        _window: &mut Window,
+        _cx: &mut gpui::App,
+    ) {
+    }
+}
+
+struct MeasuredPage(Vec<std::rc::Rc<()>>);
+
+impl Render for MeasuredPage {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::div().children(self.0.iter().cloned().map(|text| Measured(Some(text))))
+    }
+}
+
+/// R6: what a frame measured with is let go once the frame is over, not when a later frame
+/// happens to have as many texts (the "Layout measure functions" patch of the vendored
+/// GPUI, `vendor/README.md`).
+#[gpui::test]
+fn a_frame_keeps_no_text_it_measured(cx: &mut TestAppContext) {
+    let texts: Vec<_> = (0..100).map(|_| std::rc::Rc::new(())).collect();
+    let shown = texts.clone();
+    let (page, cx) = cx.add_window_view(|_window, _cx| MeasuredPage(shown));
+    cx.run_until_parked();
+    let held = |texts: &[std::rc::Rc<()>]| {
+        texts
+            .iter()
+            .map(|text| std::rc::Rc::strong_count(text) - 1)
+            .sum::<usize>()
+    };
+    assert_eq!(held(&texts), 100, "only the page itself holds its texts");
+
+    // Drawn again and again, they are still measured each time.
+    for _ in 0..3 {
+        cx.update(|window, _app| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(held(&texts), 100);
+    }
+    cx.update(|_window, app| {
+        page.update(app, |page, cx| {
+            page.0.truncate(1);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        held(&texts),
+        1,
+        "a shorter page leaves nothing of the longer one"
+    );
+}

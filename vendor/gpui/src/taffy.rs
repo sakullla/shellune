@@ -25,10 +25,13 @@ type NodeMeasureFn = StackSafe<
 >;
 
 struct NodeContext {
-    measure: NodeMeasureFn,
+    /// `None` once the frame that measured with it is over.
+    measure: Option<NodeMeasureFn>,
 }
 pub struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
+    /// The nodes of this frame that hold a measure function.
+    measured_nodes: Vec<NodeId>,
     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
     computed_layouts: FxHashSet<LayoutId>,
 }
@@ -41,12 +44,21 @@ impl TaffyLayoutEngine {
         taffy.enable_rounding();
         TaffyLayoutEngine {
             taffy,
+            measured_nodes: Vec::new(),
             absolute_layout_bounds: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
         }
     }
 
     pub fn clear(&mut self) {
+        // `TaffyTree::clear` forgets the nodes but keeps their contexts until a later
+        // node takes the same slot. A measure function owns shaped text, so the text of
+        // a long page would stay for as long as shorter ones are drawn.
+        for node in self.measured_nodes.drain(..) {
+            if let Some(context) = self.taffy.get_node_context_mut(node) {
+                context.measure = None;
+            }
+        }
         self.taffy.clear();
         self.absolute_layout_bounds.clear();
         self.computed_layouts.clear();
@@ -90,15 +102,17 @@ impl TaffyLayoutEngine {
     ) -> LayoutId {
         let taffy_style = style.to_taffy(rem_size, scale_factor);
 
-        self.taffy
+        let node = self
+            .taffy
             .new_leaf_with_context(
                 taffy_style,
                 NodeContext {
-                    measure: StackSafe::new(Box::new(measure)),
+                    measure: Some(StackSafe::new(Box::new(measure))),
                 },
             )
-            .expect(EXPECT_MESSAGE)
-            .into()
+            .expect(EXPECT_MESSAGE);
+        self.measured_nodes.push(node);
+        node.into()
     }
 
     // Used to understand performance
@@ -201,7 +215,9 @@ impl TaffyLayoutEngine {
                 id.into(),
                 available_space.into(),
                 |known_dimensions, available_space, _id, node_context, _style| {
-                    let Some(node_context) = node_context else {
+                    let Some(measure) =
+                        node_context.and_then(|context| context.measure.as_mut())
+                    else {
                         return taffy::geometry::Size::default();
                     };
 
@@ -224,7 +240,7 @@ impl TaffyLayoutEngine {
                     );
 
                     let a: Size<Pixels> =
-                        (node_context.measure)(known_dimensions, available_space, window, cx);
+                        measure(known_dimensions, available_space, window, cx);
                     size(a.width.0 * scale_factor, a.height.0 * scale_factor).into()
                 },
             )

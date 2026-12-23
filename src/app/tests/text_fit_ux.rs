@@ -336,6 +336,49 @@ fn the_ai_cards_and_menus_are_whole_in_the_least_panel(cx: &mut TestAppContext) 
     cut.none();
 }
 
+/// Beside a terminal without a saved host, the attach menu's host row says in the row why
+/// it cannot be taken, whole at every size.
+#[gpui::test]
+fn the_attach_menu_says_why_the_host_row_is_off(cx: &mut TestAppContext) {
+    let dir = TempDir::new("text-fit-attach-host");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::LocalShells);
+    cx.update(|window, app| {
+        app.bind_keys(key_bindings(Platform::current()));
+        view.update(app, |view, cx| {
+            view.attach_capture_session(LocalShell::new("sh", "sh"), b"", Some(window), cx);
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let mut cut = Cut::default();
+    for size in matrix() {
+        for panel in PANEL_WIDTHS {
+            let what = format!("{size:?} panel {panel}");
+            let label = arrange(cx, &view, size, panel).label_size();
+            let strings = copy::ai_for(size.1);
+            click(cx, "ai.attach.trigger");
+            redraw(cx);
+            let reason = format!("{} · {}", strings.attach_menu_host, strings.no_host_toast);
+            cut.whole(cx, "ai.attach.host.label", &reason, label, &what);
+            // The rows a terminal is enough for are still offered.
+            assert!(cx.debug_bounds("ai.attach.selection.detail").is_some());
+            assert!(cx.debug_bounds("ai.attach.host.detail").is_none());
+            click(cx, "ai.attach.host");
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+                0,
+                "{what}: the row cannot be taken"
+            );
+            press_key(cx, "escape");
+            redraw(cx);
+        }
+    }
+    cut.none();
+}
+
 /// In a pane of a split in the smallest window the bar still names the session's kind:
 /// its other controls give way first, to the session's menu.
 #[gpui::test]

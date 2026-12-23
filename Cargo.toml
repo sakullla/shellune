@@ -202,5 +202,9 @@ gpui = { path = "vendor/gpui" }
 # unnamespaced names; see vendor/README.md.
 ssh-key = { path = "vendor/ssh-key" }
 
+# Scrollback lines do not keep memory for the blank cells at their end; see
+# vendor/README.md.
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
+
 [profile.release]
 strip = "symbols"

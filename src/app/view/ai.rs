@@ -10150,7 +10150,16 @@ impl ShelluneView {
             AiAttachAction::Disabled
         });
 
-        let mut host_item = PickerItem::new("ai.attach.host", strings.attach_menu_host)
+        // A terminal without a saved host is this row's own reason, so the row says it, on
+        // a second line where it has to; without a terminal the row under the group says
+        // it for all three.
+        let hostless = has_active_terminal && !has_active_host;
+        let host_label = if hostless {
+            format!("{} · {}", strings.attach_menu_host, strings.no_host_toast)
+        } else {
+            strings.attach_menu_host.to_owned()
+        };
+        let mut host_item = PickerItem::new("ai.attach.host", host_label)
             .group(strings.attach_group_terminal)
             .icon(Icon::Server)
             .enabled(has_active_host);
@@ -10159,7 +10168,7 @@ impl ShelluneView {
         } else if !has_active_terminal {
             host_item.tooltip(strings.attach_requires_terminal)
         } else {
-            host_item.tooltip(strings.no_host_toast)
+            host_item.wrapping()
         };
         items.push(host_item);
         actions.push(if has_active_host {

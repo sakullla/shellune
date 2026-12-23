@@ -2133,3 +2133,137 @@ async fn window_search_layout_and_repeated_matches_follow_the_selected_result(
         assert!(!cx.update(|_, app| pane.read(app).window_search_active()));
     }
 }
+
+/// Lets the clock pass in steps, as the blink's timer sees it pass.
+fn let_blinks_pass(cx: &mut VisualTestContext, time: std::time::Duration) {
+    let step = std::time::Duration::from_millis(100);
+    let mut passed = std::time::Duration::ZERO;
+    while passed < time {
+        cx.executor().advance_clock(step);
+        cx.run_until_parked();
+        passed += step;
+    }
+}
+
+/// Output through the path a live session's output takes.
+fn feed_live(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>, bytes: &[u8]) {
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.feed_live_for_test(bytes, cx)));
+    cx.run_until_parked();
+}
+
+/// Whether the cursor of `pane` goes dark and lights again within two seconds.
+fn cursor_blinks(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>) -> bool {
+    let mut seen = [false; 2];
+    for _ in 0..20 {
+        let_blinks_pass(cx, std::time::Duration::from_millis(100));
+        let (_, dark) = cx.update(|_window, app| pane.read(app).cursor_blink_for_test());
+        seen[usize::from(dark)] = true;
+    }
+    seen == [true, true]
+}
+
+/// Asserts the cursor of `pane` is lit, has no timer, and asks for no frame in a minute.
+fn assert_cursor_rests(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>, why: &str) {
+    let frames = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = frames.clone();
+    let _watch = cx.update(|_window, app| {
+        app.observe(pane, move |_pane, _app| counted.set(counted.get() + 1))
+    });
+    for _ in 0..60 {
+        assert_eq!(
+            cx.update(|_window, app| pane.read(app).cursor_blink_for_test()),
+            (false, false),
+            "{why}: the cursor is lit and no timer runs"
+        );
+        let_blinks_pass(cx, std::time::Duration::from_secs(1));
+    }
+    assert_eq!(frames.get(), 0, "{why}: a resting cursor redraws nothing");
+}
+
+/// R6: a blinking cursor redraws the window twice a second for ever. It rests, lit,
+/// once nothing happens or the window is behind another one, and any use wakes it.
+#[gpui::test]
+async fn the_cursor_rests_when_nothing_happens_and_blinks_again_on_use(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    // Terminals without a process: a real shell may print at any time.
+    let tabs = cx.update(|window, app| {
+        window.activate_window();
+        view.update(app, |view, cx| {
+            [(); 2].map(|()| view.attach_local_session_for_test(b"$ ", Some(window), cx))
+        })
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(tabs[1]).cloned())
+        .expect("the terminal on screen");
+    let idle = std::time::Duration::from_secs(17);
+
+    feed_live(cx, &pane, b"$ ");
+    assert!(cursor_blinks(cx, &pane), "a terminal in use blinks");
+    let_blinks_pass(cx, idle);
+    assert_cursor_rests(cx, &pane, "idle");
+
+    // Output, a key and a composition each wake it at once.
+    feed_live(cx, &pane, b"more\r\n$ ");
+    assert!(cursor_blinks(cx, &pane), "output wakes the cursor");
+    let_blinks_pass(cx, idle);
+    assert_cursor_rests(cx, &pane, "idle after output");
+    press_key(cx, "a");
+    assert!(cursor_blinks(cx, &pane), "a key wakes the cursor");
+
+    // Steady use keeps it blinking past the idle time.
+    for _ in 0..4 {
+        let_blinks_pass(cx, std::time::Duration::from_secs(6));
+        feed_live(cx, &pane, b".");
+    }
+    assert!(
+        cursor_blinks(cx, &pane),
+        "a terminal in use goes on blinking"
+    );
+
+    // Behind another window it stops without waiting, and comes back with the window.
+    cx.deactivate_window();
+    redraw(cx);
+    let_blinks_pass(cx, std::time::Duration::from_secs(1));
+    assert_cursor_rests(cx, &pane, "behind another window");
+    feed_live(cx, &pane, b"while away\r\n");
+    let_blinks_pass(cx, std::time::Duration::from_secs(1));
+    assert_cursor_rests(cx, &pane, "output behind another window");
+    cx.update(|window, _app| window.activate_window());
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cursor_blinks(cx, &pane), "the window coming back wakes it");
+
+    // Leaving the tab ends its blink; coming back to a rested one starts it.
+    let_blinks_pass(cx, idle);
+    assert_cursor_rests(cx, &pane, "idle before changing tabs");
+    click(cx, "session.tab.0");
+    redraw(cx);
+    let other = cx
+        .update(|_window, app| view.read(app).pane_of(tabs[0]).cloned())
+        .expect("the first terminal");
+    assert!(cursor_blinks(cx, &other), "the tab that came up blinks");
+    assert_cursor_rests(cx, &pane, "in a tab that is not shown");
+    click(cx, "session.tab.1");
+    redraw(cx);
+    assert!(cursor_blinks(cx, &pane), "coming back to the tab wakes it");
+    let_blinks_pass(cx, std::time::Duration::from_secs(1));
+    assert_cursor_rests(cx, &other, "the tab that was left");
+
+    // The user's setting still decides whether it blinks at all.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_terminal_cursor_blink(false, cx));
+    });
+    cx.run_until_parked();
+    let_blinks_pass(cx, std::time::Duration::from_secs(1));
+    feed_live(cx, &pane, b"x");
+    assert_cursor_rests(cx, &pane, "blinking switched off");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_terminal_cursor_blink(true, cx));
+    });
+    cx.run_until_parked();
+    assert!(cursor_blinks(cx, &pane), "blinking switched on again");
+}

@@ -2006,22 +2006,42 @@ impl gpui::EventEmitter<PaneRequest> for TerminalPane {}
 /// How long the cursor stays lit, and then dark, in one blink.
 const CURSOR_BLINK: Duration = Duration::from_millis(530);
 
+/// How long the cursor goes on blinking after the last input or output.
+const CURSOR_REST: Duration = Duration::from_secs(15);
+
 /// The focused cursor's blink.
 ///
 /// A blinking cursor is how a terminal says "the keys land here" at a glance among
 /// several panes and windows. It blinks only while the pane holds the keyboard, stays
 /// lit while the user types or the program writes - a cursor that vanishes mid-word
 /// is hard to follow - and does not blink at all under reduced motion.
+///
+/// Every half blink redraws the window, and drawing is what keeps the graphics driver's
+/// memory in use. So the cursor also rests, lit and without a timer, while the window
+/// is behind another one and after [`CURSOR_REST`] without input or output (R6).
 #[derive(Default)]
 struct CursorBlink {
     /// Whether the cursor is in the dark half of its blink.
     dark: bool,
     /// Whether the timer that drives the blink is running.
     running: bool,
-    /// Whether the pane held the keyboard when it was last drawn.
-    focused: bool,
+    /// Whether the pane holds the keyboard of a window that is in front.
+    live: bool,
     /// Until when the cursor stays lit after a key or new output.
     lit_until: Option<std::time::Instant>,
+    /// When the pane last had input or output, or came back to the keyboard.
+    used_at: Option<std::time::Instant>,
+    /// Tells the blink when the keyboard comes to this pane and leaves it, and the
+    /// window that was asked: a tab moved to another window asks that one.
+    watch: Option<(gpui::WindowId, [gpui::Subscription; 2])>,
+}
+
+impl CursorBlink {
+    /// Whether nothing has happened here for long enough to stop blinking.
+    fn resting(&self, now: std::time::Instant) -> bool {
+        self.used_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= CURSOR_REST)
+    }
 }
 
 /// The background notices one terminal produced, without a trace of its text (R7).
@@ -5540,9 +5560,8 @@ impl TerminalPane {
                 shape: config.cursor_shape,
                 blinking: config.cursor_blink,
             });
-        if !config.cursor_blink {
-            self.cursor_blink.dark = false;
-        }
+        // Switching the blink on shows it at once; switching it off leaves the cursor lit.
+        self.wake_cursor(cx);
         self.core
             .set_shown_palette(shown_palette_for_scheme(config.scheme, window_appearance));
         self.style_config = config;
@@ -6232,7 +6251,7 @@ impl TerminalPane {
                         continue;
                     }
                     output_bytes += bytes.len();
-                    self.wake_cursor();
+                    self.wake_cursor(cx);
                     self.record_output(&bytes);
                     let effects = self.core.feed(&bytes);
                     if !bytes.is_empty()
@@ -6388,6 +6407,7 @@ impl TerminalPane {
         if bytes.is_empty() {
             return;
         }
+        self.wake_cursor(cx);
         let was_alternate = self.alternate_screen();
         self.record_output(bytes);
         let effects = self.core.feed(bytes);
@@ -7320,13 +7340,14 @@ impl TerminalPane {
         // the user has the line now: typing over it could run half their input
         // (R1).
         self.skip_remote_bootstrap(cx);
-        self.wake_cursor();
+        self.wake_cursor(cx);
         self.reveal_input(cx);
         self.write_user(bytes, cx)
     }
 
     /// Sends what a key press means, or scrolls for the view-only combinations.
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.wake_cursor(cx);
         // An open menu owns the keyboard (ADR-5): the arrows walk its cursor,
         // Home/End jump, Enter or Space activate the row once, Escape closes the
         // menu, and nothing - not even an unhandled key - is written to the shell
@@ -11786,6 +11807,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus);
+        self.wake_cursor(cx);
         // A click in the grid dismisses the inline command card (R3).
         self.close_inline_ai(None, cx);
         self.search_focused = false;
@@ -13985,18 +14007,17 @@ impl TerminalPane {
         )
     }
 
-    /// One row of the grid, drawn in three layers, every piece at its own column:
-    /// the backgrounds, the cursor, then the text and the drawn shapes on top.
-    ///
-    /// Positions come from the column, never from the width of the glyphs drawn
-    /// before: a character from a fallback face (a frame line, an icon, a CJK
-    /// character) is drawn in its cell and cannot push the rest of the row off its
-    /// columns.
     /// Lights the cursor and keeps it lit for one blink: it was just typed at or
-    /// written past.
-    fn wake_cursor(&mut self) {
+    /// written past. A resting cursor starts to blink again.
+    fn wake_cursor(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
         self.cursor_blink.dark = false;
-        self.cursor_blink.lit_until = Some(std::time::Instant::now() + CURSOR_BLINK);
+        self.cursor_blink.lit_until = Some(now + CURSOR_BLINK);
+        self.cursor_blink.used_at = Some(now);
+        if !self.cursor_blink.running {
+            // The next frame starts the timer, if the pane has the keyboard.
+            cx.notify();
+        }
     }
 
     fn cursor_should_blink(&self) -> bool {
@@ -14005,15 +14026,41 @@ impl TerminalPane {
             && theme::motion_allowed()
     }
 
-    /// Starts the blink while the pane holds the keyboard; the timer stops on its own
-    /// once the pane loses it or cursor blinking is turned off.
-    fn drive_cursor_blink(&mut self, focused: bool, cx: &mut Context<Self>) {
-        self.cursor_blink.focused = focused;
-        if !focused || !self.cursor_should_blink() {
+    /// Follows the keyboard into and out of this pane.
+    ///
+    /// A pane in a tab that is not shown is not drawn, so its own frames cannot tell
+    /// that the keyboard left. GPUI also reports the window going behind another one
+    /// and coming back this way.
+    fn watch_cursor_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        if matches!(&self.cursor_blink.watch, Some((watched, _)) if *watched == id) {
+            return;
+        }
+        let focus = self.focus.clone();
+        let came = cx.on_focus(&focus, window, |pane, _window, cx| pane.wake_cursor(cx));
+        let left = cx.on_blur(&focus, window, |pane, _window, _cx| {
+            pane.cursor_blink.live = false;
+            pane.cursor_blink.dark = false;
+        });
+        self.cursor_blink.watch = Some((id, [came, left]));
+    }
+
+    /// Starts the blink while the pane holds the keyboard of the window in front. The
+    /// timer stops on its own once that ends, blinking is turned off, or nothing has
+    /// happened for [`CURSOR_REST`]; the cursor is then lit and nothing wakes for it.
+    fn drive_cursor_blink(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_cursor_focus(window, cx);
+        let now = cx.background_executor().now();
+        let live = focused && window.is_window_active();
+        if live && !self.cursor_blink.live {
+            self.cursor_blink.used_at = Some(now);
+        }
+        self.cursor_blink.live = live;
+        if !live || !self.cursor_should_blink() {
             self.cursor_blink.dark = false;
             return;
         }
-        if self.cursor_blink.running {
+        if self.cursor_blink.running || self.cursor_blink.resting(now) {
             return;
         }
         self.cursor_blink.running = true;
@@ -14022,18 +14069,23 @@ impl TerminalPane {
                 cx.background_executor().timer(CURSOR_BLINK).await;
                 let keep = pane
                     .update(cx, |pane, cx| {
-                        if !pane.cursor_blink.focused || !pane.cursor_should_blink() {
+                        let now = cx.background_executor().now();
+                        if !pane.cursor_blink.live
+                            || !pane.cursor_should_blink()
+                            || pane.cursor_blink.resting(now)
+                        {
                             pane.cursor_blink.running = false;
-                            pane.cursor_blink.dark = false;
-                            cx.notify();
+                            if std::mem::take(&mut pane.cursor_blink.dark) {
+                                cx.notify();
+                            }
                             return false;
                         }
-                        let held = pane
-                            .cursor_blink
-                            .lit_until
-                            .is_some_and(|until| std::time::Instant::now() < until);
-                        pane.cursor_blink.dark = !held && !pane.cursor_blink.dark;
-                        cx.notify();
+                        let held = pane.cursor_blink.lit_until.is_some_and(|until| now < until);
+                        let dark = !held && !pane.cursor_blink.dark;
+                        if pane.cursor_blink.dark != dark {
+                            pane.cursor_blink.dark = dark;
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -14045,6 +14097,19 @@ impl TerminalPane {
         .detach();
     }
 
+    /// Whether the blink's timer is running, and whether the cursor is dark now.
+    #[cfg(test)]
+    pub fn cursor_blink_for_test(&self) -> (bool, bool) {
+        (self.cursor_blink.running, self.cursor_blink.dark)
+    }
+
+    /// One row of the grid, drawn in three layers, every piece at its own column:
+    /// the backgrounds, the cursor, then the text and the drawn shapes on top.
+    ///
+    /// Positions come from the column, never from the width of the glyphs drawn
+    /// before: a character from a fallback face (a frame line, an icon, a CJK
+    /// character) is drawn in its cell and cannot push the rest of the row off its
+    /// columns.
     fn row(
         &self,
         index: usize,
@@ -17085,6 +17150,7 @@ impl TerminalPane {
                 }),
             )
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
+                this.wake_cursor(cx);
                 this.on_scroll(event, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -18272,7 +18338,7 @@ impl Render for TerminalPane {
             self.refresh_hovered_link();
         }
         let focused = self.focus.is_focused(window);
-        self.drive_cursor_blink(focused, cx);
+        self.drive_cursor_blink(focused, window, cx);
 
         let focus_mode = self.focus_mode.get();
         if focus_mode {
@@ -18841,6 +18907,7 @@ impl EntityInputHandler for TerminalPane {
         {
             self.reveal_input(cx);
         }
+        self.wake_cursor(cx);
         // Composition is shown next to the caret but nothing is sent until the
         // input method commits, which is what makes Chinese input usable.
         self.marked = if new_text.is_empty() {

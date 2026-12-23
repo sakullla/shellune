@@ -1553,7 +1553,6 @@ pub struct TerminalCore {
     scrollback: usize,
     /// Default cursor style applied when the program has not overridden it.
     default_cursor_style: CursorStyle,
-    row_addresses: Vec<usize>,
     /// The default palette exactly as this pane shows it, for colour queries.
     ///
     /// The window may draw the grid in another palette than the one cells are
@@ -1582,9 +1581,8 @@ pub struct TerminalCore {
     /// out: the line's start does not move when its first rows leave, so an
     /// anchor on its rows still names it by that start.
     top_start: i64,
-    /// Whether each row of the [`Self::row_addresses`] snapshot wrapped into the
-    /// next, so the rows that rotate out still say whether the new oldest row
-    /// continues them.
+    /// Whether each row a slice can rotate out wrapped into the next, so the rows
+    /// that rotate out still say whether the new oldest row continues them.
     row_wraps: Vec<bool>,
     /// The epoch new anchors are taken in: bumped by each such resize and clear.
     anchor_epoch: u64,
@@ -1644,7 +1642,6 @@ impl TerminalCore {
             last_history: 0,
             scrollback,
             default_cursor_style,
-            row_addresses: Vec::new(),
             shown: ShownPalette::default(),
             long_command: None,
             images: Vec::new(),
@@ -1698,8 +1695,7 @@ impl TerminalCore {
         let mut wraps = Vec::new();
         if !on_alt && before_history > scrollback {
             let dropped = before_history - scrollback;
-            let mut rows = Vec::new();
-            self.line_addrs(dropped, &mut rows, &mut wraps);
+            self.line_wraps(dropped, &mut wraps);
         }
         self.scrollback = scrollback;
         self.term.set_options(self.current_config());
@@ -2570,18 +2566,19 @@ impl TerminalCore {
         let (mut count, mut cells) = (0usize, 0usize);
         for line in top..=bottom {
             let row = &grid[Line(line)];
-            for cell in row {
+            // `for_each` takes the cells a scrollback row left out in one go.
+            row.into_iter().for_each(|cell| {
                 if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
-                    continue;
+                    return;
                 }
                 count += 1;
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     cells = count;
-                    continue;
+                    return;
                 }
                 if cell.c == ' ' || cell.c == '\0' {
                     spaces += 1;
-                    continue;
+                    return;
                 }
                 cells = count;
                 for _ in 0..spaces {
@@ -2590,7 +2587,7 @@ impl TerminalCore {
                 spaces = 0;
                 blank = false;
                 hash = (hash ^ u64::from(u32::from(cell.c))).wrapping_mul(FNV_PRIME);
-            }
+            });
             if line < bottom && row[last].flags.contains(Flags::WRAPLINE) {
                 continue;
             }
@@ -2815,7 +2812,6 @@ impl TerminalCore {
         self.completion_echo = CompletionEcho::Ready;
         self.lines_dropped = 0;
         self.last_history = 0;
-        self.row_addresses.clear();
         // Earlier anchors named rows that are gone; they are no longer carried.
         self.tracked = LineTable::default();
         self.top_start = 0;
@@ -3207,96 +3203,96 @@ impl TerminalCore {
         let mut ink = RowHighlighter::default();
         let mut current_row = 0;
 
-        for indexed in content.display_iter {
-            let point = indexed.point;
-            let cell = indexed.cell;
-            let Some(viewport) = point_to_viewport(display_offset, point) else {
-                continue;
-            };
-            if viewport.line >= rows.len() {
-                continue;
-            }
-            if highlight && viewport.line != current_row {
-                ink.finish(
-                    &mut rows[current_row],
-                    builtin,
-                    global_custom,
-                    session_custom,
-                    user,
-                );
-                current_row = viewport.line;
-            }
-            let row = &mut rows[viewport.line];
-            // A wide character already covers the next column, so its spacer is
-            // not drawn: drawing it would push the rest of the row one cell right.
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
+        // Row by row: looking every cell up in the grid takes longer, most of all for
+        // the blank cells a scrollback row does not hold.
+        let grid = self.term.grid();
+        for viewport in 0..rows.len().min(grid.screen_lines()) {
+            let line = viewport_to_point(display_offset, Point::new(viewport, Column(0))).line;
+            for (column, cell) in grid[line].into_iter().enumerate() {
+                let point = Point::new(line, Column(column));
+                if highlight && viewport != current_row {
+                    ink.finish(
+                        &mut rows[current_row],
+                        builtin,
+                        global_custom,
+                        session_custom,
+                        user,
+                    );
+                    current_row = viewport;
+                }
+                let row = &mut rows[viewport];
+                // A wide character already covers the next column, so its spacer is
+                // not drawn: drawing it would push the rest of the row one cell right.
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
 
-            if let Some(link) = cell.hyperlink() {
-                let width = if cell.flags.contains(Flags::WIDE_CHAR) {
-                    2
+                if let Some(link) = cell.hyperlink() {
+                    let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                        2
+                    } else {
+                        1
+                    };
+                    push_link_span(&mut row.links, point.column.0, width, &link);
+                }
+
+                let hidden = cell.flags.contains(Flags::HIDDEN);
+                if highlight {
+                    let is_plain = matches!(
+                        cell.fg,
+                        alacritty_terminal::vte::ansi::Color::Named(NamedColor::Foreground)
+                    ) && !cell.flags.contains(Flags::INVERSE);
+                    ink.plain.push(is_plain);
+                    ink.has_plain |= is_plain;
+                    if !hidden && ((cell.c != ' ' && cell.c != '\t') || cell.zerowidth().is_some())
+                    {
+                        ink.text_cells = row.cells.len() + 1;
+                    }
+                }
+                let mut foreground = palette::resolve(cell.fg, content.colors);
+                let mut background = palette::resolve(cell.bg, content.colors);
+                if cell.flags.contains(Flags::INVERSE) {
+                    std::mem::swap(&mut foreground, &mut background);
+                }
+
+                let text = if hidden {
+                    SmolStr::new_inline(" ")
                 } else {
-                    1
+                    // A tab is the marker the grid keeps for the stop it covers: the
+                    // cells after it are already blank, so it is drawn as the blank it
+                    // stands for. Drawn as a tab, its width is not a cell's — a tab
+                    // inside a run of text is not one advance wide — and every column
+                    // after it in the line drifts. "ls" pads its columns with tabs.
+                    let base = if cell.c == '\t' { ' ' } else { cell.c };
+                    match cell.zerowidth() {
+                        Some(marks) => std::iter::once(base).chain(marks.iter().copied()).collect(),
+                        None => SmolStr::new_inline(base.encode_utf8(&mut [0; 4])),
+                    }
                 };
-                push_link_span(&mut row.links, point.column.0, width, &link);
-            }
 
-            let hidden = cell.flags.contains(Flags::HIDDEN);
-            if highlight {
-                let is_plain = matches!(
-                    cell.fg,
-                    alacritty_terminal::vte::ansi::Color::Named(NamedColor::Foreground)
-                ) && !cell.flags.contains(Flags::INVERSE);
-                ink.plain.push(is_plain);
-                ink.has_plain |= is_plain;
-                if !hidden && ((cell.c != ' ' && cell.c != '\t') || cell.zerowidth().is_some()) {
-                    ink.text_cells = row.cells.len() + 1;
-                }
+                row.cells.push(RenderedCell {
+                    text,
+                    foreground,
+                    background,
+                    attributes: CellAttributes {
+                        bold: cell.flags.contains(Flags::BOLD),
+                        dim: cell.flags.contains(Flags::DIM),
+                        italic: cell.flags.contains(Flags::ITALIC),
+                        underline: cell.flags.contains(Flags::UNDERLINE),
+                        strikethrough: cell.flags.contains(Flags::STRIKEOUT),
+                    },
+                    width: if cell.flags.contains(Flags::WIDE_CHAR) {
+                        2
+                    } else {
+                        1
+                    },
+                    selected: selection.is_some_and(|range| {
+                        range.contains(point)
+                            || (cell.flags.contains(Flags::WIDE_CHAR)
+                                && range.contains(Point::new(point.line, point.column + 1)))
+                    }),
+                });
             }
-            let mut foreground = palette::resolve(cell.fg, content.colors);
-            let mut background = palette::resolve(cell.bg, content.colors);
-            if cell.flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut foreground, &mut background);
-            }
-
-            let text = if hidden {
-                SmolStr::new_inline(" ")
-            } else {
-                // A tab is the marker the grid keeps for the stop it covers: the
-                // cells after it are already blank, so it is drawn as the blank it
-                // stands for. Drawn as a tab, its width is not a cell's — a tab
-                // inside a run of text is not one advance wide — and every column
-                // after it in the line drifts. "ls" pads its columns with tabs.
-                let base = if cell.c == '\t' { ' ' } else { cell.c };
-                match cell.zerowidth() {
-                    Some(marks) => std::iter::once(base).chain(marks.iter().copied()).collect(),
-                    None => SmolStr::new_inline(base.encode_utf8(&mut [0; 4])),
-                }
-            };
-
-            row.cells.push(RenderedCell {
-                text,
-                foreground,
-                background,
-                attributes: CellAttributes {
-                    bold: cell.flags.contains(Flags::BOLD),
-                    dim: cell.flags.contains(Flags::DIM),
-                    italic: cell.flags.contains(Flags::ITALIC),
-                    underline: cell.flags.contains(Flags::UNDERLINE),
-                    strikethrough: cell.flags.contains(Flags::STRIKEOUT),
-                },
-                width: if cell.flags.contains(Flags::WIDE_CHAR) {
-                    2
-                } else {
-                    1
-                },
-                selected: selection.is_some_and(|range| {
-                    range.contains(point)
-                        || (cell.flags.contains(Flags::WIDE_CHAR)
-                            && range.contains(Point::new(point.line, point.column + 1)))
-                }),
-            });
         }
 
         if highlight {
@@ -4485,13 +4481,12 @@ impl TerminalCore {
         let n = n.clamp(1, bytes.len());
         let before_history = self.history();
         let before_alt = self.on_alternate_screen();
-        let mut rows = std::mem::take(&mut self.row_addresses);
         let mut wraps = std::mem::take(&mut self.row_wraps);
-        self.line_addrs(depth, &mut rows, &mut wraps);
+        self.line_wraps(depth, &mut wraps);
+        let scrolled_out = self.term.grid().lines_scrolled_out();
         self.advance_parser(&bytes[..n]);
         *bytes = &bytes[n..];
         if self.on_alternate_screen() || self.on_alternate_screen() != before_alt {
-            self.row_addresses = rows;
             self.row_wraps = wraps;
             if !self.on_alternate_screen() {
                 self.note_history();
@@ -4502,14 +4497,16 @@ impl TerminalCore {
         let dropped = if history < before_history {
             before_history - history
         } else if before_history == self.scrollback || history == self.scrollback {
-            self.dropped_in_rotation(&rows)
+            // Growing into free history drops nothing; a full ring counts each row
+            // that rotates out.
+            let out = self.term.grid().lines_scrolled_out() - scrolled_out;
+            usize::try_from(out).unwrap_or(usize::MAX)
         } else {
             0
         };
         self.note_top(dropped, &wraps);
         self.lines_dropped += dropped as i64;
         self.last_history = history;
-        self.row_addresses = rows;
         self.row_wraps = wraps;
     }
 
@@ -4535,45 +4532,19 @@ impl TerminalCore {
         }
     }
 
-    /// Addresses of the rows a scroll of at most `depth` can move onto the top,
-    /// and whether each wraps into the next.
-    fn line_addrs(&self, depth: usize, addresses: &mut Vec<usize>, wraps: &mut Vec<bool>) {
-        addresses.clear();
+    /// Whether each of the rows a scroll of at most `depth` can move out of the top
+    /// wraps into the next.
+    fn line_wraps(&self, depth: usize, wraps: &mut Vec<bool>) {
         wraps.clear();
         let top = -i32::try_from(self.history()).unwrap_or(i32::MAX);
         let bottom = self.term.grid().bottommost_line().0;
         let depth = i32::try_from(depth).unwrap_or(i32::MAX);
         let end = top.saturating_add(depth).min(bottom);
-        if end < top {
-            return;
-        }
         let grid = self.term.grid();
-        let last = grid.last_column();
-        // A row's cells, not the row itself: the grid keeps its rows in a vector
-        // that a resize can rebuild, so the next scroll may move every row value
-        // while each row's cell buffer stays where it was.
-        addresses.extend(
-            (top..=end).map(|line| std::ptr::from_ref(&grid[Line(line)][Column(0)]).addr()),
-        );
-        wraps
-            .extend((top..=end).map(|line| grid[Line(line)][last].flags.contains(Flags::WRAPLINE)));
-    }
-
-    /// How many rows rotated off the top, from a [`Self::line_addrs`] snapshot.
-    ///
-    /// Growing into free history leaves the old top row as the new top, so this
-    /// is zero. A full ring (or a scroll that also crosses the limit) puts an
-    /// older row there; its index in the snapshot is the number of rows that left.
-    fn dropped_in_rotation(&self, before: &[usize]) -> usize {
-        if before.is_empty() {
-            return 0;
-        }
-        let top = -i32::try_from(self.history()).unwrap_or(i32::MAX);
-        let addr = std::ptr::from_ref(&self.term.grid()[Line(top)][Column(0)]).addr();
-        before
-            .iter()
-            .position(|candidate| *candidate == addr)
-            .unwrap_or(before.len())
+        wraps.extend((top..=end).map(|line| {
+            let last = grid[Line(line)].last();
+            last.is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+        }));
     }
 
     fn note_history(&mut self) {

@@ -21,6 +21,7 @@ re-run the check each one names before accepting the upgrade.
 | Cursor readback for tests | `src/window.rs` | `Window::cursor_style_for_test` (test-support only) reads the cursor the drawn frame asks for under the mouse, since test windows are never hovered and never set the platform cursor. Check: the terminal pointer tests in `src/app/tests.rs` |
 | Window button visibility | `src/platform.rs`, `src/window.rs`, `src/platform/mac/window.rs` | `Window::set_window_buttons_hidden` hides or shows the macOS traffic lights so focus mode can give the session the top of the window; a no-op elsewhere. Check: enter and leave focus mode on macOS, the buttons disappear and return |
 | Path textures on demand | `src/platform/mac/metal_renderer.rs` | a macOS window holds the two window-sized path textures only while it draws paths. Check: the extracted module tests under "Path textures on demand" |
+| Layout measure functions | `src/taffy.rs` | the text a frame was laid out with is freed with the frame. Check: `cargo test -p shellune --bin shellune a_frame_keeps_no_text_it_measured` |
 
 ### Frame readback
 
@@ -246,6 +247,77 @@ once with `MTL_DEBUG_LAYER=1`: Metal's validation stops the process if a memoryl
 texture is loaded, stored or read. A memoryless pass also fails if its geometry overflows
 the GPU's tile buffer; 8.5 million vertices in one pass still drew the same picture on
 Apple silicon, and the monitor uses about a thousand.
+
+### Layout measure functions
+
+Every text of a frame gives the layout tree a function that measures it and owns its
+shaped lines. The window clears the tree after each frame, but `TaffyTree::clear` of taffy
+0.9.0 forgets the nodes and not the context stored for them. The released GPUI therefore kept the
+functions until a later frame had a measured node with the same number: after a long AI
+conversation was closed, its shaped code blocks stayed in memory for as long as shorter
+pages were drawn.
+
+- `src/taffy.rs`: `TaffyLayoutEngine` lists the nodes it gave a measure function, and
+  `clear` drops those functions before it clears the tree. The slots themselves are kept
+  for the next frame, as before.
+
+Not changed: how anything is measured or laid out, and when the tree is cleared. The same
+functions were dropped before, one frame or many frames later. Drop the patch once taffy
+clears its contexts itself. Check after re-applying:
+`cargo test -p shellune --bin shellune a_frame_keeps_no_text_it_measured`, which fails
+without it.
+
+## `alacritty_terminal` 0.26.0
+
+This copy is the released 0.26.0 crate without its `tests` directory (46 MB of
+recordings), its `Cargo.lock` and the `[[test]]` entry that names the recordings. The root
+`Cargo.toml` routes the crate here with `[patch.crates-io]`.
+
+A row holds 24 bytes for every column, also for the blank ones after its text: 10,000
+lines of history in a 140-column window took 36 MB, whatever was in them. The patch keeps
+a history line only up to its last different cell.
+
+- `src/grid/row.rs`: a compact row holds its cells up to and including the first of the equal ones at
+  its end, and counts the `missing` rest. Reading a missing cell gives that last one, so a
+  line that ends in a background colour or in linked blanks is compact too. Everything
+  that changes a row fills it up first. `compact_into` makes the line that leaves the
+  screen compact and hands its memory to the line that comes in, so a full history
+  allocates next to nothing per line.
+- `src/grid/row.rs`: rows can no longer be read as slices, because a compact row has none
+  to give. Code that did so does not compile; it indexes a column or iterates. Slices to
+  write to are `cells_mut` and `range_mut`, which `src/term/mod.rs` uses.
+- `src/grid/storage.rs`, `src/grid/mod.rs`: `scroll_up` calls `compact_into` for lines
+  that go into history; rows made in advance for the history start compact.
+- `src/grid/resize.rs`: after a resize the lines on the screen are complete and those in
+  history compact. The reflow is the released one.
+- `src/term/cell.rs`: finding the equal cells at the end of a line, and `line_length`,
+  without a branch per field and cell.
+- `src/grid/mod.rs`: `Grid::lines_scrolled_out` counts the lines that left a full history.
+  `TerminalCore` told this from the addresses of the rows' cells, which now move.
+- `src/grid/row.rs`: `with_full_rows` (debug builds only) and `allocated_cells`, for tests.
+
+Not changed: what any cell reads as, the number of history lines, reflow, selection,
+search, and the alternate screen, which has no history. Lines on the screen are always
+complete.
+
+Check after re-applying, both of them:
+
+- `cargo test -p shellune-terminal`. `tests/compact_scrollback.rs` compares every cell,
+  the cursor, selections and searches with complete rows, through random output and
+  resizes.
+- The released crate's own tests, including the recordings, from the repository root:
+
+      version=$(ls -d ~/.cargo/registry/src/*/alacritty_terminal-0.26.0 | head -1)
+      rm -rf target/alacritty-check && cp -R "$version" target/alacritty-check
+      rm -rf target/alacritty-check/src target/alacritty-check/Cargo.lock
+      cp -R vendor/alacritty_terminal/src target/alacritty-check/src
+      printf '\n[workspace]\n' >> target/alacritty-check/Cargo.toml
+      cargo test --manifest-path target/alacritty-check/Cargo.toml
+
+  132 unit tests and 45 recordings must pass.
+
+`cargo run --release -p shellune-terminal --example scrollback_memory` prints what the
+history takes, and `--example flood` how fast output is parsed.
 
 ## `xattr` 0.2.3
 
