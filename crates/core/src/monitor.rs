@@ -111,13 +111,13 @@ pub const RESOURCE_PROBE_COMMAND: &str = concat!(
 pub const PORTS_PROBE_COMMAND: &str = concat!(
     "FOUND=0; ",
     "if command -v ss >/dev/null 2>&1; then FOUND=1; ",
-    "if OUT=$(LC_ALL=C ss -tulnp 2>/dev/null) || OUT=$(LC_ALL=C ss -tuln 2>/dev/null); then ",
+    "if OUT=$(LC_ALL=C ss -tulnp 2>/dev/null) || OUT=$(LC_ALL=C ss -tuln); then ",
     "printf -- '---SL:PORTS-SS---\\n%s\\n---SL:END---\\n' \"$OUT\"; exit 0; fi; fi; ",
     "if command -v netstat >/dev/null 2>&1; then FOUND=1; ",
-    "if OUT=$(LC_ALL=C netstat -tulnp 2>/dev/null) || OUT=$(LC_ALL=C netstat -tuln 2>/dev/null); then ",
+    "if OUT=$(LC_ALL=C netstat -tulnp 2>/dev/null) || OUT=$(LC_ALL=C netstat -tuln); then ",
     "printf -- '---SL:PORTS-NETSTAT---\\n%s\\n---SL:END---\\n' \"$OUT\"; exit 0; fi; fi; ",
     "if command -v lsof >/dev/null 2>&1; then FOUND=1; ",
-    "if OUT=$(LC_ALL=C lsof -nP -iTCP -sTCP:LISTEN -iUDP 2>/dev/null); then ",
+    "if OUT=$(LC_ALL=C lsof -nP -iTCP -sTCP:LISTEN -iUDP); then ",
     "printf -- '---SL:PORTS-LSOF---\\n%s\\n---SL:END---\\n' \"$OUT\"; exit 0; fi; fi; ",
     "if [ \"$FOUND\" -eq 1 ]; then printf -- '---SL:PORTS-ERR---\\n'; ",
     "else printf -- '---SL:PORTS-UNSUPPORTED---\\n'; fi; ",
@@ -5930,6 +5930,24 @@ DISPLAY_NAME: Application Layer Gateway Service
         assert!(
             ns_check < ns_marker,
             "netstat exit status must be checked before emitting ---SL:PORTS-NETSTAT---"
+        );
+        // Final fallback invocations of each tool must preserve stderr so permission /
+        // operation-not-permitted diagnostics reach `parse_ports_probe_output_with_stderr`.
+        for fallback in [
+            "OUT=$(LC_ALL=C ss -tuln)",
+            "OUT=$(LC_ALL=C netstat -tuln)",
+            "OUT=$(LC_ALL=C lsof -nP -iTCP -sTCP:LISTEN -iUDP)",
+        ] {
+            assert!(
+                PORTS_PROBE_COMMAND.contains(fallback),
+                "PORTS_PROBE_COMMAND must keep stderr intact on `{fallback}`: {PORTS_PROBE_COMMAND}"
+            );
+        }
+        assert!(
+            !PORTS_PROBE_COMMAND.contains("ss -tuln 2>/dev/null")
+                && !PORTS_PROBE_COMMAND.contains("netstat -tuln 2>/dev/null")
+                && !PORTS_PROBE_COMMAND.contains("lsof -nP -iTCP -sTCP:LISTEN -iUDP 2>/dev/null"),
+            "PORTS_PROBE_COMMAND must not discard stderr on final fallback invocations"
         );
 
         // `PORTS-ERR` maps to Error (or Unavailable on permission denial), never Available([]).
