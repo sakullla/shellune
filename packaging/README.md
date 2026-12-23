@@ -157,5 +157,5 @@ the C that `ring` compiles for itself, which is covered by the ordinary
 dependency licenses. The packaging scripts therefore copy one file, `LICENSE`, and
 have no `--require-native` switch or `third-party` folder any more.
 
-`vendor/README.md` describes the two patched crates the build uses (`gpui`,
-`xattr`); neither is a protocol library.
+`vendor/README.md` describes the patched crates the build uses (`gpui`, `xattr`,
+`ssh-key`, `alacritty_terminal`); none of them is a desktop protocol library.
