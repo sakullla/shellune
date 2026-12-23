@@ -280,8 +280,9 @@ impl<T: GridCell + Clone + Default + PartialEq> Grid<T> {
             return;
         }
 
-        // Update display offset when not pinned to active area.
-        if self.display_offset != 0 {
+        // Update display offset when not pinned to active area. Lines below fixed ones do not move
+        // into history, so what is above them stays where it is.
+        if self.display_offset != 0 && region.start == 0 {
             self.display_offset = min(self.display_offset + positions, self.max_scroll_limit);
         }
 

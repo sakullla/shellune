@@ -2267,3 +2267,55 @@ async fn the_cursor_rests_when_nothing_happens_and_blinks_again_on_use(cx: &mut 
     cx.run_until_parked();
     assert!(cursor_blinks(cx, &pane), "blinking switched on again");
 }
+
+/// R6: what wakes a dark cursor need not redraw the pane by itself. A wheel step of less
+/// than a line does not, and the cursor must not stay out of sight for it.
+#[gpui::test]
+async fn a_dark_cursor_is_drawn_again_as_soon_as_it_is_used(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let tab = cx.update(|window, app| {
+        window.activate_window();
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"$ ", Some(window), cx)
+        })
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(tab).cloned())
+        .expect("the terminal on screen");
+    let blink = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).cursor_blink_for_test())
+    };
+    let position = bounds_of(cx, "terminal.row.0").center();
+    cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+    feed_live(cx, &pane, b"$ ");
+    for _ in 0..20 {
+        if blink(cx) == (true, true) {
+            break;
+        }
+        let_blinks_pass(cx, std::time::Duration::from_millis(100));
+    }
+    assert_eq!(blink(cx), (true, true), "the cursor is in its dark half");
+
+    let frames = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = frames.clone();
+    let _watch = cx.update(|_window, app| {
+        app.observe(&pane, move |_pane, _app| counted.set(counted.get() + 1))
+    });
+    let nudge = |cx: &mut VisualTestContext| {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(1.0))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    nudge(cx);
+    assert_eq!(blink(cx), (true, false), "the wheel lights the cursor");
+    assert_eq!(frames.get(), 1, "and asks for the frame that shows it");
+    nudge(cx);
+    assert_eq!(frames.get(), 1, "a cursor already lit needs no other frame");
+}

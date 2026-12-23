@@ -5611,6 +5611,64 @@ mod tests {
         assert_eq!(terminal.snapshot().row_text(0).as_deref(), Some("before"));
     }
 
+    /// Someone reading the history keeps their place while the program scrolls. Lines that
+    /// scroll below fixed ones do not go into history, but used to move the view as if they
+    /// did, past the oldest line in the end, where drawing panicked.
+    #[test]
+    fn scrolling_part_of_the_screen_leaves_a_view_of_the_history_alone() {
+        let region_lines = format!("\x1b[2;24r\x1b[24;1H{}", "x\r\n".repeat(36));
+        let below_fixed_lines = [
+            region_lines.as_str(),
+            "\x1b[5;1H\x1b[M",
+            "\x1b[5;1H\x1b[200M",
+            "\x1b[2;24r\x1b[S",
+            "\x1b[2;24r\x1b[200S",
+            "\x1b[5;1H\x1b[3L",
+            "\x1b[1;1H\x1b[3L",
+            "\x1b[2;24r\x1b[3T",
+        ];
+        let into_history = ["\x1b[24;1H\r\n\r\n", "\x1b[2S", "\x1b[1;1H\x1b[2M"];
+        // The history has room, or is full with 100 lines.
+        for lines in [30, 60, 400] {
+            for resized in [false, true] {
+                for back in [3, i32::MAX / 2] {
+                    let mut terminal = TerminalCore::new(80, 24, 100);
+                    for line in 0..lines {
+                        terminal.feed(format!("line {line}\r\n").as_bytes());
+                    }
+                    if resized {
+                        terminal.resize(GridSize::new(90, 24));
+                    }
+                    terminal.scroll(back);
+                    let offset = terminal.display_offset();
+                    assert!(offset > 0);
+                    let history_shown = |terminal: &TerminalCore| {
+                        terminal.snapshot().text()[..offset.min(24)].to_vec()
+                    };
+                    let shown = history_shown(&terminal);
+                    for output in below_fixed_lines {
+                        for _ in 0..40 {
+                            terminal.feed(output.as_bytes());
+                            terminal.feed(b"\x1b[r");
+                            assert_eq!(terminal.display_offset(), offset, "{output:?}");
+                            assert_eq!(history_shown(&terminal), shown, "{output:?}");
+                        }
+                    }
+                    if offset == 100 {
+                        // The oldest lines are dropped, and with them what is shown.
+                        continue;
+                    }
+                    for output in into_history {
+                        let before = terminal.display_offset();
+                        terminal.feed(output.as_bytes());
+                        assert_eq!(terminal.display_offset(), before + 2, "{output:?}");
+                        assert_eq!(history_shown(&terminal), shown, "{output:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn scrolling_back_shows_history_without_moving_the_cursor() {
         let mut terminal = TerminalCore::new(20, 5, 100);
@@ -6069,6 +6127,41 @@ mod tests {
         terminal.begin_selection(0, 1, Side::Left, SelectionType::Block);
         terminal.extend_selection(2, 2, Side::Right);
         assert_eq!(terminal.selection_text().as_deref(), Some("bc\nfg\njk"));
+    }
+
+    /// A block dragged within the halves of one column covers no cell. In the last column
+    /// it used to start past the line, and reading its text panicked.
+    #[test]
+    fn a_block_within_one_column_selects_nothing_or_that_column() {
+        for cols in [2, 3, 80] {
+            let mut terminal = TerminalCore::new(cols, 5, 100);
+            for row in 1..=3 {
+                terminal.feed(format!("\x1b[{row};1H{}", "x".repeat(cols)).as_bytes());
+            }
+            for column in [0, cols - 1] {
+                let ends = [(0, Side::Right), (2, Side::Left)];
+                for [from, to] in [ends, [ends[1], ends[0]]] {
+                    terminal.begin_selection(from.0, column, from.1, SelectionType::Block);
+                    terminal.extend_selection(to.0, column, to.1);
+                    assert_eq!(terminal.selection_text(), None, "{cols} columns, {column}");
+                    assert!(!terminal.has_selection());
+                    let snapshot = terminal.snapshot();
+                    assert!(
+                        snapshot
+                            .rows
+                            .iter()
+                            .all(|row| row.cells.iter().all(|cell| !cell.selected))
+                    );
+                }
+                // From the outer half to the outer half the column is covered.
+                let ends = [(0, Side::Left), (2, Side::Right)];
+                for [from, to] in [ends, [ends[1], ends[0]]] {
+                    terminal.begin_selection(from.0, column, from.1, SelectionType::Block);
+                    terminal.extend_selection(to.0, column, to.1);
+                    assert_eq!(terminal.selection_text().as_deref(), Some("x\nx\nx"));
+                }
+            }
+        }
     }
 
     /// With nothing selected, a selection can start at the cursor (Shift+click).

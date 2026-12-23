@@ -196,10 +196,8 @@ impl Terminal {
                 row.is_clear()
             ));
         }
-        // Scrolling a region while looking back can leave the offset past the history.
-        if grid.display_offset() <= grid.history_size() {
-            lines.push(grid.display_iter().map(|cell| cell.c).collect());
-        }
+        assert!(grid.display_offset() <= grid.history_size());
+        lines.push(grid.display_iter().map(|cell| cell.c).collect());
         lines
     }
 }

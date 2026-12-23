@@ -14011,11 +14011,12 @@ impl TerminalPane {
     /// written past. A resting cursor starts to blink again.
     fn wake_cursor(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
-        self.cursor_blink.dark = false;
+        let was_dark = std::mem::take(&mut self.cursor_blink.dark);
         self.cursor_blink.lit_until = Some(now + CURSOR_BLINK);
         self.cursor_blink.used_at = Some(now);
-        if !self.cursor_blink.running {
-            // The next frame starts the timer, if the pane has the keyboard.
+        if was_dark || !self.cursor_blink.running {
+            // A dark cursor is drawn lit again: what woke it may not redraw by itself. The
+            // next frame also starts the timer, if the pane has the keyboard.
             cx.notify();
         }
     }
@@ -20175,6 +20176,151 @@ mod selection_drag_tests {
             selected.starts_with(&format!("line-{target_row:02}")),
             "selection start must stay anchored to line-{target_row:02} despite streaming scroll, got: {selected:?}"
         );
+    }
+}
+
+/// Reading the history and selecting a block, where the terminal used to panic.
+#[cfg(test)]
+mod history_view_and_block_tests {
+    use super::*;
+
+    fn test_pane(
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<TerminalPane>, &mut gpui::VisualTestContext) {
+        let (pane, cx) = cx.add_window_view(|_, cx| {
+            TerminalPane::without_process(
+                LocalShell::new("Test shell", "test-shell"),
+                EventTag::new(shellune_core::SessionId::new(), 0),
+                GridSize::new(80, 24),
+                shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
+                Locale::English,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        (pane, cx)
+    }
+
+    fn feed(pane: &gpui::Entity<TerminalPane>, cx: &mut gpui::VisualTestContext, output: &str) {
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.feed_live_for_test(output.as_bytes(), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+    }
+
+    #[gpui::test]
+    async fn output_below_fixed_lines_keeps_the_history_being_read(cx: &mut gpui::TestAppContext) {
+        // Little history, and one that is full.
+        for scrollback in [None, Some(shellune_terminal::MIN_SCROLLBACK)] {
+            let (pane, cx) = test_pane(cx);
+            let lines = scrollback.map_or(60, |limit| limit + 200);
+            if let Some(limit) = scrollback {
+                cx.update(|_, app| pane.update(app, |pane, _| pane.core.set_scrollback(limit)));
+            }
+            let output: String = (0..lines).map(|line| format!("line {line}\r\n")).collect();
+            feed(&pane, cx, &output);
+            // Opening a side panel changes the number of columns.
+            for width in [900.0, 640.0] {
+                cx.simulate_resize(gpui::size(px(width), px(480.0)));
+                cx.run_until_parked();
+                let rows = cx.update(|_, app| pane.read(app).grid.rows);
+                for back in [3, i32::MAX / 2] {
+                    let view = |cx: &mut gpui::VisualTestContext| {
+                        cx.update(|_, app| {
+                            let core = &pane.read(app).core;
+                            let offset = core.display_offset();
+                            (offset, core.snapshot().text()[..offset.min(rows)].to_vec())
+                        })
+                    };
+                    cx.update(|_, app| {
+                        pane.update(app, |pane, _| {
+                            pane.core.scroll_to_bottom();
+                            pane.core.scroll(back);
+                        });
+                    });
+                    let before = view(cx);
+                    assert!(before.0 > 0);
+                    for output in [
+                        format!("\x1b[2;{rows}r\x1b[{rows};1H{}", "x\r\n".repeat(60)),
+                        "\x1b[5;1H\x1b[M".to_owned(),
+                        format!("\x1b[2;{rows}r\x1b[9S"),
+                        "\x1b[5;1H\x1b[2L".to_owned(),
+                    ] {
+                        for _ in 0..20 {
+                            feed(&pane, cx, &output);
+                            feed(&pane, cx, "\x1b[r");
+                        }
+                        assert_eq!(view(cx), before, "{output:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn a_block_dragged_inside_the_last_column_copies_nothing(cx: &mut gpui::TestAppContext) {
+        let (pane, cx) = test_pane(cx);
+        let cols = cx.update(|_, app| pane.read(app).grid.cols);
+        let line = "x".repeat(cols - 1) + "y";
+        feed(&pane, cx, &format!("{line}\r\n{line}\r\n{line}\r\n"));
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.style_config.copy_on_select = true;
+                cx.write_to_clipboard(ClipboardItem::new_string("kept".to_owned()));
+            });
+        });
+        let at = |cx: &mut gpui::VisualTestContext, row: f32, column: f32| {
+            cx.update(|_, app| {
+                let pane = pane.read(app);
+                let bounds = pane.viewport.expect("viewport measured");
+                let cell = pane.cell.sanitized();
+                bounds.origin + point(px(column * cell.width), px((row + 0.5) * cell.height))
+            })
+        };
+        let last = (cols - 1) as f32;
+        let alt = gpui::Modifiers::alt();
+        let drag = |cx: &mut gpui::VisualTestContext, from: (f32, f32), to: (f32, f32)| {
+            let (from, to) = (at(cx, from.0, from.1), at(cx, to.0, to.1));
+            cx.simulate_mouse_down(from, MouseButton::Left, alt);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), alt);
+            cx.run_until_parked();
+            // The copy key and the menu's copy, before the button is up.
+            let held = cx.update(|_, app| {
+                pane.update(app, |pane, cx| {
+                    assert_eq!(pane.core.selection_kind(), Some(SelectionType::Block));
+                    pane.copy_selection(cx);
+                    let text = pane.core.selection_text();
+                    assert_eq!(pane.copy_selection_from_key(cx), text.is_some());
+                    text
+                })
+            });
+            // Again for the copy on release.
+            cx.simulate_mouse_up(to, MouseButton::Left, alt);
+            cx.simulate_mouse_down(from, MouseButton::Left, alt);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), alt);
+            cx.simulate_mouse_up(to, MouseButton::Left, alt);
+            cx.run_until_parked();
+            let copied = cx.update(|_, app| {
+                app.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .expect("text on the clipboard")
+            });
+            (held, copied)
+        };
+
+        let (upper, lower) = ((0.0, last + 0.75), (2.0, last + 0.25));
+        assert_eq!(drag(cx, upper, lower), (None, "kept".to_owned()));
+        assert_eq!(drag(cx, lower, upper), (None, "kept".to_owned()));
+
+        let column = "y\ny\ny".to_owned();
+        let (upper, lower) = ((0.0, last + 0.25), (2.0, last + 0.75));
+        assert_eq!(drag(cx, upper, lower), (Some(column.clone()), column));
     }
 }
 

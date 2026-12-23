@@ -296,15 +296,29 @@ a history line only up to its last different cell.
   `TerminalCore` told this from the addresses of the rows' cells, which now move.
 - `src/grid/row.rs`: `with_full_rows` (debug builds only) and `allocated_cells`, for tests.
 
-Not changed: what any cell reads as, the number of history lines, reflow, selection,
-search, and the alternate screen, which has no history. Lines on the screen are always
-complete.
+Not changed by this: what any cell reads as, the number of history lines, reflow,
+selection, search, and the alternate screen, which has no history. Lines on the screen are
+always complete.
+
+Two behaviours differ from the released crate on purpose, because each made the application
+panic and lose its sessions. Drop them once a release contains them:
+
+- `src/grid/mod.rs`, `scroll_up`: the display offset grows only when the scrolled region
+  starts at the first line. Only then do lines go into history. The release also adds to it
+  when a program scrolls or deletes lines below fixed ones (DECSTBM, `CSI M`, `CSI S`): the
+  text someone had scrolled back to moved away, and the offset could pass the oldest line,
+  where drawing reads a line that does not exist.
+- `src/selection.rs`, `range_block`: a block that covers no whole column has no range. In the
+  release a block dragged from the right half of a column to the left half of the same one,
+  some rows below, started after it ended; in the last column it started past the line, and
+  reading its text panicked. A block that covers a column is as before.
 
 Check after re-applying, both of them:
 
 - `cargo test -p shellune-terminal`. `tests/compact_scrollback.rs` compares every cell,
   the cursor, selections and searches with complete rows, through random output and
-  resizes.
+  resizes. `scrolling_part_of_the_screen_leaves_a_view_of_the_history_alone` and
+  `a_block_within_one_column_selects_nothing_or_that_column` check the two differences.
 - The released crate's own tests, including the recordings, from the repository root:
 
       version=$(ls -d ~/.cargo/registry/src/*/alacritty_terminal-0.26.0 | head -1)
@@ -314,7 +328,8 @@ Check after re-applying, both of them:
       printf '\n[workspace]\n' >> target/alacritty-check/Cargo.toml
       cargo test --manifest-path target/alacritty-check/Cargo.toml
 
-  132 unit tests and 45 recordings must pass.
+  134 unit tests and 45 recordings must pass. Two of the unit tests are ours:
+  `scroll_up_below_fixed_lines_keeps_display_offset` and `block_without_a_whole_column`.
 
 `cargo run --release -p shellune-terminal --example scrollback_memory` prints what the
 history takes, and `--example flood` how fast output is parsed.

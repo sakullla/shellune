@@ -54,6 +54,22 @@ fn scroll_up() {
     assert_eq!(grid[Line(9)].occ, 0);
 }
 
+// Only lines that go into history move the view of someone looking at it.
+#[test]
+fn scroll_up_below_fixed_lines_keeps_display_offset() {
+    let mut grid = Grid::<usize>::new(10, 1, 20);
+    grid.scroll_up::<usize>(&(Line(0)..Line(10)), 5);
+    grid.scroll_display(Scroll::Delta(3));
+
+    for _ in 0..30 {
+        grid.scroll_up::<usize>(&(Line(1)..Line(10)), 2);
+        assert_eq!((grid.display_offset(), grid.history_size()), (3, 5));
+    }
+
+    grid.scroll_up::<usize>(&(Line(0)..Line(8)), 2);
+    assert_eq!((grid.display_offset(), grid.history_size()), (5, 7));
+}
+
 // Scroll down moves lines downward.
 #[test]
 fn scroll_down() {

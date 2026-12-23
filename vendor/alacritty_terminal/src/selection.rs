@@ -379,6 +379,12 @@ impl Selection {
             start.point.column += 1;
         }
 
+        // Without a completely covered column nothing is selected. The start may even be past the
+        // last column now.
+        if start.point.column > end.point.column {
+            return None;
+        }
+
         Some(SelectionRange { start: start.point, end: end.point, is_block: true })
     }
 }
@@ -574,6 +580,35 @@ mod tests {
             end: Point::new(Line(5), Column(3)),
             is_block: true
         });
+    }
+
+    /// A block between the right half of a column and the left half of the same or the next one
+    /// covers no cell, in whichever direction and rows it was drawn.
+    #[test]
+    fn block_without_a_whole_column() {
+        for columns in [1, 2, 10] {
+            for column in 0..columns {
+                for end_column in [column, column + 1] {
+                    if end_column == columns {
+                        continue;
+                    }
+                    for (line, end_line) in [(0, 3), (3, 0)] {
+                        let right = (Point::new(Line(line), Column(column)), Side::Right);
+                        let left = (Point::new(Line(end_line), Column(end_column)), Side::Left);
+                        // With the left half in the upper row, one column is covered.
+                        if column == end_column && line > end_line {
+                            continue;
+                        }
+                        for (from, to) in [(right, left), (left, right)] {
+                            let mut selection =
+                                Selection::new(SelectionType::Block, from.0, from.1);
+                            selection.update(to.0, to.1);
+                            assert_eq!(selection.to_range(&term(5, columns)), None);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
