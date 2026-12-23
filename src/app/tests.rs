@@ -29070,7 +29070,17 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
         "the last control is the first to give way: {left_out:?}"
     );
 
-    // Every one of them is in the menu, and the entry does what the control does.
+    // Every one of them is in the menu, and the entry does what the control does. A long
+    // shortcut takes room from the labels, not from the window's edge: elsewhere the
+    // default ones are written out and long enough, on macOS they are a few symbols.
+    if cfg!(target_os = "macos") {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_keymap_for_test("history.open", "ctrl-alt-shift-cmd-pagedown", cx);
+            });
+        });
+    }
+    cx.run_until_parked();
     click(cx, "session.more");
     let menu = bounds_of(cx, "session.more.menu");
     assert_fits_inside(menu, viewport, "session.more.menu");

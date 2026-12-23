@@ -1153,6 +1153,7 @@ impl ShelluneView {
                                     // window's edge.
                                     menu.id("session.more.scroll")
                                         .track_scroll(&self.session_more_scroll)
+                                        .max_w(viewport.width - metrics.scale(spacing::TIGHT) * 2.0)
                                         .max_h(viewport.height - metrics.scale(spacing::BASE))
                                         .overflow_y_scroll(),
                                 ),
@@ -1182,6 +1183,7 @@ impl ShelluneView {
         };
         let mut panel = components::submenu_card(card, metrics)
             .id(card)
+            .max_w(viewport.width - metrics.scale(spacing::TIGHT) * 2.0)
             .max_h(viewport.height - metrics.scale(spacing::BASE))
             .overflow_y_scroll()
             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
