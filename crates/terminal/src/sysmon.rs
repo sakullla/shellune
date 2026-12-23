@@ -1503,7 +1503,8 @@ async fn probe_ports_with_argv(
     parser: fn(&str) -> Vec<NetworkPortEntry>,
 ) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
     match run_readonly_argv(program, args, envs, timeout, DEFAULT_PORTS_MAX_BYTES).await {
-        ArgvOutcome::Success(output) => {
+        ArgvOutcome::Success(mut output) => {
+            trim_truncated_line(&mut output);
             let text = String::from_utf8_lossy(&output.stdout);
             MonitorModuleStatus::Available(parser(&text))
         }
@@ -1616,7 +1617,8 @@ async fn probe_services_with_argv(
     parser: fn(&str) -> Vec<shellune_core::monitor::SystemServiceEntry>,
 ) -> MonitorModuleStatus<SystemServiceOverview> {
     match run_readonly_argv(program, args, envs, timeout, DEFAULT_SERVICES_MAX_BYTES).await {
-        ArgvOutcome::Success(output) => {
+        ArgvOutcome::Success(mut output) => {
+            trim_truncated_line(&mut output);
             let text = String::from_utf8_lossy(&output.stdout);
             MonitorModuleStatus::Available(SystemServiceOverview {
                 manager,
@@ -1645,6 +1647,18 @@ async fn probe_services_with_argv(
 struct CapturedOutput {
     stdout: Vec<u8>,
     stdout_truncated: bool,
+}
+
+/// Drops any incomplete trailing line when stdout hit the capture byte cap.
+fn trim_truncated_line(output: &mut CapturedOutput) {
+    if output.stdout_truncated {
+        let keep = output
+            .stdout
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .unwrap_or(0);
+        output.stdout.truncate(keep);
+    }
 }
 
 /// Reads up to `max_bytes`, then keeps draining (discarding) so the child never
@@ -2278,5 +2292,29 @@ esac"#,
         assert_eq!(stats[0].cpu_percent, Some(4.2));
         assert!(details.mounts.is_unavailable());
         let _ = std::fs::remove_dir_all(program.parent().expect("dir"));
+    }
+
+    #[test]
+    fn truncated_stdout_trims_partial_trailing_line_only_when_flagged() {
+        let mut truncated = CapturedOutput {
+            stdout: b"line1\nline2\npartial-trun".to_vec(),
+            stdout_truncated: true,
+        };
+        trim_truncated_line(&mut truncated);
+        assert_eq!(truncated.stdout, b"line1\nline2");
+
+        let mut single_partial = CapturedOutput {
+            stdout: b"only-partial-without-newline".to_vec(),
+            stdout_truncated: true,
+        };
+        trim_truncated_line(&mut single_partial);
+        assert!(single_partial.stdout.is_empty());
+
+        let mut complete = CapturedOutput {
+            stdout: b"line1\nline2-without-final-nl".to_vec(),
+            stdout_truncated: false,
+        };
+        trim_truncated_line(&mut complete);
+        assert_eq!(complete.stdout, b"line1\nline2-without-final-nl");
     }
 }

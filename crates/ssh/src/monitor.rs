@@ -80,7 +80,10 @@ pub async fn probe_ports(
         cancel,
     )
     .await?;
-    Ok(parse_ports_probe_output(&output.stdout_lossy()))
+    Ok(parse_ports_probe_output_with_stderr(
+        &output.stdout_lossy(),
+        &output.stderr_lossy(),
+    ))
 }
 
 /// Runs [`SERVICES_PROBE_COMMAND`] over `transport` and returns system services wrapped in

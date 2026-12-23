@@ -103,18 +103,23 @@ pub const RESOURCE_PROBE_COMMAND: &str = concat!(
 
 /// Single-shot read-only POSIX/Linux listening ports and network connections probe (R9).
 ///
-/// Prefers `ss` (`-tulnp` with `-tuln` fallback), then `netstat`, and finally `lsof` on
-/// BSD/macOS hosts. Never writes to the remote host.
+/// Tries `ss` (`-tulnp` with `-tuln` fallback), then `netstat` (`-tulnp` / `-tuln`), and
+/// finally `lsof` on BSD/macOS hosts, checking each tool's actual exit status before
+/// committing to a section marker so failing tools fall through instead of reporting a
+/// false-empty result. Emits `---SL:PORTS-ERR---` when installed tools all fail, or
+/// `---SL:PORTS-UNSUPPORTED---` when none exist. Never writes to the remote host.
 pub const PORTS_PROBE_COMMAND: &str = concat!(
-    "if command -v ss >/dev/null 2>&1; then ",
-    "printf -- '---SL:PORTS-SS---\\n'; ",
-    "(LC_ALL=C ss -tulnp 2>/dev/null || LC_ALL=C ss -tuln 2>/dev/null) || true; ",
-    "elif command -v netstat >/dev/null 2>&1; then ",
-    "printf -- '---SL:PORTS-NETSTAT---\\n'; ",
-    "(LC_ALL=C netstat -tulnp 2>/dev/null || LC_ALL=C netstat -tuln 2>/dev/null) || true; ",
-    "elif command -v lsof >/dev/null 2>&1; then ",
-    "printf -- '---SL:PORTS-LSOF---\\n'; ",
-    "LC_ALL=C lsof -nP -iTCP -sTCP:LISTEN -iUDP 2>/dev/null || true; ",
+    "FOUND=0; ",
+    "if command -v ss >/dev/null 2>&1; then FOUND=1; ",
+    "if OUT=$(LC_ALL=C ss -tulnp 2>/dev/null) || OUT=$(LC_ALL=C ss -tuln 2>/dev/null); then ",
+    "printf -- '---SL:PORTS-SS---\\n%s\\n---SL:END---\\n' \"$OUT\"; exit 0; fi; fi; ",
+    "if command -v netstat >/dev/null 2>&1; then FOUND=1; ",
+    "if OUT=$(LC_ALL=C netstat -tulnp 2>/dev/null) || OUT=$(LC_ALL=C netstat -tuln 2>/dev/null); then ",
+    "printf -- '---SL:PORTS-NETSTAT---\\n%s\\n---SL:END---\\n' \"$OUT\"; exit 0; fi; fi; ",
+    "if command -v lsof >/dev/null 2>&1; then FOUND=1; ",
+    "if OUT=$(LC_ALL=C lsof -nP -iTCP -sTCP:LISTEN -iUDP 2>/dev/null); then ",
+    "printf -- '---SL:PORTS-LSOF---\\n%s\\n---SL:END---\\n' \"$OUT\"; exit 0; fi; fi; ",
+    "if [ \"$FOUND\" -eq 1 ]; then printf -- '---SL:PORTS-ERR---\\n'; ",
     "else printf -- '---SL:PORTS-UNSUPPORTED---\\n'; fi; ",
     "printf -- '---SL:END---\\n'"
 );
@@ -122,12 +127,13 @@ pub const PORTS_PROBE_COMMAND: &str = concat!(
 /// Single-shot read-only POSIX/Linux system services probe (`systemd`) (R9).
 ///
 /// Checks both `systemctl` availability and `/run/systemd/system` (PID 1) so minimal
-/// containers and non-systemd hosts degrade cleanly with an explicit reason.
+/// containers and non-systemd hosts degrade cleanly with an explicit reason. Keeps
+/// `systemctl` stderr intact so permission or daemon diagnostics can be classified.
 pub const SERVICES_PROBE_COMMAND: &str = concat!(
     "if command -v systemctl >/dev/null 2>&1; then ",
     "if [ -d /run/systemd/system ]; then ",
     "printf -- '---SL:SVC-SYSTEMD---\\n'; ",
-    "LC_ALL=C systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null || printf -- '---SL:SVC-ERR---\\n'; ",
+    "LC_ALL=C systemctl list-units --type=service --all --no-pager --no-legend --plain || printf -- '\\n---SL:SVC-ERR---\\n'; ",
     "else printf -- '---SL:SVC-NO-PID1---\\n'; fi; ",
     "else printf -- '---SL:SVC-UNSUPPORTED---\\n'; fi; ",
     "printf -- '---SL:END---\\n'"
@@ -3355,7 +3361,17 @@ impl NetworkPortEntry {
 /// Parses output produced by [`PORTS_PROBE_COMMAND`] into an isolated [`MonitorModuleStatus`].
 #[must_use]
 pub fn parse_ports_probe_output(output: &str) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
-    let sections = split_sections(output);
+    parse_ports_probe_output_with_stderr(output, "")
+}
+
+/// Parses stdout and stderr produced by [`PORTS_PROBE_COMMAND`] into an isolated
+/// [`MonitorModuleStatus`].
+#[must_use]
+pub fn parse_ports_probe_output_with_stderr(
+    stdout: &str,
+    stderr: &str,
+) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
+    let sections = split_sections(stdout);
     if sections.is_empty() {
         return MonitorModuleStatus::unavailable(
             "remote host did not return listening-port probe markers",
@@ -3365,6 +3381,22 @@ pub fn parse_ports_probe_output(output: &str) -> MonitorModuleStatus<Vec<Network
         return MonitorModuleStatus::unavailable(
             "neither ss, netstat, nor lsof is available on this host",
         );
+    }
+    if sections.contains_key("PORTS-ERR") {
+        let diag =
+            sanitize_diagnostic(stderr, sections.get("PORTS-ERR").map_or("", String::as_str));
+        let lower = diag.to_ascii_lowercase();
+        if lower.contains("permission denied")
+            || lower.contains("access denied")
+            || lower.contains("operation not permitted")
+        {
+            return MonitorModuleStatus::unavailable(diag);
+        }
+        return MonitorModuleStatus::error(if diag.is_empty() {
+            "all available network port tools (ss/netstat/lsof) failed on this host".to_owned()
+        } else {
+            diag
+        });
     }
     if let Some(ss) = sections.get("PORTS-SS") {
         return MonitorModuleStatus::Available(parse_ss_ports(ss));
@@ -3623,7 +3655,15 @@ fn split_host_port(raw: &str) -> Option<(String, u16, bool)> {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
-        let (addr_part, port_part) = rest.rsplit_once("]:")?;
+        let (addr_part, after_bracket) = rest.split_once(']')?;
+        // Handle standard `[::]:80`, `[fe80::1%eth0]:53`, and Linux iproute2 `ss`
+        // scoped IPv6 format `[fe80::1]%eth0:53` / `[::]%vrf0:22`.
+        let port_part = if let Some(port) = after_bracket.strip_prefix(':') {
+            port
+        } else {
+            let scoped = after_bracket.strip_prefix('%')?;
+            scoped.split_once(':')?.1
+        };
         let port = port_part.parse::<u16>().ok()?;
         let addr = strip_zone_id(addr_part).to_owned();
         return Some((addr, port, true));
@@ -5843,5 +5883,101 @@ DISPLAY_NAME: Application Layer Gateway Service
             service_logs_args("--all", 50, false),
             Err(MonitorError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn services_probe_preserves_systemctl_stderr_and_ports_probe_falls_through_on_failure() {
+        // P1: `SERVICES_PROBE_COMMAND` must not discard `systemctl` stderr so permission /
+        // non-systemd diagnostics reach `parse_services_probe_output`.
+        let svc_invocation = SERVICES_PROBE_COMMAND
+            .split("systemctl list-units")
+            .nth(1)
+            .expect("systemctl list-units present");
+        let before_fallback = svc_invocation
+            .split("||")
+            .next()
+            .expect("before || fallback");
+        assert!(
+            !before_fallback.contains("2>/dev/null"),
+            "SERVICES_PROBE_COMMAND must not discard systemctl stderr: {SERVICES_PROBE_COMMAND}"
+        );
+
+        // P1: `PORTS_PROBE_COMMAND` must check exit status before printing section markers,
+        // never mask failure with `|| true`, fall through `ss -> netstat -> lsof`, and emit
+        // `PORTS-ERR` when installed tools fail.
+        assert!(
+            !PORTS_PROBE_COMMAND.contains("|| true"),
+            "PORTS_PROBE_COMMAND must not mask tool failures with `|| true`"
+        );
+        assert!(
+            !PORTS_PROBE_COMMAND.contains("elif command -v"),
+            "PORTS_PROBE_COMMAND must use independent `if` blocks so failing ss/netstat falls through"
+        );
+        assert!(PORTS_PROBE_COMMAND.contains("---SL:PORTS-ERR---"));
+        assert!(PORTS_PROBE_COMMAND.contains("---SL:PORTS-UNSUPPORTED---"));
+        let ss_check = PORTS_PROBE_COMMAND
+            .find("OUT=$(LC_ALL=C ss -tulnp")
+            .unwrap();
+        let ss_marker = PORTS_PROBE_COMMAND.find("---SL:PORTS-SS---").unwrap();
+        assert!(
+            ss_check < ss_marker,
+            "ss exit status must be checked before emitting ---SL:PORTS-SS---"
+        );
+        let ns_check = PORTS_PROBE_COMMAND
+            .find("OUT=$(LC_ALL=C netstat -tulnp")
+            .unwrap();
+        let ns_marker = PORTS_PROBE_COMMAND.find("---SL:PORTS-NETSTAT---").unwrap();
+        assert!(
+            ns_check < ns_marker,
+            "netstat exit status must be checked before emitting ---SL:PORTS-NETSTAT---"
+        );
+
+        // `PORTS-ERR` maps to Error (or Unavailable on permission denial), never Available([]).
+        let err_status = parse_ports_probe_output("---SL:PORTS-ERR---\n---SL:END---\n");
+        assert!(matches!(err_status, MonitorModuleStatus::Error { .. }));
+
+        let perm_status = parse_ports_probe_output_with_stderr(
+            "---SL:PORTS-ERR---\n---SL:END---\n",
+            "ss: Operation not permitted\n",
+        );
+        assert!(perm_status.is_unavailable());
+        assert!(
+            perm_status
+                .reason()
+                .is_some_and(|r| r.contains("Operation not permitted"))
+        );
+
+        // A genuinely empty successful section still parses as Available([]).
+        let empty_ok = parse_ports_probe_output("---SL:PORTS-SS---\n---SL:END---\n");
+        assert_eq!(empty_ok, MonitorModuleStatus::Available(Vec::new()));
+    }
+
+    #[test]
+    fn ss_parser_handles_iproute2_scoped_ipv6_addresses() {
+        let ss_scoped = "\
+Netid State  Recv-Q Send-Q Local Address:Port   Peer Address:Port Process
+udp   UNCONN 0      0      [fe80::1]%eth0:53    [::]:*            users:((\"dnsmasq\",pid=601,fd=4))
+tcp   LISTEN 0      128    [::]%vrf0:22         [::]%vrf0:*       users:((\"sshd\",pid=702,fd=3))
+udp   UNCONN 0      0      [fe80::2%enp1s0]:5353 [::]:*
+";
+        let ports = parse_ss_ports(ss_scoped);
+        assert_eq!(ports.len(), 3);
+
+        assert_eq!(ports[0].local_port, 22);
+        assert_eq!(ports[0].protocol, SocketProtocol::Tcp6);
+        assert_eq!(ports[0].local_address, "::");
+        assert_eq!(ports[0].pid, Some(702));
+        assert_eq!(ports[0].process_name.as_deref(), Some("sshd"));
+        assert_eq!(ports[0].forward_target_host(), "127.0.0.1");
+
+        assert_eq!(ports[1].local_port, 53);
+        assert_eq!(ports[1].protocol, SocketProtocol::Udp6);
+        assert_eq!(ports[1].local_address, "fe80::1");
+        assert_eq!(ports[1].pid, Some(601));
+        assert_eq!(ports[1].process_name.as_deref(), Some("dnsmasq"));
+
+        assert_eq!(ports[2].local_port, 5353);
+        assert_eq!(ports[2].protocol, SocketProtocol::Udp6);
+        assert_eq!(ports[2].local_address, "fe80::2");
     }
 }
