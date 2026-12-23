@@ -150,7 +150,7 @@ pub(crate) enum ToolCallOutcome {
     InvalidParams(String),
 }
 
-/// Returns the full 20-tool catalog exposed by `tools/list` when all modules are enabled (R7, R8).
+/// Returns the full 23-tool catalog exposed by `tools/list` when all modules are enabled (R5, R7, R8).
 #[must_use]
 pub fn tool_catalog() -> Vec<ToolDefinition> {
     tool_catalog_for(true)

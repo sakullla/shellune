@@ -6822,3 +6822,338 @@ fn external_mcp_client_stdio_connects_captures_scrubbed_stderr_and_recovers_from
         timeout_client.shutdown().await;
     });
 }
+
+#[test]
+fn external_mcp_client_redacts_bare_bearer_tokens_and_tears_down_on_404_reinit_and_stdio_corruption()
+ {
+    block_on(async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Bare token echoed without `Bearer ` prefix in HTTP 401 and JSON-RPC error is scrubbed,
+        //    AND failed HTTP 404 stale-session re-init leaves `is_connected() == false`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mock_addr = listener.local_addr().expect("addr");
+        let bare_secret = "bare-secret-token-echo-check-888";
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let init_count_bg = Arc::clone(&init_count);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let inits = Arc::clone(&init_count_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[header_end..buf.len().min(header_end + content_len)];
+                    if head_str.starts_with("DELETE ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let auth = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization").then(|| v.trim())
+                        })
+                        .unwrap_or("");
+                    if auth == "Bearer bad-bare-secret-401" {
+                        // Echo ONLY the bare token without `Bearer ` prefix!
+                        let msg = "rejected token bad-bare-secret-401";
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                            msg.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let Ok(rpc) = serde_json::from_slice::<Value>(body) else {
+                        return;
+                    };
+                    let method = rpc["method"].as_str().unwrap_or("");
+                    let id = rpc.get("id").cloned();
+
+                    let (status_line, resp_body) = match method {
+                        "initialize" => {
+                            let n = inits.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "protocolVersion": "2025-06-18",
+                                            "capabilities": { "tools": {} },
+                                            "serverInfo": { "name": "reinit-fail-mock", "version": "1" }
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            } else {
+                                // Second initialize (triggered after HTTP 404 stale session) fails!
+                                (
+                                    "HTTP/1.1 500 Internal Server Error",
+                                    format!("reinit exploded for {bare_secret}"),
+                                )
+                            }
+                        }
+                        "notifications/initialized" => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        "tools/call" => {
+                            // Return a JSON-RPC error echoing ONLY the bare token (no Bearer prefix).
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32001,
+                                        "message": format!("token rejected: {bare_secret}")
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                        "tools/list" => {
+                            ("HTTP/1.1 404 Not Found", "stale session expired".to_owned())
+                        }
+                        _ => ("HTTP/1.1 400 Bad Request", "bad".to_owned()),
+                    };
+
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-ephemeral-1\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1a. Bare token echoed in 401 response body is scrubbed.
+        let unauth_cfg = crate::ExternalMcpClientConfig::streamable_http(
+            format!("http://{mock_addr}/mcp"),
+            false,
+            vec![(
+                "Authorization".to_owned(),
+                SecretString::new("Bearer bad-bare-secret-401"),
+            )],
+        )
+        .with_timeout(Duration::from_secs(3));
+        let unauth_err = crate::ExternalMcpClient::connect(unauth_cfg)
+            .await
+            .expect_err("401 fails");
+        assert!(
+            matches!(
+                unauth_err,
+                crate::ExternalMcpClientError::Unauthorized { status: 401, .. }
+            ),
+            "{unauth_err:?}"
+        );
+        assert!(
+            !unauth_err.to_string().contains("bad-bare-secret-401"),
+            "bare token leaked in 401 error: {unauth_err}"
+        );
+        assert!(
+            unauth_err.to_string().contains("<redacted>"),
+            "{unauth_err}"
+        );
+
+        // 1b. Bare token echoed in JSON-RPC error is scrubbed.
+        let ok_cfg = crate::ExternalMcpClientConfig::streamable_http(
+            format!("http://{mock_addr}/mcp"),
+            false,
+            vec![(
+                "Authorization".to_owned(),
+                SecretString::new(format!("Bearer {bare_secret}")),
+            )],
+        )
+        .with_timeout(Duration::from_secs(3));
+        let http_client = crate::ExternalMcpClient::connect(ok_cfg)
+            .await
+            .expect("connects initially");
+        assert!(http_client.is_connected().await);
+        let rpc_err = http_client
+            .call_tool("echo", json!({}))
+            .await
+            .expect_err("rpc error");
+        assert!(
+            matches!(
+                rpc_err,
+                crate::ExternalMcpClientError::RpcError { code: -32001, .. }
+            ),
+            "{rpc_err:?}"
+        );
+        assert!(
+            !rpc_err.to_string().contains(bare_secret),
+            "bare token leaked in RPC error: {rpc_err}"
+        );
+
+        // 1c. HTTP 404 stale session triggers re-init; when re-init fails with 500,
+        //     client tears down completely (`is_connected() == false`, bare secret scrubbed).
+        let reinit_err = http_client
+            .list_tools()
+            .await
+            .expect_err("failed 404 re-init must error");
+        assert!(
+            matches!(
+                reinit_err,
+                crate::ExternalMcpClientError::HttpStatus { status: 500, .. }
+            ),
+            "{reinit_err:?}"
+        );
+        assert!(
+            !reinit_err.to_string().contains(bare_secret),
+            "bare token leaked in re-init error: {reinit_err}"
+        );
+        assert!(
+            !http_client.is_connected().await,
+            "failed HTTP 404 re-init must mark client disconnected"
+        );
+        assert_eq!(
+            http_client.list_tools().await,
+            Err(crate::ExternalMcpClientError::NotConnected)
+        );
+        server_task.abort();
+
+        // 2. Stdio framing corruption & failed reconnect teardown:
+        //    - Mode A: emits invalid JSON on `initialize` -> connect fails cleanly with no leaked child.
+        //    - Mode B: initializes cleanly, then emits >4 MiB oversized line on `tools/call` ->
+        //      returns Protocol error and disconnects (`is_connected() == false`, next call NotConnected).
+        fn make_stdio_cmd(script_win: &str, script_unix: &str) -> (String, Vec<String>) {
+            #[cfg(windows)]
+            {
+                let _ = script_unix;
+                (
+                    "powershell.exe".to_owned(),
+                    vec![
+                        "-NoProfile".to_owned(),
+                        "-NonInteractive".to_owned(),
+                        "-Command".to_owned(),
+                        script_win.to_owned(),
+                    ],
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = script_win;
+                (
+                    "sh".to_owned(),
+                    vec!["-c".to_owned(), script_unix.to_owned()],
+                )
+            }
+        }
+
+        // 2a. Incompatible server returns malformed JSON during initialize; child is torn down.
+        let (bad_init_cmd, bad_init_args) = make_stdio_cmd(
+            "$null = [Console]::In.ReadLine(); [Console]::Out.WriteLine('not-json'); Start-Sleep -Seconds 30",
+            "read -r _; printf 'not-json\\n'; sleep 30",
+        );
+        let bad_init_cfg =
+            crate::ExternalMcpClientConfig::stdio(bad_init_cmd, bad_init_args, None, Vec::new())
+                .with_timeout(Duration::from_secs(5));
+        let bad_init_err = crate::ExternalMcpClient::connect(bad_init_cfg)
+            .await
+            .expect_err("malformed initialize must fail");
+        assert!(
+            matches!(bad_init_err, crate::ExternalMcpClientError::Protocol { .. }),
+            "{bad_init_err:?}"
+        );
+
+        // 2b. Oversized (>4 MiB) stdio response frame triggers teardown (`is_connected() == false`).
+        let (oversized_cmd, oversized_args) = make_stdio_cmd(
+            concat!(
+                "while (($line = [Console]::In.ReadLine()) -ne $null) { ",
+                "if ([string]::IsNullOrWhiteSpace($line)) { continue } ",
+                "$msg = $line | ConvertFrom-Json; ",
+                "if ($msg.method -eq 'initialize') { ",
+                "[Console]::Out.WriteLine(('{\"jsonrpc\":\"2.0\",\"id\":' + $msg.id + ',\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"oversized-mock\",\"version\":\"1\"}}}')) ",
+                "} elseif ($msg.method -eq 'tools/call') { ",
+                "[Console]::Out.WriteLine((New-Object System.String('a', 4500000))); Start-Sleep -Seconds 30 ",
+                "} }"
+            ),
+            concat!(
+                "while IFS= read -r line; do ",
+                "id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p'); ",
+                "case \"$line\" in ",
+                "*'\"method\":\"initialize\"'*) ",
+                "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"oversized-mock\",\"version\":\"1\"}}}\\n' \"$id\" ;; ",
+                "*'\"method\":\"tools/call\"'*) ",
+                "head -c 4500000 /dev/zero | tr '\\0' 'a'; printf '\\n'; sleep 30 ;; ",
+                "esac; done"
+            ),
+        );
+        let oversized_cfg =
+            crate::ExternalMcpClientConfig::stdio(oversized_cmd, oversized_args, None, Vec::new())
+                .with_timeout(Duration::from_secs(10));
+        let oversized_client = crate::ExternalMcpClient::connect(oversized_cfg)
+            .await
+            .expect("oversized mock connects");
+        assert!(oversized_client.is_connected().await);
+        let frame_err = oversized_client
+            .call_tool("flood", json!({}))
+            .await
+            .expect_err("oversized frame must fail");
+        assert!(
+            matches!(frame_err, crate::ExternalMcpClientError::Protocol { .. }),
+            "{frame_err:?}"
+        );
+        assert!(
+            !oversized_client.is_connected().await,
+            "oversized stdio frame must tear down and disconnect client"
+        );
+        assert_eq!(
+            oversized_client.call_tool("flood", json!({})).await,
+            Err(crate::ExternalMcpClientError::NotConnected)
+        );
+
+        // And reconnecting on the same client restores a clean session!
+        oversized_client
+            .reconnect()
+            .await
+            .expect("reconnects cleanly after oversized frame teardown");
+        assert!(oversized_client.is_connected().await);
+        oversized_client.shutdown().await;
+    });
+}

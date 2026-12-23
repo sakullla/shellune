@@ -49,6 +49,12 @@ const MAX_LIST_TOOLS_PAGES: usize = 20;
 /// Maximum non-matching messages (e.g. server notifications) skipped while awaiting one RPC reply.
 const MAX_SKIPPED_STDIO_MESSAGES: usize = 256;
 
+/// Post-EOF grace window to collect a crashed/exited stdio child's exit status before killing.
+const STDIO_POST_EOF_EXIT_WAIT: Duration = Duration::from_millis(1_000);
+
+/// Post-EOF grace window to flush buffered stderr from a crashed/exited stdio child.
+const STDIO_POST_EOF_STDERR_WAIT: Duration = Duration::from_millis(250);
+
 /// Windows process creation flag preventing a console window from flashing when
 /// spawning stdio child processes from the GUI.
 #[cfg(windows)]
@@ -257,13 +263,61 @@ impl ExternalMcpClientConfig {
     }
 
     fn secrets(&self) -> Vec<SecretString> {
+        let mut out = Vec::new();
         match &self.transport {
             ExternalMcpClientTransport::Stdio { env, .. } => {
-                env.iter().map(|(_, v)| v.clone()).collect()
+                for (_, val) in env {
+                    push_secret_variants(&mut out, val.expose(), false);
+                }
             }
             ExternalMcpClientTransport::StreamableHttp { headers, .. } => {
-                headers.iter().map(|(_, v)| v.clone()).collect()
+                for (name, val) in headers {
+                    let is_auth_header = name.eq_ignore_ascii_case("authorization")
+                        || name.eq_ignore_ascii_case("proxy-authorization");
+                    push_secret_variants(&mut out, val.expose(), is_auth_header);
+                }
             }
+        }
+        // Sort longest-first so full values (e.g. `Bearer <tok>`) are scrubbed before bare tokens.
+        out.sort_by(|a, b| {
+            b.expose()
+                .len()
+                .cmp(&a.expose().len())
+                .then_with(|| a.expose().cmp(b.expose()))
+        });
+        out.dedup_by(|a, b| a.expose() == b.expose());
+        out
+    }
+}
+
+fn is_known_auth_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "bearer" | "basic" | "token" | "apikey" | "api-key" | "digest" | "hmac" | "oauth"
+    )
+}
+
+fn push_secret_variants(out: &mut Vec<SecretString>, raw: &str, is_auth_header: bool) {
+    let trimmed = raw.trim();
+    if !raw.is_empty() {
+        out.push(SecretString::new(raw));
+    }
+    if !trimmed.is_empty() && trimmed != raw {
+        out.push(SecretString::new(trimmed));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
+        let valid_scheme = !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        let bare = rest.trim();
+        let include_bare = if is_auth_header || is_known_auth_scheme(scheme) {
+            !bare.is_empty()
+        } else {
+            valid_scheme && bare.len() >= 4
+        };
+        if include_bare {
+            out.push(SecretString::new(bare));
         }
     }
 }
@@ -577,27 +631,20 @@ impl ExternalMcpClient {
     /// Returns [`ExternalMcpClientError`] if reconnection or initialization fails.
     pub async fn reconnect(&self) -> Result<ExternalMcpServerInfo, ExternalMcpClientError> {
         let mut guard = self.inner.lock().await;
-        guard.server_info = None;
+        teardown_transport(&mut guard, &self.secrets).await;
 
-        match &mut guard.transport {
-            TransportState::Stdio(slot) => {
-                if let Some(mut old) = slot.take() {
-                    let _ = old.child.start_kill();
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(100), old.child.wait()).await;
-                    old.stderr_task.abort();
-                }
-                let conn = spawn_stdio_connection(&self.config, &self.secrets)?;
-                *slot = Some(Box::new(conn));
-            }
-            TransportState::Http(http) => {
-                http.session_id = None;
-                http.protocol_version = MCP_PROTOCOL_VERSION.to_owned();
-                http.connected = false;
-            }
+        if let TransportState::Stdio(slot) = &mut guard.transport {
+            let conn = spawn_stdio_connection(&self.config, &self.secrets)?;
+            *slot = Some(Box::new(conn));
         }
 
-        let info = initialize_locked(&mut guard, &self.config, &self.secrets).await?;
+        let info = match initialize_locked(&mut guard, &self.config, &self.secrets).await {
+            Ok(info) => info,
+            Err(err) => {
+                teardown_transport(&mut guard, &self.secrets).await;
+                return Err(err);
+            }
+        };
         guard.server_info = Some(info.clone());
         Ok(info)
     }
@@ -894,7 +941,6 @@ async fn initialize_locked(
     let session_id = match &mut guard.transport {
         TransportState::Http(http) => {
             http.protocol_version = negotiated_proto.clone();
-            http.connected = true;
             http.session_id.clone()
         }
         TransportState::Stdio(_) => None,
@@ -903,6 +949,10 @@ async fn initialize_locked(
     // Best-effort `notifications/initialized` per MCP 2025-06-18 lifecycle.
     send_notification_raw(guard, config, secrets, "notifications/initialized", None).await?;
 
+    if let TransportState::Http(http) = &mut guard.transport {
+        http.connected = true;
+    }
+
     Ok(ExternalMcpServerInfo {
         protocol_version: negotiated_proto,
         server_name,
@@ -910,6 +960,31 @@ async fn initialize_locked(
         session_id,
         supports_tools,
     })
+}
+
+async fn teardown_transport(guard: &mut ClientInner, secrets: &[SecretString]) {
+    guard.server_info = None;
+    match &mut guard.transport {
+        TransportState::Stdio(slot) => {
+            if let Some(mut conn) = slot.take() {
+                let _ = conn.child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(100), conn.child.wait()).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(50), &mut conn.stderr_task).await;
+                conn.stderr_task.abort();
+                guard.last_stderr = conn
+                    .stderr_buf
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot_scrubbed(secrets);
+            }
+        }
+        TransportState::Http(http) => {
+            http.connected = false;
+            http.session_id = None;
+            http.protocol_version = MCP_PROTOCOL_VERSION.to_owned();
+        }
+    }
 }
 
 async fn send_rpc_with_recovery(
@@ -927,11 +1002,15 @@ async fn send_rpc_with_recovery(
         Ok(val) => Ok(val),
         Err(ExternalMcpClientError::HttpStatus { status: 404, .. }) if had_http_session => {
             // Transparent single re-initialize when a Streamable HTTP server drops a stale session.
-            if let TransportState::Http(http) = &mut guard.transport {
-                http.session_id = None;
-                http.protocol_version = MCP_PROTOCOL_VERSION.to_owned();
-            }
-            let info = initialize_locked(guard, config, secrets).await?;
+            // Tear down first so any failed re-initialize leaves `is_connected() == false`.
+            teardown_transport(guard, secrets).await;
+            let info = match initialize_locked(guard, config, secrets).await {
+                Ok(info) => info,
+                Err(err) => {
+                    teardown_transport(guard, secrets).await;
+                    return Err(err);
+                }
+            };
             guard.server_info = Some(info);
             send_rpc_raw(guard, config, secrets, method, params).await
         }
@@ -975,6 +1054,10 @@ async fn send_rpc_raw(
                     guard.server_info = None;
                     Err(exited)
                 }
+                Ok(Err(StdioExchangeError::FramingCorrupted(reason))) => {
+                    teardown_transport(guard, secrets).await;
+                    Err(ExternalMcpClientError::Protocol { reason })
+                }
                 Ok(Err(StdioExchangeError::Protocol(reason))) => {
                     Err(ExternalMcpClientError::Protocol { reason })
                 }
@@ -984,18 +1067,7 @@ async fn send_rpc_raw(
                 Err(_) => {
                     // Timed out while waiting for a response; terminate the stalled child so
                     // stale frames cannot desynchronize future calls and zero processes leak.
-                    if let Some(mut dead) = slot.take() {
-                        guard.last_stderr = dead
-                            .stderr_buf
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .snapshot_scrubbed(secrets);
-                        let _ = dead.child.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_millis(100), dead.child.wait())
-                            .await;
-                        dead.stderr_task.abort();
-                    }
-                    guard.server_info = None;
+                    teardown_transport(guard, secrets).await;
                     Err(ExternalMcpClientError::TimedOut {
                         operation: method,
                         timeout_ms,
@@ -1108,10 +1180,13 @@ async fn send_notification_raw(
                     guard.server_info = None;
                     Err(exited)
                 }
-                Err(_) => Err(ExternalMcpClientError::TimedOut {
-                    operation: method,
-                    timeout_ms,
-                }),
+                Err(_) => {
+                    teardown_transport(guard, secrets).await;
+                    Err(ExternalMcpClientError::TimedOut {
+                        operation: method,
+                        timeout_ms,
+                    })
+                }
             }
         }
         TransportState::Http(http) => {
@@ -1166,16 +1241,17 @@ async fn disconnect_stdio_after_exit(
     };
     let exit_code = match conn.child.try_wait() {
         Ok(Some(status)) => status.code(),
-        _ => match tokio::time::timeout(Duration::from_millis(80), conn.child.wait()).await {
+        _ => match tokio::time::timeout(STDIO_POST_EOF_EXIT_WAIT, conn.child.wait()).await {
             Ok(Ok(status)) => status.code(),
             _ => {
                 let _ = conn.child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(100), conn.child.wait()).await;
                 None
             }
         },
     };
-    // Allow background stderr drain task a short window to finish reading buffered output.
-    let _ = tokio::time::timeout(Duration::from_millis(50), &mut conn.stderr_task).await;
+    // Allow background stderr drain task a bounded window to finish reading buffered output.
+    let _ = tokio::time::timeout(STDIO_POST_EOF_STDERR_WAIT, &mut conn.stderr_task).await;
     conn.stderr_task.abort();
     let stderr = conn
         .stderr_buf
@@ -1193,6 +1269,7 @@ async fn disconnect_stdio_after_exit(
 #[derive(Debug)]
 enum StdioExchangeError {
     EofOrBrokenPipe(String),
+    FramingCorrupted(String),
     Protocol(String),
     Rpc { code: i64, message: String },
 }
@@ -1231,7 +1308,7 @@ where
                 BoundedLineError::Io(io_err) => {
                     StdioExchangeError::EofOrBrokenPipe(scrub_secrets(&io_err.to_string(), secrets))
                 }
-                BoundedLineError::TooLong => StdioExchangeError::Protocol(format!(
+                BoundedLineError::TooLong => StdioExchangeError::FramingCorrupted(format!(
                     "stdio JSON-RPC message exceeded {MAX_EXTERNAL_RESPONSE_BYTES}-byte limit"
                 )),
             })?
@@ -1246,18 +1323,18 @@ where
             continue;
         }
         let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
-            StdioExchangeError::Protocol(scrub_secrets(
+            StdioExchangeError::FramingCorrupted(scrub_secrets(
                 &format!("malformed JSON-RPC line from stdio server: {err}"),
                 secrets,
             ))
         })?;
         let Some(obj) = parsed.as_object() else {
-            return Err(StdioExchangeError::Protocol(
+            return Err(StdioExchangeError::FramingCorrupted(
                 "stdio JSON-RPC frame is not a JSON object".to_owned(),
             ));
         };
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return Err(StdioExchangeError::Protocol(
+            return Err(StdioExchangeError::FramingCorrupted(
                 "stdio response is missing jsonrpc \"2.0\"".to_owned(),
             ));
         }
@@ -1269,7 +1346,7 @@ where
         if !id_matches {
             skipped += 1;
             if skipped > MAX_SKIPPED_STDIO_MESSAGES {
-                return Err(StdioExchangeError::Protocol(
+                return Err(StdioExchangeError::FramingCorrupted(
                     "exceeded maximum skipped stdio messages before receiving RPC reply".to_owned(),
                 ));
             }
@@ -1412,6 +1489,27 @@ fn send_http_post_blocking(
         });
     }
 
+    if status == 200 && content_type.contains("text/event-stream") {
+        let reader = BufReader::new(
+            response
+                .into_body()
+                .into_reader()
+                .take(MAX_EXTERNAL_RESPONSE_BYTES as u64),
+        );
+        let message = read_sse_jsonrpc_message_incremental(
+            reader,
+            expected_id,
+            secrets,
+            operation,
+            timeout_ms,
+        )?;
+        return Ok(HttpRpcOutcome {
+            session_id: resp_session_id,
+            protocol_version: resp_proto,
+            message,
+        });
+    }
+
     let mut raw_body = Vec::new();
     response
         .into_body()
@@ -1454,19 +1552,14 @@ fn send_http_post_blocking(
         });
     }
 
-    let message = if content_type.contains("text/event-stream") {
-        let frames = parse_sse_data_frames(&raw_body);
-        select_sse_jsonrpc_message(&frames, expected_id, secrets)?
-    } else {
-        serde_json::from_slice::<Value>(&raw_body).map_err(|error| {
-            ExternalMcpClientError::Protocol {
-                reason: scrub_secrets(
-                    &format!("malformed JSON response from HTTP MCP server: {error}"),
-                    secrets,
-                ),
-            }
-        })?
-    };
+    let message = serde_json::from_slice::<Value>(&raw_body).map_err(|error| {
+        ExternalMcpClientError::Protocol {
+            reason: scrub_secrets(
+                &format!("malformed JSON response from HTTP MCP server: {error}"),
+                secrets,
+            ),
+        }
+    })?;
 
     Ok(HttpRpcOutcome {
         session_id: resp_session_id,
@@ -1475,61 +1568,98 @@ fn send_http_post_blocking(
     })
 }
 
-fn select_sse_jsonrpc_message(
-    frames: &[String],
+fn read_sse_jsonrpc_message_incremental<R: BufRead>(
+    mut reader: R,
     expected_id: Option<u64>,
     secrets: &[SecretString],
-) -> Result<Value, ExternalMcpClientError> {
-    let mut fallback: Option<Value> = None;
-    for frame in frames {
-        let trimmed = frame.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
-            continue;
-        }
-        let parsed: Value =
-            serde_json::from_str(trimmed).map_err(|err| ExternalMcpClientError::Protocol {
-                reason: scrub_secrets(&format!("malformed SSE JSON-RPC frame: {err}"), secrets),
-            })?;
-        if let Some(target_id) = expected_id {
-            if parsed.get("id").and_then(Value::as_u64) == Some(target_id) {
-                return Ok(parsed);
-            }
-            if parsed.get("result").is_some() || parsed.get("error").is_some() {
-                fallback = Some(parsed);
-            }
-        } else {
-            return Ok(parsed);
-        }
-    }
-    fallback.ok_or_else(|| ExternalMcpClientError::Protocol {
-        reason: "SSE stream contained no matching JSON-RPC response frame".to_owned(),
-    })
-}
-
-fn parse_sse_data_frames(bytes: &[u8]) -> Vec<String> {
-    let mut frames = Vec::new();
+    operation: &'static str,
+    timeout_ms: u64,
+) -> Result<Option<Value>, ExternalMcpClientError> {
     let mut current_data: Vec<String> = Vec::new();
-    let reader = BufReader::new(bytes);
+    let mut fallback: Option<Value> = None;
+    let mut line = String::new();
 
-    for line_res in reader.lines() {
-        let Ok(raw_line) = line_res else { break };
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut
+                || err.kind() == std::io::ErrorKind::WouldBlock
+            {
+                ExternalMcpClientError::TimedOut {
+                    operation,
+                    timeout_ms,
+                }
+            } else {
+                ExternalMcpClientError::Transport {
+                    reason: scrub_secrets(&err.to_string(), secrets),
+                }
+            }
+        })?;
+        if read == 0 {
             if !current_data.is_empty() {
-                frames.push(current_data.join("\n"));
+                let frame = current_data.join("\n");
+                if let Some(matched) =
+                    inspect_sse_frame(&frame, expected_id, secrets, &mut fallback)?
+                {
+                    return Ok(Some(matched));
+                }
+            }
+            break;
+        }
+        let trimmed_line = line.trim_end_matches(['\r', '\n']);
+        if trimmed_line.is_empty() {
+            if !current_data.is_empty() {
+                let frame = current_data.join("\n");
                 current_data.clear();
+                if let Some(matched) =
+                    inspect_sse_frame(&frame, expected_id, secrets, &mut fallback)?
+                {
+                    return Ok(Some(matched));
+                }
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("data:") {
+        if let Some(rest) = trimmed_line.strip_prefix("data:") {
             let value = rest.strip_prefix(' ').unwrap_or(rest);
             current_data.push(value.to_owned());
         }
     }
-    if !current_data.is_empty() {
-        frames.push(current_data.join("\n"));
+
+    if expected_id.is_none() {
+        return Ok(fallback);
     }
-    frames
+    fallback
+        .map(Some)
+        .ok_or_else(|| ExternalMcpClientError::Protocol {
+            reason: "SSE stream contained no matching JSON-RPC response frame".to_owned(),
+        })
+}
+
+fn inspect_sse_frame(
+    frame: &str,
+    expected_id: Option<u64>,
+    secrets: &[SecretString],
+    fallback: &mut Option<Value>,
+) -> Result<Option<Value>, ExternalMcpClientError> {
+    let trimmed = frame.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return Ok(None);
+    }
+    let parsed: Value =
+        serde_json::from_str(trimmed).map_err(|err| ExternalMcpClientError::Protocol {
+            reason: scrub_secrets(&format!("malformed SSE JSON-RPC frame: {err}"), secrets),
+        })?;
+    if let Some(target_id) = expected_id {
+        if parsed.get("id").and_then(Value::as_u64) == Some(target_id) {
+            return Ok(Some(parsed));
+        }
+        if parsed.get("result").is_some() || parsed.get("error").is_some() {
+            *fallback = Some(parsed);
+        }
+        Ok(None)
+    } else {
+        Ok(Some(parsed))
+    }
 }
 
 fn extract_jsonrpc_result(
@@ -1660,10 +1790,15 @@ fn truncate_reason(raw_body: &[u8]) -> String {
 }
 
 fn scrub_secrets(text: &str, secrets: &[SecretString]) -> String {
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .map(SecretString::expose)
+        .filter(|s| !s.is_empty())
+        .collect();
+    ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut out = text.to_owned();
-    for secret in secrets {
-        let raw = secret.expose();
-        if !raw.is_empty() && out.contains(raw) {
+    for raw in ordered {
+        if out.contains(raw) {
             out = out.replace(raw, "<redacted>");
         }
     }
@@ -1763,5 +1898,203 @@ mod unit_tests {
             read_bounded_line(&mut cur, 64).await,
             Err(BoundedLineError::TooLong)
         ));
+    }
+
+    #[test]
+    fn http_header_secrets_extract_bare_credentials_and_scrub_longest_first() {
+        let cfg = ExternalMcpClientConfig::streamable_http(
+            "https://mcp.example.com/mcp",
+            false,
+            vec![
+                (
+                    "Authorization".to_owned(),
+                    SecretString::new("Bearer bare-jwt-token-999"),
+                ),
+                (
+                    "X-Basic".to_owned(),
+                    SecretString::new("Basic dXNlcjpwYXNzMTIz"),
+                ),
+                (
+                    "X-Api-Key".to_owned(),
+                    SecretString::new("ApiKey custom-key-abc"),
+                ),
+                (
+                    "X-Token".to_owned(),
+                    SecretString::new("Token short-tok-42"),
+                ),
+            ],
+        );
+        let secrets = cfg.secrets();
+        // Full header value scrubbed cleanly (longest-first so "Bearer " does not linger).
+        let full_scrubbed = scrub_secrets("rejected: Bearer bare-jwt-token-999", &secrets);
+        assert_eq!(full_scrubbed, "rejected: <redacted>");
+
+        // Bare tokens echoed without scheme prefix are also scrubbed.
+        let bare_echo = scrub_secrets(
+            "invalid bare-jwt-token-999 / dXNlcjpwYXNzMTIz / custom-key-abc / short-tok-42",
+            &secrets,
+        );
+        for leaked in [
+            "bare-jwt-token-999",
+            "dXNlcjpwYXNzMTIz",
+            "custom-key-abc",
+            "short-tok-42",
+        ] {
+            assert!(!bare_echo.contains(leaked), "leaked {leaked}: {bare_echo}");
+        }
+        assert!(bare_echo.contains("<redacted>"), "{bare_echo}");
+    }
+
+    #[test]
+    fn incremental_sse_returns_immediately_on_matching_id_without_waiting_for_eof() {
+        struct OpenSseReader {
+            chunks: std::collections::VecDeque<&'static [u8]>,
+        }
+        impl Read for OpenSseReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.chunks.pop_front() {
+                    Some(chunk) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        Ok(n)
+                    }
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "stream stayed open after response frame",
+                    )),
+                }
+            }
+        }
+
+        let reader = BufReader::new(OpenSseReader {
+            chunks: std::collections::VecDeque::from([
+                b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n"
+                    .as_slice(),
+                b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"ok\":true}}\n\n"
+                    .as_slice(),
+            ]),
+        });
+
+        let msg = read_sse_jsonrpc_message_incremental(reader, Some(9), &[], "tools/call", 500)
+            .expect("must return immediately once matching id frame arrives")
+            .expect("json-rpc object");
+        assert_eq!(msg["id"], 9);
+        assert_eq!(msg["result"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn stdio_exchange_flags_corrupted_framing_for_teardown() {
+        let (mut client_write, server_read) = tokio::io::duplex(4096);
+        let (mut server_write, client_read) = tokio::io::duplex(4096);
+        let mut client_reader = tokio::io::BufReader::new(client_read);
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            let _ = server_write.write_all(b"not-valid-json-garbage\n").await;
+            let _ = server_write.flush().await;
+        });
+
+        let err = stdio_rpc_exchange(
+            &mut client_write,
+            &mut client_reader,
+            1,
+            &json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
+            &[],
+        )
+        .await
+        .expect_err("corrupted framing must fail");
+        server_task.await.expect("join");
+        assert!(
+            matches!(err, StdioExchangeError::FramingCorrupted(_)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_tears_down_stdio_child_slot() {
+        let sentinel = std::env::temp_dir().join(format!(
+            "shellune-mcp-reconn-fail-{}-{}.flag",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_file(&sentinel);
+        let sentinel_str = sentinel.to_string_lossy().to_string();
+
+        #[cfg(windows)]
+        let (cmd, args) = (
+            "powershell.exe".to_owned(),
+            vec![
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                concat!(
+                    "if (Test-Path -LiteralPath $env:SENTINEL_FLAG) { ",
+                    "$null = [Console]::In.ReadLine(); [Console]::Out.WriteLine('corrupt-init'); Start-Sleep -Seconds 30 ",
+                    "} else { ",
+                    "New-Item -ItemType File -Path $env:SENTINEL_FLAG -Force | Out-Null; ",
+                    "while (($line = [Console]::In.ReadLine()) -ne $null) { ",
+                    "if ([string]::IsNullOrWhiteSpace($line)) { continue } ",
+                    "$msg = $line | ConvertFrom-Json; ",
+                    "if ($msg.method -eq 'initialize') { ",
+                    "[Console]::Out.WriteLine(('{\"jsonrpc\":\"2.0\",\"id\":' + $msg.id + ',\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ok-once\",\"version\":\"1\"}}}')) ",
+                    "} } }"
+                )
+                .to_owned(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (cmd, args) = (
+            "sh".to_owned(),
+            vec![
+                "-c".to_owned(),
+                concat!(
+                    "if [ -f \"$SENTINEL_FLAG\" ]; then ",
+                    "read -r _; printf 'corrupt-init\\n'; sleep 30; ",
+                    "else : > \"$SENTINEL_FLAG\"; ",
+                    "while IFS= read -r line; do ",
+                    "id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p'); ",
+                    "case \"$line\" in *'\"method\":\"initialize\"'*) ",
+                    "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ok-once\",\"version\":\"1\"}}}\\n' \"$id\" ;; ",
+                    "esac; done; fi"
+                )
+                .to_owned(),
+            ],
+        );
+
+        let cfg = ExternalMcpClientConfig::stdio(
+            cmd,
+            args,
+            None,
+            vec![("SENTINEL_FLAG".to_owned(), SecretString::new(sentinel_str))],
+        )
+        .with_timeout(Duration::from_secs(10));
+
+        let client = ExternalMcpClient::connect(cfg)
+            .await
+            .expect("first connect succeeds");
+        assert!(client.is_connected().await);
+
+        // Second connect via reconnect() hits corrupt initialize and must tear down the child slot.
+        let err = client
+            .reconnect()
+            .await
+            .expect_err("second reconnect must fail");
+        assert!(
+            matches!(err, ExternalMcpClientError::Protocol { .. }),
+            "{err:?}"
+        );
+        assert!(!client.is_connected().await);
+        {
+            let guard = client.inner.lock().await;
+            assert!(
+                matches!(guard.transport, TransportState::Stdio(None)),
+                "stdio child slot must be torn down after failed reconnect"
+            );
+            assert!(guard.server_info.is_none());
+        }
+
+        let _ = std::fs::remove_file(&sentinel);
     }
 }
