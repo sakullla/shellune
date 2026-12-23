@@ -131,7 +131,6 @@ locale_table! {
 
         // Processes tab
         process_filter_placeholder: "Filter PID, user, name, command…", "筛选 PID、用户、名称或命令…";
-        sort_cpu: "CPU%", "CPU 占比";
         sort_mem: "MEM%", "内存%";
         sort_user: "User", "用户";
         sort_rss: "RSS", "常驻";
@@ -204,6 +203,10 @@ locale_table! {
         desktop_audio_tooltip_no_device: "Local audio device unavailable ({reason}); degraded to silence.", "本机音频设备不可用（{reason}），已自动静音降级。";
     }
 }
+
+/// Heading of the process table's CPU column, the same in both languages. It stands in a
+/// narrow fixed column and has to leave room for the sort arrow (R7).
+pub const SORT_CPU: &str = "CPU%";
 
 /// Returns the monitor and desktop audio strings for `locale`.
 #[must_use]

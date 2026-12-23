@@ -34,7 +34,9 @@ use shellune_terminal::{LocalContainerCli, LocalMonitor, probe_local_containers}
 
 use super::{SessionSidePanel, ShelluneView};
 use crate::app::components::{self, Variant};
-use crate::app::copy::{self, monitor_ux::MonitorUxStrings, monitor_ux::monitor_ux_for};
+use crate::app::copy::{
+    self, monitor_ux::MonitorUxStrings, monitor_ux::SORT_CPU, monitor_ux::monitor_ux_for,
+};
 use crate::app::icons::{self, Icon};
 use crate::app::monitor::{
     ContainerSubTab, MAX_CONSECUTIVE_FAILURES, MAX_PROCESS_ROWS, MonitorConfirm, MonitorDropdown,
@@ -134,8 +136,9 @@ pub(super) const MONITOR_INTERVAL_PRESETS: &[u16] = &[1, 2, 3, 5, 10, 15, 30, 60
 /// `(rx_series, tx_series)` throughput trend points for one network interface.
 type NetTrendSeries = (Vec<Option<f64>>, Vec<Option<f64>>);
 
-/// Width below which the process table drops its secondary columns (R3).
-const MONITOR_NARROW_WIDTH: f32 = 380.0;
+/// Width below which the process table drops its secondary columns, so that the process
+/// name keeps room beside the fixed ones (R3).
+const MONITOR_NARROW_WIDTH: f32 = 460.0;
 
 /// Width from which the resource and container cards stand in two columns (R8).
 const MONITOR_TWO_COLUMN_WIDTH: f32 = 760.0;
@@ -162,9 +165,10 @@ const STATUS_DOT_SIZE: f32 = 6.0;
 /// Height of one first-load placeholder row, before zoom scaling (R3).
 const PLACEHOLDER_ROW_HEIGHT: f32 = 28.0;
 
-/// Fixed widths of the process table's columns, before zoom scaling (R3).
+/// Fixed widths of the process table's columns, before zoom scaling (R3). Each holds its
+/// heading with the sort arrow in both languages.
 const COL_PID_WIDTH: f32 = 56.0;
-const COL_PCT_WIDTH: f32 = 52.0;
+const COL_PCT_WIDTH: f32 = 60.0;
 const COL_USER_WIDTH: f32 = 72.0;
 const COL_RSS_WIDTH: f32 = 64.0;
 const COL_STATE_WIDTH: f32 = 48.0;
@@ -3317,7 +3321,9 @@ impl ShelluneView {
                         }))
                         .into_any_element()
                 }
-                None => cell.into_any_element(),
+                None => cell
+                    .debug_selector(move || format!("monitor.processes.column.{label}"))
+                    .into_any_element(),
             }
         };
         let mut cells = vec![
@@ -3352,7 +3358,7 @@ impl ShelluneView {
         }
         cells.push(column(
             Some(ProcessSortKey::Cpu),
-            ux.sort_cpu,
+            SORT_CPU,
             Some(COL_PCT_WIDTH),
             true,
         ));

@@ -211,13 +211,19 @@ draws paths only in the monitor's charts.
   `-[MTLCommandQueue commandBuffer]`, which retains the resources encoded into it until
   it completes. A renderer changed to `commandBufferWithUnretainedReferences` would have
   to keep the textures alive itself.
+- `create_path_intermediate_textures`: on Apple GPUs (`supportsFamily: Apple7`, every
+  Mac with Apple silicon) the MSAA texture is `Memoryless` and only a render target, so
+  its samples stay in tile memory instead of taking 16 bytes per device pixel. This
+  holds only while `draw_paths_to_intermediate` starts with `Clear`, ends with
+  `MultisampleResolve` and is the texture's only user: a pass that loads or stores the
+  samples needs `Private` again. Other GPUs keep `Private`.
 - Missing textures (size 0, or Metal returned nil, which the `metal` crate's
   `new_texture` does not check) leave the paths out of that frame and are logged once
   per run of failures. The released code reported them as "scene too large", which
   doubled the instance buffer up to 256 MiB and dropped the whole frame. A buffer that
   is really too small still grows as before.
 
-Not changed: texture formats, sample count, shaders, draw order and the pixels drawn;
+Not changed: the resolve texture, texture formats, sample count, shaders, draw order and the pixels drawn;
 the Windows and Linux renderers still create their path textures on resize.
 
 Check after re-applying: when the textures are created and released is decided by the
@@ -235,7 +241,11 @@ the repository root:
 
 Six tests must run; none means the extraction no longer finds the module. Then build
 on macOS with `cargo build -p shellune`, open the monitor and check that its charts are
-drawn, also after resizing the window and after closing and reopening the panel.
+drawn, also after resizing the window and after closing and reopening the panel. Run it
+once with `MTL_DEBUG_LAYER=1`: Metal's validation stops the process if a memoryless
+texture is loaded, stored or read. A memoryless pass also fails if its geometry overflows
+the GPU's tile buffer; 8.5 million vertices in one pass still drew the same picture on
+Apple silicon, and the monitor uses about a thousand.
 
 ## `xattr` 0.2.3
 

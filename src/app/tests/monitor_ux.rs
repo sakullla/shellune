@@ -410,11 +410,35 @@ async fn local_process_actions_confirm_name_the_target_and_warn_on_shellune(
         ended.is_some(),
         "the confirmed action ended the test's child"
     );
+    // The child can be gone before its result reaches the window. The result adds a line
+    // above the list, so a row clicked while it arrives has moved from where it was found.
+    while vcx.update(|_window, app| {
+        view.read(app)
+            .monitor_state_for_test(id)
+            .expect("state")
+            .process_action_busy
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the action never reported its result"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        vcx.run_until_parked();
+    }
+    redraw(vcx);
 
     // Shellune itself: even the gentlest action asks, with the extra warning.
     let own_row: &'static str = Box::leak(format!("monitor.process.{own_pid}").into_boxed_str());
     click(vcx, own_row);
     redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view
+            .read(app)
+            .monitor_state_for_test(id)
+            .and_then(|st| st.selected_pid)),
+        Some(own_pid),
+        "the next action is aimed at Shellune itself"
+    );
     let gentle = if cfg!(windows) {
         "monitor.process.end"
     } else {
@@ -1503,4 +1527,126 @@ async fn the_sudo_offer_is_pressed_from_the_keyboard(cx: &mut TestAppContext) {
         );
         close_test_windows(cx);
     }
+}
+
+/// The most a column heading takes at `size`: each character at the widest the shipped
+/// semibold faces draw its kind. The test text system draws every character the same
+/// width, narrower than a Chinese one, so it cannot say whether a heading fits.
+fn widest_heading(text: &str, size: Pixels) -> Pixels {
+    let ems: f32 = text
+        .chars()
+        .map(|c| match c {
+            ' ' => 0.3,
+            'M' | 'm' | '%' => 0.95,
+            'A'..='Z' => 0.75,
+            'a'..='z' => 0.62,
+            _ => 1.0,
+        })
+        .sum();
+    size * ems
+}
+
+/// Every heading of the process table is whole, with its sort arrow where it sorts: beside
+/// the terminal at each width the panel can be dragged to, instead of the terminal in a
+/// narrow window, and in full screen, in both languages at every text size (R7, R8, R9).
+#[gpui::test]
+async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut TestAppContext) {
+    use crate::app::copy::monitor_ux::{SORT_CPU, monitor_ux_for};
+
+    let mut cut = Vec::new();
+    for locale in [Locale::English, Locale::Chinese] {
+        let ux = monitor_ux_for(locale);
+        let sorted = [
+            (ProcessSortKey::Pid, ux.sort_pid),
+            (ProcessSortKey::Name, ux.sort_name),
+            (ProcessSortKey::User, ux.sort_user),
+            (ProcessSortKey::Cpu, SORT_CPU),
+            (ProcessSortKey::Mem, ux.sort_mem),
+            (ProcessSortKey::Rss, ux.sort_rss),
+        ];
+        let plain = [ux.process_cmdline, ux.process_state, ux.process_elapsed];
+        for zoom in Zoom::ALL {
+            for window in [
+                narrow_window(),
+                design_window(),
+                size(px(1600.0), px(900.0)),
+            ] {
+                let (view, vcx) = monitor_window(cx, window, locale, zoom);
+                let id = local_tab(vcx, &view);
+                toggle_monitor_from_bar(vcx);
+                seed_monitor(vcx, &view, id, 5);
+                click(vcx, "monitor.tab.processes");
+                redraw(vcx);
+                let caption =
+                    vcx.update(|_window, app| view.read(app).metrics_for_test().caption_size());
+                let mut check = |vcx: &mut VisualTestContext, place: &str| {
+                    let mut seen = 0;
+                    let arrows = sorted.map(|(key, label)| {
+                        let selector = format!("monitor.processes.sort.{}", key.id());
+                        (selector, format!("{label} ↓"))
+                    });
+                    let plain = plain.map(|label| {
+                        let selector = format!("monitor.processes.column.{label}");
+                        (selector, label.to_owned())
+                    });
+                    for (selector, text) in arrows.into_iter().chain(plain) {
+                        let Some(cell) = vcx.debug_bounds(selector.clone().leak()) else {
+                            continue;
+                        };
+                        seen += 1;
+                        let needed = widest_heading(&text, caption);
+                        if cell.size.width < needed {
+                            cut.push(format!(
+                                "{locale:?} {zoom:?} {window:?} {place}: {text:?} needs {needed}, \
+                                 has {}",
+                                cell.size.width
+                            ));
+                        }
+                    }
+                    seen
+                };
+                let docked =
+                    vcx.update(|_w, app| view.read(app).side_panel_dock_capable_for_test());
+                if docked {
+                    for width in (300..=900).step_by(40) {
+                        vcx.update(|_window, app| {
+                            view.update(app, |v, cx| {
+                                v.set_side_panel_width_for_test(width as f32, cx)
+                            });
+                        });
+                        redraw(vcx);
+                        assert!(check(vcx, &format!("panel {width}")) >= 4);
+                    }
+                } else {
+                    assert!(check(vcx, "instead of the terminal") >= 4);
+                }
+                click(vcx, "monitor.side.expand");
+                redraw(vcx);
+                assert!(check(vcx, "full screen") >= 4);
+                if window.width > px(1500.0) {
+                    assert_eq!(check(vcx, "full screen"), 9, "every column is drawn");
+                }
+                // Sorting by a column, either way, takes no width from it.
+                for (key, _) in sorted {
+                    let selector: &'static str =
+                        format!("monitor.processes.sort.{}", key.id()).leak();
+                    let Some(before) = vcx.debug_bounds(selector) else {
+                        continue;
+                    };
+                    for _ in 0..2 {
+                        click(vcx, selector);
+                        redraw(vcx);
+                        assert_eq!(vcx.debug_bounds(selector), Some(before), "{selector}");
+                    }
+                }
+                close_test_windows(cx);
+            }
+        }
+    }
+    assert!(
+        cut.is_empty(),
+        "{} headings cut:\n{}",
+        cut.len(),
+        cut.join("\n")
+    );
 }

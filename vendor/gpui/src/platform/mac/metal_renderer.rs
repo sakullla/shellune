@@ -1176,7 +1176,15 @@ fn create_path_intermediate_textures(
 
     let msaa = if sample_count > 1 {
         descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
-        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+        // The samples never outlive the pass that draws them: it clears them first and resolves
+        // them last. An Apple GPU can keep them in tile memory, without 16 bytes of memory per
+        // pixel. Every Apple GPU in a Mac is Apple7 or later; the others need the memory.
+        if device.supports_family(metal::MTLGPUFamily::Apple7) {
+            descriptor.set_storage_mode(metal::MTLStorageMode::Memoryless);
+        } else {
+            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+        }
+        descriptor.set_usage(metal::MTLTextureUsage::RenderTarget);
         descriptor.set_sample_count(sample_count as _);
         Some(try_new_texture(device, &descriptor)?)
     } else {
