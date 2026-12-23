@@ -68159,6 +68159,7 @@ mod tabs_panes_ux;
 mod terminal_linkage_ux;
 mod terminal_ops_ux;
 mod terminal_pane_ux;
+mod text_fit_ux;
 mod tool_policy_ux;
 mod workspace_polish_ux;
 

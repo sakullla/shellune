@@ -1965,35 +1965,43 @@ impl ShelluneView {
                 _ => palette::TEXT_MUTED,
             };
             header = header.child(
+                // What does not fit beside the status goes under it, whole (R7).
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
                     .px(metrics.scale(spacing::SNUG))
                     .pt(metrics.scale(spacing::TIGHT))
                     .text_size(metrics.caption_size())
                     .child(
                         div()
+                            .flex()
                             .flex_none()
-                            .size(metrics.scale(STATUS_DOT_SIZE))
-                            .rounded_full()
-                            .bg(theme::swatch(dot)),
+                            .items_center()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .mr(metrics.scale(spacing::TIGHT))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(metrics.scale(STATUS_DOT_SIZE))
+                                    .rounded_full()
+                                    .bg(theme::swatch(dot)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                    .debug_selector(|| "monitor.header.status".to_owned())
+                                    .child(status),
+                            ),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .max_w(gpui::relative(0.6))
-                            .truncate()
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "monitor.header.status".to_owned())
-                            .child(status),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
+                            .mr(metrics.scale(spacing::TIGHT))
+                            .whitespace_nowrap()
                             .text_color(theme::swatch(palette::TEXT_MUTED))
                             .debug_selector(|| "monitor.header.updated".to_owned())
                             .child(updated),
@@ -2001,6 +2009,7 @@ impl ShelluneView {
                     .when(stale, |row| {
                         row.child(
                             components::tag(ux.stale_badge, metrics)
+                                .ml_auto()
                                 .debug_selector(|| "monitor.stale".to_owned()),
                         )
                     }),
@@ -2026,10 +2035,12 @@ impl ShelluneView {
         let ux = monitor_ux_for(self.workspace.locale());
         let mut tabs = div()
             .flex()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .items_center()
             .gap(metrics.scale(spacing::HAIRLINE))
+            // A margin and not a gap of the row: beside a gap the automatic margin of the
+            // controls stops short of the row's end.
+            .mr(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "monitor.tabs".to_owned());
 
         for &tab in enabled_tabs {
@@ -2043,9 +2054,8 @@ impl ShelluneView {
             let mut btn = self
                 .monitor_stop(div().id(SharedString::from(sel.clone())))
                 .debug_selector(move || sel.clone())
-                .flex_shrink()
-                .min_w_0()
-                .truncate()
+                .flex_none()
+                .whitespace_nowrap()
                 .px(metrics.scale(spacing::TIGHT))
                 .py(metrics.scale(spacing::HAIRLINE))
                 .rounded(px(radius::SMALL))
@@ -2116,21 +2126,25 @@ impl ShelluneView {
                     .on_click(cx.listener(|view, _, _, cx| view.monitor_refresh_now(cx)))
             });
 
+        // The tabs keep their whole names; where both do not fit in one row the controls
+        // go to a second one (R7).
         div()
             .flex()
             .flex_none()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(metrics.scale(spacing::TIGHT))
             .px(metrics.scale(spacing::SNUG))
             .py(metrics.scale(spacing::HAIRLINE))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "monitor.tab_row".to_owned())
             .child(tabs)
             .child(
                 div()
+                    .debug_selector(|| "monitor.tab_controls".to_owned())
                     .flex()
                     .flex_none()
+                    .ml_auto()
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .child(interval)
@@ -5127,7 +5141,16 @@ fn monitor_memory_card(
         }
         card = card
             .child(monitor_memory_progress_bar(m, metrics))
-            .child(monitor_detail_line(detail, metrics));
+            // On two lines in a narrow panel: the cache is stated nowhere else (R5).
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "monitor.memory.detail".to_owned())
+                    .child(detail),
+            );
     }
     card = card.children(monitor_percent_sparkline(
         trend,

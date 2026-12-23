@@ -1532,7 +1532,7 @@ async fn the_sudo_offer_is_pressed_from_the_keyboard(cx: &mut TestAppContext) {
 /// The most a column heading takes at `size`: each character at the widest the shipped
 /// semibold faces draw its kind. The test text system draws every character the same
 /// width, narrower than a Chinese one, so it cannot say whether a heading fits.
-fn widest_heading(text: &str, size: Pixels) -> Pixels {
+pub(super) fn widest_heading(text: &str, size: Pixels) -> Pixels {
     let ems: f32 = text
         .chars()
         .map(|c| match c {

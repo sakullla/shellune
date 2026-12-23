@@ -93,6 +93,10 @@ const NOTE_HEADING_MIN_WIDTH: f32 = 160.0;
 /// How many tags a list row shows before it says how many more there are.
 const ROW_TAGS: usize = 3;
 
+/// The room the side panel's filter drop-down keeps for what it chose and the button that
+/// clears it, before zoom scaling: the longest of the window's own words in it (R7).
+const SIDE_FILTER_CHOICE_MIN_WIDTH: f32 = 130.0;
+
 /// The widest one tag gets in a list row before it ends in an ellipsis, before zoom.
 const ROW_TAG_MAX_WIDTH: f32 = 96.0;
 
@@ -6234,9 +6238,9 @@ impl ShelluneView {
         )
     }
 
-    /// The side panel's filters, shown by the button beside the search, on one row that
-    /// never wraps (ADR-3): the scope
-    /// segments, one drop-down of the groups and tags (and the unlinked notes when
+    /// The side panel's filters, shown by the button beside the search, on one row (ADR-3)
+    /// that goes on in a second only where what the drop-down chose would be cut (R7): the
+    /// scope segments, one drop-down of the groups and tags (and the unlinked notes when
     /// there are any) with the way to clear what it chose, and the sort order as an
     /// icon at the end.
     fn notes_side_filter_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -6301,7 +6305,7 @@ impl ShelluneView {
         let mut bar = div()
             .flex()
             .flex_none()
-            .flex_nowrap()
+            .when(narrowed, |bar| bar.flex_wrap())
             .items_center()
             .gap(metrics.scale(spacing::HALF))
             .w_full()
@@ -6349,10 +6353,15 @@ impl ShelluneView {
             bar = bar.child(
                 div()
                     .id("notes.filter.combined")
+                    .debug_selector(|| "notes.filter.combined".to_owned())
                     .flex()
                     .flex_1()
                     .items_center()
-                    .min_w_0()
+                    .min_w(if narrowed {
+                        metrics.scale(SIDE_FILTER_CHOICE_MIN_WIDTH)
+                    } else {
+                        px(0.0)
+                    })
                     .gap(metrics.scale(spacing::HALF))
                     .tooltip(components::tooltip(strings.filter_menu_hint))
                     .child(control)
@@ -7043,7 +7052,17 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .child(components::chip_within(scope_label, scope_tone, metrics));
+            .child(
+                match note.scope() {
+                    // A host's or a group's name may be cut; the window's own word is not.
+                    NoteScope::Global => components::chip(scope_label, scope_tone, metrics),
+                    NoteScope::Host { host_id } if self.book.connection(*host_id).is_none() => {
+                        components::chip(scope_label, scope_tone, metrics)
+                    }
+                    _ => components::chip_within(scope_label, scope_tone, metrics),
+                }
+                .debug_selector(move || format!("notes.row.{idx}.scope")),
+            );
         let (tasks_done, tasks_total) = count_markdown_tasks(note.body());
         if tasks_total > 0 {
             let progress = copy::fill(

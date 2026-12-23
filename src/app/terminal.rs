@@ -98,8 +98,12 @@ pub const OUTPUT_SEARCH_INTERVAL: Duration = Duration::from_millis(100);
 const LAYOUT_SLACK: f32 = 0.5;
 
 /// The narrowest the session slot of the terminal bar becomes, in logical pixels
-/// before zoom: its mark and a letter or two.
-const SESSION_SLOT_MIN_WIDTH: f32 = 40.0;
+/// before zoom: its mark, the whole name of its kind and the arrow after it (R1).
+const SESSION_SLOT_MIN_WIDTH: f32 = 96.0;
+
+/// The largest share of the bar that [`SESSION_SLOT_MIN_WIDTH`] claims: in the narrowest
+/// panes of a split the session's menu has to stay whole beside it.
+const SESSION_SLOT_MIN_SHARE: f32 = 0.45;
 
 /// The tallest the search results panel grows, in logical pixels before zoom, and the
 /// floor it keeps at every text size.
@@ -13375,10 +13379,14 @@ impl TerminalPane {
             .flex()
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
-            // Where the session is keeps at least its mark and a letter or two: in a pane
-            // too narrow for everything, the session's controls give way before it.
+            // Where the session is keeps at least its mark and its kind: in a pane too
+            // narrow for everything, the session's controls give way before it.
             .min_w(if has_slot {
-                metrics.scale(SESSION_SLOT_MIN_WIDTH)
+                let least = metrics.scale(SESSION_SLOT_MIN_WIDTH);
+                self.bar_room
+                    .get()
+                    .width
+                    .map_or(least, |bar| least.min(bar * SESSION_SLOT_MIN_SHARE))
             } else {
                 px(0.0)
             })

@@ -7475,6 +7475,7 @@ impl ShelluneView {
             (
                 PickerItem::new("ai.more.send_on_enter", strings.send_on_enter_toggle)
                     .group(strings.assistant_group)
+                    .wrapping()
                     .chosen(self.ai_send_on_enter),
                 AiMoreAction::SendOnEnter,
             ),
@@ -8300,7 +8301,8 @@ impl ShelluneView {
                                     .text_size(metrics.caption_size())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::swatch(palette::DANGER))
-                                    .truncate()
+                                    .whitespace_normal()
+                                    .debug_selector(|| "ai.empty.diagnose_failed.title".to_owned())
                                     .child(SharedString::from(title)),
                             )
                             .child(
@@ -8368,14 +8370,15 @@ impl ShelluneView {
                                     .text_size(metrics.caption_size())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .truncate()
+                                    .whitespace_normal()
+                                    .debug_selector(|| "ai.empty.recent_output.title".to_owned())
                                     .child(ux.empty_recent_output),
                             )
                             .child(
                                 div()
                                     .text_size(metrics.caption_size())
                                     .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .truncate()
+                                    .whitespace_normal()
                                     .child(SharedString::from(detail)),
                             ),
                     ),
@@ -8893,10 +8896,11 @@ impl ShelluneView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .whitespace_normal()
                     .text_size(metrics.caption_size())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "ai.approval.title".to_owned())
                     .child(SharedString::from(format!(
                         "{} · {action}",
                         words.source_ai
@@ -10120,9 +10124,7 @@ impl ShelluneView {
         sel_item = if has_active_terminal {
             sel_item.detail(strings.attach_menu_selection_detail)
         } else {
-            sel_item
-                .detail(strings.attach_requires_terminal)
-                .tooltip(strings.attach_requires_terminal)
+            sel_item.tooltip(strings.attach_requires_terminal)
         };
         items.push(sel_item);
         actions.push(if has_active_terminal {
@@ -10139,9 +10141,7 @@ impl ShelluneView {
         recent_item = if has_active_terminal {
             recent_item.detail(strings.attach_menu_recent_output_detail)
         } else {
-            recent_item
-                .detail(strings.attach_requires_terminal)
-                .tooltip(strings.attach_requires_terminal)
+            recent_item.tooltip(strings.attach_requires_terminal)
         };
         items.push(recent_item);
         actions.push(if has_active_terminal {
@@ -10157,13 +10157,9 @@ impl ShelluneView {
         host_item = if has_active_host {
             host_item.detail(strings.attach_menu_host_detail)
         } else if !has_active_terminal {
-            host_item
-                .detail(strings.attach_requires_terminal)
-                .tooltip(strings.attach_requires_terminal)
+            host_item.tooltip(strings.attach_requires_terminal)
         } else {
-            host_item
-                .detail(strings.no_host_toast)
-                .tooltip(strings.no_host_toast)
+            host_item.tooltip(strings.no_host_toast)
         };
         items.push(host_item);
         actions.push(if has_active_host {
@@ -10210,6 +10206,7 @@ impl ShelluneView {
                 items.push(
                     PickerItem::new("ai.block_picker.empty", strings.no_command_blocks)
                         .group(strings.attach_group_commands)
+                        .wrapping()
                         .icon(Icon::Info)
                         .enabled(false),
                 );
@@ -10223,7 +10220,7 @@ impl ShelluneView {
                 )
                 .group(strings.attach_group_commands)
                 .icon(Icon::Info)
-                .tooltip(strings.attach_requires_terminal)
+                .wrapping()
                 .enabled(false),
             );
             actions.push(AiAttachAction::Disabled);
@@ -10496,13 +10493,14 @@ impl ShelluneView {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .truncate()
+                                .whitespace_normal()
                                 .px(metrics.scale(spacing::TIGHT))
                                 .pb(px(AI_MENTION_HEADER_BOTTOM_PAD))
                                 .border_b_1()
                                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
                                 .text_size(metrics.caption_size())
                                 .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .debug_selector(|| "ai.mention_menu.hint".to_owned())
                                 .child(mention_strings.mention_menu_hint),
                         )
                         .child(list),
@@ -10563,9 +10561,10 @@ impl ShelluneView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .whitespace_normal()
                                 .text_size(metrics.caption_size())
                                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .debug_selector(move || format!("ai.slash.{idx}.desc"))
                                 .child(SharedString::from(cmd_desc)),
                         ),
                 );
@@ -11551,6 +11550,7 @@ impl ShelluneView {
             items.push(
                 PickerItem::new("ai.append.none", strings.no_notes_to_append)
                     .group(strings.append_group)
+                    .wrapping()
                     .enabled(false),
             );
             actions.push(AiSaveAction::Draft);

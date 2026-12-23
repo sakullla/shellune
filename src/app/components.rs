@@ -647,6 +647,20 @@ const CHIP_HEIGHT: f32 = 20.0;
 /// A quiet label for a grouping such as a host's group: no mark, because it is not a
 /// state.
 pub fn tag(label: impl Into<SharedString>, metrics: Metrics) -> Div {
+    tag_frame(metrics)
+        // At rest a tag is as wide as its words; capped by its parent (a list row's tag
+        // column), it ends in an ellipsis instead of spilling over.
+        .child(div().min_w_0().truncate().child(line_text(label)))
+}
+
+/// A [`tag`] of the window's own words, which are never cut (R7). An ellipsis can appear
+/// even at a tag's own width, where the shaped words are narrower than their letters.
+pub fn whole_tag(label: impl Into<SharedString>, metrics: Metrics) -> Div {
+    tag_frame(metrics).whitespace_nowrap().child(label.into())
+}
+
+/// The pill of a tag, without its words.
+fn tag_frame(metrics: Metrics) -> Div {
     div()
         .flex()
         .flex_none()
@@ -658,9 +672,6 @@ pub fn tag(label: impl Into<SharedString>, metrics: Metrics) -> Div {
         .text_size(metrics.caption_size())
         .text_color(theme::swatch(palette::TEXT_SECONDARY))
         .min_w_0()
-        // At rest a tag is as wide as its words; capped by its parent (a list row's tag
-        // column), it ends in an ellipsis instead of spilling over.
-        .child(div().min_w_0().truncate().child(line_text(label)))
 }
 
 /// The caption size a keycap's label is set in: a step under the caption, so a

@@ -6605,10 +6605,13 @@ impl ShelluneView {
                     }),
             )
             .when(rule.is_regex, |row| {
-                row.child(components::tag(ops.highlights_regex, metrics))
+                row.child(
+                    components::whole_tag(ops.highlights_regex, metrics)
+                        .debug_selector(move || format!("highlights.regex_mark.{index}")),
+                )
             })
             .when(session_only, |row| {
-                row.child(components::tag(ops.highlights_session_only, metrics))
+                row.child(components::whole_tag(ops.highlights_session_only, metrics))
             })
             .child(
                 div()

@@ -4425,6 +4425,8 @@ pub(crate) struct PickerItem {
     /// Optional section heading drawn above the first visible item of a group.
     pub group: Option<SharedString>,
     search_alias: Option<SharedString>,
+    /// Whether a label too long for the card goes on in a second line instead of being cut.
+    wraps: bool,
     /// Optional tooltip shown on hover (for disabled explanations or extra context).
     pub tooltip: Option<SharedString>,
 }
@@ -4444,6 +4446,7 @@ impl PickerItem {
             enabled: true,
             group: None,
             search_alias: None,
+            wraps: false,
             tooltip: None,
         }
     }
@@ -4494,6 +4497,14 @@ impl PickerItem {
     #[must_use]
     pub fn search_alias(mut self, alias: impl Into<SharedString>) -> Self {
         self.search_alias = Some(alias.into());
+        self
+    }
+
+    /// Draws the whole label, on more lines where one is too short: for the window's own
+    /// words, which are not to be cut as a host's or a note's name is (R7).
+    #[must_use]
+    pub fn wrapping(mut self) -> Self {
+        self.wraps = true;
         self
     }
 
@@ -4974,7 +4985,13 @@ impl ShelluneView {
                         .flex_none()
                         .items_center()
                         .gap(metrics.scale(spacing::TIGHT))
-                        .h(row_height)
+                        .map(|entry| {
+                            if item.wraps {
+                                entry.min_h(row_height).py(metrics.scale(spacing::HAIRLINE))
+                            } else {
+                                entry.h(row_height)
+                            }
+                        })
                         .px(metrics.scale(spacing::TIGHT))
                         .rounded(px(radius::SMALL))
                         .text_size(metrics.label_size())
@@ -4994,9 +5011,18 @@ impl ShelluneView {
                         )
                         .child(
                             div()
-                                .flex_shrink()
                                 .min_w_0()
-                                .truncate()
+                                .map(|label| {
+                                    if item.wraps {
+                                        label.flex_1().whitespace_normal()
+                                    } else {
+                                        label.flex_shrink().truncate()
+                                    }
+                                })
+                                .debug_selector({
+                                    let selector = item.selector.clone();
+                                    move || format!("{selector}.label")
+                                })
                                 .child(item.label.clone()),
                         )
                         .children(item.detail.clone().map(|detail| {
@@ -5010,7 +5036,9 @@ impl ShelluneView {
                                 .text_color(theme::swatch(palette::TEXT_MUTED))
                                 .child(detail)
                         }))
-                        .when(item.detail.is_none(), |entry| entry.child(div().flex_1()))
+                        .when(item.detail.is_none() && !item.wraps, |entry| {
+                            entry.child(div().flex_1())
+                        })
                         .children(item.badge.clone().map(|(label, tone)| {
                             components::chip(label, tone, metrics).flex_none()
                         }))
