@@ -4166,3 +4166,132 @@ fn first_sync_does_not_overwrite_remote_note_templates_or_ai_rules_when_notes_an
     );
     let _ = tpl_id;
 }
+
+#[test]
+fn sync_strips_device_local_mcp_client_secrets_from_cloud_and_preserves_them_locally() {
+    use shellune_core::ExternalMcpServerId;
+    use shellune_storage::{KeySource, PassphrasePurpose, VaultMcpClientSecretRecord};
+
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let cred_a = CredentialId::new();
+    let cred_b = CredentialId::new();
+    let mcp_a = ExternalMcpServerId::new();
+    let mcp_b = ExternalMcpServerId::new();
+
+    // Start with a synced pair A and B holding a shared credential.
+    let (a, b) = synced_vault_pair("mcp-client-secrets-local-only", &server, |content| {
+        content
+            .insert_credential(credential_named(cred_a, "Prod login", 1, VAULT_SECRET))
+            .expect("inserts");
+    });
+
+    // Machine A stores device-local external MCP secrets alongside a new shared credential,
+    // then pushes to the cloud.
+    let mut a_vault = open_vault(&a);
+    let mut rec_a = VaultMcpClientSecretRecord::default();
+    rec_a.set_env("GITHUB_TOKEN", SecretString::new("ghp_machine_a_secret"));
+    rec_a.set_header("Authorization", SecretString::new("Bearer machine-a-hdr"));
+    a_vault.set_mcp_client_secret(mcp_a, rec_a);
+    a_vault
+        .insert_credential(credential_named(cred_b, "Staging login", 2, "staging-pw"))
+        .expect("inserts cred_b");
+    save_vault(&a, &a_vault);
+
+    // Machine B stores its own distinct device-local external MCP secrets.
+    let mut b_vault = open_vault(&b);
+    let mut rec_b = VaultMcpClientSecretRecord::default();
+    rec_b.set_env("OPS_TOKEN", SecretString::new("ops_machine_b_secret"));
+    b_vault.set_mcp_client_secret(mcp_b, rec_b);
+    save_vault(&b, &b_vault);
+
+    // A uploads: cloud vault MUST NOT contain A's mcp_client_secrets, and A keeps them locally.
+    expect_uploaded(a.service.sync());
+    let cloud_bytes = server.file(REMOTE_PATH).expect("remote uploaded");
+    let cloud_doc = ShelluneData::from_json(&cloud_bytes).expect("valid cloud doc");
+    let cloud_vault = cloud_doc
+        .vault()
+        .expect("cloud carries vault")
+        .open(&KeySource::Passphrase {
+            purpose: PassphrasePurpose::WebDavPassword,
+            value: SecretString::new(DAV_PASSWORD),
+        })
+        .expect("cloud vault opens");
+    assert!(
+        !cloud_vault.has_mcp_client_secret_records(),
+        "cloud vault must never carry device-local mcp_client_secrets"
+    );
+    assert!(cloud_vault.credential(cred_b).is_some());
+
+    let a_after_upload = open_vault(&a);
+    assert_eq!(
+        a_after_upload
+            .mcp_client_secret(mcp_a)
+            .and_then(|r| r.env_value("GITHUB_TOKEN"))
+            .map(SecretString::expose),
+        Some("ghp_machine_a_secret"),
+        "machine A must retain its local mcp_client_secrets after upload"
+    );
+    assert_eq!(
+        a_after_upload
+            .mcp_client_secret(mcp_a)
+            .and_then(|r| r.header_value("Authorization"))
+            .map(SecretString::expose),
+        Some("Bearer machine-a-hdr")
+    );
+
+    // B pulls A's credential update: B adopts cred_b, preserves its own mcp_b, and never receives mcp_a.
+    expect_pulled(b.service.sync());
+    let b_after_pull = open_vault(&b);
+    assert!(b_after_pull.credential(cred_b).is_some());
+    assert!(
+        b_after_pull.mcp_client_secret(mcp_a).is_none(),
+        "machine B must never receive machine A's device-local mcp_client_secrets"
+    );
+    assert_eq!(
+        b_after_pull
+            .mcp_client_secret(mcp_b)
+            .and_then(|r| r.env_value("OPS_TOKEN"))
+            .map(SecretString::expose),
+        Some("ops_machine_b_secret"),
+        "machine B must preserve its local mcp_client_secrets across pull/apply_remote_vault"
+    );
+
+    // Verify UseLocal on B also keeps B's mcp_client_secrets local and stripped from cloud.
+    expect_uploaded(b.service.resolve(Resolution::UseLocal));
+    let cloud_after_use_local = ShelluneData::from_json(&server.file(REMOTE_PATH).expect("remote"))
+        .expect("doc")
+        .vault()
+        .expect("vault")
+        .open(&KeySource::Passphrase {
+            purpose: PassphrasePurpose::WebDavPassword,
+            value: SecretString::new(DAV_PASSWORD),
+        })
+        .expect("opens");
+    assert!(
+        !cloud_after_use_local.has_mcp_client_secret_records(),
+        "use_local must never upload device-local mcp_client_secrets to cloud"
+    );
+    assert_eq!(
+        open_vault(&b)
+            .mcp_client_secret(mcp_b)
+            .and_then(|r| r.env_value("OPS_TOKEN"))
+            .map(SecretString::expose),
+        Some("ops_machine_b_secret"),
+        "use_local must preserve local mcp_client_secrets on disk"
+    );
+
+    // Verify UseRemote on A preserves A's device-local mcp_client_secrets while adopting B's vault.
+    expect_pulled(a.service.resolve(Resolution::UseRemote));
+    assert_eq!(
+        open_vault(&a)
+            .mcp_client_secret(mcp_a)
+            .and_then(|r| r.env_value("GITHUB_TOKEN"))
+            .map(SecretString::expose),
+        Some("ghp_machine_a_secret"),
+        "use_remote must preserve machine A's device-local mcp_client_secrets"
+    );
+    assert!(
+        open_vault(&a).mcp_client_secret(mcp_b).is_none(),
+        "machine A must not receive machine B's device-local mcp_client_secrets"
+    );
+}

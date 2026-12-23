@@ -339,7 +339,9 @@ fn restored_vault(
     records: &[shellune_core::ConnectionRecord],
     providers: &[AiProviderConfig],
 ) -> VaultContent {
-    let mut content = backup.clone();
+    // External MCP client secrets are strictly device-local (R7): drop any
+    // incoming entries from a backup file and preserve this machine's own.
+    let mut content = backup.without_mcp_client_secrets();
     if let Some(local) = local {
         for record in local.host_secret_records() {
             if content.host_secret_record(record.meta().host()).is_none() {
@@ -352,6 +354,9 @@ fn restored_vault(
                 // Absent from the backup, so the insertion cannot collide.
                 let _ = content.insert_ai_secret(record.clone());
             }
+        }
+        for (server_id, record) in local.mcp_client_secret_records() {
+            let _ = content.insert_mcp_client_secret(server_id, record.clone());
         }
     }
     content.set_references(&HostReference::snapshot_records(records));
@@ -2880,6 +2885,43 @@ mod tests {
         assert_eq!(
             default_backup_name(1_794_816_000),
             "shellune-backup-20261116.json"
+        );
+    }
+
+    #[test]
+    fn restored_vault_preserves_local_mcp_client_secrets_and_drops_backup_ones() {
+        use shellune_core::{ExternalMcpServerId, SecretString};
+        use shellune_storage::{VaultContent, VaultMcpClientSecretRecord};
+
+        let local_server = ExternalMcpServerId::new();
+        let backup_server = ExternalMcpServerId::new();
+
+        let mut backup = VaultContent::new();
+        let mut incoming_rec = VaultMcpClientSecretRecord::default();
+        incoming_rec.set_env("FOREIGN_TOKEN", SecretString::new("must-be-dropped"));
+        backup.set_mcp_client_secret(backup_server, incoming_rec);
+
+        let mut local = VaultContent::new();
+        let mut local_rec = VaultMcpClientSecretRecord::default();
+        local_rec.set_env("LOCAL_TOKEN", SecretString::new("keep-me-local"));
+        local_rec.set_header("Authorization", SecretString::new("Bearer local-hdr"));
+        local.set_mcp_client_secret(local_server, local_rec);
+
+        let restored = super::restored_vault(&backup, Some(&local), &[], &[]);
+        assert!(
+            restored.mcp_client_secret(backup_server).is_none(),
+            "incoming backup mcp_client_secrets must be dropped"
+        );
+        let kept = restored
+            .mcp_client_secret(local_server)
+            .expect("local mcp_client_secrets must be preserved");
+        assert_eq!(
+            kept.env_value("LOCAL_TOKEN").map(SecretString::expose),
+            Some("keep-me-local")
+        );
+        assert_eq!(
+            kept.header_value("Authorization").map(SecretString::expose),
+            Some("Bearer local-hdr")
         );
     }
 }

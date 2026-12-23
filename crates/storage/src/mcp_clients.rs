@@ -280,7 +280,7 @@ impl ExternalMcpServerConfig {
         if name.is_empty() {
             return Err("an external MCP server needs a name".to_owned());
         }
-        if name.chars().any(char::is_control) {
+        if self.name.chars().any(char::is_control) {
             return Err(format!(
                 "external MCP server \"{}\" has a control character in its name",
                 self.id
@@ -307,7 +307,7 @@ impl ExternalMcpServerConfig {
             } => {
                 let cmd = command.trim();
                 if cmd.is_empty()
-                    || cmd.chars().any(char::is_control)
+                    || command.chars().any(char::is_control)
                     || cmd.chars().count() > MAX_EXTERNAL_MCP_COMMAND_CHARS
                 {
                     return Err(format!(
@@ -821,5 +821,46 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_leading_or_trailing_control_characters_in_name_and_stdio_command() {
+        for bad_name in [
+            "\nServer",
+            "Server\r",
+            "\tServer",
+            "Server\n",
+            "Bad\x07Name",
+        ] {
+            let cfg = ExternalMcpServerConfig::new(
+                bad_name,
+                ExternalMcpTransport::Stdio {
+                    command: "npx".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env_keys: Vec::new(),
+                },
+            );
+            assert!(
+                cfg.validate().is_err(),
+                "expected control-char name {bad_name:?} to be rejected"
+            );
+        }
+
+        for bad_cmd in ["\nnpx", "npx\r", "\tnpx", "npx\n", "npx\x00"] {
+            let cfg = ExternalMcpServerConfig::new(
+                "Valid Name",
+                ExternalMcpTransport::Stdio {
+                    command: bad_cmd.to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env_keys: Vec::new(),
+                },
+            );
+            assert!(
+                cfg.validate().is_err(),
+                "expected control-char command {bad_cmd:?} to be rejected"
+            );
+        }
     }
 }

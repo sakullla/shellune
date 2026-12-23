@@ -279,8 +279,12 @@ impl VaultCipher {
         passphrase: &SecretString,
         kdf: KdfParams,
     ) -> Result<Self, VaultStoreError> {
+        // Device-local external MCP client secrets never travel in portable
+        // exports; strip them before sealing so only portable vault records
+        // are written into the backup ciphertext (R7).
+        let portable = content.without_mcp_client_secrets();
         Self::seal(
-            content,
+            &portable,
             None,
             &[KeySource::Passphrase {
                 purpose: PassphrasePurpose::SyncPassphrase,

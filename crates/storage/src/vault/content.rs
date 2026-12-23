@@ -903,6 +903,20 @@ impl VaultContent {
         !self.mcp_client_secrets.is_empty()
     }
 
+    /// Returns a copy of this vault with all device-local external MCP client
+    /// secret records removed, for portable export or cloud sync sealing (R7).
+    #[must_use]
+    pub fn without_mcp_client_secrets(&self) -> Self {
+        let mut stripped = self.clone();
+        stripped.mcp_client_secrets.clear();
+        stripped
+    }
+
+    /// Drops all device-local external MCP client secret records in place.
+    pub fn clear_mcp_client_secrets(&mut self) {
+        self.mcp_client_secrets.clear();
+    }
+
     /// The reference snapshot the vault holds.
     #[must_use]
     pub fn references(&self) -> &[HostReference] {

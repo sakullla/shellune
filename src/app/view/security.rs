@@ -11543,12 +11543,17 @@ pub(crate) fn replace_key_record(
             .insert_ai_secret(record.clone())
             .map_err(|error| error.to_string())?;
     }
+    for (server_id, record) in content.mcp_client_secret_records() {
+        rebuilt
+            .insert_mcp_client_secret(server_id, record.clone())
+            .map_err(|error| error.to_string())?;
+    }
     *content = rebuilt;
     Ok(())
 }
 
 /// Replaces one credential record with the same record under edited metadata
-/// and password, preserving all `host_secrets` and `ai_secrets` (R4).
+/// and password, preserving all `host_secrets`, `ai_secrets`, and `mcp_client_secrets` (R4, R7).
 pub(crate) fn replace_credential(
     content: &mut VaultContent,
     id: CredentialId,
@@ -11590,6 +11595,11 @@ pub(crate) fn replace_credential(
     for record in content.ai_secret_records() {
         rebuilt
             .insert_ai_secret(record.clone())
+            .map_err(|error| error.to_string())?;
+    }
+    for (server_id, record) in content.mcp_client_secret_records() {
+        rebuilt
+            .insert_mcp_client_secret(server_id, record.clone())
             .map_err(|error| error.to_string())?;
     }
     *content = rebuilt;
@@ -12307,6 +12317,7 @@ mod t4_regression_tests {
         let host_tomb = HostId::new();
         let ai_live = AiProviderId::new();
         let ai_tomb = AiProviderId::new();
+        let mcp_server = shellune_core::ExternalMcpServerId::new();
 
         let key_meta = ManagedKeyMeta::new(
             key_id,
@@ -12362,6 +12373,10 @@ mod t4_regression_tests {
             "device-a",
         );
         content.remove_ai_secret(ai_tomb);
+        let mut mcp_rec = shellune_storage::VaultMcpClientSecretRecord::default();
+        mcp_rec.set_env("GITHUB_TOKEN", SecretString::new("ghp_preserve_me"));
+        mcp_rec.set_header("Authorization", SecretString::new("Bearer preserve-hdr"));
+        content.set_mcp_client_secret(mcp_server, mcp_rec);
         content.set_references(&[HostReference::of(&live_host_cfg)]);
 
         let host_key = HostKey::new(
@@ -12406,6 +12421,21 @@ mod t4_regression_tests {
             AiSecretState::Tombstoned,
             "replace_key_meta must preserve AI secret tombstones"
         );
+        let mcp_after_key = content
+            .mcp_client_secret(mcp_server)
+            .expect("replace_key_meta must preserve mcp_client_secrets");
+        assert_eq!(
+            mcp_after_key
+                .env_value("GITHUB_TOKEN")
+                .map(SecretString::expose),
+            Some("ghp_preserve_me")
+        );
+        assert_eq!(
+            mcp_after_key
+                .header_value("Authorization")
+                .map(SecretString::expose),
+            Some("Bearer preserve-hdr")
+        );
         assert!(
             content
                 .trust()
@@ -12448,6 +12478,21 @@ mod t4_regression_tests {
             content.ai_secret_state(ai_tomb),
             AiSecretState::Tombstoned,
             "replace_credential must preserve AI secret tombstones"
+        );
+        let mcp_after_cred = content
+            .mcp_client_secret(mcp_server)
+            .expect("replace_credential must preserve mcp_client_secrets");
+        assert_eq!(
+            mcp_after_cred
+                .env_value("GITHUB_TOKEN")
+                .map(SecretString::expose),
+            Some("ghp_preserve_me")
+        );
+        assert_eq!(
+            mcp_after_cred
+                .header_value("Authorization")
+                .map(SecretString::expose),
+            Some("Bearer preserve-hdr")
         );
         assert_eq!(
             content

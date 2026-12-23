@@ -1602,7 +1602,9 @@ impl SyncService {
             sources.push(shellune_storage::KeySource::LocalMachine(secret));
         }
         sources.push(source.key_source());
-        VaultCipher::seal(content, vault_id, &sources, self.kdf).map_err(SyncError::Vault)
+        // Device-local external MCP client secrets never travel to the cloud (R7).
+        let portable = content.without_mcp_client_secrets();
+        VaultCipher::seal(&portable, vault_id, &sources, self.kdf).map_err(SyncError::Vault)
     }
 
     /// The baseline checks (R6, R8): the vault both sides synced must still
@@ -1821,15 +1823,43 @@ impl SyncService {
     /// Saves `content` as this machine's vault, beside the connection book of
     /// `state`: under the local unseal secret and the travelling one, so this
     /// machine opens it without asking and the next sync opens it either way.
+    ///
+    /// Device-local external MCP client secrets already stored on this machine
+    /// are preserved, while any incoming `mcp_client_secrets` on `content` are
+    /// dropped so sync never overwrites or propagates device-local MCP secrets.
     fn save_local_vault(
         &self,
         content: &VaultContent,
         state: &LocalState,
         unseal: &UnsealSource,
     ) -> Result<(), SyncError> {
-        VaultStore::at(self.data.root())
+        let store = VaultStore::at(self.data.root());
+        let mut local_content = content.without_mcp_client_secrets();
+        if store.exists() {
+            let local_source = self.local_unseal_source();
+            let existing = match store.open(&local_source, &*self.secrets) {
+                Ok(existing) => Some(existing),
+                Err(VaultStoreError::Missing { .. }) => None,
+                Err(VaultStoreError::Sealed | VaultStoreError::NoLocalSecret) => {
+                    match store.open(unseal, &*self.secrets) {
+                        Ok(existing) => Some(existing),
+                        Err(VaultStoreError::Missing { .. }) => None,
+                        Err(error) => return Err(SyncError::Vault(error)),
+                    }
+                }
+                Err(error) => return Err(SyncError::Vault(error)),
+            };
+            if let Some(existing) = existing {
+                for (server_id, record) in existing.mcp_client_secret_records() {
+                    local_content
+                        .insert_mcp_client_secret(server_id, record.clone())
+                        .map_err(SyncError::Vault)?;
+                }
+            }
+        }
+        store
             .save_records(
-                content,
+                &local_content,
                 &connection_book(state),
                 &[self.local_unseal_source(), unseal.clone()],
                 self.kdf,
@@ -1869,7 +1899,7 @@ impl SyncService {
             )
             .map_err(SyncError::RemoteDocument)?;
         let remote_fingerprint = vault_fingerprint(content);
-        let mut content = content.clone();
+        let mut content = content.without_mcp_client_secrets();
         let records = connection_book(plan.result());
         content.set_references(&HostReference::snapshot_records(&records));
         content
@@ -4092,7 +4122,7 @@ fn stamped_content(
 ) -> Result<VaultContent, SyncError> {
     let global = vault_global(content);
     if global == 0 {
-        return Ok(content.clone());
+        return Ok(content.without_mcp_client_secrets());
     }
     let version = VaultRecordVersion::new(global.max(floor) + 1, device_id);
     let mut stamped = VaultContent::new();

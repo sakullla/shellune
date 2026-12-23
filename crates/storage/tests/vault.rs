@@ -1633,3 +1633,61 @@ fn external_mcp_client_secrets_use_dynamic_v5_only_when_non_empty() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn export_copy_strips_device_local_mcp_client_secrets_while_preserving_portable_records() {
+    use shellune_core::{AiProviderId, ExternalMcpServerId};
+    use shellune_storage::{KeySource, PassphrasePurpose, VaultMcpClientSecretRecord};
+
+    let cred_id = CredentialId::new();
+    let host_id = HostId::new();
+    let ai_id = AiProviderId::new();
+    let mcp_server = ExternalMcpServerId::new();
+
+    let mut content = VaultContent::new();
+    content
+        .insert_credential(VaultCredentialRecord::new(
+            credential_meta(cred_id, "Shared DB"),
+            SecretString::new("shared-db-secret"),
+        ))
+        .expect("insert cred");
+    content.set_host_secret(host_id, SecretString::new("host-pw"), "device-a");
+    content.set_ai_secret(ai_id, SecretString::new("sk-ai-export"), "device-a");
+
+    let mut mcp_rec = VaultMcpClientSecretRecord::default();
+    mcp_rec.set_env("GITHUB_TOKEN", SecretString::new("ghp_device_local_only"));
+    mcp_rec.set_header("Authorization", SecretString::new("Bearer local-only-auth"));
+    content.set_mcp_client_secret(mcp_server, mcp_rec);
+    assert!(content.has_mcp_client_secret_records());
+
+    let passphrase = SecretString::new("export-passphrase");
+    let exported =
+        VaultCipher::export_copy(&content, &passphrase, cheap_kdf()).expect("export_copy succeeds");
+    let opened = exported
+        .open(&KeySource::Passphrase {
+            purpose: PassphrasePurpose::SyncPassphrase,
+            value: passphrase,
+        })
+        .expect("exported vault opens");
+
+    assert!(
+        !opened.has_mcp_client_secret_records(),
+        "export_copy must strip device-local external MCP client secrets"
+    );
+    assert!(opened.mcp_client_secret(mcp_server).is_none());
+    assert_eq!(
+        opened
+            .credential(cred_id)
+            .and_then(VaultCredentialRecord::secret)
+            .map(SecretString::expose),
+        Some("shared-db-secret")
+    );
+    assert_eq!(
+        opened.host_secret(host_id).map(SecretString::expose),
+        Some("host-pw")
+    );
+    assert_eq!(
+        opened.ai_secret(ai_id).map(SecretString::expose),
+        Some("sk-ai-export")
+    );
+}
