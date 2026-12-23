@@ -35,7 +35,8 @@ pub use client::{
 };
 pub use context::{
     AiToolCall, AiToolSpec, ChatMessage, ChatRole, CommandBlockContext, ContextChip,
-    ExplicitContext, HostMetadataContext, MAX_CONTEXT_CHIP_CHARS, NoteContext,
+    ExplicitContext, FileContext, FileContextError, FileContextSource, HostMetadataContext,
+    MAX_CONTEXT_CHIP_CHARS, MonitorContext, MonitorContextKind, NoteContext, SnippetContext,
     assemble_user_prompt,
 };
 pub use error::AiError;

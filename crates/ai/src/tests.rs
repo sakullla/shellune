@@ -2977,3 +2977,68 @@ fn anthropic_captures_thinking_signature_replays_it_in_tool_loops_and_marks_tool
         json!({ "type": "ephemeral" })
     );
 }
+
+#[test]
+fn file_monitor_and_snippet_chips_flow_through_stream_chat_with_redaction() {
+    const SECRET: &str = "sk-live-FileMonitorSecret1234567890";
+    let server = MockAiServer::start();
+    let provider = openai_provider(server.base_url("v1"));
+    let client = AiClient::new();
+
+    let file_chip = ContextChip::File(
+        crate::FileContext::from_bytes(
+            "/etc/service/config.toml",
+            crate::FileContextSource::Sftp,
+            Some("web-01".to_owned()),
+            format!("api_key = \"{SECRET}\"\nworkers = 4").as_bytes(),
+        )
+        .expect("text file"),
+    );
+    let monitor_chip = ContextChip::Monitor(crate::MonitorContext {
+        session_label: "web-01".to_owned(),
+        scope: crate::MonitorContextKind::Overview,
+        focus: Some("High CPU".to_owned()),
+        captured_at_ms: Some(1_700_000_000_500),
+        summary: format!("CPU 94% | top: worker --token={SECRET}"),
+        unredacted: false,
+    });
+    let snippet_chip = ContextChip::Snippet(crate::SnippetContext {
+        name: "Check Nginx".to_owned(),
+        folder: Some("Ops".to_owned()),
+        tags: vec!["nginx".to_owned()],
+        body: "nginx -t && systemctl status nginx".to_owned(),
+    });
+
+    let ctx = ExplicitContext::new()
+        .with_chip(file_chip)
+        .with_chip(monitor_chip)
+        .with_chip(snippet_chip);
+
+    server.enqueue(MockResponse::openai_sse("gpt-4.1-mini", &["checked"]));
+    client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Diagnose").with_context(ctx),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("stream chat");
+
+    let body = server.recorded_requests()[0]
+        .json
+        .clone()
+        .expect("json")
+        .to_string();
+    assert!(
+        !body.contains(SECRET),
+        "secret leaked in wire payload: {body}"
+    );
+    assert!(
+        body.contains(shellune_core::redact::REDACTED_PLACEHOLDER),
+        "{body}"
+    );
+    assert!(body.contains("/etc/service/config.toml"), "{body}");
+    assert!(body.contains("System Monitor Snapshot"), "{body}");
+    assert!(body.contains("Check Nginx"), "{body}");
+}

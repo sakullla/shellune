@@ -15,15 +15,18 @@
 //! * [`redact_sensitive_text`] scrubs active tokens, PEM private keys, Bearer/API
 //!   tokens, and inline credential assignments across terminal reads, command blocks,
 //!   SFTP text reads, and audit records.
-//! * [`tool_catalog`] exposes 9 read-only desensitized tools and 11 approval-gated
-//!   write/exec/SFTP/connect tools with zero Vault credential access and zero
-//!   auto-approve bypass parameters (R10, R11).
+//! * [`tool_catalog`] exposes 12 read-only desensitized tools (including 3 zero-invasive
+//!   system monitor tools) and 11 approval-gated write/exec/SFTP/connect tools with zero
+//!   Vault credential access and zero auto-approve bypass parameters (R5, R10, R11).
 //! * [`run_stdio_bridge`] forwards JSON-RPC concurrently over `stdin`/`stdout` (with
 //!   redacted diagnostics on `stderr`) and transparently recovers from stale sessions.
+//! * [`ExternalMcpClient`] connects built-in AI Assistant mode to external `stdio` and
+//!   `Streamable HTTP` MCP servers with strict timeouts, secret scrubbing, and crash isolation.
 
 mod approval;
 mod audit;
 mod backend;
+mod client;
 mod error;
 mod protocol;
 mod redact;
@@ -52,18 +55,28 @@ pub use audit::{
 pub use backend::{
     AppendNoteResult, CommandStatus, CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
     DEFAULT_COMMAND_BLOCKS_LIMIT, DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, DEFAULT_LIST_SNIPPETS_LIMIT,
-    DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES, DEFAULT_SEARCH_NOTES_LIMIT,
-    DEFAULT_SFTP_LIST_LIMIT, DEFAULT_SFTP_READ_MAX_BYTES, ExecuteCommandOptions,
-    ExecuteCommandResult, InsertTerminalResult, MAX_BLOCK_MAX_OUTPUT_BYTES,
-    MAX_COMMAND_BLOCKS_LIMIT, MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT,
+    DEFAULT_MONITOR_PROCESSES_LIMIT, DEFAULT_MONITOR_RUNTIME_LIMIT, DEFAULT_READ_MAX_BYTES,
+    DEFAULT_READ_MAX_LINES, DEFAULT_SEARCH_NOTES_LIMIT, DEFAULT_SFTP_LIST_LIMIT,
+    DEFAULT_SFTP_READ_MAX_BYTES, ExecuteCommandOptions, ExecuteCommandResult, InsertTerminalResult,
+    MAX_BLOCK_MAX_OUTPUT_BYTES, MAX_COMMAND_BLOCKS_LIMIT, MAX_EXECUTE_WAIT_TIMEOUT_SECS,
+    MAX_LIST_SNIPPETS_LIMIT, MAX_MONITOR_PROCESSES_LIMIT, MAX_MONITOR_RUNTIME_LIMIT,
     MAX_NOTE_EXCERPT_BYTES, MAX_READ_MAX_BYTES, MAX_READ_MAX_LINES, MAX_SEARCH_NOTES_LIMIT,
     MAX_SFTP_LIST_LIMIT, MAX_SFTP_READ_MAX_BYTES, MAX_SFTP_WRITE_BYTES, MAX_TERMINAL_INPUT_BYTES,
-    McpBackend, McpCodeBlock, McpCommandBlock, McpCommandBlocksResponse, McpHostSummary,
-    McpNoteDetail, McpNoteSearchResponse, McpNoteSummary, McpSessionSummary, McpSftpDeleteResult,
-    McpSftpEntry, McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult,
-    McpSftpTransferResult, McpSftpWriteFileResult, McpSnippetListResponse, McpSnippetSummary,
+    McpBackend, McpCodeBlock, McpCommandBlock, McpCommandBlocksResponse, McpCpuCoreMetric,
+    McpDiskIoMetric, McpDiskMountMetric, McpHostSummary, McpMemoryMetric, McpMonitorContainerEntry,
+    McpMonitorContainerPort, McpMonitorMetricsResult, McpMonitorPortEntry, McpMonitorProcessEntry,
+    McpMonitorProcessSort, McpMonitorProcessesResult, McpMonitorRuntimeQuery,
+    McpMonitorRuntimeResult, McpMonitorServiceEntry, McpNetInterfaceMetric, McpNoteDetail,
+    McpNoteSearchResponse, McpNoteSummary, McpSessionSummary, McpSftpDeleteResult, McpSftpEntry,
+    McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult,
+    McpSftpWriteFileResult, McpSnippetListResponse, McpSnippetSummary, McpSwapMetric,
     McpTerminalOutput, ReadableTerminalOutput, SearchNotesQuery, TerminalSessionPreflight,
     UpdateNoteInput, enforce_bounded_terminal_text, truncate_head_utf8, truncate_tail_utf8,
+};
+pub use client::{
+    DEFAULT_EXTERNAL_CLIENT_TIMEOUT, ExternalMcpClient, ExternalMcpClientConfig,
+    ExternalMcpClientError, ExternalMcpClientTransport, ExternalMcpServerInfo, ExternalMcpTool,
+    ExternalMcpToolCallResult, MAX_EXTERNAL_RESPONSE_BYTES, MAX_EXTERNAL_STDERR_BYTES,
 };
 pub use error::{ApprovalError, McpBackendError, McpProbeError, McpServerError, StdioBridgeError};
 pub use protocol::{ActiveMcpSession, MCP_PROTOCOL_VERSION};

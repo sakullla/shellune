@@ -12,11 +12,13 @@ use crate::approval::BoxFuture;
 use crate::backend::{
     AppendNoteResult, CreateNoteInput, ExecuteCommandOptions, ExecuteCommandResult,
     InsertTerminalResult, McpBackend, McpCommandBlock, McpCommandBlocksResponse, McpHostSummary,
-    McpNoteDetail, McpNoteSearchResponse, McpNoteSummary, McpSessionSummary, McpSftpDeleteResult,
-    McpSftpEntry, McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult,
-    McpSftpTransferResult, McpSftpWriteFileResult, McpSnippetListResponse, McpSnippetSummary,
-    ReadableTerminalOutput, SearchNotesQuery, TerminalSessionPreflight, UpdateNoteInput,
-    enforce_bounded_terminal_text, truncate_tail_utf8,
+    McpMonitorMetricsResult, McpMonitorProcessEntry, McpMonitorProcessSort,
+    McpMonitorProcessesResult, McpMonitorRuntimeQuery, McpMonitorRuntimeResult, McpNoteDetail,
+    McpNoteSearchResponse, McpNoteSummary, McpSessionSummary, McpSftpDeleteResult, McpSftpEntry,
+    McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult,
+    McpSftpWriteFileResult, McpSnippetListResponse, McpSnippetSummary, ReadableTerminalOutput,
+    SearchNotesQuery, TerminalSessionPreflight, UpdateNoteInput, enforce_bounded_terminal_text,
+    truncate_tail_utf8,
 };
 use crate::error::McpBackendError;
 
@@ -54,6 +56,12 @@ pub struct MockBackendState {
     pub notes_enabled: bool,
     /// Host IDs opened via approved `connect_host`.
     pub connected_host_ids: Vec<String>,
+    /// Simulated monitor resource metrics keyed by `session_id` (R5).
+    pub monitor_metrics: HashMap<String, McpMonitorMetricsResult>,
+    /// Simulated monitor process lists keyed by `session_id` (R5).
+    pub monitor_processes: HashMap<String, (u64, Vec<McpMonitorProcessEntry>)>,
+    /// Simulated monitor runtime state (containers/ports/services) keyed by `session_id` (R5).
+    pub monitor_runtime: HashMap<String, McpMonitorRuntimeResult>,
     #[cfg(test)]
     pub(crate) pending_delete: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -70,6 +78,9 @@ impl Default for MockBackendState {
             snippets: SnippetBook::new(),
             notes_enabled: true,
             connected_host_ids: Vec::new(),
+            monitor_metrics: HashMap::new(),
+            monitor_processes: HashMap::new(),
+            monitor_runtime: HashMap::new(),
             #[cfg(test)]
             pending_delete: None,
         }
@@ -124,6 +135,40 @@ impl MockMcpBackend {
         if let Some(session) = self.state().sessions.get_mut(session_id) {
             session.summary.is_alternate_screen = active;
         }
+    }
+
+    /// Installs simulated `read_monitor_metrics` data for `session_id` (R5).
+    pub fn set_monitor_metrics(
+        &self,
+        session_id: impl Into<String>,
+        metrics: McpMonitorMetricsResult,
+    ) {
+        self.state()
+            .monitor_metrics
+            .insert(session_id.into(), metrics);
+    }
+
+    /// Installs simulated `list_monitor_processes` data for `session_id` (R5).
+    pub fn set_monitor_processes(
+        &self,
+        session_id: impl Into<String>,
+        captured_at_ms: u64,
+        processes: Vec<McpMonitorProcessEntry>,
+    ) {
+        self.state()
+            .monitor_processes
+            .insert(session_id.into(), (captured_at_ms, processes));
+    }
+
+    /// Installs simulated `list_monitor_runtime` data for `session_id` (R5).
+    pub fn set_monitor_runtime(
+        &self,
+        session_id: impl Into<String>,
+        runtime: McpMonitorRuntimeResult,
+    ) {
+        self.state()
+            .monitor_runtime
+            .insert(session_id.into(), runtime);
     }
 }
 
@@ -1101,6 +1146,214 @@ impl McpBackend for MockMcpBackend {
                 },
             );
             Ok(summary)
+        })
+    }
+
+    fn read_monitor_metrics(
+        &self,
+        session_id: String,
+        include_per_core: bool,
+        include_disk_io: bool,
+    ) -> BoxFuture<'_, Result<McpMonitorMetricsResult, McpBackendError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard.sessions.get(&session_id) else {
+                return Err(McpBackendError::SessionNotFound { session_id });
+            };
+            if !matches!(session.summary.protocol.as_str(), "ssh" | "local") {
+                return Err(McpBackendError::UnsupportedProtocol {
+                    protocol: session.summary.protocol.clone(),
+                });
+            }
+            let Some(mut metrics) = guard.monitor_metrics.get(&session_id).cloned() else {
+                return Err(McpBackendError::Internal {
+                    reason: format!("no monitor metrics available for session '{session_id}'"),
+                });
+            };
+            if !include_per_core {
+                metrics.per_core_cpu.clear();
+                metrics.per_core_status = None;
+            }
+            if !include_disk_io {
+                metrics.disk_io.clear();
+                metrics.disk_io_status = None;
+            }
+            Ok(metrics)
+        })
+    }
+
+    fn list_monitor_processes(
+        &self,
+        session_id: String,
+        query: Option<String>,
+        sort_by: McpMonitorProcessSort,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<McpMonitorProcessesResult, McpBackendError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard.sessions.get(&session_id) else {
+                return Err(McpBackendError::SessionNotFound { session_id });
+            };
+            if !matches!(session.summary.protocol.as_str(), "ssh" | "local") {
+                return Err(McpBackendError::UnsupportedProtocol {
+                    protocol: session.summary.protocol.clone(),
+                });
+            }
+            let Some((captured_at_ms, raw_list)) = guard.monitor_processes.get(&session_id) else {
+                return Err(McpBackendError::Internal {
+                    reason: format!("no monitor process list available for session '{session_id}'"),
+                });
+            };
+            let needle = query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            let mut matched: Vec<McpMonitorProcessEntry> = raw_list
+                .iter()
+                .filter(|proc_entry| {
+                    needle.as_ref().is_none_or(|q| {
+                        proc_entry.command.to_lowercase().contains(q)
+                            || proc_entry.command_line.to_lowercase().contains(q)
+                            || proc_entry.user.to_lowercase().contains(q)
+                            || proc_entry.pid.to_string().contains(q)
+                    })
+                })
+                .cloned()
+                .collect();
+            match sort_by {
+                McpMonitorProcessSort::Cpu => matched.sort_by(|a, b| {
+                    b.cpu_percent
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.cpu_percent.unwrap_or(-1.0))
+                        .then_with(|| a.pid.cmp(&b.pid))
+                }),
+                McpMonitorProcessSort::Memory => matched.sort_by(|a, b| {
+                    b.mem_percent
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.mem_percent.unwrap_or(-1.0))
+                        .then_with(|| b.rss_kib.unwrap_or(0).cmp(&a.rss_kib.unwrap_or(0)))
+                        .then_with(|| a.pid.cmp(&b.pid))
+                }),
+                McpMonitorProcessSort::Pid => matched.sort_by_key(|p| p.pid),
+                McpMonitorProcessSort::Name => matched.sort_by(|a, b| {
+                    a.command
+                        .to_lowercase()
+                        .cmp(&b.command.to_lowercase())
+                        .then_with(|| a.pid.cmp(&b.pid))
+                }),
+            }
+            let total_matched = matched.len();
+            let truncated = total_matched > limit;
+            matched.truncate(limit);
+            Ok(McpMonitorProcessesResult {
+                session_id,
+                captured_at_ms: *captured_at_ms,
+                processes: matched,
+                total_matched,
+                truncated,
+                redacted: false,
+            })
+        })
+    }
+
+    fn list_monitor_runtime(
+        &self,
+        session_id: String,
+        query: McpMonitorRuntimeQuery,
+    ) -> BoxFuture<'_, Result<McpMonitorRuntimeResult, McpBackendError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard.sessions.get(&session_id) else {
+                return Err(McpBackendError::SessionNotFound { session_id });
+            };
+            if !matches!(session.summary.protocol.as_str(), "ssh" | "local") {
+                return Err(McpBackendError::UnsupportedProtocol {
+                    protocol: session.summary.protocol.clone(),
+                });
+            }
+            let Some(mut runtime) = guard.monitor_runtime.get(&session_id).cloned() else {
+                return Err(McpBackendError::Internal {
+                    reason: format!("no monitor runtime data available for session '{session_id}'"),
+                });
+            };
+            let needle = query
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            let mut truncated = runtime.truncated;
+
+            if query.include_containers {
+                if let Some(ref q) = needle {
+                    runtime.containers.retain(|c| {
+                        c.name.to_lowercase().contains(q)
+                            || c.image.to_lowercase().contains(q)
+                            || c.state.to_lowercase().contains(q)
+                            || c.ports.to_lowercase().contains(q)
+                    });
+                }
+                if runtime.containers.len() > query.limit {
+                    truncated = true;
+                    runtime.containers.truncate(query.limit);
+                }
+            } else {
+                runtime.containers_status = "skipped".to_owned();
+                runtime.containers_reason = None;
+                runtime.containers.clear();
+            }
+
+            if query.include_ports {
+                if let Some(ref q) = needle {
+                    runtime.ports.retain(|p| {
+                        p.local_port.to_string().contains(q)
+                            || p.local_address.to_lowercase().contains(q)
+                            || p.protocol.to_lowercase().contains(q)
+                            || p.process_name
+                                .as_deref()
+                                .is_some_and(|n| n.to_lowercase().contains(q))
+                    });
+                }
+                if runtime.ports.len() > query.limit {
+                    truncated = true;
+                    runtime.ports.truncate(query.limit);
+                }
+            } else {
+                runtime.ports_status = "skipped".to_owned();
+                runtime.ports_reason = None;
+                runtime.ports.clear();
+            }
+
+            if query.include_services {
+                if let Some(ref q) = needle {
+                    runtime.services.retain(|s| {
+                        s.name.to_lowercase().contains(q)
+                            || s.state.to_lowercase().contains(q)
+                            || s.description.to_lowercase().contains(q)
+                    });
+                }
+                if runtime.services.len() > query.limit {
+                    truncated = true;
+                    runtime.services.truncate(query.limit);
+                }
+            } else {
+                runtime.services_status = "skipped".to_owned();
+                runtime.services_reason = None;
+                runtime.services.clear();
+            }
+
+            runtime.truncated = truncated;
+            Ok(runtime)
         })
     }
 }

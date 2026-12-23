@@ -1,10 +1,11 @@
 //! Exact MCP tool catalog, strict argument validation, output schemas,
-//! secret redaction, and approval-gated dispatch (R7, R8, R10, R11).
+//! secret redaction, and approval-gated dispatch (R5, R7, R8, R10, R11).
 //!
-//! Exposed tools (20 total):
-//! * Read-only desensitized (9): `list_hosts`, `list_sessions`,
+//! Exposed tools (23 total):
+//! * Read-only desensitized (12): `list_hosts`, `list_sessions`,
 //!   `read_terminal_output`, `read_command_blocks`, `search_notes`, `get_note`,
-//!   `list_snippets`, `sftp_list_dir`, `sftp_read_file`
+//!   `list_snippets`, `sftp_list_dir`, `sftp_read_file`,
+//!   `read_monitor_metrics`, `list_monitor_processes`, `list_monitor_runtime`
 //! * Approval-gated write/exec/connect (11): `insert_terminal_text`,
 //!   `execute_terminal_command`, `create_note`, `update_note`, `append_note`,
 //!   `sftp_write_file`, `sftp_upload_file`, `sftp_download_file`,
@@ -35,12 +36,14 @@ use crate::approval::{
 use crate::audit::{McpAuditEvent, McpAuditOutcome};
 use crate::backend::{
     CommandStatus, CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES, DEFAULT_COMMAND_BLOCKS_LIMIT,
-    DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, DEFAULT_LIST_SNIPPETS_LIMIT, DEFAULT_READ_MAX_BYTES,
+    DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, DEFAULT_LIST_SNIPPETS_LIMIT,
+    DEFAULT_MONITOR_PROCESSES_LIMIT, DEFAULT_MONITOR_RUNTIME_LIMIT, DEFAULT_READ_MAX_BYTES,
     DEFAULT_READ_MAX_LINES, DEFAULT_SEARCH_NOTES_LIMIT, DEFAULT_SFTP_LIST_LIMIT,
     DEFAULT_SFTP_READ_MAX_BYTES, ExecuteCommandOptions, MAX_BLOCK_MAX_OUTPUT_BYTES,
     MAX_COMMAND_BLOCKS_LIMIT, MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT,
-    MAX_READ_MAX_BYTES, MAX_READ_MAX_LINES, MAX_SEARCH_NOTES_LIMIT, MAX_SFTP_LIST_LIMIT,
-    MAX_SFTP_READ_MAX_BYTES, MAX_SFTP_WRITE_BYTES, MAX_TERMINAL_INPUT_BYTES, McpBackend,
+    MAX_MONITOR_PROCESSES_LIMIT, MAX_MONITOR_RUNTIME_LIMIT, MAX_READ_MAX_BYTES, MAX_READ_MAX_LINES,
+    MAX_SEARCH_NOTES_LIMIT, MAX_SFTP_LIST_LIMIT, MAX_SFTP_READ_MAX_BYTES, MAX_SFTP_WRITE_BYTES,
+    MAX_TERMINAL_INPUT_BYTES, McpBackend, McpMonitorProcessSort, McpMonitorRuntimeQuery,
     McpTerminalOutput, SearchNotesQuery, UpdateNoteInput, enforce_bounded_terminal_text,
 };
 use crate::error::{ApprovalError, McpBackendError};
@@ -66,6 +69,9 @@ pub const EXPOSED_TOOL_NAMES: &[&str] = &[
     "list_snippets",
     "sftp_list_dir",
     "sftp_read_file",
+    "read_monitor_metrics",
+    "list_monitor_processes",
+    "list_monitor_runtime",
     "insert_terminal_text",
     "execute_terminal_command",
     "create_note",
@@ -663,6 +669,192 @@ pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
                 },
                 "required": ["session_id", "path", "content", "bytes_read", "total_bytes", "truncated", "redacted"]
             }),
+            annotations: sftp_read.clone(),
+        },
+        ToolDefinition {
+            name: "read_monitor_metrics".to_owned(),
+            description: "Read zero-invasive system monitor resource metrics (host info, CPU%, optional per-core CPU, memory, swap, disk mounts, block-device disk I/O, and network rates) for a local or SSH session without writing anything to the host.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a monitored local or SSH session from list_sessions."
+                    },
+                    "include_per_core": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Optional flag to include per-core CPU utilization rows when available."
+                    },
+                    "include_disk_io": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Optional flag to include block-device disk I/O throughput rows when available."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "captured_at_ms": { "type": "integer" },
+                    "hostname": { "type": "string" },
+                    "os_name": { "type": "string" },
+                    "kernel": { "type": "string" },
+                    "arch": { "type": "string" },
+                    "uptime_secs": { "type": "integer" },
+                    "load_avg": { "type": "array", "items": { "type": "number" } },
+                    "cpu_cores": { "type": "integer" },
+                    "cpu_percent": { "type": "number" },
+                    "per_core_cpu": { "type": "array", "items": { "type": "object" } },
+                    "per_core_status": { "type": "string" },
+                    "memory": { "type": "object" },
+                    "swap": { "type": "object" },
+                    "disks": { "type": "array", "items": { "type": "object" } },
+                    "disk_io": { "type": "array", "items": { "type": "object" } },
+                    "disk_io_status": { "type": "string" },
+                    "network": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["session_id", "captured_at_ms", "disks", "network"]
+            }),
+            annotations: sftp_read.clone(),
+        },
+        ToolDefinition {
+            name: "list_monitor_processes".to_owned(),
+            description: format!(
+                "List bounded, secret-redacted running processes (pid, ppid, user, state, cpu%, mem%, rss, command line) for a monitored local or SSH session (default {DEFAULT_MONITOR_PROCESSES_LIMIT}, max {MAX_MONITOR_PROCESSES_LIMIT}; strictly read-only)."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a monitored local or SSH session from list_sessions."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive filter matching process command, arguments, user, or PID."
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["cpu", "memory", "pid", "name"],
+                        "default": "cpu",
+                        "description": "Sort order for returned processes."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_MONITOR_PROCESSES_LIMIT,
+                        "default": DEFAULT_MONITOR_PROCESSES_LIMIT,
+                        "description": "Maximum number of processes to return."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "captured_at_ms": { "type": "integer" },
+                    "processes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "pid": { "type": "integer" },
+                                "ppid": { "type": "integer" },
+                                "user": { "type": "string" },
+                                "state": { "type": "string" },
+                                "cpu_percent": { "type": "number" },
+                                "mem_percent": { "type": "number" },
+                                "rss_kib": { "type": "integer" },
+                                "elapsed": { "type": "string" },
+                                "command": { "type": "string" },
+                                "command_line": { "type": "string" }
+                            },
+                            "required": ["pid", "user", "state", "command", "command_line"]
+                        }
+                    },
+                    "total_matched": { "type": "integer" },
+                    "truncated": { "type": "boolean" },
+                    "redacted": { "type": "boolean" }
+                },
+                "required": ["session_id", "captured_at_ms", "processes", "total_matched", "truncated", "redacted"]
+            }),
+            annotations: sftp_read.clone(),
+        },
+        ToolDefinition {
+            name: "list_monitor_runtime".to_owned(),
+            description: format!(
+                "Read bounded, secret-redacted runtime state (Docker/Podman containers with live stats and structured ports, listening network ports/connections, and system services) for a monitored local or SSH session with per-module graceful degradation (default {DEFAULT_MONITOR_RUNTIME_LIMIT}, max {MAX_MONITOR_RUNTIME_LIMIT} per section; strictly read-only)."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a monitored local or SSH session from list_sessions."
+                    },
+                    "include_containers": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Optional flag to include container summaries and live stats when available."
+                    },
+                    "include_ports": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Optional flag to include listening ports and network connections when available."
+                    },
+                    "include_services": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Optional flag to include system services when available."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive filter applied across containers, ports, and services."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_MONITOR_RUNTIME_LIMIT,
+                        "default": DEFAULT_MONITOR_RUNTIME_LIMIT,
+                        "description": "Maximum entries returned per runtime section."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "captured_at_ms": { "type": "integer" },
+                    "containers_status": { "type": "string" },
+                    "containers_reason": { "type": "string" },
+                    "containers_engine": { "type": "string" },
+                    "containers": { "type": "array", "items": { "type": "object" } },
+                    "ports_status": { "type": "string" },
+                    "ports_reason": { "type": "string" },
+                    "ports": { "type": "array", "items": { "type": "object" } },
+                    "services_status": { "type": "string" },
+                    "services_reason": { "type": "string" },
+                    "services_manager": { "type": "string" },
+                    "services": { "type": "array", "items": { "type": "object" } },
+                    "truncated": { "type": "boolean" },
+                    "redacted": { "type": "boolean" }
+                },
+                "required": [
+                    "session_id", "captured_at_ms",
+                    "containers_status", "containers",
+                    "ports_status", "ports",
+                    "services_status", "services",
+                    "truncated", "redacted"
+                ]
+            }),
             annotations: sftp_read,
         },
         ToolDefinition {
@@ -1213,6 +1405,44 @@ struct ConnectHostArgs {
     host_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadMonitorMetricsArgs {
+    session_id: String,
+    #[serde(default)]
+    include_per_core: Option<bool>,
+    #[serde(default)]
+    include_disk_io: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListMonitorProcessesArgs {
+    session_id: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    sort_by: Option<McpMonitorProcessSort>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListMonitorRuntimeArgs {
+    session_id: String,
+    #[serde(default)]
+    include_containers: Option<bool>,
+    #[serde(default)]
+    include_ports: Option<bool>,
+    #[serde(default)]
+    include_services: Option<bool>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
 struct ToolDispatchResult {
     outcome: ToolCallOutcome,
     target_summary: Option<String>,
@@ -1715,6 +1945,159 @@ async fn dispatch_tool_call_inner(
                     let scrubbed = redact_sensitive_text_with_secret(&result.content, Some(&token));
                     result.content = scrubbed.text;
                     result.redacted = result.redacted || scrubbed.redacted;
+                    ToolDispatchResult::read_ok(tool_ok_serialize(&result), target)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
+            }
+        }
+        "read_monitor_metrics" => {
+            let args: ReadMonitorMetricsArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            let include_per_core = args.include_per_core.unwrap_or(false);
+            let include_disk_io = args.include_disk_io.unwrap_or(true);
+            let target = Some(args.session_id.clone());
+            match backend
+                .read_monitor_metrics(args.session_id, include_per_core, include_disk_io)
+                .await
+            {
+                Ok(mut result) => {
+                    let token = current_active_token(active_token);
+                    if let Some(reason) = result.per_core_status.as_deref() {
+                        result.per_core_status =
+                            Some(redact_sensitive_text_with_secret(reason, Some(&token)).text);
+                    }
+                    if let Some(reason) = result.disk_io_status.as_deref() {
+                        result.disk_io_status =
+                            Some(redact_sensitive_text_with_secret(reason, Some(&token)).text);
+                    }
+                    ToolDispatchResult::read_ok(tool_ok_serialize(&result), target)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
+            }
+        }
+        "list_monitor_processes" => {
+            let args: ListMonitorProcessesArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            let sort_by = args.sort_by.unwrap_or_default();
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_MONITOR_PROCESSES_LIMIT)
+                .clamp(1, MAX_MONITOR_PROCESSES_LIMIT);
+            let query = args
+                .query
+                .map(|q| q.trim().to_owned())
+                .filter(|q| !q.is_empty());
+            let target = Some(args.session_id.clone());
+            match backend
+                .list_monitor_processes(args.session_id, query, sort_by, limit)
+                .await
+            {
+                Ok(mut result) => {
+                    let token = current_active_token(active_token);
+                    let mut any_redacted = result.redacted;
+                    for proc_entry in &mut result.processes {
+                        let cmd =
+                            redact_sensitive_text_with_secret(&proc_entry.command, Some(&token));
+                        if cmd.redacted {
+                            proc_entry.command = cmd.text;
+                            any_redacted = true;
+                        }
+                        let cmdline = redact_sensitive_text_with_secret(
+                            &proc_entry.command_line,
+                            Some(&token),
+                        );
+                        if cmdline.redacted {
+                            proc_entry.command_line = cmdline.text;
+                            any_redacted = true;
+                        }
+                    }
+                    result.redacted = any_redacted;
+                    ToolDispatchResult::read_ok(tool_ok_serialize(&result), target)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
+            }
+        }
+        "list_monitor_runtime" => {
+            let args: ListMonitorRuntimeArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_MONITOR_RUNTIME_LIMIT)
+                .clamp(1, MAX_MONITOR_RUNTIME_LIMIT);
+            let query = args
+                .query
+                .map(|q| q.trim().to_owned())
+                .filter(|q| !q.is_empty());
+            let runtime_query = McpMonitorRuntimeQuery {
+                include_containers: args.include_containers.unwrap_or(true),
+                include_ports: args.include_ports.unwrap_or(true),
+                include_services: args.include_services.unwrap_or(true),
+                query,
+                limit,
+            };
+            let target = Some(args.session_id.clone());
+            match backend
+                .list_monitor_runtime(args.session_id, runtime_query)
+                .await
+            {
+                Ok(mut result) => {
+                    let token = current_active_token(active_token);
+                    let mut any_redacted = result.redacted;
+                    let mut scrub_opt = |slot: &mut Option<String>| {
+                        if let Some(raw) = slot.as_deref() {
+                            let res = redact_sensitive_text_with_secret(raw, Some(&token));
+                            if res.redacted {
+                                *slot = Some(res.text);
+                                any_redacted = true;
+                            }
+                        }
+                    };
+                    scrub_opt(&mut result.containers_reason);
+                    scrub_opt(&mut result.ports_reason);
+                    scrub_opt(&mut result.services_reason);
+                    for container in &mut result.containers {
+                        for field in [
+                            &mut container.image,
+                            &mut container.status,
+                            &mut container.ports,
+                        ] {
+                            let res = redact_sensitive_text_with_secret(field, Some(&token));
+                            if res.redacted {
+                                *field = res.text;
+                                any_redacted = true;
+                            }
+                        }
+                    }
+                    for service in &mut result.services {
+                        let res =
+                            redact_sensitive_text_with_secret(&service.description, Some(&token));
+                        if res.redacted {
+                            service.description = res.text;
+                            any_redacted = true;
+                        }
+                    }
+                    result.redacted = any_redacted;
                     ToolDispatchResult::read_ok(tool_ok_serialize(&result), target)
                 }
                 Err(error) => ToolDispatchResult::backend_err(&error, target, false),

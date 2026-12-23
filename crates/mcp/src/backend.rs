@@ -71,6 +71,18 @@ pub const MAX_SFTP_READ_MAX_BYTES: usize = 256 * 1024;
 /// Hard upper limit on UTF-8 bytes written by `sftp_write_file` (256 KiB, ADR-5).
 pub const MAX_SFTP_WRITE_BYTES: usize = 256 * 1024;
 
+/// Default maximum processes returned by `list_monitor_processes` (R5).
+pub const DEFAULT_MONITOR_PROCESSES_LIMIT: usize = 50;
+
+/// Hard upper limit on processes returned by `list_monitor_processes` (R5).
+pub const MAX_MONITOR_PROCESSES_LIMIT: usize = 200;
+
+/// Default maximum entries per section returned by `list_monitor_runtime` (R5).
+pub const DEFAULT_MONITOR_RUNTIME_LIMIT: usize = 100;
+
+/// Hard upper limit on entries per section returned by `list_monitor_runtime` (R5).
+pub const MAX_MONITOR_RUNTIME_LIMIT: usize = 300;
+
 /// Desensitized metadata for one saved host or connection (R8).
 ///
 /// Structurally omits passwords, passphrases, private keys, identity file paths,
@@ -805,6 +817,375 @@ pub struct McpSftpRenameResult {
     pub to_path: String,
 }
 
+// ---------------------------------------------------------------------------
+// Read-only System Monitor MCP Tool DTOs (R5, R9)
+// ---------------------------------------------------------------------------
+
+/// Per-core CPU utilization entry returned by `read_monitor_metrics` (R5, R9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpCpuCoreMetric {
+    /// Zero-based logical core index.
+    pub core_index: u32,
+    /// Core label (e.g. `"cpu0"`).
+    pub label: String,
+    /// Core utilization percentage (`0.0..=100.0`), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_percent: Option<f32>,
+}
+
+/// Memory utilization summary returned by `read_monitor_metrics` (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpMemoryMetric {
+    /// Total physical memory in bytes.
+    pub total_bytes: u64,
+    /// Used physical memory in bytes.
+    pub used_bytes: u64,
+    /// Available physical memory in bytes.
+    pub available_bytes: u64,
+    /// Cached/reclaimable memory in bytes, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_bytes: Option<u64>,
+    /// Used memory percentage (`0.0..=100.0`).
+    pub usage_percent: f32,
+}
+
+/// Swap utilization summary returned by `read_monitor_metrics` (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpSwapMetric {
+    /// Total swap space in bytes.
+    pub total_bytes: u64,
+    /// Used swap space in bytes.
+    pub used_bytes: u64,
+    /// Used swap percentage (`0.0..=100.0`).
+    pub usage_percent: f32,
+}
+
+/// Mounted filesystem usage entry returned by `read_monitor_metrics` (R5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpDiskMountMetric {
+    /// Filesystem device or source.
+    pub filesystem: String,
+    /// Mount point path.
+    pub mount_point: String,
+    /// Total size in bytes.
+    pub total_bytes: u64,
+    /// Used size in bytes.
+    pub used_bytes: u64,
+    /// Available size in bytes.
+    pub available_bytes: u64,
+    /// Utilization percentage (`0.0..=100.0`).
+    pub usage_percent: f32,
+}
+
+/// Block-device disk I/O throughput entry returned by `read_monitor_metrics` (R5, R9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpDiskIoMetric {
+    /// Block device name (e.g. `"nvme0n1"`, `"sda"`).
+    pub device: String,
+    /// Read throughput in bytes/sec, when computed from consecutive samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_bytes_per_sec: Option<f64>,
+    /// Write throughput in bytes/sec, when computed from consecutive samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_bytes_per_sec: Option<f64>,
+    /// Percentage of the sampling interval spent doing I/O, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_percent: Option<f32>,
+    /// Whether this device observed active I/O during the sample.
+    pub active: bool,
+}
+
+/// Network interface throughput entry returned by `read_monitor_metrics` (R5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpNetInterfaceMetric {
+    /// Interface name (e.g. `"eth0"`, `"en0"`).
+    pub name: String,
+    /// Cumulative received bytes.
+    pub rx_bytes_total: u64,
+    /// Cumulative transmitted bytes.
+    pub tx_bytes_total: u64,
+    /// Receive throughput in bytes/sec, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bytes_per_sec: Option<f64>,
+    /// Transmit throughput in bytes/sec, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bytes_per_sec: Option<f64>,
+}
+
+/// Result returned by read-only `read_monitor_metrics` (R5, R9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpMonitorMetricsResult {
+    /// Target session identifier.
+    pub session_id: String,
+    /// Capture timestamp in Unix milliseconds.
+    pub captured_at_ms: u64,
+    /// Hostname reported by the monitored machine, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Operating system display name, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_name: Option<String>,
+    /// Kernel name and release, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
+    /// CPU architecture, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// System uptime in seconds, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_secs: Option<u64>,
+    /// 1-, 5-, and 15-minute load averages, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg: Option<[f32; 3]>,
+    /// Logical CPU core count, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    /// Aggregate CPU utilization percentage (`0.0..=100.0`), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f32>,
+    /// Per-core CPU utilization entries (populated when `include_per_core` is true).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_core_cpu: Vec<McpCpuCoreMetric>,
+    /// Explicit degraded reason when per-core CPU counters are unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_core_status: Option<String>,
+    /// Memory utilization snapshot, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<McpMemoryMetric>,
+    /// Swap utilization snapshot, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<McpSwapMetric>,
+    /// Mounted filesystem usage rows.
+    #[serde(default)]
+    pub disks: Vec<McpDiskMountMetric>,
+    /// Block-device disk I/O throughput rows (populated when `include_disk_io` is true).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_io: Vec<McpDiskIoMetric>,
+    /// Explicit degraded reason when block-device disk I/O counters are unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_io_status: Option<String>,
+    /// Per-interface network rates.
+    #[serde(default)]
+    pub network: Vec<McpNetInterfaceMetric>,
+}
+
+/// Sort order accepted by `list_monitor_processes` (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpMonitorProcessSort {
+    /// Highest CPU percentage first (default).
+    #[default]
+    Cpu,
+    /// Highest memory / RSS usage first.
+    Memory,
+    /// Ascending PID order.
+    Pid,
+    /// Case-insensitive command name order.
+    Name,
+}
+
+/// One bounded, secret-redacted process entry returned by `list_monitor_processes` (R5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpMonitorProcessEntry {
+    /// Process identifier.
+    pub pid: u32,
+    /// Parent process identifier, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    /// Effective username or UID.
+    pub user: String,
+    /// Process state label.
+    pub state: String,
+    /// CPU usage percentage, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f32>,
+    /// Memory usage percentage, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_percent: Option<f32>,
+    /// Resident Set Size in KiB, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_kib: Option<u64>,
+    /// Elapsed runtime string, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed: Option<String>,
+    /// Short command name.
+    pub command: String,
+    /// Secret-redacted full command line.
+    pub command_line: String,
+}
+
+/// Result returned by read-only `list_monitor_processes` (R5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpMonitorProcessesResult {
+    /// Target session identifier.
+    pub session_id: String,
+    /// Capture timestamp in Unix milliseconds.
+    pub captured_at_ms: u64,
+    /// Matching bounded process entries (redacted).
+    pub processes: Vec<McpMonitorProcessEntry>,
+    /// Total processes matched before applying `limit`.
+    pub total_matched: usize,
+    /// Whether additional matching processes were omitted due to `limit`.
+    pub truncated: bool,
+    /// Whether sensitive tokens or credentials were redacted from any command line.
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+/// One structured container port mapping returned by `list_monitor_runtime` (R5, R9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpMonitorContainerPort {
+    /// Host bind address, when published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ip: Option<String>,
+    /// Host port, when published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+    /// Container port number.
+    pub container_port: u16,
+    /// Transport protocol (`"tcp"`, `"udp"`).
+    pub protocol: String,
+}
+
+/// One container summary (plus optional live stats) returned by `list_monitor_runtime` (R5, R9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpMonitorContainerEntry {
+    /// Container identifier.
+    pub id: String,
+    /// Container display name.
+    pub name: String,
+    /// Container image name/tag.
+    pub image: String,
+    /// Normalized container state (e.g. `"running"`, `"exited"`).
+    pub state: String,
+    /// Human-readable status string.
+    pub status: String,
+    /// Raw port mapping summary string.
+    pub ports: String,
+    /// Structured parsed port mappings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_mappings: Vec<McpMonitorContainerPort>,
+    /// Live CPU usage percentage, when stats are available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f32>,
+    /// Live memory usage percentage, when stats are available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_percent: Option<f32>,
+    /// Human-readable live memory usage string, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_usage_text: Option<String>,
+    /// Human-readable live network I/O summary, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_io_text: Option<String>,
+    /// Human-readable live block I/O summary, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_io_text: Option<String>,
+}
+
+/// One listening port or network socket entry returned by `list_monitor_runtime` (R5, R9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpMonitorPortEntry {
+    /// Socket protocol (`"tcp"`, `"tcp6"`, `"udp"`, `"udp6"`).
+    pub protocol: String,
+    /// Local bind address.
+    pub local_address: String,
+    /// Local port number.
+    pub local_port: u16,
+    /// Remote peer address, when connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_address: Option<String>,
+    /// Remote peer port, when connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_port: Option<u16>,
+    /// Normalized socket state (e.g. `"LISTEN"`, `"UNCONN"`).
+    pub state: String,
+    /// Owning process PID, when permissions allow resolving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Owning process name, when permissions allow resolving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+}
+
+/// One system service unit entry returned by `list_monitor_runtime` (R5, R9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpMonitorServiceEntry {
+    /// Service unit or daemon name.
+    pub name: String,
+    /// Normalized service state (`"active"`, `"failed"`, `"inactive"`, ...).
+    pub state: String,
+    /// Manager-specific sub-state.
+    pub sub_state: String,
+    /// Unit load state, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_state: Option<String>,
+    /// Human-readable service description.
+    pub description: String,
+    /// Main process ID, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// Filter parameters for read-only `list_monitor_runtime` (R5, R9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpMonitorRuntimeQuery {
+    /// Include containers and live stats when available.
+    pub include_containers: bool,
+    /// Include listening network ports / connections when available.
+    pub include_ports: bool,
+    /// Include system services when available.
+    pub include_services: bool,
+    /// Optional case-insensitive filter across container, port, and service fields.
+    pub query: Option<String>,
+    /// Maximum entries returned per runtime section.
+    pub limit: usize,
+}
+
+/// Result returned by read-only `list_monitor_runtime` with per-module degradation (R5, R9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpMonitorRuntimeResult {
+    /// Target session identifier.
+    pub session_id: String,
+    /// Capture timestamp in Unix milliseconds.
+    pub captured_at_ms: u64,
+    /// Isolated module status for containers (`"available"`, `"unavailable"`, `"error"`, `"skipped"`).
+    pub containers_status: String,
+    /// Degraded explanation when `containers_status` is `"unavailable"` or `"error"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containers_reason: Option<String>,
+    /// Detected container engine (`"docker"` or `"podman"`), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containers_engine: Option<String>,
+    /// Matching container entries.
+    #[serde(default)]
+    pub containers: Vec<McpMonitorContainerEntry>,
+    /// Isolated module status for listening ports (`"available"`, `"unavailable"`, `"error"`, `"skipped"`).
+    pub ports_status: String,
+    /// Degraded explanation when `ports_status` is `"unavailable"` or `"error"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports_reason: Option<String>,
+    /// Matching listening port / socket entries.
+    #[serde(default)]
+    pub ports: Vec<McpMonitorPortEntry>,
+    /// Isolated module status for system services (`"available"`, `"unavailable"`, `"error"`, `"skipped"`).
+    pub services_status: String,
+    /// Degraded explanation when `services_status` is `"unavailable"` or `"error"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services_reason: Option<String>,
+    /// Detected service manager label (e.g. `"systemd"`, `"launchd"`, `"Windows SCM"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services_manager: Option<String>,
+    /// Matching system service entries.
+    #[serde(default)]
+    pub services: Vec<McpMonitorServiceEntry>,
+    /// Whether any section omitted entries due to `limit`.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Whether sensitive tokens or credentials were redacted from any runtime field.
+    #[serde(default)]
+    pub redacted: bool,
+}
+
 /// Render-independent backend interface implemented by Shellune's application
 /// controller (and by in-memory mocks in tests) to serve MCP tools, Resources,
 /// and Prompts (R7, R8, R10, R11).
@@ -1199,6 +1580,52 @@ pub trait McpBackend: Send + Sync + 'static {
         Box::pin(async move {
             Err(McpBackendError::Internal {
                 reason: "connect_host is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Reads zero-invasive system monitor resource metrics for `session_id` (read-only, R5, R9).
+    fn read_monitor_metrics(
+        &self,
+        session_id: String,
+        include_per_core: bool,
+        include_disk_io: bool,
+    ) -> BoxFuture<'_, Result<McpMonitorMetricsResult, McpBackendError>> {
+        let _ = (session_id, include_per_core, include_disk_io);
+        Box::pin(async move {
+            Err(McpBackendError::Internal {
+                reason: "read_monitor_metrics is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Lists bounded, secret-redacted processes for `session_id` (read-only, R5, R9).
+    fn list_monitor_processes(
+        &self,
+        session_id: String,
+        query: Option<String>,
+        sort_by: McpMonitorProcessSort,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<McpMonitorProcessesResult, McpBackendError>> {
+        let _ = (session_id, query, sort_by, limit);
+        Box::pin(async move {
+            Err(McpBackendError::Internal {
+                reason: "list_monitor_processes is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Lists containers, listening ports, and system services for `session_id` with
+    /// per-module graceful degradation (read-only, R5, R9).
+    fn list_monitor_runtime(
+        &self,
+        session_id: String,
+        query: McpMonitorRuntimeQuery,
+    ) -> BoxFuture<'_, Result<McpMonitorRuntimeResult, McpBackendError>> {
+        let _ = (session_id, query);
+        Box::pin(async move {
+            Err(McpBackendError::Internal {
+                reason: "list_monitor_runtime is not wired yet".to_owned(),
             })
         })
     }

@@ -419,11 +419,12 @@ fn security_primitives_enforce_loopback_origin_and_constant_time_bearer() {
 }
 
 #[test]
-fn tool_catalog_exposes_exact_twenty_tools_with_output_schemas_and_zero_excluded_capabilities() {
+fn tool_catalog_exposes_exact_twenty_three_tools_with_output_schemas_and_zero_excluded_capabilities()
+ {
     let catalog = tool_catalog();
     let names: Vec<&str> = catalog.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, EXPOSED_TOOL_NAMES);
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 23);
     assert_eq!(APPROVAL_GATED_TOOL_NAMES.len(), 11);
 
     // Gated tools describe approval as following the user's tool policy, not as
@@ -3824,7 +3825,7 @@ fn protocol_2025_06_18_resources_prompts_cancellation_and_sse_list_changed() {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(hidden_names.len(), 15);
+        assert_eq!(hidden_names.len(), 18);
         for note_tool in [
             "search_notes",
             "get_note",
@@ -6057,5 +6058,767 @@ fn disarm_pending_delete(revoke: bool) {
                 .contains_key("/srv/app/readme.txt")
         );
         server.shutdown().await;
+    });
+}
+
+#[test]
+fn monitor_mcp_tools_return_redacted_read_only_data_and_reject_unknown_fields() {
+    block_on(async {
+        let backend = build_fixture_backend();
+        let token = generate_token().expect("token");
+        let leaked_api_key = "sk-proj-MonitorSecretKey0123456789";
+
+        backend.set_monitor_metrics(
+            "sess-live-1",
+            crate::McpMonitorMetricsResult {
+                session_id: "sess-live-1".to_owned(),
+                captured_at_ms: 1_700_000_001_000,
+                hostname: Some("prod-web-01".to_owned()),
+                os_name: Some("Ubuntu 24.04 LTS".to_owned()),
+                kernel: Some("Linux 6.8.0".to_owned()),
+                arch: Some("x86_64".to_owned()),
+                uptime_secs: Some(86_400),
+                load_avg: Some([0.42, 0.35, 0.28]),
+                cpu_cores: Some(4),
+                cpu_percent: Some(31.5),
+                per_core_cpu: vec![
+                    crate::McpCpuCoreMetric {
+                        core_index: 0,
+                        label: "cpu0".to_owned(),
+                        usage_percent: Some(40.0),
+                    },
+                    crate::McpCpuCoreMetric {
+                        core_index: 1,
+                        label: "cpu1".to_owned(),
+                        usage_percent: Some(23.0),
+                    },
+                ],
+                per_core_status: None,
+                memory: Some(crate::McpMemoryMetric {
+                    total_bytes: 16 * 1024 * 1024 * 1024,
+                    used_bytes: 6 * 1024 * 1024 * 1024,
+                    available_bytes: 10 * 1024 * 1024 * 1024,
+                    cached_bytes: Some(2 * 1024 * 1024 * 1024),
+                    usage_percent: 37.5,
+                }),
+                swap: None,
+                disks: vec![crate::McpDiskMountMetric {
+                    filesystem: "/dev/nvme0n1p1".to_owned(),
+                    mount_point: "/".to_owned(),
+                    total_bytes: 100 * 1024 * 1024 * 1024,
+                    used_bytes: 42 * 1024 * 1024 * 1024,
+                    available_bytes: 58 * 1024 * 1024 * 1024,
+                    usage_percent: 42.0,
+                }],
+                disk_io: vec![crate::McpDiskIoMetric {
+                    device: "nvme0n1".to_owned(),
+                    read_bytes_per_sec: Some(2_048_000.0),
+                    write_bytes_per_sec: Some(512_000.0),
+                    busy_percent: Some(12.5),
+                    active: true,
+                }],
+                disk_io_status: None,
+                network: vec![crate::McpNetInterfaceMetric {
+                    name: "eth0".to_owned(),
+                    rx_bytes_total: 10_000_000,
+                    tx_bytes_total: 5_000_000,
+                    rx_bytes_per_sec: Some(125_000.0),
+                    tx_bytes_per_sec: Some(40_000.0),
+                }],
+            },
+        );
+
+        backend.set_monitor_processes(
+            "sess-live-1",
+            1_700_000_002_000,
+            vec![
+                crate::McpMonitorProcessEntry {
+                    pid: 412,
+                    ppid: Some(1),
+                    user: "www-data".to_owned(),
+                    state: "Ss".to_owned(),
+                    cpu_percent: Some(5.2),
+                    mem_percent: Some(1.4),
+                    rss_kib: Some(64_000),
+                    elapsed: Some("04:12:00".to_owned()),
+                    command: "nginx".to_owned(),
+                    command_line: "nginx: master process /usr/sbin/nginx".to_owned(),
+                },
+                crate::McpMonitorProcessEntry {
+                    pid: 901,
+                    ppid: Some(1),
+                    user: "ops".to_owned(),
+                    state: "Rl".to_owned(),
+                    cpu_percent: Some(82.4),
+                    mem_percent: Some(14.8),
+                    rss_kib: Some(512_000),
+                    elapsed: Some("00:15:30".to_owned()),
+                    command: "python3".to_owned(),
+                    command_line: format!(
+                        "python3 worker.py --api-key={leaked_api_key} --mcp-token={}",
+                        token.expose()
+                    ),
+                },
+            ],
+        );
+
+        backend.set_monitor_runtime(
+            "sess-live-1",
+            crate::McpMonitorRuntimeResult {
+                session_id: "sess-live-1".to_owned(),
+                captured_at_ms: 1_700_000_003_000,
+                containers_status: "available".to_owned(),
+                containers_reason: None,
+                containers_engine: Some("docker".to_owned()),
+                containers: vec![crate::McpMonitorContainerEntry {
+                    id: "c123456789ab".to_owned(),
+                    name: "api-gw".to_owned(),
+                    image: "ghcr.io/acme/api:1.4".to_owned(),
+                    state: "running".to_owned(),
+                    status: format!("Up 2 hours (token={leaked_api_key})"),
+                    ports: "0.0.0.0:8080->80/tcp".to_owned(),
+                    port_mappings: vec![crate::McpMonitorContainerPort {
+                        host_ip: Some("0.0.0.0".to_owned()),
+                        host_port: Some(8080),
+                        container_port: 80,
+                        protocol: "tcp".to_owned(),
+                    }],
+                    cpu_percent: Some(11.2),
+                    mem_percent: Some(4.5),
+                    mem_usage_text: Some("180MiB / 4GiB".to_owned()),
+                    net_io_text: Some("12MB / 8MB".to_owned()),
+                    block_io_text: Some("2MB / 1MB".to_owned()),
+                }],
+                ports_status: "available".to_owned(),
+                ports_reason: None,
+                ports: vec![crate::McpMonitorPortEntry {
+                    protocol: "tcp".to_owned(),
+                    local_address: "0.0.0.0".to_owned(),
+                    local_port: 8080,
+                    peer_address: None,
+                    peer_port: None,
+                    state: "LISTEN".to_owned(),
+                    pid: Some(412),
+                    process_name: Some("nginx".to_owned()),
+                }],
+                services_status: "unavailable".to_owned(),
+                services_reason: Some("systemd is not running as PID 1".to_owned()),
+                services_manager: None,
+                services: Vec::new(),
+                truncated: false,
+                redacted: false,
+            },
+        );
+
+        let (gate, _approvals) = approval_channel();
+        let server = McpServer::start(
+            McpServerConfig::localhost(0),
+            token.clone(),
+            backend,
+            Arc::new(gate),
+        )
+        .await
+        .expect("server starts");
+        let addr = server.local_addr();
+        let sid = initialize_session(addr, token.expose()).await;
+
+        // 1. read_monitor_metrics returns metrics and respects include_per_core / include_disk_io.
+        let metrics_reply = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_monitor_metrics",
+                    "arguments": {
+                        "session_id": "sess-live-1",
+                        "include_per_core": true,
+                        "include_disk_io": true
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(metrics_reply.status, 200);
+        let metrics_json: Value = serde_json::from_str(&metrics_reply.body).expect("json");
+        assert_eq!(metrics_json["result"]["isError"], false);
+        let structured = &metrics_json["result"]["structuredContent"];
+        assert_eq!(structured["hostname"], "prod-web-01");
+        assert_eq!(
+            structured["per_core_cpu"].as_array().expect("cores").len(),
+            2
+        );
+        assert_eq!(structured["disk_io"].as_array().expect("disk_io").len(), 1);
+
+        // Unknown fields (e.g. auto_approve) are rejected with -32602.
+        let bad_args = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_monitor_metrics",
+                    "arguments": {
+                        "session_id": "sess-live-1",
+                        "auto_approve": true
+                    }
+                }
+            }),
+        )
+        .await;
+        let bad_json: Value = serde_json::from_str(&bad_args.body).expect("json");
+        assert_eq!(bad_json["error"]["code"], -32602);
+
+        // 2. list_monitor_processes redacts both API keys and active MCP token, and supports sorting/limit.
+        let procs_reply = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_monitor_processes",
+                    "arguments": {
+                        "session_id": "sess-live-1",
+                        "sort_by": "memory",
+                        "limit": 1
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(procs_reply.status, 200);
+        assert!(
+            !procs_reply.body.contains(leaked_api_key),
+            "API key leaked: {}",
+            procs_reply.body
+        );
+        assert!(
+            !procs_reply.body.contains(token.expose()),
+            "MCP token leaked: {}",
+            procs_reply.body
+        );
+        let procs_json: Value = serde_json::from_str(&procs_reply.body).expect("json");
+        assert_eq!(procs_json["result"]["isError"], false);
+        let p_struct = &procs_json["result"]["structuredContent"];
+        assert_eq!(p_struct["redacted"], true);
+        assert_eq!(p_struct["truncated"], true);
+        assert_eq!(p_struct["total_matched"], 2);
+        assert_eq!(p_struct["processes"][0]["pid"], 901);
+
+        // 3. list_monitor_runtime returns containers + ports + degraded services and scrubs secrets.
+        let runtime_reply = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_monitor_runtime",
+                    "arguments": {
+                        "session_id": "sess-live-1",
+                        "include_containers": true,
+                        "include_ports": true,
+                        "include_services": true
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(runtime_reply.status, 200);
+        assert!(
+            !runtime_reply.body.contains(leaked_api_key),
+            "container secret leaked: {}",
+            runtime_reply.body
+        );
+        let rt_json: Value = serde_json::from_str(&runtime_reply.body).expect("json");
+        assert_eq!(rt_json["result"]["isError"], false);
+        let rt_struct = &rt_json["result"]["structuredContent"];
+        assert_eq!(rt_struct["redacted"], true);
+        assert_eq!(rt_struct["containers_status"], "available");
+        assert_eq!(rt_struct["ports_status"], "available");
+        assert_eq!(rt_struct["services_status"], "unavailable");
+        assert_eq!(rt_struct["containers"][0]["name"], "api-gw");
+        assert_eq!(rt_struct["ports"][0]["local_port"], 8080);
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn external_mcp_client_streamable_http_connects_lists_calls_and_handles_sse_and_timeout() {
+    block_on(async {
+        // 1. End-to-end against real Shellune loopback Streamable HTTP McpServer.
+        let backend = build_fixture_backend();
+        let token = generate_token().expect("token");
+        let (gate, _approvals) = approval_channel();
+        let server = McpServer::start(
+            McpServerConfig::localhost(0),
+            token.clone(),
+            backend,
+            Arc::new(gate),
+        )
+        .await
+        .expect("server starts");
+        let url = format!("http://{}{}", server.local_addr(), crate::MCP_ENDPOINT_PATH);
+
+        let cfg = crate::ExternalMcpClientConfig::streamable_http(
+            url.clone(),
+            false,
+            vec![(
+                "Authorization".to_owned(),
+                SecretString::new(format!("Bearer {}", token.expose())),
+            )],
+        )
+        .with_timeout(Duration::from_secs(5));
+
+        let client = crate::ExternalMcpClient::connect(cfg)
+            .await
+            .expect("connects to real loopback MCP server");
+        assert!(client.is_connected().await);
+        let info = client.server_info().await.expect("server info");
+        assert_eq!(info.server_name.as_deref(), Some("shellune-mcp"));
+        assert!(info.session_id.is_some());
+        assert!(info.supports_tools);
+
+        let tools = client.list_tools().await.expect("tools/list");
+        assert_eq!(tools.len(), EXPOSED_TOOL_NAMES.len());
+        assert!(tools.iter().any(|t| t.name == "read_monitor_metrics"));
+
+        let call = client
+            .call_tool("list_hosts", json!({}))
+            .await
+            .expect("tools/call list_hosts");
+        assert!(!call.is_error);
+        assert!(call.text.contains("prod-web-01"), "{}", call.text);
+        client.shutdown().await;
+        assert!(!client.is_connected().await);
+
+        // Wrong Bearer secret returns Unauthorized without leaking the secret.
+        let bad_secret = "wrong-ext-mcp-bearer-secret-777";
+        let bad_cfg = crate::ExternalMcpClientConfig::streamable_http(
+            url,
+            false,
+            vec![(
+                "Authorization".to_owned(),
+                SecretString::new(format!("Bearer {bad_secret}")),
+            )],
+        )
+        .with_timeout(Duration::from_secs(5));
+        let err = crate::ExternalMcpClient::connect(bad_cfg)
+            .await
+            .expect_err("wrong bearer must fail");
+        assert!(
+            matches!(
+                err,
+                crate::ExternalMcpClientError::Unauthorized { status: 401, .. }
+            ),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains(bad_secret), "{err}");
+        server.shutdown().await;
+
+        // 2. Custom loopback Streamable HTTP server exercising SSE frames, Mcp-Session-Id,
+        //    MCP-Protocol-Version, timeout, and recovery via reconnect().
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mock_addr = listener.local_addr().expect("addr");
+        let saw_headers = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let saw_headers_bg = Arc::clone(&saw_headers);
+
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let headers_log = Arc::clone(&saw_headers_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[header_end..buf.len().min(header_end + content_len)];
+                    if head_str.starts_with("DELETE ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let Ok(rpc) = serde_json::from_slice::<Value>(body) else {
+                        return;
+                    };
+                    let method = rpc["method"].as_str().unwrap_or("");
+                    let id = rpc.get("id").cloned();
+
+                    // Record Mcp-Session-Id & MCP-Protocol-Version on non-init requests.
+                    if method == "tools/call" || method == "tools/list" {
+                        let mut sid_hdr = String::new();
+                        let mut proto_hdr = String::new();
+                        for line in head_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("mcp-session-id") {
+                                    sid_hdr = v.trim().to_owned();
+                                } else if k.eq_ignore_ascii_case("mcp-protocol-version") {
+                                    proto_hdr = v.trim().to_owned();
+                                }
+                            }
+                        }
+                        headers_log
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((sid_hdr, proto_hdr));
+                    }
+
+                    let (status_line, content_type, resp_body) = match method {
+                        "initialize" => (
+                            "HTTP/1.1 200 OK",
+                            "application/json",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "sse-mock", "version": "0.1" }
+                                }
+                            })
+                            .to_string(),
+                        ),
+                        "notifications/initialized" => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        "tools/list" => {
+                            let sse = format!(
+                                "event: message\ndata: {}\n\nevent: message\ndata: {}\n\n",
+                                json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":50}}),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "ping_sse",
+                                            "description": "SSE tool",
+                                            "inputSchema": { "type": "object" }
+                                        }]
+                                    }
+                                })
+                            );
+                            ("HTTP/1.1 200 OK", "text/event-stream", sse)
+                        }
+                        "tools/call" => {
+                            if rpc["params"]["arguments"]["slow"] == true {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                return;
+                            }
+                            let sse = format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": "sse-pong" }],
+                                        "isError": false
+                                    }
+                                })
+                            );
+                            ("HTTP/1.1 200 OK", "text/event-stream", sse)
+                        }
+                        _ => (
+                            "HTTP/1.1 400 Bad Request",
+                            "text/plain",
+                            "unknown method".to_owned(),
+                        ),
+                    };
+
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: {content_type}\r\nMcp-Session-Id: sse-sid-42\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let sse_cfg = crate::ExternalMcpClientConfig::streamable_http(
+            format!("http://{mock_addr}/mcp"),
+            false,
+            Vec::new(),
+        )
+        .with_timeout(Duration::from_millis(350));
+
+        let sse_client = crate::ExternalMcpClient::connect(sse_cfg)
+            .await
+            .expect("connects to SSE mock");
+        let tools = sse_client.list_tools().await.expect("SSE tools/list");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "ping_sse");
+
+        let ok_res = sse_client
+            .call_tool("ping_sse", json!({}))
+            .await
+            .expect("SSE tools/call");
+        assert_eq!(ok_res.text, "sse-pong");
+
+        // Verify Mcp-Session-Id and MCP-Protocol-Version headers were sent.
+        {
+            let logged = saw_headers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                logged
+                    .iter()
+                    .all(|(sid, proto)| sid == "sse-sid-42" && proto == "2025-06-18"),
+                "headers: {logged:?}"
+            );
+        }
+
+        // Slow call hits bounded timeout; client recovers cleanly on subsequent call/reconnect.
+        let timeout_err = sse_client
+            .call_tool("ping_sse", json!({ "slow": true }))
+            .await
+            .expect_err("slow call must time out");
+        assert!(
+            matches!(
+                timeout_err,
+                crate::ExternalMcpClientError::TimedOut {
+                    operation: "tools/call",
+                    ..
+                }
+            ),
+            "{timeout_err:?}"
+        );
+        sse_client
+            .reconnect()
+            .await
+            .expect("recovers via reconnect");
+        let recovered = sse_client
+            .call_tool("ping_sse", json!({}))
+            .await
+            .expect("call after reconnect");
+        assert_eq!(recovered.text, "sse-pong");
+
+        sse_client.shutdown().await;
+        server_task.abort();
+    });
+}
+
+#[test]
+fn external_mcp_client_stdio_connects_captures_scrubbed_stderr_and_recovers_from_crash_and_timeout()
+{
+    fn mock_stdio_command() -> (String, Vec<String>) {
+        #[cfg(windows)]
+        {
+            let script = concat!(
+                "while (($line = [Console]::In.ReadLine()) -ne $null) { ",
+                "if ([string]::IsNullOrWhiteSpace($line)) { continue } ",
+                "$msg = $line | ConvertFrom-Json; ",
+                "if ($msg.method -eq 'initialize') { ",
+                "[Console]::Out.WriteLine(('{\"jsonrpc\":\"2.0\",\"id\":' + $msg.id + ',\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock-stdio\",\"version\":\"1.0\"}}}')) ",
+                "} elseif ($msg.method -eq 'tools/list') { ",
+                "[Console]::Out.WriteLine(('{\"jsonrpc\":\"2.0\",\"id\":' + $msg.id + ',\"result\":{\"tools\":[{\"name\":\"echo_env\",\"description\":\"Inspects test mode\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"}}}}]}}')) ",
+                "} elseif ($msg.method -eq 'tools/call') { ",
+                "$mode = $msg.params.arguments.mode; ",
+                "if ($mode -eq 'crash') { ",
+                "[Console]::Error.WriteLine(('boom secret=' + $env:EXT_MCP_SECRET)); exit 42 ",
+                "} elseif ($mode -eq 'hang') { Start-Sleep -Seconds 30 } else { ",
+                "$len = if ($env:EXT_MCP_SECRET) { $env:EXT_MCP_SECRET.Length } else { 0 }; ",
+                "[Console]::Out.WriteLine(('{\"jsonrpc\":\"2.0\",\"id\":' + $msg.id + ',\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok len=' + $len + '\"}],\"isError\":false}}')) ",
+                "} } }"
+            );
+            (
+                "powershell.exe".to_owned(),
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    script.to_owned(),
+                ],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let script = concat!(
+                "while IFS= read -r line; do ",
+                "id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p'); ",
+                "case \"$line\" in ",
+                "*'\"method\":\"initialize\"'*) ",
+                "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock-stdio\",\"version\":\"1.0\"}}}\\n' \"$id\" ;; ",
+                "*'\"method\":\"tools/list\"'*) ",
+                "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"echo_env\",\"description\":\"Inspects test mode\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"}}}}]}}\\n' \"$id\" ;; ",
+                "*'\"method\":\"tools/call\"'*) ",
+                "case \"$line\" in ",
+                "*'\"mode\":\"crash\"'*) printf 'boom secret=%s\\n' \"$EXT_MCP_SECRET\" >&2; exit 42 ;; ",
+                "*'\"mode\":\"hang\"'*) sleep 30 ;; ",
+                "*) len=${#EXT_MCP_SECRET}; printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok len=%s\"}],\"isError\":false}}\\n' \"$id\" \"$len\" ;; ",
+                "esac ;; ",
+                "esac; done"
+            );
+            ("sh".to_owned(), vec!["-c".to_owned(), script.to_owned()])
+        }
+    }
+
+    block_on(async {
+        // 1. Bad command path fails cleanly with SpawnFailed.
+        let bad_cfg = crate::ExternalMcpClientConfig::stdio(
+            "shellune_nonexistent_mcp_binary_xyz_999",
+            Vec::new(),
+            None,
+            Vec::new(),
+        )
+        .with_timeout(Duration::from_secs(2));
+        let spawn_err = crate::ExternalMcpClient::connect(bad_cfg)
+            .await
+            .expect_err("missing binary must fail");
+        assert!(
+            matches!(spawn_err, crate::ExternalMcpClientError::SpawnFailed { .. }),
+            "{spawn_err:?}"
+        );
+
+        // 2. Real stdio child: initialize, tools/list, tools/call with injected secret env.
+        let (cmd, args) = mock_stdio_command();
+        let secret_val = "stdio-secret-env-value-987654";
+        let cfg = crate::ExternalMcpClientConfig::stdio(
+            cmd.clone(),
+            args.clone(),
+            None,
+            vec![("EXT_MCP_SECRET".to_owned(), SecretString::new(secret_val))],
+        )
+        .with_timeout(Duration::from_secs(10));
+
+        let client = crate::ExternalMcpClient::connect(cfg)
+            .await
+            .expect("stdio connect");
+        let info = client.server_info().await.expect("server info");
+        assert_eq!(info.server_name.as_deref(), Some("mock-stdio"));
+        assert!(info.supports_tools);
+
+        let tools = client.list_tools().await.expect("tools/list");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo_env");
+
+        let reply = client
+            .call_tool("echo_env", json!({ "mode": "ok" }))
+            .await
+            .expect("tools/call ok");
+        assert!(!reply.is_error);
+        assert_eq!(reply.text, format!("ok len={}", secret_val.len()));
+
+        // 3. Crash isolation: child writes secret to stderr and exits 42; secret is scrubbed and reconnect() recovers.
+        let crash_err = client
+            .call_tool("echo_env", json!({ "mode": "crash" }))
+            .await
+            .expect_err("crashed child must error");
+        match &crash_err {
+            crate::ExternalMcpClientError::ProcessExited {
+                exit_code, stderr, ..
+            } => {
+                assert_eq!(*exit_code, Some(42));
+                assert!(stderr.contains("boom"), "stderr: {stderr}");
+                assert!(
+                    !stderr.contains(secret_val),
+                    "secret leaked into stderr: {stderr}"
+                );
+                assert!(stderr.contains("<redacted>"), "stderr: {stderr}");
+            }
+            other => panic!("expected ProcessExited, got {other:?}"),
+        }
+        assert!(!client.is_connected().await);
+
+        client
+            .reconnect()
+            .await
+            .expect("reconnects cleanly after crash");
+        let after_crash = client
+            .call_tool("echo_env", json!({ "mode": "ok" }))
+            .await
+            .expect("call succeeds after crash recovery");
+        assert_eq!(after_crash.text, format!("ok len={}", secret_val.len()));
+        client.shutdown().await;
+
+        // 4. Timeout isolation & recovery: hung tools/call times out cleanly and reconnect() restores service.
+        let timeout_cfg = crate::ExternalMcpClientConfig::stdio(
+            cmd,
+            args,
+            None,
+            vec![("EXT_MCP_SECRET".to_owned(), SecretString::new(secret_val))],
+        )
+        .with_timeout(Duration::from_millis(2_500));
+        let timeout_client = crate::ExternalMcpClient::connect(timeout_cfg)
+            .await
+            .expect("connects for timeout test");
+        let hang_err = timeout_client
+            .call_tool("echo_env", json!({ "mode": "hang" }))
+            .await
+            .expect_err("hung call must time out");
+        assert!(
+            matches!(
+                hang_err,
+                crate::ExternalMcpClientError::TimedOut {
+                    operation: "tools/call",
+                    ..
+                }
+            ),
+            "{hang_err:?}"
+        );
+        assert!(!timeout_client.is_connected().await);
+
+        timeout_client
+            .reconnect()
+            .await
+            .expect("reconnects after timeout");
+        let after_timeout = timeout_client
+            .call_tool("echo_env", json!({ "mode": "ok" }))
+            .await
+            .expect("call succeeds after timeout recovery");
+        assert_eq!(after_timeout.text, format!("ok len={}", secret_val.len()));
+        timeout_client.shutdown().await;
     });
 }

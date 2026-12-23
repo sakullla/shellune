@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shellune_core::redact::redact_sensitive_text;
-use shellune_core::{ConnectionRecord, HostConfig, Note};
+use shellune_core::{ConnectionRecord, HostConfig, Note, Snippet, looks_binary};
 
 /// Maximum Unicode scalar values retained for a single attached text block
 /// before truncating cleanly at a character boundary.
@@ -355,7 +355,276 @@ impl NoteContext {
     }
 }
 
-/// One visible, removable context chip attached to an AI turn (R3, R6).
+/// Origin of an explicitly attached `@file` context chip (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileContextSource {
+    /// File read from the local filesystem.
+    #[default]
+    Local,
+    /// File read from a remote host over multiplexed SFTP.
+    Sftp,
+}
+
+impl FileContextSource {
+    /// Short lowercase source label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Sftp => "sftp",
+        }
+    }
+}
+
+/// Validation failure when constructing a [`FileContext`] from raw file content (R5).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FileContextError {
+    /// The file path is blank or contains NUL bytes.
+    #[error("file path must not be empty or contain NUL bytes")]
+    InvalidPath,
+    /// The payload contains NUL bytes or invalid UTF-8 and cannot be attached as text.
+    #[error("file '{path}' appears to be binary and cannot be attached as text context")]
+    BinaryFile {
+        /// Path of the rejected file.
+        path: String,
+    },
+}
+
+/// One text file or file excerpt explicitly attached by the user via `@file` (R5).
+///
+/// Binary payloads are rejected on construction, large text payloads are capped
+/// cleanly to [`MAX_CONTEXT_CHIP_CHARS`] with [`Self::truncated`] recorded, and
+/// sensitive values are redacted by default unless the user explicitly lifts
+/// redaction via [`Self::unredacted`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileContext {
+    /// Local or remote SFTP file path.
+    pub path: String,
+    /// Optional session or host label (e.g. `"prod-web-01"` for SFTP files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_label: Option<String>,
+    /// Whether the file came from the local filesystem or remote SFTP.
+    #[serde(default)]
+    pub source: FileContextSource,
+    /// UTF-8 text content (capped to [`MAX_CONTEXT_CHIP_CHARS`]).
+    pub content: String,
+    /// Total file size in bytes before truncation, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// Whether the file content was truncated to fit the context chip budget.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// User explicitly chose to send this file without secret redaction (R5).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unredacted: bool,
+}
+
+impl FileContext {
+    /// Builds a [`FileContext`] from raw bytes, rejecting binary payloads (NUL
+    /// bytes or invalid UTF-8) and capping content at [`MAX_CONTEXT_CHIP_CHARS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileContextError::InvalidPath`] if `path` is blank or contains
+    /// NUL bytes, or [`FileContextError::BinaryFile`] if `bytes` appears to be
+    /// binary.
+    pub fn from_bytes(
+        path: impl Into<String>,
+        source: FileContextSource,
+        session_label: Option<String>,
+        bytes: &[u8],
+    ) -> Result<Self, FileContextError> {
+        Self::from_bytes_with_limit(path, source, session_label, bytes, MAX_CONTEXT_CHIP_CHARS)
+    }
+
+    /// Builds a [`FileContext`] from raw bytes with an explicit character cap
+    /// (clamped to [`MAX_CONTEXT_CHIP_CHARS`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileContextError::InvalidPath`] if `path` is blank or contains
+    /// NUL bytes, or [`FileContextError::BinaryFile`] if `bytes` appears to be
+    /// binary.
+    pub fn from_bytes_with_limit(
+        path: impl Into<String>,
+        source: FileContextSource,
+        session_label: Option<String>,
+        bytes: &[u8],
+        max_chars: usize,
+    ) -> Result<Self, FileContextError> {
+        let path = validate_file_path(path.into())?;
+        if looks_binary(bytes) {
+            return Err(FileContextError::BinaryFile { path });
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| FileContextError::BinaryFile { path: path.clone() })?;
+        let total_bytes = u64::try_from(bytes.len()).ok();
+        Self::from_text_with_limit(
+            path,
+            source,
+            session_label,
+            text,
+            total_bytes,
+            false,
+            max_chars,
+        )
+    }
+
+    /// Builds a [`FileContext`] from UTF-8 text, rejecting NUL bytes and capping
+    /// content at [`MAX_CONTEXT_CHIP_CHARS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileContextError::InvalidPath`] if `path` is blank or contains
+    /// NUL bytes, or [`FileContextError::BinaryFile`] if `text` contains NUL bytes.
+    pub fn from_text(
+        path: impl Into<String>,
+        source: FileContextSource,
+        session_label: Option<String>,
+        text: &str,
+        total_bytes: Option<u64>,
+        already_truncated: bool,
+    ) -> Result<Self, FileContextError> {
+        Self::from_text_with_limit(
+            path,
+            source,
+            session_label,
+            text,
+            total_bytes,
+            already_truncated,
+            MAX_CONTEXT_CHIP_CHARS,
+        )
+    }
+
+    /// Builds a [`FileContext`] from UTF-8 text with an explicit character cap
+    /// (clamped to [`MAX_CONTEXT_CHIP_CHARS`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileContextError::InvalidPath`] if `path` is blank or contains
+    /// NUL bytes, or [`FileContextError::BinaryFile`] if `text` contains NUL bytes.
+    pub fn from_text_with_limit(
+        path: impl Into<String>,
+        source: FileContextSource,
+        session_label: Option<String>,
+        text: &str,
+        total_bytes: Option<u64>,
+        already_truncated: bool,
+        max_chars: usize,
+    ) -> Result<Self, FileContextError> {
+        let path = validate_file_path(path.into())?;
+        if text.contains('\0') {
+            return Err(FileContextError::BinaryFile { path });
+        }
+        let cap = max_chars.clamp(1, MAX_CONTEXT_CHIP_CHARS);
+        let (content, clipped) = take_chars_checked(text, cap);
+        Ok(Self {
+            path,
+            session_label: session_label
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            source,
+            content,
+            total_bytes: total_bytes.or_else(|| u64::try_from(text.len()).ok()),
+            truncated: already_truncated || clipped,
+            unredacted: false,
+        })
+    }
+}
+
+fn validate_file_path(raw: String) -> Result<String, FileContextError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(FileContextError::InvalidPath);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Scope of a structured `@monitor` context chip (R5, R10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorContextKind {
+    /// Overall host resource snapshot (CPU, memory, disk, network).
+    #[default]
+    Overview,
+    /// Process list or one focused process entry.
+    Processes,
+    /// Container list, live stats, or one focused container.
+    Containers,
+    /// Listening ports / network connections snapshot.
+    Ports,
+    /// System services snapshot or one focused service unit.
+    Services,
+}
+
+impl MonitorContextKind {
+    /// Short display label used in chip summaries and prompt headings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Processes => "Processes",
+            Self::Containers => "Containers",
+            Self::Ports => "Ports",
+            Self::Services => "Services",
+        }
+    }
+}
+
+/// One structured system monitor snapshot explicitly attached via `@monitor` (R5, R10).
+///
+/// Monitor summaries may include process command lines or container metadata, so
+/// they are secret-redacted by default unless lifted via [`Self::unredacted`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorContext {
+    /// Target session or host label (e.g. `"prod-web-01"` or `"Local"`).
+    pub session_label: String,
+    /// Category of monitor data represented in [`Self::summary`].
+    #[serde(default)]
+    pub scope: MonitorContextKind,
+    /// Optional short focus label (e.g. `"nginx (pid 412)"` or `"api-container"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    /// Capture timestamp in Unix milliseconds, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at_ms: Option<u64>,
+    /// Structured text or JSON summary of the captured monitor data.
+    pub summary: String,
+    /// User explicitly chose to send this snapshot without secret redaction (R5).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unredacted: bool,
+}
+
+/// One saved command snippet explicitly attached via `@snippet` (R5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetContext {
+    /// Snippet display name.
+    pub name: String,
+    /// Optional snippet folder path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Optional tags attached to the snippet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Command template body.
+    pub body: String,
+}
+
+impl SnippetContext {
+    /// Builds a [`SnippetContext`] from a saved [`Snippet`].
+    #[must_use]
+    pub fn from_snippet(snippet: &Snippet) -> Self {
+        Self {
+            name: snippet.name().to_owned(),
+            folder: snippet.folder().map(ToString::to_string),
+            tags: snippet.tags().to_vec(),
+            body: snippet.body().to_owned(),
+        }
+    }
+}
+
+/// One visible, removable context chip attached to an AI turn (R3, R5, R6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContextChip {
@@ -389,6 +658,12 @@ pub enum ContextChip {
     HostMetadata(HostMetadataContext),
     /// An explicitly attached Runbook note.
     Note(NoteContext),
+    /// An explicitly attached local or remote SFTP text file (`@file`, R5).
+    File(FileContext),
+    /// An explicitly attached structured system monitor snapshot (`@monitor`, R5, R10).
+    Monitor(MonitorContext),
+    /// An explicitly attached saved command snippet (`@snippet`, R5).
+    Snippet(SnippetContext),
 }
 
 impl ContextChip {
@@ -423,11 +698,50 @@ impl ContextChip {
             }
             Self::HostMetadata(host) => format!("Host: {}", host.name),
             Self::Note(note) => format!("Note: {}", note.title),
+            Self::File(file) => {
+                let name = file_basename(&file.path);
+                format!("File: {}", truncate_inline(name, 40))
+            }
+            Self::Monitor(monitor) => {
+                let session = monitor.session_label.trim();
+                if let Some(focus) = monitor
+                    .focus
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if session.is_empty() {
+                        format!("Monitor: {}", truncate_inline(focus, 40))
+                    } else {
+                        format!(
+                            "Monitor ({}): {}",
+                            truncate_inline(session, 20),
+                            truncate_inline(focus, 28)
+                        )
+                    }
+                } else if session.is_empty() {
+                    format!("Monitor: {}", monitor.scope.label())
+                } else {
+                    format!(
+                        "Monitor: {} ({})",
+                        truncate_inline(session, 24),
+                        monitor.scope.label()
+                    )
+                }
+            }
+            Self::Snippet(snippet) => {
+                let name = snippet.name.trim();
+                if name.is_empty() {
+                    "Snippet".to_owned()
+                } else {
+                    format!("Snippet: {}", truncate_inline(name, 40))
+                }
+            }
         }
     }
 
-    /// Whether this chip carries terminal-originated text that is subject to
-    /// pre-send secret redaction (selection, recent output, command blocks) (R5).
+    /// Whether this chip carries terminal-originated text (selection, recent
+    /// output, command blocks) (R5).
     #[must_use]
     pub const fn is_terminal_text(&self) -> bool {
         matches!(
@@ -438,20 +752,36 @@ impl ContextChip {
         )
     }
 
+    /// Whether this chip is subject to pre-send secret redaction by default
+    /// (terminal text, command blocks, attached files, and monitor snapshots) (R5).
+    #[must_use]
+    pub const fn is_redactable(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectedTerminalText { .. }
+                | Self::RecentTerminalOutput { .. }
+                | Self::CommandBlock(_)
+                | Self::File(_)
+                | Self::Monitor(_)
+        )
+    }
+
     /// Whether the user explicitly lifted redaction for this chip (R5).
     ///
-    /// Always `false` for chips that are never redacted (host metadata, notes).
+    /// Always `false` for chips that are never redacted (host metadata, notes, snippets).
     #[must_use]
     pub const fn is_unredacted(&self) -> bool {
         match self {
             Self::SelectedTerminalText { unredacted, .. }
             | Self::RecentTerminalOutput { unredacted, .. } => *unredacted,
             Self::CommandBlock(block) => block.unredacted,
-            Self::HostMetadata(_) | Self::Note(_) => false,
+            Self::File(file) => file.unredacted,
+            Self::Monitor(monitor) => monitor.unredacted,
+            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) => false,
         }
     }
 
-    /// Lifts (`true`) or restores (`false`) redaction for a terminal-text chip.
+    /// Lifts (`true`) or restores (`false`) redaction for a redactable chip.
     ///
     /// Returns `false` (and changes nothing) for chips that are never redacted.
     pub fn set_unredacted(&mut self, value: bool) -> bool {
@@ -465,14 +795,22 @@ impl ContextChip {
                 block.unredacted = value;
                 true
             }
-            Self::HostMetadata(_) | Self::Note(_) => false,
+            Self::File(file) => {
+                file.unredacted = value;
+                true
+            }
+            Self::Monitor(monitor) => {
+                monitor.unredacted = value;
+                true
+            }
+            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) => false,
         }
     }
 
     /// Whether rendering with the global `redact` switch scrubs this chip.
     #[must_use]
     pub const fn redacts_with(&self, redact: bool) -> bool {
-        redact && self.is_terminal_text() && !self.is_unredacted()
+        redact && self.is_redactable() && !self.is_unredacted()
     }
 
     /// Number of secret spans that would be replaced when this chip is rendered
@@ -488,7 +826,15 @@ impl ContextChip {
                 redact_sensitive_text(&block.command, &[]).count
                     + redact_sensitive_text(&block.output, &[]).count
             }
-            Self::HostMetadata(_) | Self::Note(_) => 0,
+            Self::File(file) => redact_sensitive_text(&file.content, &[]).count,
+            Self::Monitor(monitor) => {
+                let focus_hits = monitor
+                    .focus
+                    .as_deref()
+                    .map_or(0, |focus| redact_sensitive_text(focus, &[]).count);
+                redact_sensitive_text(&monitor.summary, &[]).count + focus_hits
+            }
+            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) => 0,
         }
     }
 
@@ -501,10 +847,11 @@ impl ContextChip {
 
     /// Formats this chip as a self-contained Markdown section for the LLM prompt.
     ///
-    /// When `redact` is `true`, terminal-text chips not marked
+    /// When `redact` is `true`, redactable chips (terminal text, command blocks,
+    /// attached files, and monitor snapshots) not marked
     /// [`unredacted`](Self::is_unredacted) have secrets replaced with
-    /// [`REDACTED_PLACEHOLDER`] before truncation (R5). Host metadata and notes
-    /// are rendered unchanged.
+    /// [`REDACTED_PLACEHOLDER`] before truncation (R5). Host metadata, notes,
+    /// and snippets are rendered unchanged.
     #[must_use]
     pub fn render_block_with(&self, redact: bool) -> String {
         let scrub = self.redacts_with(redact);
@@ -592,6 +939,93 @@ impl ContextChip {
                 }
                 let body = truncate_block(&note.body, MAX_CONTEXT_CHIP_CHARS);
                 out.push_str(&body);
+                out
+            }
+            Self::File(file) => {
+                let mut out = match file
+                    .session_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(session) => format!(
+                        "### Attached File: {} ({}, {})\n",
+                        file.path,
+                        file.source.label(),
+                        session
+                    ),
+                    None => format!(
+                        "### Attached File: {} ({})\n",
+                        file.path,
+                        file.source.label()
+                    ),
+                };
+                if let Some(total_bytes) = file.total_bytes {
+                    out.push_str(&format!("- Size: {total_bytes} bytes\n"));
+                }
+                let scrubbed = maybe_redact(&file.content, scrub);
+                let (mut bounded, clipped_now) =
+                    take_chars_checked(&scrubbed, MAX_CONTEXT_CHIP_CHARS);
+                let was_truncated = file.truncated || clipped_now;
+                if was_truncated {
+                    out.push_str(&format!(
+                        "- Truncated: yes (capped at {MAX_CONTEXT_CHIP_CHARS} chars)\n"
+                    ));
+                    bounded.push_str("\n...[truncated]");
+                }
+                out.push_str("```text\n");
+                out.push_str(&bounded);
+                out.push_str("\n```");
+                out
+            }
+            Self::Monitor(monitor) => {
+                let session = monitor.session_label.trim();
+                let mut out = if session.is_empty() {
+                    format!("### System Monitor Snapshot ({})\n", monitor.scope.label())
+                } else {
+                    format!(
+                        "### System Monitor Snapshot ({} - {session})\n",
+                        monitor.scope.label()
+                    )
+                };
+                if let Some(focus) = monitor
+                    .focus
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let focus_text = maybe_redact(focus, scrub);
+                    out.push_str(&format!("- Focus: {focus_text}\n"));
+                }
+                if let Some(ts) = monitor.captured_at_ms {
+                    out.push_str(&format!("- Captured at (ms): {ts}\n"));
+                }
+                let bounded = truncate_block(
+                    &maybe_redact(&monitor.summary, scrub),
+                    MAX_CONTEXT_CHIP_CHARS,
+                );
+                out.push_str("```text\n");
+                out.push_str(&bounded);
+                out.push_str("\n```");
+                out
+            }
+            Self::Snippet(snippet) => {
+                let mut out = format!("### Saved Snippet: {}\n", snippet.name);
+                if let Some(folder) = snippet
+                    .folder
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("- Folder: {folder}\n"));
+                }
+                if !snippet.tags.is_empty() {
+                    out.push_str(&format!("- Tags: {}\n", snippet.tags.join(", ")));
+                }
+                let body = truncate_block(&snippet.body, MAX_CONTEXT_CHIP_CHARS);
+                out.push_str("```sh\n");
+                out.push_str(&body);
+                out.push_str("\n```");
                 out
             }
         }
@@ -730,13 +1164,27 @@ fn truncate_inline(text: &str, max_chars: usize) -> String {
 }
 
 fn truncate_block(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
+    let (taken, truncated) = take_chars_checked(text, max_chars);
+    if truncated {
         format!("{taken}\n...[truncated]")
     } else {
         taken
     }
+}
+
+fn take_chars_checked(text: &str, max_chars: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    (taken, chars.next().is_some())
+}
+
+fn file_basename(path: &str) -> &str {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or_else(|| path.trim())
 }
 
 #[cfg(test)]
@@ -992,5 +1440,167 @@ mod tests {
             "{assembled_after}"
         );
         assert!(assembled_after.contains("ss -tlnp"), "{assembled_after}");
+    }
+
+    #[test]
+    fn file_chip_rejects_binary_payloads_and_invalid_paths() {
+        assert_eq!(
+            FileContext::from_bytes("", FileContextSource::Local, None, b"hello"),
+            Err(FileContextError::InvalidPath)
+        );
+        assert_eq!(
+            FileContext::from_bytes("/etc/a\0b", FileContextSource::Sftp, None, b"hello"),
+            Err(FileContextError::InvalidPath)
+        );
+
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00];
+        assert_eq!(
+            FileContext::from_bytes("/tmp/pic.png", FileContextSource::Sftp, None, &png_bytes),
+            Err(FileContextError::BinaryFile {
+                path: "/tmp/pic.png".to_owned()
+            })
+        );
+
+        let invalid_utf8 = [0xff, 0xfe, 0xfd];
+        assert_eq!(
+            FileContext::from_bytes(
+                "/tmp/blob.bin",
+                FileContextSource::Local,
+                None,
+                &invalid_utf8
+            ),
+            Err(FileContextError::BinaryFile {
+                path: "/tmp/blob.bin".to_owned()
+            })
+        );
+
+        assert_eq!(
+            FileContext::from_text(
+                "/tmp/nul.txt",
+                FileContextSource::Local,
+                None,
+                "abc\0def",
+                None,
+                false
+            ),
+            Err(FileContextError::BinaryFile {
+                path: "/tmp/nul.txt".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn file_chip_caps_oversized_utf8_text_with_explicit_truncation_notice() {
+        let oversized: String = "汉".repeat(MAX_CONTEXT_CHIP_CHARS + 250);
+        let file = FileContext::from_bytes(
+            "/var/log/app.log",
+            FileContextSource::Sftp,
+            Some("prod-api".to_owned()),
+            oversized.as_bytes(),
+        )
+        .expect("valid UTF-8 file");
+
+        assert!(file.truncated);
+        assert_eq!(file.content.chars().count(), MAX_CONTEXT_CHIP_CHARS);
+        assert_eq!(file.total_bytes, Some(oversized.len() as u64));
+
+        let chip = ContextChip::File(file);
+        assert_eq!(chip.summary_label(), "File: app.log");
+        let rendered = assemble_user_prompt(
+            "Summarize errors",
+            &ExplicitContext::new().with_chip(chip),
+            true,
+        );
+        assert!(rendered.contains("### Attached File: /var/log/app.log (sftp, prod-api)"));
+        assert!(rendered.contains("Truncated: yes"), "{rendered}");
+        assert!(rendered.contains("...[truncated]"), "{rendered}");
+        assert!(rendered.contains("Summarize errors"), "{rendered}");
+    }
+
+    #[test]
+    fn file_monitor_and_snippet_chips_redact_by_default_and_toggle_via_unredacted() {
+        let file = FileContext::from_text(
+            "/etc/app/.env",
+            FileContextSource::Sftp,
+            Some("prod-web-01".to_owned()),
+            &format!("OPENAI_API_KEY={SK_KEY}\nDATABASE_URL=postgres://ops:s3cret@db/app"),
+            None,
+            false,
+        )
+        .expect("file");
+
+        let monitor = MonitorContext {
+            session_label: "prod-web-01".to_owned(),
+            scope: MonitorContextKind::Processes,
+            focus: Some(format!("worker --api-key {SK_KEY}")),
+            captured_at_ms: Some(1_700_000_000_000),
+            summary: format!("PID 412 cpu=88.5% cmd=python worker.py --token {SK_KEY}\n{PEM}"),
+            unredacted: false,
+        };
+
+        let mut snippets = shellune_core::SnippetBook::new();
+        let snip_id = snippets
+            .create("Restart Nginx", "sudo systemctl reload nginx")
+            .expect("snippet");
+        snippets
+            .set_labels(
+                snip_id,
+                ["nginx", "ops"],
+                Some(shellune_core::GroupPath::parse("Prod/Web").expect("folder")),
+            )
+            .expect("labels");
+        let snippet_ctx = SnippetContext::from_snippet(snippets.get(snip_id).expect("snippet"));
+
+        let mut ctx = ExplicitContext::new()
+            .with_chip(ContextChip::File(file))
+            .with_chip(ContextChip::Monitor(monitor))
+            .with_chip(ContextChip::Snippet(snippet_ctx));
+
+        assert_eq!(ctx.chips()[0].summary_label(), "File: .env");
+        assert!(
+            ctx.chips()[1]
+                .summary_label()
+                .starts_with("Monitor (prod-web-01):")
+        );
+        assert_eq!(ctx.chips()[2].summary_label(), "Snippet: Restart Nginx");
+        assert!(ctx.chips()[0].is_redactable());
+        assert!(ctx.chips()[1].is_redactable());
+        assert!(!ctx.chips()[2].is_redactable());
+        assert!(!ctx.chips()[0].is_terminal_text());
+        assert!(!ctx.chips()[1].is_terminal_text());
+
+        let redacted = assemble_user_prompt("Inspect host", &ctx, true);
+        assert!(!redacted.contains(SK_KEY), "{redacted}");
+        assert!(!redacted.contains("s3cret"), "{redacted}");
+        assert!(!redacted.contains(PEM_BODY), "{redacted}");
+        assert!(redacted.contains(REDACTED_PLACEHOLDER), "{redacted}");
+        assert!(redacted.contains("### Attached File: /etc/app/.env (sftp, prod-web-01)"));
+        assert!(redacted.contains("### System Monitor Snapshot (Processes - prod-web-01)"));
+        assert!(redacted.contains("### Saved Snippet: Restart Nginx"));
+        assert!(redacted.contains("sudo systemctl reload nginx"));
+        assert!(
+            ctx.redaction_count(true) >= 4,
+            "{}",
+            ctx.redaction_count(true)
+        );
+        assert_eq!(ctx.chips()[2].redaction_count(), 0);
+
+        // Lifting redaction on File only reveals File's secrets while Monitor stays scrubbed.
+        assert!(ctx.set_unredacted(0, true));
+        assert!(!ctx.set_unredacted(2, true), "snippets are never redacted");
+        let partial = assemble_user_prompt("Inspect host", &ctx, true);
+        assert!(partial.contains("s3cret"), "{partial}");
+        assert!(!partial.contains(PEM_BODY), "{partial}");
+
+        // Lifting Monitor too reveals Monitor's secrets.
+        assert!(ctx.set_unredacted(1, true));
+        let lifted = assemble_user_prompt("Inspect host", &ctx, true);
+        assert!(lifted.contains(PEM_BODY), "{lifted}");
+        assert_eq!(ctx.redaction_count(true), 0);
+
+        // JSON serialization round-trips cleanly.
+        let encoded = serde_json::to_string(&ctx).expect("serialize");
+        let decoded: ExplicitContext = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, ctx);
     }
 }
