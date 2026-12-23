@@ -14,6 +14,7 @@
 //! Values the system does not let this process read are `None` (or empty text where
 //! the shared type has no `None`), never a fabricated zero.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -23,12 +24,28 @@ use std::time::Duration;
 use portable_pty::CommandBuilder;
 use shellune_core::monitor::{
     ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerListing,
-    ContainerOverview, ContainerPrivilege, DEFAULT_ACTION_MAX_BYTES, DEFAULT_CONTAINER_MAX_BYTES,
-    DiskMountUsage, HostSystemInfo, MemoryUsage, MonitorError, NetInterfaceCounter, ProcessAction,
+    ContainerLiveStats, ContainerMountSummary, ContainerOverview, ContainerPrivilege,
+    ContainerRuntimeDetails, CpuCoreUsage, DEFAULT_ACTION_MAX_BYTES, DEFAULT_CONTAINER_MAX_BYTES,
+    DEFAULT_CONTAINER_STATS_MAX_BYTES, DEFAULT_PORTS_MAX_BYTES, DEFAULT_SERVICES_MAX_BYTES,
+    DiskIoRate, DiskMountUsage, ExtendedResourceSnapshot, HostSystemInfo, MemoryUsage,
+    MonitorError, MonitorModuleStatus, NetInterfaceCounter, NetworkPortEntry, ProcessAction,
     ProcessEntry, ProcessPlatform, RawResourceSample, ResourceSnapshot, SwapUsage,
-    classify_container_error, compute_resource_snapshot, container_action_args,
-    container_logs_args, container_overview_from_outputs, container_shell_args, image_remove_args,
-    is_sensitive_process, now_unix_ms, sanitize_diagnostic,
+    SystemServiceOverview, classify_container_error, compute_resource_snapshot,
+    container_action_args, container_inspect_mounts_args, container_logs_args,
+    container_overview_from_outputs, container_shell_args, container_stats_args, image_remove_args,
+    is_sensitive_process, now_unix_ms, parse_container_mounts, parse_container_stats,
+    sanitize_diagnostic,
+};
+#[cfg(target_os = "linux")]
+use shellune_core::monitor::{
+    DiskIoCounter, ServiceManagerKind, compute_disk_io_rates, parse_lsof_ports,
+    parse_netstat_ports, parse_proc_diskstats, parse_ss_ports, parse_systemd_units,
+};
+#[cfg(target_os = "macos")]
+use shellune_core::monitor::{ServiceManagerKind, parse_launchctl_list, parse_lsof_ports};
+#[cfg(windows)]
+use shellune_core::monitor::{
+    ServiceManagerKind, parse_windows_netstat_ports, parse_windows_sc_query,
 };
 use sysinfo::{
     Disks, MemoryRefreshKind, Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate,
@@ -52,10 +69,16 @@ struct State {
     users: Users,
     /// The previous resource sample's network counters, the baseline rates use.
     previous_net: Option<RawResourceSample>,
-    /// Whether global CPU usage has a baseline (the first reading is meaningless).
+    /// Whether global and per-core CPU usage have a baseline (the first reading is meaningless).
     cpu_primed: bool,
     /// Whether per-process CPU usage has a baseline.
     processes_primed: bool,
+    /// Previous Linux `/proc/diskstats` snapshot for exact per-device I/O rates.
+    #[cfg(target_os = "linux")]
+    previous_disk_io: Option<(u64, Vec<DiskIoCounter>)>,
+    /// Previous aggregate process disk I/O snapshot `(captured_at_ms, total_read, total_write)`.
+    #[cfg(not(target_os = "linux"))]
+    disk_io_baseline: Option<(u64, u64, u64)>,
 }
 
 impl Default for LocalMonitor {
@@ -86,6 +109,10 @@ impl LocalMonitor {
                 previous_net: None,
                 cpu_primed: false,
                 processes_primed: false,
+                #[cfg(target_os = "linux")]
+                previous_disk_io: None,
+                #[cfg(not(target_os = "linux"))]
+                disk_io_baseline: None,
             }),
         }
     }
@@ -128,36 +155,76 @@ impl LocalMonitor {
     pub fn sample_resources(&self) -> Result<ResourceSnapshot, MonitorError> {
         ensure_supported()?;
         let mut guard = self.lock();
-        let state = &mut *guard;
-
-        state.system.refresh_cpu_usage();
-        state
-            .system
-            .refresh_memory_specifics(MemoryRefreshKind::new().with_ram().with_swap());
-        state.disks.refresh_list();
-        state.networks.refresh_list();
-        let captured_at_ms = now_unix_ms();
-
-        let cpu_percent = if state.cpu_primed {
-            finite_percent(state.system.global_cpu_usage())
-        } else {
-            None
-        };
-        state.cpu_primed = true;
-
-        let raw = RawResourceSample {
-            captured_at_ms,
-            host: host_info(&state.system),
-            cpu: None,
-            memory: memory_usage(&state.system),
-            swap: swap_usage(&state.system),
-            disks: disk_usage(&state.disks),
-            net: net_counters(&state.networks),
-        };
-        let mut snapshot = compute_resource_snapshot(state.previous_net.as_ref(), &raw);
-        snapshot.cpu_percent = cpu_percent;
-        state.previous_net = Some(raw);
+        let (snapshot, _) = sample_base_resources(&mut guard);
         Ok(snapshot)
+    }
+
+    /// Samples aggregate resources together with per-core CPU usage and OS-appropriate
+    /// block-device/system disk I/O throughput wrapped in isolated [`MonitorModuleStatus`]
+    /// containers (R9).
+    ///
+    /// Per-core CPU percentages and disk I/O throughput rates are `None` on the first sample
+    /// (never fabricated zeroes). When disk I/O counters are unavailable or restricted by the
+    /// OS, `disk_io` returns [`MonitorModuleStatus::Unavailable`] while the rest of the
+    /// snapshot remains usable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::Unsupported`] on a platform `sysinfo` cannot read.
+    pub fn sample_resources_extended(&self) -> Result<ExtendedResourceSnapshot, MonitorError> {
+        ensure_supported()?;
+        let mut guard = self.lock();
+        let (base, cpu_was_primed) = sample_base_resources(&mut guard);
+        let cpu_cores = sample_per_core_cpu(&guard.system, cpu_was_primed);
+        let disk_io = sample_local_disk_io(&mut guard, base.captured_at_ms);
+        Ok(ExtendedResourceSnapshot {
+            base,
+            cpu_cores,
+            disk_io,
+        })
+    }
+
+    /// Returns a best-effort `PID -> process name` lookup map from `sysinfo`, used to
+    /// enrich listening port rows on platforms whose port tool omits process names (Windows).
+    #[must_use]
+    pub fn process_name_map(&self) -> HashMap<u32, String> {
+        let mut guard = self.lock();
+        guard
+            .system
+            .refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
+        guard
+            .system
+            .processes()
+            .iter()
+            .map(|(pid, proc)| (pid.as_u32(), proc.name().to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// Probes local listening ports/connections and enriches any PID-only rows with readable
+    /// process names from this [`LocalMonitor`] instance (R9).
+    pub async fn probe_ports(
+        &self,
+        timeout: Duration,
+    ) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
+        let mut status = probe_local_ports(timeout).await;
+        if let MonitorModuleStatus::Available(ref mut entries) = status {
+            let needs_names = entries
+                .iter()
+                .any(|entry| entry.pid.is_some() && entry.process_name.is_none());
+            if needs_names {
+                let names = self.process_name_map();
+                for entry in entries.iter_mut() {
+                    if entry.process_name.is_none()
+                        && let Some(pid) = entry.pid
+                        && let Some(name) = names.get(&pid)
+                        && !name.is_empty()
+                    {
+                        entry.process_name = Some(name.clone());
+                    }
+                }
+            }
+        }
+        status
     }
 
     /// Lists every process this account can see, sorted by PID.
@@ -313,6 +380,170 @@ impl LocalMonitor {
             })
         }
     }
+}
+
+fn sample_base_resources(state: &mut State) -> (ResourceSnapshot, bool) {
+    state.system.refresh_cpu_usage();
+    state
+        .system
+        .refresh_memory_specifics(MemoryRefreshKind::new().with_ram().with_swap());
+    state.disks.refresh_list();
+    state.networks.refresh_list();
+    let captured_at_ms = now_unix_ms();
+
+    let cpu_was_primed = state.cpu_primed;
+    let cpu_percent = if cpu_was_primed {
+        finite_percent(state.system.global_cpu_usage())
+    } else {
+        None
+    };
+    state.cpu_primed = true;
+
+    let raw = RawResourceSample {
+        captured_at_ms,
+        host: host_info(&state.system),
+        cpu: None,
+        memory: memory_usage(&state.system),
+        swap: swap_usage(&state.system),
+        disks: disk_usage(&state.disks),
+        net: net_counters(&state.networks),
+    };
+    let mut snapshot = compute_resource_snapshot(state.previous_net.as_ref(), &raw);
+    snapshot.cpu_percent = cpu_percent;
+    state.previous_net = Some(raw);
+    (snapshot, cpu_was_primed)
+}
+
+fn sample_per_core_cpu(
+    system: &System,
+    cpu_was_primed: bool,
+) -> MonitorModuleStatus<Vec<CpuCoreUsage>> {
+    let cpus = system.cpus();
+    if cpus.is_empty() {
+        return MonitorModuleStatus::unavailable(
+            "per-core CPU counters are unavailable on this machine",
+        );
+    }
+    let usages = cpus
+        .iter()
+        .enumerate()
+        .map(|(idx, cpu)| CpuCoreUsage {
+            core_index: u32::try_from(idx).unwrap_or(u32::MAX),
+            label: format!("cpu{idx}"),
+            usage_percent: if cpu_was_primed {
+                finite_percent(cpu.cpu_usage())
+            } else {
+                None
+            },
+            user_percent: None,
+            system_percent: None,
+            iowait_percent: None,
+        })
+        .collect();
+    MonitorModuleStatus::Available(usages)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_local_disk_io(
+    state: &mut State,
+    captured_at_ms: u64,
+) -> MonitorModuleStatus<Vec<DiskIoRate>> {
+    let Ok(text) = std::fs::read_to_string("/proc/diskstats") else {
+        state.previous_disk_io = None;
+        return MonitorModuleStatus::unavailable(
+            "block-device disk I/O counters (/proc/diskstats) could not be read",
+        );
+    };
+    let counters = parse_proc_diskstats(&text);
+    if counters.is_empty() {
+        state.previous_disk_io = None;
+        return MonitorModuleStatus::unavailable(
+            "no block-device disk I/O counters were reported in /proc/diskstats",
+        );
+    }
+    let status = MonitorModuleStatus::Available(counters.clone());
+    let rates = compute_disk_io_rates(
+        state
+            .previous_disk_io
+            .as_ref()
+            .map(|(ts, prev)| (*ts, prev.as_slice())),
+        captured_at_ms,
+        &status,
+    );
+    state.previous_disk_io = Some((captured_at_ms, counters));
+    rates
+}
+
+/// On Windows and macOS, `sysinfo` exposes per-process disk I/O deltas without requiring
+/// elevation or external tools. We aggregate readable process I/O deltas into a single
+/// `"system"` device entry, degrading to `Unavailable` when the OS exposes no readable
+/// disk I/O counters at all.
+#[cfg(not(target_os = "linux"))]
+fn sample_local_disk_io(
+    state: &mut State,
+    captured_at_ms: u64,
+) -> MonitorModuleStatus<Vec<DiskIoRate>> {
+    state.system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_disk_usage(),
+    );
+    let mut delta_read = 0_u64;
+    let mut delta_write = 0_u64;
+    let mut total_visible_read = 0_u64;
+    let mut total_visible_write = 0_u64;
+    for process in state.system.processes().values() {
+        let usage = process.disk_usage();
+        delta_read = delta_read.saturating_add(usage.read_bytes);
+        delta_write = delta_write.saturating_add(usage.written_bytes);
+        total_visible_read = total_visible_read.saturating_add(usage.total_read_bytes);
+        total_visible_write = total_visible_write.saturating_add(usage.total_written_bytes);
+    }
+    if total_visible_read == 0 && total_visible_write == 0 && state.disk_io_baseline.is_none() {
+        return MonitorModuleStatus::unavailable(
+            "disk I/O counters are unavailable for this account on this platform",
+        );
+    }
+    let rate = match state.disk_io_baseline {
+        None => {
+            state.disk_io_baseline =
+                Some((captured_at_ms, total_visible_read, total_visible_write));
+            DiskIoRate {
+                device: "system".to_owned(),
+                read_bytes_total: total_visible_read,
+                write_bytes_total: total_visible_write,
+                read_bytes_per_sec: None,
+                write_bytes_per_sec: None,
+                busy_percent: None,
+                active: false,
+            }
+        }
+        Some((prev_ts, prev_read_total, prev_write_total)) => {
+            let new_read_total = prev_read_total.saturating_add(delta_read);
+            let new_write_total = prev_write_total.saturating_add(delta_write);
+            state.disk_io_baseline = Some((captured_at_ms, new_read_total, new_write_total));
+            let elapsed_secs = captured_at_ms
+                .checked_sub(prev_ts)
+                .filter(|&ms| ms > 0)
+                .map(|ms| ms as f64 / 1_000.0);
+            let (read_bytes_per_sec, write_bytes_per_sec) = match elapsed_secs {
+                Some(secs) => (
+                    Some(delta_read as f64 / secs),
+                    Some(delta_write as f64 / secs),
+                ),
+                None => (None, None),
+            };
+            DiskIoRate {
+                device: "system".to_owned(),
+                read_bytes_total: new_read_total,
+                write_bytes_total: new_write_total,
+                read_bytes_per_sec,
+                write_bytes_per_sec,
+                busy_percent: None,
+                active: delta_read > 0 || delta_write > 0,
+            }
+        }
+    };
+    MonitorModuleStatus::Available(vec![rate])
 }
 
 fn ensure_supported() -> Result<(), MonitorError> {
@@ -825,6 +1056,87 @@ impl LocalContainerCli {
             .map(drop)
     }
 
+    /// Captures one non-streaming live stats snapshot (`stats --no-stream`) for running
+    /// containers, isolated into [`MonitorModuleStatus`] (R9).
+    pub async fn stats(&self, timeout: Duration) -> MonitorModuleStatus<Vec<ContainerLiveStats>> {
+        match self
+            .run(
+                container_stats_args(),
+                timeout,
+                DEFAULT_CONTAINER_STATS_MAX_BYTES,
+            )
+            .await
+        {
+            Ok(mut output) => {
+                if output.stdout_truncated {
+                    let keep = output
+                        .stdout
+                        .iter()
+                        .rposition(|byte| *byte == b'\n')
+                        .unwrap_or(0);
+                    output.stdout.truncate(keep);
+                }
+                let text = String::from_utf8_lossy(&output.stdout);
+                match parse_container_stats(&text) {
+                    Ok(stats) => MonitorModuleStatus::Available(stats),
+                    Err(error) => MonitorModuleStatus::from_monitor_error(&error),
+                }
+            }
+            Err(error) => MonitorModuleStatus::from_monitor_error(&error),
+        }
+    }
+
+    /// Inspects mount summaries for `container_ids` via direct argv, isolated into
+    /// [`MonitorModuleStatus`] (R9).
+    pub async fn inspect_mounts(
+        &self,
+        container_ids: &[&str],
+        timeout: Duration,
+    ) -> MonitorModuleStatus<HashMap<String, Vec<ContainerMountSummary>>> {
+        if container_ids.is_empty() {
+            return MonitorModuleStatus::Available(HashMap::new());
+        }
+        let args = match container_inspect_mounts_args(container_ids) {
+            Ok(args) => args,
+            Err(error) => return MonitorModuleStatus::from_monitor_error(&error),
+        };
+        match self
+            .run(&args, timeout, DEFAULT_CONTAINER_STATS_MAX_BYTES)
+            .await
+        {
+            Ok(mut output) => {
+                if output.stdout_truncated {
+                    let keep = output
+                        .stdout
+                        .iter()
+                        .rposition(|byte| *byte == b'\n')
+                        .unwrap_or(0);
+                    output.stdout.truncate(keep);
+                }
+                let text = String::from_utf8_lossy(&output.stdout);
+                match parse_container_mounts(&text) {
+                    Ok(mounts) => MonitorModuleStatus::Available(mounts),
+                    Err(error) => MonitorModuleStatus::from_monitor_error(&error),
+                }
+            }
+            Err(error) => MonitorModuleStatus::from_monitor_error(&error),
+        }
+    }
+
+    /// Concurrently collects optional live stats and mount summaries, isolating each sub-probe
+    /// so failures never break the base container listing (R9).
+    pub async fn runtime_details(
+        &self,
+        container_ids: &[&str],
+        timeout: Duration,
+    ) -> ContainerRuntimeDetails {
+        let (stats, mounts) = tokio::join!(
+            self.stats(timeout),
+            self.inspect_mounts(container_ids, timeout),
+        );
+        ContainerRuntimeDetails { stats, mounts }
+    }
+
     /// The command that shows a container's logs in a new local terminal.
     ///
     /// # Errors
@@ -949,6 +1261,385 @@ pub async fn probe_local_containers(
     LocalContainerCli::detect(preference)?
         .overview(timeout)
         .await
+}
+
+/// Finds the local container engine and probes live stats and mount summaries with
+/// isolated [`MonitorModuleStatus`] degradation when the engine or daemon is absent (R9).
+pub async fn probe_local_container_runtime_details(
+    preference: ContainerEnginePreference,
+    container_ids: &[&str],
+    timeout: Duration,
+) -> ContainerRuntimeDetails {
+    match LocalContainerCli::detect(preference) {
+        Ok(cli) => cli.runtime_details(container_ids, timeout).await,
+        Err(error) => ContainerRuntimeDetails {
+            stats: MonitorModuleStatus::from_monitor_error(&error),
+            mounts: MonitorModuleStatus::from_monitor_error(&error),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local Listening Ports & System Services (Direct Argv, Read-Only) (R9)
+// ---------------------------------------------------------------------------
+
+enum ArgvOutcome {
+    Success(CapturedOutput),
+    NotFound,
+    PermissionDenied(String),
+    Failed(String),
+    TimedOut,
+}
+
+async fn run_readonly_argv(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    max_bytes: usize,
+) -> ArgvOutcome {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for &(key, val) in envs {
+        command.env(key, val);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: never flash a console window from the GUI.
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ArgvOutcome::NotFound;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return ArgvOutcome::PermissionDenied(error.to_string());
+        }
+        Err(error) => return ArgvOutcome::Failed(error.to_string()),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let run = async {
+        let ((stdout, stdout_truncated), (stderr, _)) = tokio::join!(
+            read_capped(stdout, max_bytes),
+            read_capped(stderr, max_bytes),
+        );
+        let status = child.wait().await;
+        (status, stdout, stdout_truncated, stderr)
+    };
+    let Ok((status, stdout, stdout_truncated, stderr)) = tokio::time::timeout(timeout, run).await
+    else {
+        return ArgvOutcome::TimedOut;
+    };
+    let Ok(status) = status else {
+        return ArgvOutcome::Failed("failed to collect child exit status".to_owned());
+    };
+    if status.success() {
+        return ArgvOutcome::Success(CapturedOutput {
+            stdout,
+            stdout_truncated,
+        });
+    }
+    let diag = sanitize_diagnostic(
+        &String::from_utf8_lossy(&stderr),
+        &String::from_utf8_lossy(&stdout),
+    );
+    let lower = diag.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("operation not permitted")
+    {
+        ArgvOutcome::PermissionDenied(diag)
+    } else {
+        ArgvOutcome::Failed(if diag.is_empty() {
+            format!("exited with {status}")
+        } else {
+            diag
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn find_system_tool(name: &str, extra_dirs: &[&str]) -> Option<PathBuf> {
+    crate::shell::search_path(name).or_else(|| {
+        extra_dirs
+            .iter()
+            .map(|dir| Path::new(dir).join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+#[cfg(windows)]
+fn windows_system32_tool(exe: &str) -> Option<PathBuf> {
+    if let Some(found) = crate::shell::search_path(exe) {
+        return Some(found);
+    }
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let candidate = root.join("System32").join(exe);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Probes listening TCP/UDP ports on this machine using direct-argv read-only OS tools
+/// (`netstat.exe` on Windows, `lsof` on macOS, `ss`/`netstat`/`lsof` on Linux) (R9).
+///
+/// Missing tools or restricted permissions return [`MonitorModuleStatus::Unavailable`]
+/// rather than failing the monitor.
+pub async fn probe_local_ports(timeout: Duration) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
+    #[cfg(windows)]
+    {
+        let Some(program) = windows_system32_tool("netstat.exe") else {
+            return MonitorModuleStatus::unavailable(
+                "netstat.exe was not found on this Windows machine",
+            );
+        };
+        probe_ports_with_argv(
+            &program,
+            &["-ano"],
+            &[],
+            timeout,
+            parse_windows_netstat_ports,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Some(program) = find_system_tool("lsof", &["/usr/sbin", "/usr/bin"]) else {
+            return MonitorModuleStatus::unavailable("lsof was not found on this macOS machine");
+        };
+        probe_ports_with_argv(
+            &program,
+            &["-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP"],
+            &[("LC_ALL", "C")],
+            timeout,
+            parse_lsof_ports,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        const UNIX_DIRS: &[&str] = &["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
+        if let Some(ss) = find_system_tool("ss", UNIX_DIRS) {
+            let primary = probe_ports_with_argv(
+                &ss,
+                &["-tulnp"],
+                &[("LC_ALL", "C")],
+                timeout,
+                parse_ss_ports,
+            )
+            .await;
+            if primary.is_available() {
+                return primary;
+            }
+            return probe_ports_with_argv(
+                &ss,
+                &["-tuln"],
+                &[("LC_ALL", "C")],
+                timeout,
+                parse_ss_ports,
+            )
+            .await;
+        }
+        if let Some(netstat) = find_system_tool("netstat", UNIX_DIRS) {
+            let primary = probe_ports_with_argv(
+                &netstat,
+                &["-tulnp"],
+                &[("LC_ALL", "C")],
+                timeout,
+                parse_netstat_ports,
+            )
+            .await;
+            if primary.is_available() {
+                return primary;
+            }
+            return probe_ports_with_argv(
+                &netstat,
+                &["-tuln"],
+                &[("LC_ALL", "C")],
+                timeout,
+                parse_netstat_ports,
+            )
+            .await;
+        }
+        if let Some(lsof) = find_system_tool("lsof", UNIX_DIRS) {
+            return probe_ports_with_argv(
+                &lsof,
+                &["-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP"],
+                &[("LC_ALL", "C")],
+                timeout,
+                parse_lsof_ports,
+            )
+            .await;
+        }
+        MonitorModuleStatus::unavailable(
+            "neither ss, netstat, nor lsof is installed on this machine",
+        )
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = timeout;
+        MonitorModuleStatus::unavailable(
+            "local listening-port probing is unavailable on this operating system",
+        )
+    }
+}
+
+async fn probe_ports_with_argv(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    parser: fn(&str) -> Vec<NetworkPortEntry>,
+) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
+    match run_readonly_argv(program, args, envs, timeout, DEFAULT_PORTS_MAX_BYTES).await {
+        ArgvOutcome::Success(output) => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            MonitorModuleStatus::Available(parser(&text))
+        }
+        ArgvOutcome::NotFound => MonitorModuleStatus::unavailable(format!(
+            "{} is not installed on this machine",
+            program.display()
+        )),
+        ArgvOutcome::PermissionDenied(reason) => MonitorModuleStatus::unavailable(format!(
+            "permission denied running {}: {reason}",
+            program.display()
+        )),
+        ArgvOutcome::TimedOut => MonitorModuleStatus::error(format!(
+            "{} timed out after {} ms",
+            program.display(),
+            timeout.as_millis()
+        )),
+        ArgvOutcome::Failed(detail) => {
+            MonitorModuleStatus::error(format!("{} failed: {detail}", program.display()))
+        }
+    }
+}
+
+/// Probes local system services using direct-argv read-only OS tools (`sc.exe` on Windows,
+/// `launchctl` on macOS, `systemctl` on Linux) (R9).
+///
+/// Missing service managers or restricted permissions return
+/// [`MonitorModuleStatus::Unavailable`] rather than failing the monitor.
+pub async fn probe_local_services(timeout: Duration) -> MonitorModuleStatus<SystemServiceOverview> {
+    #[cfg(windows)]
+    {
+        let Some(program) = windows_system32_tool("sc.exe") else {
+            return MonitorModuleStatus::unavailable(
+                "sc.exe was not found on this Windows machine",
+            );
+        };
+        probe_services_with_argv(
+            &program,
+            &["query", "state=", "all"],
+            &[],
+            timeout,
+            ServiceManagerKind::WindowsScm,
+            parse_windows_sc_query,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Some(program) = find_system_tool("launchctl", &["/bin", "/usr/bin"]) else {
+            return MonitorModuleStatus::unavailable(
+                "launchctl was not found on this macOS machine",
+            );
+        };
+        probe_services_with_argv(
+            &program,
+            &["list"],
+            &[("LC_ALL", "C")],
+            timeout,
+            ServiceManagerKind::Launchd,
+            parse_launchctl_list,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if !Path::new("/run/systemd/system").is_dir() {
+            return MonitorModuleStatus::unavailable(
+                "systemd is not running as PID 1 on this machine",
+            );
+        }
+        let Some(program) = find_system_tool("systemctl", &["/usr/bin", "/bin"]) else {
+            return MonitorModuleStatus::unavailable(
+                "systemctl was not found on this Linux machine",
+            );
+        };
+        probe_services_with_argv(
+            &program,
+            &[
+                "list-units",
+                "--type=service",
+                "--all",
+                "--no-pager",
+                "--no-legend",
+                "--plain",
+            ],
+            &[("LC_ALL", "C")],
+            timeout,
+            ServiceManagerKind::Systemd,
+            parse_systemd_units,
+        )
+        .await
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = timeout;
+        MonitorModuleStatus::unavailable(
+            "local system service probing is unavailable on this operating system",
+        )
+    }
+}
+
+async fn probe_services_with_argv(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    manager: ServiceManagerKind,
+    parser: fn(&str) -> Vec<shellune_core::monitor::SystemServiceEntry>,
+) -> MonitorModuleStatus<SystemServiceOverview> {
+    match run_readonly_argv(program, args, envs, timeout, DEFAULT_SERVICES_MAX_BYTES).await {
+        ArgvOutcome::Success(output) => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            MonitorModuleStatus::Available(SystemServiceOverview {
+                manager,
+                services: parser(&text),
+            })
+        }
+        ArgvOutcome::NotFound => MonitorModuleStatus::unavailable(format!(
+            "{} is not installed on this machine",
+            program.display()
+        )),
+        ArgvOutcome::PermissionDenied(reason) => MonitorModuleStatus::unavailable(format!(
+            "permission denied querying {}: {reason}",
+            manager.label()
+        )),
+        ArgvOutcome::TimedOut => MonitorModuleStatus::error(format!(
+            "{} timed out after {} ms",
+            program.display(),
+            timeout.as_millis()
+        )),
+        ArgvOutcome::Failed(detail) => {
+            MonitorModuleStatus::error(format!("{} failed: {detail}", program.display()))
+        }
+    }
 }
 
 struct CapturedOutput {
@@ -1452,5 +2143,140 @@ esac"#,
         let (kept, truncated) = runtime().block_on(read_capped(Some(data), 64));
         assert_eq!(kept, data);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn extended_local_resources_collect_per_core_cpu_and_safe_disk_io() {
+        let monitor = LocalMonitor::new();
+        let first = monitor
+            .sample_resources_extended()
+            .expect("first extended sample");
+        assert_eq!(first.base.cpu_percent, None);
+        let first_cores = first.cpu_cores.data().expect("per-core CPU available");
+        assert!(!first_cores.is_empty());
+        assert!(
+            first_cores.iter().all(|c| c.usage_percent.is_none()),
+            "first sample must not fabricate 0% per-core CPU"
+        );
+        match &first.disk_io {
+            MonitorModuleStatus::Available(rates) => {
+                assert!(
+                    rates
+                        .iter()
+                        .all(|r| r.read_bytes_per_sec.is_none() && r.write_bytes_per_sec.is_none()),
+                    "first sample must not fabricate 0 B/s disk I/O"
+                );
+            }
+            MonitorModuleStatus::Unavailable { reason } => {
+                assert!(!reason.is_empty());
+            }
+            other => panic!("unexpected initial disk_io status: {other:?}"),
+        }
+
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(250)));
+        let second = monitor
+            .sample_resources_extended()
+            .expect("second extended sample");
+        let second_cores = second.cpu_cores.data().expect("per-core CPU available");
+        assert_eq!(second_cores.len(), first_cores.len());
+        assert!(
+            second_cores
+                .iter()
+                .all(|c| c.usage_percent.is_some_and(|v| (0.0..=100.0).contains(&v))),
+            "second sample populates per-core CPU: {second_cores:?}"
+        );
+
+        let mut sampler = shellune_core::monitor::ResourceSampler::default();
+        assert_eq!(sampler.capacity(), 900);
+        sampler.record_extended_snapshot(&first);
+        sampler.record_extended_snapshot(&second);
+        assert_eq!(sampler.history().len(), 2);
+    }
+
+    #[test]
+    fn local_ports_and_services_probe_cleanly_and_degrade_when_tools_are_missing() {
+        let rt = runtime();
+        let monitor = LocalMonitor::new();
+        let ports_status = rt.block_on(monitor.probe_ports(Duration::from_secs(5)));
+        match &ports_status {
+            MonitorModuleStatus::Available(entries) => {
+                for entry in entries {
+                    assert!(!entry.local_address.is_empty());
+                    assert!(entry.is_listening());
+                }
+            }
+            MonitorModuleStatus::Unavailable { reason } => {
+                assert!(!reason.is_empty());
+            }
+            other => panic!("unexpected local ports status: {other:?}"),
+        }
+
+        let services_status = rt.block_on(probe_local_services(Duration::from_secs(5)));
+        match &services_status {
+            MonitorModuleStatus::Available(overview) => {
+                #[cfg(windows)]
+                assert_eq!(
+                    overview.manager,
+                    shellune_core::monitor::ServiceManagerKind::WindowsScm
+                );
+                assert!(!overview.services.is_empty());
+            }
+            MonitorModuleStatus::Unavailable { reason } => {
+                assert!(!reason.is_empty());
+            }
+            other => panic!("unexpected local services status: {other:?}"),
+        }
+
+        // Missing binaries must return explicit Unavailable rather than failing or panicking.
+        let missing = std::env::temp_dir().join("shellune-nonexistent-sysmon-tool");
+        let missing_ports = rt.block_on(probe_ports_with_argv(
+            &missing,
+            &[],
+            &[],
+            Duration::from_secs(2),
+            shellune_core::monitor::parse_ss_ports,
+        ));
+        assert!(missing_ports.is_unavailable());
+        assert!(
+            missing_ports
+                .reason()
+                .is_some_and(|r| r.contains("not installed"))
+        );
+
+        let missing_svcs = rt.block_on(probe_services_with_argv(
+            &missing,
+            &[],
+            &[],
+            Duration::from_secs(2),
+            shellune_core::monitor::ServiceManagerKind::Systemd,
+            shellune_core::monitor::parse_systemd_units,
+        ));
+        assert!(missing_svcs.is_unavailable());
+
+        // Missing container CLI isolates runtime_details into Unavailable for both sub-modules.
+        let cli = LocalContainerCli::with_program(ContainerEngine::Docker, &missing);
+        let details = rt.block_on(cli.runtime_details(&["abc123def456"], Duration::from_secs(2)));
+        assert!(details.stats.is_unavailable());
+        assert!(details.mounts.is_unavailable());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_runtime_details_isolates_stats_success_from_mount_failure() {
+        let program = fake_engine(
+            "runtime-details",
+            r#"case "$1" in
+stats) echo '{"ID":"a1b2c3d4e5f6","Name":"web","CPUPerc":"4.20%","MemUsage":"128MiB / 2GiB","MemPerc":"6.25%","NetIO":"1MB / 500kB","BlockIO":"2MB / 4MB","PIDs":"8"}' ;;
+inspect) echo 'permission denied' >&2; exit 1 ;;
+esac"#,
+        );
+        let cli = LocalContainerCli::with_program(ContainerEngine::Docker, &program);
+        let details =
+            runtime().block_on(cli.runtime_details(&["a1b2c3d4e5f6"], Duration::from_secs(5)));
+        let stats = details.stats.data().expect("stats succeeded");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].cpu_percent, Some(4.2));
+        assert!(details.mounts.is_unavailable());
+        let _ = std::fs::remove_dir_all(program.parent().expect("dir"));
     }
 }

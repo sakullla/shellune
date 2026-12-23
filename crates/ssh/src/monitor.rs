@@ -6,6 +6,7 @@
 //! builders live in [`shellune_core::monitor`] and are re-exported here so existing
 //! callers keep their `shellune_ssh::monitor` paths.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub use shellune_core::monitor::*;
@@ -34,6 +35,77 @@ pub async fn probe_resources(
     .await?;
     let captured_at_ms = now_unix_ms();
     parse_resource_sample(&output.stdout_lossy(), captured_at_ms)
+}
+
+/// Runs [`RESOURCE_PROBE_COMMAND`] over `transport` and parses aggregate resources together
+/// with isolated per-core CPU and block-device disk I/O counters (R9).
+///
+/// # Errors
+///
+/// Returns [`MonitorError`] on SSH transport failure, timeout, cancellation, or unsupported
+/// remote environment.
+pub async fn probe_resources_extended(
+    transport: &SharedSshTransport,
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<ExtendedResourceSample, MonitorError> {
+    let output = run_bounded(
+        transport,
+        RESOURCE_PROBE_COMMAND,
+        timeout,
+        DEFAULT_RESOURCE_MAX_BYTES,
+        cancel,
+    )
+    .await?;
+    let captured_at_ms = now_unix_ms();
+    parse_extended_resource_sample(&output.stdout_lossy(), captured_at_ms)
+}
+
+/// Runs [`PORTS_PROBE_COMMAND`] over `transport` and returns listening ports/connections
+/// wrapped in [`MonitorModuleStatus`] so missing tools degrade only this module (R9).
+///
+/// # Errors
+///
+/// Returns [`MonitorError::Exec`] on SSH transport loss, timeout, or cancellation.
+pub async fn probe_ports(
+    transport: &SharedSshTransport,
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<MonitorModuleStatus<Vec<NetworkPortEntry>>, MonitorError> {
+    let output = run_bounded(
+        transport,
+        PORTS_PROBE_COMMAND,
+        timeout,
+        DEFAULT_PORTS_MAX_BYTES,
+        cancel,
+    )
+    .await?;
+    Ok(parse_ports_probe_output(&output.stdout_lossy()))
+}
+
+/// Runs [`SERVICES_PROBE_COMMAND`] over `transport` and returns system services wrapped in
+/// [`MonitorModuleStatus`] so non-systemd hosts degrade cleanly (R9).
+///
+/// # Errors
+///
+/// Returns [`MonitorError::Exec`] on SSH transport loss, timeout, or cancellation.
+pub async fn probe_services(
+    transport: &SharedSshTransport,
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<MonitorModuleStatus<SystemServiceOverview>, MonitorError> {
+    let output = run_bounded(
+        transport,
+        SERVICES_PROBE_COMMAND,
+        timeout,
+        DEFAULT_SERVICES_MAX_BYTES,
+        cancel,
+    )
+    .await?;
+    Ok(parse_services_probe_output(
+        &output.stdout_lossy(),
+        &output.stderr_lossy(),
+    ))
 }
 
 /// Runs [`PROCESS_PROBE_COMMAND`] over `transport` and returns the parsed process list.
@@ -187,6 +259,146 @@ pub async fn remove_container_image(
     }
 }
 
+/// Probes live container stats (`stats --no-stream`) with isolated [`MonitorModuleStatus`]
+/// degradation (R9).
+///
+/// # Errors
+///
+/// Propagates [`MonitorError::Exec`] only when cancelled or the SSH connection is lost;
+/// command failures, permissions, or timeouts degrade to [`MonitorModuleStatus`].
+pub async fn probe_container_stats(
+    transport: &SharedSshTransport,
+    engine: ContainerEngine,
+    privilege: ContainerPrivilege,
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<MonitorModuleStatus<Vec<ContainerLiveStats>>, MonitorError> {
+    let command = container_stats_command(engine, privilege);
+    match run_bounded(
+        transport,
+        &command,
+        timeout,
+        DEFAULT_CONTAINER_STATS_MAX_BYTES,
+        cancel,
+    )
+    .await
+    {
+        Ok(output) => Ok(classify_container_stats_output(
+            engine,
+            privilege,
+            output.succeeded(),
+            &output.stdout_lossy(),
+            &output.stderr_lossy(),
+        )),
+        Err(MonitorError::Exec(error @ (ExecError::Cancelled | ExecError::ConnectionLost(_)))) => {
+            Err(MonitorError::Exec(error))
+        }
+        Err(error) => Ok(MonitorModuleStatus::from_monitor_error(&error)),
+    }
+}
+
+/// Probes container mount summaries (`inspect --format ...`) with isolated
+/// [`MonitorModuleStatus`] degradation (R9).
+///
+/// # Errors
+///
+/// Propagates [`MonitorError::Exec`] only when cancelled or the SSH connection is lost;
+/// validation/command failures or timeouts degrade to [`MonitorModuleStatus`].
+pub async fn probe_container_mounts(
+    transport: &SharedSshTransport,
+    engine: ContainerEngine,
+    privilege: ContainerPrivilege,
+    container_ids: &[&str],
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<MonitorModuleStatus<HashMap<String, Vec<ContainerMountSummary>>>, MonitorError> {
+    if container_ids.is_empty() {
+        return Ok(MonitorModuleStatus::Available(HashMap::new()));
+    }
+    let command = match container_inspect_mounts_command(engine, privilege, container_ids) {
+        Ok(cmd) => cmd,
+        Err(error) => return Ok(MonitorModuleStatus::from_monitor_error(&error)),
+    };
+    match run_bounded(
+        transport,
+        &command,
+        timeout,
+        DEFAULT_CONTAINER_STATS_MAX_BYTES,
+        cancel,
+    )
+    .await
+    {
+        Ok(output) => Ok(classify_container_mounts_output(
+            engine,
+            privilege,
+            output.succeeded(),
+            &output.stdout_lossy(),
+            &output.stderr_lossy(),
+        )),
+        Err(MonitorError::Exec(error @ (ExecError::Cancelled | ExecError::ConnectionLost(_)))) => {
+            Err(MonitorError::Exec(error))
+        }
+        Err(error) => Ok(MonitorModuleStatus::from_monitor_error(&error)),
+    }
+}
+
+/// Probes optional container live stats and mount summaries sequentially over `transport`,
+/// isolating failures per sub-module so neither hides the base container list (R9).
+///
+/// # Errors
+///
+/// Propagates [`MonitorError::Exec`] only when cancelled or the SSH connection is lost.
+pub async fn probe_container_runtime_details(
+    transport: &SharedSshTransport,
+    engine: ContainerEngine,
+    privilege: ContainerPrivilege,
+    container_ids: &[&str],
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<ContainerRuntimeDetails, MonitorError> {
+    let stats = probe_container_stats(transport, engine, privilege, timeout, cancel).await?;
+    let mounts =
+        probe_container_mounts(transport, engine, privilege, container_ids, timeout, cancel)
+            .await?;
+    Ok(ContainerRuntimeDetails { stats, mounts })
+}
+
+fn classify_container_stats_output(
+    engine: ContainerEngine,
+    privilege: ContainerPrivilege,
+    succeeded: bool,
+    stdout: &str,
+    stderr: &str,
+) -> MonitorModuleStatus<Vec<ContainerLiveStats>> {
+    if !succeeded {
+        let raw = format!("{stderr}\n{stdout}");
+        let err = classify_container_error(engine, privilege, &raw);
+        return MonitorModuleStatus::from_monitor_error(&err);
+    }
+    match parse_container_stats(stdout) {
+        Ok(stats) => MonitorModuleStatus::Available(stats),
+        Err(error) => MonitorModuleStatus::from_monitor_error(&error),
+    }
+}
+
+fn classify_container_mounts_output(
+    engine: ContainerEngine,
+    privilege: ContainerPrivilege,
+    succeeded: bool,
+    stdout: &str,
+    stderr: &str,
+) -> MonitorModuleStatus<HashMap<String, Vec<ContainerMountSummary>>> {
+    if !succeeded {
+        let raw = format!("{stderr}\n{stdout}");
+        let err = classify_container_error(engine, privilege, &raw);
+        return MonitorModuleStatus::from_monitor_error(&err);
+    }
+    match parse_container_mounts(stdout) {
+        Ok(mounts) => MonitorModuleStatus::Available(mounts),
+        Err(error) => MonitorModuleStatus::from_monitor_error(&error),
+    }
+}
+
 async fn run_bounded(
     transport: &SharedSshTransport,
     command: &str,
@@ -203,5 +415,110 @@ async fn run_bounded(
             .exec_bounded(command, None, timeout, max_bytes)
             .await
             .map_err(MonitorError::Exec),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zero_remote_writes(label: &str, command: &str) {
+        // Strip benign `/dev/null` redirections before checking for any file writes.
+        let stripped = command
+            .replace("2>/dev/null", "")
+            .replace(">/dev/null", "")
+            .replace("2>&1", "");
+        assert!(
+            !stripped.contains('>'),
+            "{label} must not write files remotely: {command}"
+        );
+        for forbidden in [
+            "tee ", "touch ", "mkdir ", "curl ", "wget ", "chmod ", "install ",
+        ] {
+            assert!(
+                !stripped.contains(forbidden),
+                "{label} must not invoke '{forbidden}': {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_ssh_monitor_probes_are_strictly_read_only_and_zero_write() {
+        assert_zero_remote_writes("RESOURCE_PROBE_COMMAND", RESOURCE_PROBE_COMMAND);
+        assert_zero_remote_writes("PROCESS_PROBE_COMMAND", PROCESS_PROBE_COMMAND);
+        assert_zero_remote_writes("PORTS_PROBE_COMMAND", PORTS_PROBE_COMMAND);
+        assert_zero_remote_writes("SERVICES_PROBE_COMMAND", SERVICES_PROBE_COMMAND);
+        assert_zero_remote_writes(
+            "container_overview_command",
+            &container_overview_command(
+                ContainerEnginePreference::Auto,
+                ContainerPrivilege::CurrentUser,
+            ),
+        );
+        let stats_cmd =
+            container_stats_command(ContainerEngine::Docker, ContainerPrivilege::CurrentUser);
+        assert_zero_remote_writes("container_stats_command", &stats_cmd);
+        assert!(!stats_cmd.contains("sudo"));
+
+        let mounts_cmd = container_inspect_mounts_command(
+            ContainerEngine::Podman,
+            ContainerPrivilege::CurrentUser,
+            &["abc123def456"],
+        )
+        .expect("mounts cmd");
+        assert_zero_remote_writes("container_inspect_mounts_command", &mounts_cmd);
+        assert!(!mounts_cmd.contains("sudo"));
+    }
+
+    #[test]
+    fn container_stats_and_mounts_outputs_degrade_per_module_without_hiding_overview() {
+        let ok_stats = classify_container_stats_output(
+            ContainerEngine::Docker,
+            ContainerPrivilege::CurrentUser,
+            true,
+            r#"{"ID":"a1b2c3d4e5f6","Name":"web","CPUPerc":"2.50%","MemUsage":"64MiB / 1GiB","MemPerc":"6.25%","NetIO":"1.5MB / 500kB","BlockIO":"4MB / 8MB","PIDs":"12"}"#,
+            "",
+        );
+        let stats = ok_stats.data().expect("available stats");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].cpu_percent, Some(2.5));
+        assert_eq!(stats[0].pids, Some(12));
+
+        let perm_denied = classify_container_stats_output(
+            ContainerEngine::Docker,
+            ContainerPrivilege::CurrentUser,
+            false,
+            "",
+            "permission denied while trying to connect to the Docker daemon socket",
+        );
+        assert!(perm_denied.is_unavailable());
+        assert!(
+            perm_denied
+                .reason()
+                .is_some_and(|r| r.contains("permission denied"))
+        );
+
+        let ok_mounts = classify_container_mounts_output(
+            ContainerEngine::Docker,
+            ContainerPrivilege::CurrentUser,
+            true,
+            "a1b2c3d4e5f6\t[{\"Type\":\"bind\",\"Source\":\"/etc/nginx\",\"Destination\":\"/etc/nginx\",\"RW\":false}]",
+            "",
+        );
+        let mounts = ok_mounts.data().expect("available mounts");
+        assert_eq!(mounts["a1b2c3d4e5f6"].len(), 1);
+        assert_eq!(mounts["a1b2c3d4e5f6"][0].read_only, Some(true));
+
+        let malformed_mounts = classify_container_mounts_output(
+            ContainerEngine::Docker,
+            ContainerPrivilege::CurrentUser,
+            true,
+            "a1b2c3d4e5f6\t{broken",
+            "",
+        );
+        assert!(matches!(
+            malformed_mounts,
+            MonitorModuleStatus::Error { .. }
+        ));
     }
 }
