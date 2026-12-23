@@ -2011,6 +2011,8 @@ const RAIL_WIDTH_BASE: f32 = 208.0;
 const HEADER_HEIGHT_BASE: f32 = 38.0;
 const HEADER_MIN_EXTRA: f32 = 4.0;
 const LIST_ROW_HEIGHT_BASE: f32 = 52.0;
+const LIST_ROW_MIN_HEIGHT_BASE: f32 = 44.0;
+const TOOLBAR_MIN_HEIGHT_BASE: f32 = 44.0;
 const ICON_SIZE_BASE: f32 = 16.0;
 const SMALL_ICON_SIZE_BASE: f32 = 14.0;
 const CONTROL_HEIGHT_BASE: f32 = 32.0;
@@ -2123,6 +2125,18 @@ impl Metrics {
     /// Height of one list row.
     pub fn list_row_height(self) -> Pixels {
         self.chrome_scale(LIST_ROW_HEIGHT_BASE)
+    }
+
+    /// Least height of a multi-line [`crate::app::components::list_row`], floored at [`HIT_TARGET`].
+    pub fn list_row_min_height(self) -> Pixels {
+        self.chrome_scale(LIST_ROW_MIN_HEIGHT_BASE)
+            .max(px(HIT_TARGET))
+    }
+
+    /// Least height of a [`crate::app::components::toolbar_row`], floored at [`HIT_TARGET`].
+    pub fn toolbar_min_height(self) -> Pixels {
+        self.chrome_scale(TOOLBAR_MIN_HEIGHT_BASE)
+            .max(px(HIT_TARGET))
     }
 
     /// Edge length of a navigation or inline icon (scales with text, not density).
@@ -3589,6 +3603,10 @@ mod tests {
         assert!(regular.header_height() < comfortable.header_height());
         assert!(compact.list_row_height() < regular.list_row_height());
         assert!(regular.list_row_height() < comfortable.list_row_height());
+        assert!(compact.list_row_min_height() < regular.list_row_min_height());
+        assert!(regular.list_row_min_height() < comfortable.list_row_min_height());
+        assert!(compact.toolbar_min_height() < regular.toolbar_min_height());
+        assert!(regular.toolbar_min_height() < comfortable.toolbar_min_height());
         assert!(compact.control_height() < regular.control_height());
         assert!(regular.control_height() < comfortable.control_height());
         assert!(compact.space(spacing::BASE) < regular.space(spacing::BASE));
@@ -3638,6 +3656,16 @@ mod tests {
                     m.tab_height() >= px(HIT_TARGET),
                     "tab_height below floor for ({zoom:?}, {density:?}): {:?}",
                     m.tab_height()
+                );
+                assert!(
+                    m.list_row_min_height() >= px(HIT_TARGET),
+                    "list_row_min_height below floor for ({zoom:?}, {density:?}): {:?}",
+                    m.list_row_min_height()
+                );
+                assert!(
+                    m.toolbar_min_height() >= px(HIT_TARGET),
+                    "toolbar_min_height below floor for ({zoom:?}, {density:?}): {:?}",
+                    m.toolbar_min_height()
                 );
                 // Scaled radii remain strictly ordered within each density.
                 assert!(m.radius_small() < m.radius_medium());

@@ -86,7 +86,7 @@ impl ButtonSize {
 
     /// The padding either side of the label.
     fn padding(self, metrics: Metrics) -> Pixels {
-        metrics.scale(match self {
+        metrics.space(match self {
             Self::Compact => spacing::TIGHT + spacing::HALF,
             Self::Regular => spacing::SNUG,
             Self::Large => spacing::BASE,
@@ -1150,7 +1150,7 @@ pub fn segment(label: impl Into<SharedString>, selected: bool, metrics: Metrics)
         .flex_none()
         .items_center()
         .h(metrics.compact_control_height())
-        .px(metrics.space(spacing::TIGHT + spacing::HALF))
+        .px(metrics.scale(spacing::TIGHT + spacing::HALF))
         .rounded(metrics.radius_small())
         .text_size(metrics.label_size())
         .cursor_pointer()
@@ -1258,7 +1258,7 @@ pub(crate) fn settings_row_content_cap(metrics: Metrics) -> Pixels {
 /// Border-box floor for one [`segment`], capped so it still fits in the track.
 pub(crate) fn segment_reserved_width(label: &str, metrics: Metrics) -> Pixels {
     let text = reserved_text_width(label, metrics.label_size());
-    let padding = metrics.space(spacing::TIGHT + spacing::HALF) * 2.0;
+    let padding = metrics.scale(spacing::TIGHT + spacing::HALF) * 2.0;
     let border = px(HAIRLINE_WIDTH) * 2.0;
     let track_pad = metrics.space(spacing::HALF) * 2.0;
     let track_border = px(HAIRLINE_WIDTH) * 2.0;
@@ -3180,16 +3180,13 @@ pub fn list_row_face(state: ControlState) -> ControlFace {
 /// The hover group a [`list_row`]'s revealed actions follow.
 pub const ROW_GROUP: &str = "list-row";
 
-/// The least height of a [`list_row`]: two lines of words and their padding.
-const LIST_ROW_MIN_HEIGHT: f32 = 44.0;
-
 /// The frame of a [`list_row`] alone, for a row that lays out its own content.
 pub fn list_row_frame(state: ControlState, metrics: Metrics) -> Div {
     row_frame(
         state,
         false,
         metrics,
-        metrics.scale(LIST_ROW_MIN_HEIGHT),
+        metrics.list_row_min_height(),
         metrics.space(spacing::NARROW),
         metrics.space(spacing::SNUG),
         metrics.space(spacing::TIGHT + spacing::HALF),
@@ -3980,9 +3977,6 @@ pub fn activity_rail_slot(active: bool, button: impl IntoElement, metrics: Metri
         .child(button)
 }
 
-/// The least height of a [`toolbar`]: a control and the bar's own padding.
-const TOOLBAR_MIN_HEIGHT: f32 = 44.0;
-
 /// The bar of controls at the head of a page or a column (ADR-2): one line, items
 /// centred, a hairline under it. The caller adds the title, the search field and the
 /// commands; a child with `flex_1` takes the room between them.
@@ -4002,7 +3996,7 @@ pub fn toolbar_row(metrics: Metrics) -> Div {
         .gap(metrics.space(spacing::TIGHT))
         .w_full()
         .min_w_0()
-        .min_h(metrics.scale(TOOLBAR_MIN_HEIGHT))
+        .min_h(metrics.toolbar_min_height())
         .px(metrics.space(spacing::SNUG))
         .py(metrics.space(spacing::NARROW))
 }

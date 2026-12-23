@@ -1954,8 +1954,8 @@ pub struct ShelluneView {
     terminal_scrollback_field: Entity<TextField>,
     /// Process-wide cached installed font family names (shared `Arc`, zero copy per window, R12).
     installed_fonts: std::sync::Arc<Vec<String>>,
-    /// Whether `installed_fonts` has been populated from the process-wide cache.
-    installed_fonts_loaded: bool,
+    /// Last process-wide installed-fonts cache revision synced into this window (`0` = unsynced, R12).
+    installed_fonts_cache_rev: u64,
     /// Whether a test explicitly injected a fake `installed_fonts` catalog.
     installed_fonts_override: bool,
     /// Monotonic revision bumped whenever `installed_fonts` changes, invalidating font caches.
@@ -2738,7 +2738,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn set_installed_fonts_for_test(&mut self, fonts: Vec<String>) {
         self.installed_fonts = std::sync::Arc::new(terminal::normalize_installed_fonts(&fonts));
-        self.installed_fonts_loaded = true;
         self.installed_fonts_override = true;
         self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
     }
@@ -4736,7 +4735,7 @@ impl ShelluneView {
             terminal_font_picker,
             terminal_scrollback_field,
             installed_fonts: std::sync::Arc::new(Vec::new()),
-            installed_fonts_loaded: false,
+            installed_fonts_cache_rev: 0,
             installed_fonts_override: false,
             installed_fonts_rev: 0,
             terminal_fields_syncing: false,
@@ -21430,9 +21429,9 @@ impl ShelluneView {
 
     /// Explicitly rescans system fonts, updating the process-wide cache and open terminals (R12).
     pub(super) fn refresh_installed_fonts(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (fonts, _cache_rev) = terminal::refresh_window_installed_fonts(window);
+        let (fonts, cache_rev) = terminal::refresh_window_installed_fonts(window);
         self.installed_fonts = fonts;
-        self.installed_fonts_loaded = true;
+        self.installed_fonts_cache_rev = cache_rev;
         self.installed_fonts_override = false;
         self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
         for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
@@ -36576,11 +36575,14 @@ impl Render for ShelluneView {
         let appearance = self.theme_choice.appearance(system_dark);
         theme::set_appearance(appearance);
         theme::set_terminal_scheme(self.terminal_scheme, appearance);
-        if !self.installed_fonts_override && !self.installed_fonts_loaded {
-            let (fonts, _cache_rev) = terminal::cached_window_installed_fonts(window);
-            self.installed_fonts = fonts;
-            self.installed_fonts_loaded = true;
-            self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
+        if !self.installed_fonts_override {
+            let global_rev = terminal::installed_fonts_cache_rev();
+            if self.installed_fonts_cache_rev == 0 || self.installed_fonts_cache_rev != global_rev {
+                let (fonts, cache_rev) = terminal::cached_window_installed_fonts(window);
+                self.installed_fonts = fonts;
+                self.installed_fonts_cache_rev = cache_rev;
+                self.installed_fonts_rev = self.installed_fonts_rev.wrapping_add(1);
+            }
         }
         theme::set_motion(self.effective_motion());
         // The terminal's frame and the tooltips are drawn outside this pass; they read

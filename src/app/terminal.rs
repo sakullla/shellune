@@ -1224,6 +1224,7 @@ struct InstalledFontsSnapshot {
 struct InstalledFontsCache {
     state: std::sync::RwLock<Option<InstalledFontsSnapshot>>,
     next_rev: std::sync::atomic::AtomicU64,
+    current_rev: std::sync::atomic::AtomicU64,
 }
 
 impl InstalledFontsCache {
@@ -1231,7 +1232,12 @@ impl InstalledFontsCache {
         Self {
             state: std::sync::RwLock::new(None),
             next_rev: std::sync::atomic::AtomicU64::new(1),
+            current_rev: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    fn current_rev(&self) -> u64 {
+        self.current_rev.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn get_or_init(
@@ -1258,6 +1264,8 @@ impl InstalledFontsCache {
             fonts: std::sync::Arc::clone(&normalized),
             rev,
         });
+        self.current_rev
+            .store(rev, std::sync::atomic::Ordering::Release);
         (normalized, rev)
     }
 
@@ -1277,11 +1285,19 @@ impl InstalledFontsCache {
             fonts: std::sync::Arc::clone(&normalized),
             rev,
         });
+        self.current_rev
+            .store(rev, std::sync::atomic::Ordering::Release);
         (normalized, rev)
     }
 }
 
 static GLOBAL_INSTALLED_FONTS: InstalledFontsCache = InstalledFontsCache::new();
+
+/// O(1) atomic revision of the process-wide installed-fonts cache (`0` until initialized) (R12).
+#[must_use]
+pub fn installed_fonts_cache_rev() -> u64 {
+    GLOBAL_INSTALLED_FONTS.current_rev()
+}
 
 /// Returns the process-wide cached normalized installed fonts, enumerating at most once
 /// until [`refresh_installed_fonts`] is called (R12).
@@ -2398,6 +2414,8 @@ pub struct TerminalPane {
     resolved_font: ResolvedTerminalFont,
     /// Whether `resolved_font` has been checked against the window's installed fonts.
     font_validated: bool,
+    /// Last process-wide installed-fonts cache revision validated by this pane (R12).
+    font_cache_rev: u64,
     /// Monotonic revision bumped whenever `resolved_font` (faces or ligatures) changes (R13).
     font_revision: u64,
     /// Cached [`gpui::Font`] built from `resolved_font`, reused across frames in O(1) (R13).
@@ -3874,6 +3892,7 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_cache_rev: 0,
             font_revision: 0,
             cached_gpui_font: std::cell::RefCell::new(None),
             measured_cell_key: None,
@@ -4053,6 +4072,7 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_cache_rev: 0,
             font_revision: 0,
             cached_gpui_font: std::cell::RefCell::new(None),
             measured_cell_key: None,
@@ -4232,6 +4252,7 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_cache_rev: 0,
             font_revision: 0,
             cached_gpui_font: std::cell::RefCell::new(None),
             measured_cell_key: None,
@@ -4408,6 +4429,7 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_cache_rev: 0,
             font_revision: 0,
             cached_gpui_font: std::cell::RefCell::new(None),
             measured_cell_key: None,
@@ -4619,6 +4641,7 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_cache_rev: 0,
             font_revision: 0,
             cached_gpui_font: std::cell::RefCell::new(None),
             measured_cell_key: None,
@@ -4890,6 +4913,7 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_cache_rev: 0,
             font_revision: 0,
             cached_gpui_font: std::cell::RefCell::new(None),
             measured_cell_key: None,
@@ -5480,6 +5504,7 @@ impl TerminalPane {
             style_config: TerminalStyleConfig::default(),
             resolved_font: ResolvedTerminalFont::default(),
             font_validated: false,
+            font_cache_rev: 0,
             font_revision: 0,
             cached_gpui_font: std::cell::RefCell::new(None),
             measured_cell_key: None,
@@ -11587,10 +11612,11 @@ impl TerminalPane {
     }
 
     fn ensure_font_resolved(&mut self, window: &Window) {
-        if self.font_validated {
+        let global_rev = installed_fonts_cache_rev();
+        if self.font_validated && global_rev != 0 && self.font_cache_rev == global_rev {
             return;
         }
-        let (installed, _rev) = cached_window_installed_fonts(window);
+        let (installed, rev) = cached_window_installed_fonts(window);
         self.resolved_font = resolve_terminal_font(
             self.style_config.font_family.as_deref(),
             self.style_config.cjk_font_family.as_deref(),
@@ -11598,6 +11624,7 @@ impl TerminalPane {
             &installed,
         );
         self.font_validated = true;
+        self.font_cache_rev = rev;
         self.font_revision = self.font_revision.wrapping_add(1);
         self.measured_cell_key = None;
     }
@@ -15037,20 +15064,31 @@ impl TerminalPane {
         cap.min((frame_height / 2.0).max(floor))
     }
 
+    /// Scaled logical pixel margins `(left, right, top, bottom)` around the terminal grid (R4).
+    pub(super) fn grid_margins_px(&self, metrics: Metrics) -> (f32, f32, f32, f32) {
+        let margins = self.style_config.padding.margins();
+        (
+            f32::from(metrics.space(margins.left)),
+            f32::from(metrics.space(margins.right)),
+            f32::from(metrics.space(margins.top)),
+            f32::from(metrics.space(margins.bottom)),
+        )
+    }
+
     /// The grid frame's logical size, including the padding the absolute overlays
     /// are positioned within. A measured viewport is preferred because flex layout
     /// can leave a fraction of a row unused; the character grid is the first-frame
     /// fallback only.
     fn overlay_frame_size(&self, metrics: Metrics) -> (f32, f32) {
-        let margins = self.style_config.padding.margins();
-        let horizontal = f32::from(metrics.space(margins.left + margins.right));
-        let vertical = f32::from(metrics.space(margins.top + margins.bottom));
+        let (left, right, top, bottom) = self.grid_margins_px(metrics);
+        let horizontal = left + right;
+        let vertical = top + bottom;
         if let Some(viewport) = self.viewport {
             // The viewport was measured under the bottom padding of the frame that
             // drew it, which is the failure hint's strip while the hint was shown.
-            let vertical = self.failure_hint_strip.map_or(vertical, |strip| {
-                f32::from(metrics.space(margins.top)) + strip
-            });
+            let vertical = self
+                .failure_hint_strip
+                .map_or(vertical, |strip| top + strip);
             (
                 f32::from(viewport.size.width) + horizontal,
                 f32::from(viewport.size.height) + vertical,
@@ -15111,13 +15149,16 @@ impl TerminalPane {
         // The horizontal span only decides where the scroll-to-bottom pill may sit,
         // so it is mapped only when the pill is part of the frame at all. The panel
         // spans the full width either way and reads the row exactly as before.
-        let margins = self.style_config.padding.margins();
+        let (margin_left, _margin_right, margin_top, _margin_bottom) =
+            self.grid_margins_px(metrics);
         let pill_visible = !self.alternate_screen() && self.core.display_offset() != 0;
         let current_match_span = if pill_visible && current_match_row.is_some() {
             self.current_match_columns().map(|(first, last)| {
-                let left = f32::from(metrics.space(margins.left));
                 let cell = self.cell.sanitized().width;
-                (left + first as f32 * cell, left + (last + 1) as f32 * cell)
+                (
+                    margin_left + first as f32 * cell,
+                    margin_left + (last + 1) as f32 * cell,
+                )
             })
         } else {
             None
@@ -15135,7 +15176,7 @@ impl TerminalPane {
             current_match_row,
             current_match_span,
             row_height: self.cell.height,
-            grid_top: f32::from(metrics.space(margins.top)),
+            grid_top: margin_top,
             pill_visible: !self.alternate_screen() && self.core.display_offset() != 0,
             // The pill asks for what its words, count and key measure; the layout
             // caps that at the frame, and the pill gives up pieces to fit what it
@@ -18554,10 +18595,8 @@ impl Render for TerminalPane {
                 f32::from(metrics.hit_target()),
             )
         });
-        let grid_margins = self.style_config.padding.margins();
-        let grid_bottom = self
-            .failure_hint_strip
-            .map_or(metrics.space(grid_margins.bottom), px);
+        let (grid_left, grid_right, grid_top, grid_bottom_default) = self.grid_margins_px(metrics);
+        let grid_bottom = px(self.failure_hint_strip.unwrap_or(grid_bottom_default));
         self.overlay_panel_side.set(overlay_layout.panel_side);
         if show_blocks {
             self.block_filters_folded
@@ -18630,9 +18669,9 @@ impl Render for TerminalPane {
                     // A breathing margin, wider at the start of a line than at its
                     // end where the scrollback thumb lives: text that touches the frame
                     // reads as cramped, not as more room.
-                    .pl(metrics.space(grid_margins.left))
-                    .pr(metrics.space(grid_margins.right))
-                    .pt(metrics.space(grid_margins.top))
+                    .pl(px(grid_left))
+                    .pr(px(grid_right))
+                    .pt(px(grid_top))
                     .pb(grid_bottom)
                     .bg(color_of(palette::BACKGROUND))
                     .child(self.viewport(window, cx))
@@ -21339,6 +21378,7 @@ mod search_isolation_tests {
     fn font_cache_reuses_snapshot_and_updates_on_explicit_refresh() {
         let cache = InstalledFontsCache::new();
         let calls = std::cell::Cell::new(0usize);
+        assert_eq!(cache.current_rev(), 0);
 
         let (first, rev1) = cache.get_or_init(|| {
             calls.set(calls.get() + 1);
@@ -21346,6 +21386,7 @@ mod search_isolation_tests {
         });
         assert_eq!(calls.get(), 1);
         assert_eq!(rev1, 1);
+        assert_eq!(cache.current_rev(), rev1);
         assert_eq!(
             *first,
             vec!["arial".to_owned(), "JetBrains Mono".to_owned()]
@@ -21358,7 +21399,14 @@ mod search_isolation_tests {
         });
         assert_eq!(calls.get(), 1);
         assert_eq!(rev2, rev1);
+        assert_eq!(cache.current_rev(), rev1);
         assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        // Simulate a sibling window/pane tracking the last validated cache revision.
+        let mut sibling_seen_rev = rev2;
+        let mut sibling_resolved =
+            resolve_terminal_font(Some("Cascadia Code"), None, false, &second);
+        assert!(sibling_resolved.primary_missing);
 
         // Explicit refresh re-enumerates OS fonts, updates the list, and advances revision.
         let (refreshed, rev3) = cache.refresh(|| {
@@ -21371,20 +21419,26 @@ mod search_isolation_tests {
         });
         assert_eq!(calls.get(), 2);
         assert!(rev3 > rev1);
+        assert_eq!(cache.current_rev(), rev3);
         assert!(!std::sync::Arc::ptr_eq(&first, &refreshed));
         assert_eq!(
             *refreshed,
             vec!["Cascadia Code".to_owned(), "JetBrains Mono".to_owned()]
         );
 
-        // Subsequent reads reuse the refreshed snapshot.
-        let (third, rev4) = cache.get_or_init(|| {
+        // Sibling sees atomic revision advance and re-validates from cache without another OS scan.
+        assert_ne!(sibling_seen_rev, cache.current_rev());
+        let (synced, rev4) = cache.get_or_init(|| {
             calls.set(calls.get() + 1);
             vec![]
         });
         assert_eq!(calls.get(), 2);
         assert_eq!(rev4, rev3);
-        assert!(std::sync::Arc::ptr_eq(&refreshed, &third));
+        assert!(std::sync::Arc::ptr_eq(&refreshed, &synced));
+        sibling_seen_rev = rev4;
+        sibling_resolved = resolve_terminal_font(Some("Cascadia Code"), None, false, &synced);
+        assert_eq!(sibling_seen_rev, cache.current_rev());
+        assert!(!sibling_resolved.primary_missing);
     }
 
     #[test]

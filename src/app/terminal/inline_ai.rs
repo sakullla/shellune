@@ -19,7 +19,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, KeyDownEvent, MouseButton, SharedString, Window, div, px};
 use shellune_ai::InlineCommandRisk;
 
-use super::{GRID_MARGIN_LEFT, GRID_MARGIN_TOP, PaneRequest, TerminalPane, monospace_family};
+use super::{PaneRequest, TerminalPane, monospace_family};
 use crate::app::components::{self, Variant};
 use crate::app::copy::terminal_linkage_ux::{TerminalLinkageStrings, terminal_linkage_for};
 use crate::app::icons::Icon;
@@ -389,9 +389,9 @@ impl TerminalPane {
         let (frame_width, frame_height) = self.overlay_frame_size(metrics);
         let cell = self.cell.sanitized();
         let row = self.core.visible_cursor().map_or(0, |cursor| cursor.row);
-        let inset = f32::from(metrics.scale(spacing::TIGHT));
-        let left = f32::from(metrics.scale(GRID_MARGIN_LEFT));
-        let row_top = f32::from(metrics.scale(GRID_MARGIN_TOP)) + row as f32 * cell.height;
+        let inset = f32::from(metrics.space(spacing::TIGHT));
+        let (left, _right, top, _bottom) = self.grid_margins_px(metrics);
+        let row_top = top + row as f32 * cell.height;
         let hit = f32::from(metrics.hit_target());
         let estimate = match inline.phase {
             InlineAiPhase::Result(_) => hit * 5.0,

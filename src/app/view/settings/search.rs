@@ -34,8 +34,20 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
         .copied()
         .filter(|item| {
             let aliases = match (item, locale) {
+                (Item::UiDensity, Locale::Chinese) => {
+                    "密度 界面密度 紧凑 标准 宽松 自动 缩放 dpi 适配 布局"
+                }
+                (Item::UiDensity, Locale::English) => {
+                    "density interface density compact regular comfortable auto dpi adaptive layout"
+                }
                 (Item::TextSize | Item::FontSize, Locale::Chinese) => "字号 字体 字体大小",
                 (Item::TextSize | Item::FontSize, Locale::English) => "font size text size",
+                (Item::TerminalPadding, Locale::Chinese) => {
+                    "终端 内边距 边距 留白 紧凑 标准 宽松 网格"
+                }
+                (Item::TerminalPadding, Locale::English) => {
+                    "terminal padding margin spacing compact regular relaxed grid"
+                }
                 (Item::FontFamily, Locale::Chinese) => {
                     "字体 等宽 编程字体 本机字体 系统字体 nerd font cjk 回退"
                 }
@@ -309,10 +321,12 @@ impl ShelluneView {
             Item::Sync => self.settings_sync_url_focus(cx),
             Item::Theme => control(self, "settings.theme"),
             Item::Language => control(self, "settings.language"),
+            Item::UiDensity => control(self, "settings.density"),
             Item::TextSize => control(self, "settings.zoom"),
             Item::Motion => control(self, "settings.motion"),
             Item::OsIcons => control(self, "settings.os_icons"),
             Item::Scheme => control(self, "settings.scheme"),
+            Item::TerminalPadding => control(self, "settings.terminal.padding"),
             Item::FontFamily => self.terminal_font_picker.primary_trigger_focus.clone(),
             Item::FontLigatures => self.terminal_ligatures_focus.clone(),
             Item::FontSize => control(self, "settings.font.more"),
@@ -674,6 +688,87 @@ mod tests {
         assert!(matches(Locale::English, "docker").contains(&Item::Modules));
         assert!(matches(Locale::Chinese, "监控").contains(&Item::Modules));
         assert!(matches(Locale::Chinese, "容器").contains(&Item::Modules));
+        assert!(matches(Locale::English, "density").contains(&Item::UiDensity));
+        assert!(matches(Locale::Chinese, "密度").contains(&Item::UiDensity));
+        assert!(matches(Locale::English, "padding").contains(&Item::TerminalPadding));
+        assert!(matches(Locale::Chinese, "内边距").contains(&Item::TerminalPadding));
+    }
+
+    #[gpui::test]
+    async fn settings_search_finds_focuses_and_steps_density_and_terminal_padding(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::English);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Search "density" -> choose UiDensity -> focused on settings.density -> Right arrow steps Auto -> Compact.
+        click(cx, "settings.search.open");
+        cx.simulate_input("density");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("settings.search.result.ui-density")
+                .is_some()
+        );
+        click(cx, "settings.search.result.ui-density");
+        cx.update(|window, app| {
+            let v = view.read(app);
+            assert_eq!(v.settings_nav.current(), Item::UiDensity);
+            assert!(
+                v.settings_target_focus("settings.density")
+                    .unwrap()
+                    .is_focused(window)
+            );
+            assert_eq!(v.workspace.ui_density(), UiDensity::Auto);
+        });
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| view.read(app).workspace.ui_density()),
+            UiDensity::Compact
+        );
+
+        // Search "内边距" in Chinese -> choose TerminalPadding -> focused on settings.terminal.padding -> Right arrow steps Regular -> Relaxed.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::Chinese);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        click(cx, "settings.search.open");
+        cx.simulate_input("内边距");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("settings.search.result.terminal-padding")
+                .is_some()
+        );
+        click(cx, "settings.search.result.terminal-padding");
+        cx.update(|window, app| {
+            let v = view.read(app);
+            assert_eq!(v.settings_nav.current(), Item::TerminalPadding);
+            assert!(
+                v.settings_target_focus("settings.terminal.padding")
+                    .unwrap()
+                    .is_focused(window)
+            );
+            assert_eq!(
+                v.terminal_padding_for_test(),
+                terminal::TerminalPadding::Regular
+            );
+        });
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| view.read(app).terminal_padding_for_test()),
+            terminal::TerminalPadding::Relaxed
+        );
     }
 
     #[gpui::test]

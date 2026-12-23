@@ -392,10 +392,12 @@ pub(super) enum Category {
 pub(crate) enum Item {
     Theme,
     Language,
+    UiDensity,
     TextSize,
     Motion,
     OsIcons,
     Scheme,
+    TerminalPadding,
     FontFamily,
     FontSize,
     LineHeight,
@@ -437,15 +439,17 @@ pub(crate) enum Item {
 }
 
 /// The items of every category, in display order.
-const APPEARANCE: [Item; 5] = [
+const APPEARANCE: [Item; 6] = [
     Item::Theme,
     Item::Language,
+    Item::UiDensity,
     Item::TextSize,
     Item::Motion,
     Item::OsIcons,
 ];
-const TERMINAL: [Item; 12] = [
+const TERMINAL: [Item; 13] = [
     Item::Scheme,
+    Item::TerminalPadding,
     Item::FontSize,
     Item::FontFamily,
     Item::LineHeight,
@@ -610,10 +614,14 @@ impl Item {
     /// The category this item belongs to.
     pub(super) fn category(self) -> Category {
         match self {
-            Self::Theme | Self::Language | Self::TextSize | Self::Motion | Self::OsIcons => {
-                Category::Appearance
-            }
+            Self::Theme
+            | Self::Language
+            | Self::UiDensity
+            | Self::TextSize
+            | Self::Motion
+            | Self::OsIcons => Category::Appearance,
             Self::Scheme
+            | Self::TerminalPadding
             | Self::FontFamily
             | Self::FontSize
             | Self::LineHeight
@@ -669,10 +677,12 @@ impl Item {
         match self {
             Self::Theme => "theme",
             Self::Language => "language",
+            Self::UiDensity => "ui-density",
             Self::TextSize => "text-size",
             Self::Motion => "motion",
             Self::OsIcons => "os-icons",
             Self::Scheme => "scheme",
+            Self::TerminalPadding => "terminal-padding",
             Self::FontFamily => "font-family",
             Self::FontSize => "font-size",
             Self::LineHeight => "line-height",
@@ -715,10 +725,14 @@ impl Item {
         match self {
             Self::Theme => ux.settings_theme,
             Self::Language => ux.settings_language,
+            Self::UiDensity => copy::workbench_ux::workbench_ux_for(locale).density_label,
             Self::TextSize => ux.settings_text_size,
             Self::Motion => ux.settings_motion,
             Self::OsIcons => ux.settings_os_icons,
             Self::Scheme => ux.settings_scheme,
+            Self::TerminalPadding => {
+                copy::workbench_ux::workbench_ux_for(locale).terminal_padding_label
+            }
             Self::FontFamily => ux.settings_terminal_font,
             Self::FontSize => ux.settings_font_size,
             Self::LineHeight => ux.settings_line_height,
@@ -785,10 +799,14 @@ impl Item {
         match self {
             Self::Theme => ux.settings_theme_hint,
             Self::Language => ux.settings_language_hint,
+            Self::UiDensity => copy::workbench_ux::workbench_ux_for(locale).density_hint,
             Self::TextSize => ux.settings_text_size_hint,
             Self::Motion => ux.settings_motion_hint,
             Self::OsIcons => ux.settings_os_icons_hint,
             Self::Scheme => ux.settings_scheme_hint,
+            Self::TerminalPadding => {
+                copy::workbench_ux::workbench_ux_for(locale).terminal_padding_hint
+            }
             Self::FontFamily => ux.settings_terminal_font_hint,
             Self::FontSize => ux.settings_font_size_hint,
             Self::LineHeight => ux.settings_line_height_hint,
@@ -1054,7 +1072,7 @@ impl KeysVirtualState {
 /// Maps a Terminal settings item to its sub-block index (`1..=4`; `0` is the preview).
 fn terminal_block_for_item(item: Item) -> Option<usize> {
     match item {
-        Item::Scheme => Some(1),
+        Item::Scheme | Item::TerminalPadding => Some(1),
         Item::FontSize | Item::FontFamily | Item::LineHeight | Item::FontLigatures => Some(2),
         Item::Cursor | Item::Scrollback => Some(3),
         Item::Clipboard
@@ -1068,7 +1086,7 @@ fn terminal_block_for_item(item: Item) -> Option<usize> {
 
 /// Maps a settings target focus id to the Terminal sub-block that owns it.
 fn terminal_block_for_control_focus(id: &str) -> Option<usize> {
-    if id.starts_with("settings.scheme") {
+    if id.starts_with("settings.scheme") || id.starts_with("settings.terminal.padding") {
         Some(1)
     } else if id.starts_with("settings.font")
         || id.starts_with("settings.line_height")
@@ -2012,6 +2030,7 @@ impl ShelluneView {
             .items_center()
             .w_full()
             .min_w_0()
+            .pb(metrics.space(spacing::NARROW))
             .overflow_x_scroll()
             .gap(metrics.space(spacing::HALF))
             .debug_selector(|| "settings.picker.category".to_owned());
@@ -2212,62 +2231,36 @@ impl ShelluneView {
                 ux.settings_language_hint,
                 self.settings_language_control(cx),
             ),
-            Item::TextSize => {
-                let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .border_b_1()
-                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                            .child(self.settings_row(
-                                "ui-density",
-                                wb.density_label,
-                                wb.density_hint,
-                                self.settings_density_control(cx),
-                            )),
-                    )
-                    .child(self.settings_row(
-                        "text-size",
-                        label,
-                        ux.settings_text_size_hint,
-                        self.settings_zoom_control(cx),
-                    ))
-            }
+            Item::UiDensity => self.settings_row(
+                "ui-density",
+                label,
+                item.hint(self.workspace.locale()),
+                self.settings_density_control(cx),
+            ),
+            Item::TextSize => self.settings_row(
+                "text-size",
+                label,
+                ux.settings_text_size_hint,
+                self.settings_zoom_control(cx),
+            ),
             Item::Motion => self.settings_row(
                 "motion",
                 label,
                 ux.settings_motion_hint,
                 self.settings_motion_control(cx),
             ),
-            Item::Scheme => {
-                let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .border_b_1()
-                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                            .child(self.settings_stacked_row(
-                                "scheme",
-                                label,
-                                ux.settings_scheme_hint,
-                                self.settings_scheme_control(cx),
-                            )),
-                    )
-                    .child(self.settings_row(
-                        "terminal-padding",
-                        wb.terminal_padding_label,
-                        wb.terminal_padding_hint,
-                        self.settings_terminal_padding_control(cx),
-                    ))
-            }
+            Item::Scheme => self.settings_stacked_row(
+                "scheme",
+                label,
+                ux.settings_scheme_hint,
+                self.settings_scheme_control(cx),
+            ),
+            Item::TerminalPadding => self.settings_row(
+                "terminal-padding",
+                label,
+                item.hint(self.workspace.locale()),
+                self.settings_terminal_padding_control(cx),
+            ),
             Item::FontFamily => self.settings_stacked_row(
                 "font-family",
                 label,
@@ -3447,7 +3440,10 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let groups: [(&'static str, &[Item]); 4] = [
-            (ux.settings_terminal_group_appearance, &[Item::Scheme]),
+            (
+                ux.settings_terminal_group_appearance,
+                &[Item::Scheme, Item::TerminalPadding],
+            ),
             (
                 ux.settings_terminal_group_typography,
                 &[
