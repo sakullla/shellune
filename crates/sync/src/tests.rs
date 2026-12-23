@@ -4295,3 +4295,92 @@ fn sync_strips_device_local_mcp_client_secrets_from_cloud_and_preserves_them_loc
         "machine A must not receive machine B's device-local mcp_client_secrets"
     );
 }
+
+#[test]
+fn switching_to_separate_vault_passphrase_without_local_unseal_preserves_mcp_client_secrets() {
+    use shellune_core::ExternalMcpServerId;
+    use shellune_storage::{KeySource, PassphrasePurpose, VaultMcpClientSecretRecord};
+
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("sep-pass-mcp-fallback", Platform::Linux);
+    a.connect(&server);
+
+    let credential = CredentialId::new();
+    let mcp_server = ExternalMcpServerId::new();
+    let mut vault = VaultContent::new();
+    vault
+        .insert_credential(credential_named(credential, "Prod login", 1, VAULT_SECRET))
+        .expect("inserts credential");
+    let mut mcp_rec = VaultMcpClientSecretRecord::default();
+    mcp_rec.set_env("GITHUB_TOKEN", SecretString::new("ghp_local_rotate_keep"));
+    mcp_rec.set_header(
+        "Authorization",
+        SecretString::new("Bearer local-rotate-hdr"),
+    );
+    vault.set_mcp_client_secret(mcp_server, mcp_rec);
+
+    // Seal the existing local vault ONLY with WebDavPassword (no VaultLocalUnseal
+    // entry in the OS credential store).
+    VaultStore::at(&a.root)
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::WebDavPassword(SecretString::new(
+                DAV_PASSWORD,
+            ))],
+            cheap_kdf(),
+            &*a.secrets,
+        )
+        .expect("saved vault with WebDavPassword only");
+    assert!(
+        a.secrets
+            .load_app(AppSecret::VaultLocalUnseal)
+            .expect("store readable")
+            .is_none(),
+        "precondition: no VaultLocalUnseal exists yet"
+    );
+
+    // Switch to separate_vault_passphrase = true with a brand-new SyncPassphrase.
+    // save_local_vault must fall back to AppSecret::WebDavPassword (matching
+    // open_local_vault) to open the existing on-disk vault and preserve mcp_client_secrets.
+    let separate = SecretString::new("rotated-separate-sync-passphrase");
+    a.service
+        .set_passphrase(Some(&separate))
+        .expect("saved passphrase");
+    a.update_config(|config| config.separate_vault_passphrase = true);
+    expect_uploaded(a.service.sync());
+
+    // Cloud vault is wrapped with the new SyncPassphrase and holds no mcp_client_secrets.
+    let cloud_doc =
+        ShelluneData::from_json(&server.file(REMOTE_PATH).expect("uploaded")).expect("doc");
+    let cloud_vault = cloud_doc
+        .vault()
+        .expect("cloud carries vault")
+        .open(&KeySource::Passphrase {
+            purpose: PassphrasePurpose::SyncPassphrase,
+            value: separate.clone(),
+        })
+        .expect("cloud vault opens with separate passphrase");
+    assert!(cloud_vault.credential(credential).is_some());
+    assert!(
+        !cloud_vault.has_mcp_client_secret_records(),
+        "cloud vault must never carry device-local mcp_client_secrets"
+    );
+
+    // Local vault on disk is now re-wrapped with LocalMachine + SyncPassphrase and
+    // preserves the existing device-local mcp_client_secrets.
+    let local_after = VaultStore::at(&a.root)
+        .open(&UnsealSource::SyncPassphrase(separate), &*a.secrets)
+        .expect("local vault opens with separate passphrase");
+    let kept = local_after
+        .mcp_client_secret(mcp_server)
+        .expect("device-local mcp_client_secrets must be preserved across passphrase switch");
+    assert_eq!(
+        kept.env_value("GITHUB_TOKEN").map(SecretString::expose),
+        Some("ghp_local_rotate_keep")
+    );
+    assert_eq!(
+        kept.header_value("Authorization").map(SecretString::expose),
+        Some("Bearer local-rotate-hdr")
+    );
+}

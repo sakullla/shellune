@@ -1502,16 +1502,15 @@ impl SyncService {
             .ok_or(SyncError::PassphraseMissing)
     }
 
-    /// This machine's vault, opened with whichever of its secrets works: the
-    /// local one first, then the travelling ones. `Ok(None)` when there is no
-    /// vault file; a file no secret opens is an error, never an absence.
-    fn open_local_vault(&self) -> Result<Option<LocalVault>, SyncError> {
-        let store = VaultStore::at(self.data.root());
-        let Some(cipher) = store.read_cipher().map_err(SyncError::Vault)? else {
-            return Ok(None);
-        };
-        let vault_id = cipher.vault_id().to_owned();
+    /// Candidate unseal sources for opening this machine's local vault:
+    /// this machine's local secret first, any caller-supplied travelling
+    /// source, then any non-empty stored travelling secrets (`WebDavPassword`,
+    /// `SyncPassphrase`).
+    fn local_vault_open_candidates(&self, extra: Option<&UnsealSource>) -> Vec<UnsealSource> {
         let mut sources = vec![self.local_unseal_source()];
+        if let Some(extra) = extra {
+            sources.push(extra.clone());
+        }
         if let Ok(Some(password)) = self.secrets.load_app(AppSecret::WebDavPassword)
             && !password.expose().trim().is_empty()
         {
@@ -1522,19 +1521,43 @@ impl SyncService {
         {
             sources.push(UnsealSource::SyncPassphrase(passphrase));
         }
-        let mut opened = None;
+        sources
+    }
+
+    /// Opens `store` using the first working source from
+    /// [`Self::local_vault_open_candidates`]. Returns `Ok(None)` when the file
+    /// does not exist; any non-sealed error (or exhausting all candidates when
+    /// the file exists) is returned explicitly.
+    fn open_vault_with_candidates(
+        &self,
+        store: &VaultStore,
+        extra: Option<&UnsealSource>,
+    ) -> Result<Option<VaultContent>, SyncError> {
+        let sources = self.local_vault_open_candidates(extra);
         for source in &sources {
             match store.open(source, &*self.secrets) {
-                Ok(content) => {
-                    opened = Some(content);
-                    break;
-                }
+                Ok(content) => return Ok(Some(content)),
+                Err(VaultStoreError::Missing { .. }) => return Ok(None),
                 Err(VaultStoreError::Sealed | VaultStoreError::NoLocalSecret) => {}
                 // A failing system store is not a wrong secret; it is named.
                 Err(error) => return Err(SyncError::Vault(error)),
             }
         }
-        let content = opened.ok_or(SyncError::Vault(VaultStoreError::Sealed))?;
+        Err(SyncError::Vault(VaultStoreError::Sealed))
+    }
+
+    /// This machine's vault, opened with whichever of its secrets works: the
+    /// local one first, then the travelling ones. `Ok(None)` when there is no
+    /// vault file; a file no secret opens is an error, never an absence.
+    fn open_local_vault(&self) -> Result<Option<LocalVault>, SyncError> {
+        let store = VaultStore::at(self.data.root());
+        let Some(cipher) = store.read_cipher().map_err(SyncError::Vault)? else {
+            return Ok(None);
+        };
+        let vault_id = cipher.vault_id().to_owned();
+        let content = self
+            .open_vault_with_candidates(&store, None)?
+            .ok_or(SyncError::Vault(VaultStoreError::Sealed))?;
         Ok(Some(LocalVault {
             fingerprint: vault_fingerprint(&content),
             vault_id,
@@ -1835,26 +1858,13 @@ impl SyncService {
     ) -> Result<(), SyncError> {
         let store = VaultStore::at(self.data.root());
         let mut local_content = content.without_mcp_client_secrets();
-        if store.exists() {
-            let local_source = self.local_unseal_source();
-            let existing = match store.open(&local_source, &*self.secrets) {
-                Ok(existing) => Some(existing),
-                Err(VaultStoreError::Missing { .. }) => None,
-                Err(VaultStoreError::Sealed | VaultStoreError::NoLocalSecret) => {
-                    match store.open(unseal, &*self.secrets) {
-                        Ok(existing) => Some(existing),
-                        Err(VaultStoreError::Missing { .. }) => None,
-                        Err(error) => return Err(SyncError::Vault(error)),
-                    }
-                }
-                Err(error) => return Err(SyncError::Vault(error)),
-            };
-            if let Some(existing) = existing {
-                for (server_id, record) in existing.mcp_client_secret_records() {
-                    local_content
-                        .insert_mcp_client_secret(server_id, record.clone())
-                        .map_err(SyncError::Vault)?;
-                }
+        if store.exists()
+            && let Some(existing) = self.open_vault_with_candidates(&store, Some(unseal))?
+        {
+            for (server_id, record) in existing.mcp_client_secret_records() {
+                local_content
+                    .insert_mcp_client_secret(server_id, record.clone())
+                    .map_err(SyncError::Vault)?;
             }
         }
         store
