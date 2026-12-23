@@ -7,7 +7,7 @@
 
 use gpui::prelude::*;
 use gpui::{Context, Div, MouseButton, Pixels, Point, SharedString, Window, div, px};
-use shellune_core::{HostId, Session, SessionId, SessionKind, SessionState};
+use shellune_core::{HostId, Session, SessionId, SessionKind, SessionState, SplitAxis};
 
 use super::ShelluneView;
 use super::overlays::clamp_menu;
@@ -400,9 +400,9 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens the "more" menu of the terminal that has the keyboard, at the end of its
-    /// bar and with the first row marked, so everything in it is reached without a
-    /// pointer (R1, R9).
+    /// Opens the "more" menu of the terminal or remote desktop that has the keyboard, at
+    /// the end of its bar and with the first row marked, so everything in it is reached
+    /// without a pointer (R1, R9).
     pub(super) fn open_session_more_from_key(
         &mut self,
         window: &mut Window,
@@ -414,7 +414,17 @@ impl ShelluneView {
         let Some((id, position)) = window
             .focused(cx)
             .and_then(|focus| self.session_of_work_focus(&focus))
-            .and_then(|id| Some((id, self.pane_for(id)?.read(cx).menu_corner()?)))
+            .and_then(|id| {
+                if let Some(pane) = self.pane_for(id) {
+                    return Some((id, pane.read(cx).menu_corner()?));
+                }
+                // A remote desktop that fills the window has no bar and no menu.
+                self.desktop_for(id)?;
+                let corner = window.viewport_size();
+                self.desktop_fullscreen
+                    .is_none()
+                    .then_some((id, gpui::point(corner.width, corner.height)))
+            })
         else {
             return;
         };
@@ -494,6 +504,7 @@ impl ShelluneView {
         rows.extend(submenu(MoreSubmenu::Logs));
         rows.push(MoreRow::Action(MoreAction::Batch));
         rows.push(MoreRow::Divider);
+        rows.extend(submenu(MoreSubmenu::Split));
         rows.extend(submenu(MoreSubmenu::Transfers));
         rows.extend(submenu(MoreSubmenu::Display));
         if let Some(pane) = self.pane_for(id) {
@@ -543,6 +554,15 @@ impl ShelluneView {
                     (MoreAction::LogHistory, true),
                 ]
             }),
+            // A terminal splits from its right-click menu. A remote desktop has none, as
+            // the right button is the remote computer's.
+            MoreSubmenu::Split if self.desktop_for(id).is_some() => vec![
+                (MoreAction::Split(SplitAxis::LeftRight), true),
+                (MoreAction::Split(SplitAxis::TopBottom), true),
+                (MoreAction::SplitWith(SplitAxis::LeftRight), true),
+                (MoreAction::SplitWith(SplitAxis::TopBottom), true),
+            ],
+            MoreSubmenu::Split => Vec::new(),
             MoreSubmenu::Transfers => {
                 let mut items = vec![(MoreAction::Transfers, true)];
                 // The way to what a drop does without a pointer - the menu opens from
@@ -610,6 +630,26 @@ impl ShelluneView {
             MoreAction::LogStop => (ux.terminal_log_stop, "session.more.log_stop", Icon::Stop),
             MoreAction::LogHistory => (redesign.view_logs, "session.more.log_history", Icon::Clock),
             MoreAction::Batch => (ux.hosts_batch_open, "session.more.batch", Icon::Layers),
+            MoreAction::Split(SplitAxis::LeftRight) => (
+                strings.pane_split_right,
+                "session.more.split_right",
+                Icon::SplitRight,
+            ),
+            MoreAction::Split(SplitAxis::TopBottom) => (
+                strings.pane_split_down,
+                "session.more.split_down",
+                Icon::SplitDown,
+            ),
+            MoreAction::SplitWith(SplitAxis::LeftRight) => (
+                ux.host_connect_split_right,
+                "session.more.split_right_with",
+                Icon::SplitRight,
+            ),
+            MoreAction::SplitWith(SplitAxis::TopBottom) => (
+                ux.host_connect_split_down,
+                "session.more.split_down_with",
+                Icon::SplitDown,
+            ),
             MoreAction::Transfers => (
                 strings.nav_transfers,
                 "session.more.transfers",
@@ -652,6 +692,8 @@ impl ShelluneView {
             MoreAction::Bar(BarControl::Reconnect) => "session.reconnect",
             MoreAction::Bar(BarControl::Monitor) => "monitor.toggle_panel",
             MoreAction::CommandHistory => "history.open",
+            MoreAction::Split(SplitAxis::LeftRight) => "pane.split-right",
+            MoreAction::Split(SplitAxis::TopBottom) => "pane.split-down",
             MoreAction::Close => "tab.close",
             _ => return None,
         };
@@ -716,6 +758,8 @@ impl ShelluneView {
         let action = match selector {
             "session.more.command_history" => MoreAction::CommandHistory,
             "session.more.monitor" => MoreAction::Bar(BarControl::Monitor),
+            "session.more.split_right" => MoreAction::Split(SplitAxis::LeftRight),
+            "session.more.split_down" => MoreAction::Split(SplitAxis::TopBottom),
             "session.more.close" => MoreAction::Close,
             "session.reconnect" => MoreAction::Bar(BarControl::Reconnect),
             _ => return None,
@@ -736,6 +780,11 @@ impl ShelluneView {
                 Icon::Terminal,
             ),
             MoreSubmenu::Logs => (redesign.logs_submenu, "session.more.logs", Icon::File),
+            MoreSubmenu::Split => (
+                redesign.split_submenu,
+                "session.more.split",
+                Icon::SplitRight,
+            ),
             MoreSubmenu::Transfers => (
                 redesign.transfers_submenu,
                 "session.more.transfers_menu",
@@ -786,6 +835,8 @@ impl ShelluneView {
             MoreAction::LogStop => self.stop_session_log(id, cx),
             MoreAction::LogHistory => self.open_session_logs(Some(id), cx),
             MoreAction::Batch => self.open_batch_tool(cx),
+            MoreAction::Split(axis) => self.split_session_pane(id, axis, cx),
+            MoreAction::SplitWith(axis) => self.choose_split_of(id, axis, cx),
             MoreAction::Transfers => self.open_tool(super::shell::Tool::Transfers, cx),
             MoreAction::TrzszUpload => {
                 if let Some(pane) = self.pane_for(id).cloned() {
@@ -1125,6 +1176,7 @@ impl ShelluneView {
         let card: &'static str = match submenu {
             MoreSubmenu::Snippets => "session.more.snippets_menu.menu",
             MoreSubmenu::Logs => "session.more.logs.menu",
+            MoreSubmenu::Split => "session.more.split.menu",
             MoreSubmenu::Transfers => "session.more.transfers_menu.menu",
             MoreSubmenu::Display => "session.more.display.menu",
         };
@@ -1233,6 +1285,7 @@ impl ShelluneView {
         let wanted = match name {
             "snippets" => MoreSubmenu::Snippets,
             "logs" => MoreSubmenu::Logs,
+            "split" => MoreSubmenu::Split,
             "transfers" => MoreSubmenu::Transfers,
             "display" => MoreSubmenu::Display,
             _ => return None,
@@ -1336,6 +1389,8 @@ enum MoreSubmenu {
     Snippets,
     /// The session's log: start or stop, browse.
     Logs,
+    /// The ways to split the pane of a session without a terminal's right-click menu.
+    Split,
     /// File transfers and port forwards.
     Transfers,
     /// How the terminal draws its text.
@@ -1355,6 +1410,10 @@ enum MoreAction {
     LogStop,
     LogHistory,
     Batch,
+    /// Opens the same target beside the pane.
+    Split(SplitAxis),
+    /// Asks what opens beside the pane.
+    SplitWith(SplitAxis),
     Transfers,
     TrzszUpload,
     Forwards(HostId),

@@ -2950,6 +2950,21 @@ impl ShelluneView {
         true
     }
 
+    /// The rows of the menu of the tab known by session `id`, by selector, each with
+    /// whether it can run, for a test.
+    #[cfg(test)]
+    pub fn tab_menu_selectors_for_test(
+        &self,
+        id: SessionId,
+        cx: &App,
+    ) -> Vec<(&'static str, bool)> {
+        self.tab_menu_rows(TabMenuTarget::Session(id), cx)
+            .into_iter()
+            .flatten()
+            .map(|(action, enabled)| (self.tab_menu_visual(action).1, enabled))
+            .collect()
+    }
+
     /// The selector of the tab menu's row the keyboard is on, and the colour marked in
     /// the row of colours, for a test.
     #[cfg(test)]
@@ -4741,7 +4756,9 @@ fn dialog_list_height(window: &Window, metrics: Metrics) -> Pixels {
 
 /// One automated command in the history that has not finished yet (R2).
 pub(super) struct HistoryRun {
-    session: SessionId,
+    /// The terminal it was sent from. A reconnected session keeps its id while its new
+    /// terminal counts its runs from the start again.
+    pane: gpui::EntityId,
     run: u64,
     entry: shellune_storage::CommandHistoryEntry,
 }
@@ -5069,7 +5086,8 @@ impl ShelluneView {
 
     /// Records one completed command from a terminal pane into local `command-history.json` (R5).
     ///
-    /// `run` names an automated command that has only been submitted:
+    /// `run` names an automated command that has only been submitted, by its terminal
+    /// and its number there:
     /// [`Self::finish_pane_command_history`] fills in how it ended.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_pane_command_history(
@@ -5079,7 +5097,7 @@ impl ShelluneView {
         automated: bool,
         cwd: Option<String>,
         exit_code: Option<i32>,
-        run: Option<u64>,
+        run: Option<(gpui::EntityId, u64)>,
         cx: &mut Context<Self>,
     ) {
         if !self.command_history_enabled() {
@@ -5109,16 +5127,13 @@ impl ShelluneView {
             // no longer say how it ended.
             self.command_history_runs
                 .retain(|waiting| !waiting.entry.same_key(&entry));
-            if let Some(run) = run {
+            if let Some((pane, run)) = run {
                 const MAX_WAITING_RUNS: usize = 256;
                 if self.command_history_runs.len() >= MAX_WAITING_RUNS {
                     self.command_history_runs.remove(0);
                 }
-                self.command_history_runs.push(HistoryRun {
-                    session: session_id,
-                    run,
-                    entry,
-                });
+                self.command_history_runs
+                    .push(HistoryRun { pane, run, entry });
             }
             self.save_command_history_soon(cx);
             if self.command_history_modal.is_some() {
@@ -5131,7 +5146,7 @@ impl ShelluneView {
     /// counted again, and an entry deleted meanwhile stays deleted.
     pub(super) fn finish_pane_command_history(
         &mut self,
-        session_id: SessionId,
+        pane: gpui::EntityId,
         run: u64,
         exit_code: i32,
         cx: &mut Context<Self>,
@@ -5139,7 +5154,7 @@ impl ShelluneView {
         let Some(at) = self
             .command_history_runs
             .iter()
-            .position(|waiting| waiting.session == session_id && waiting.run == run)
+            .position(|waiting| waiting.pane == pane && waiting.run == run)
         else {
             return;
         };
@@ -5154,6 +5169,13 @@ impl ShelluneView {
                 cx.notify();
             }
         }
+    }
+
+    /// Forgets the unfinished automated commands of a terminal whose connection is over:
+    /// how they ended stays unknown (R2).
+    pub(super) fn forget_pane_command_runs(&mut self, pane: gpui::EntityId) {
+        self.command_history_runs
+            .retain(|waiting| waiting.pane != pane);
     }
 
     /// Takes in what another window of the app wrote since, so a change made here

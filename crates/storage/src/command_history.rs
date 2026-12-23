@@ -638,11 +638,14 @@ mod tests {
         assert_eq!(load(&mut store), None, "its own file");
 
         // Another window replaces it with a file of the same size and the same time.
+        // Only Unix can tell these apart, so elsewhere the size differs: two writes may
+        // fall within one tick of the file system's clock.
+        let other = if cfg!(unix) { "bbbb" } else { "bbbbb" };
         let written = std::fs::metadata(store.path())
             .and_then(|metadata| metadata.modified())
             .expect("time");
         CommandHistoryStore::at(&dir)
-            .save(&book("bbbb"))
+            .save(&book(other))
             .expect("saves");
         if cfg!(unix) {
             std::fs::File::options()
@@ -651,7 +654,7 @@ mod tests {
                 .and_then(|file| file.set_modified(written))
                 .expect("sets the time");
         }
-        assert_eq!(load(&mut store), Some(book("bbbb")));
+        assert_eq!(load(&mut store), Some(book(other)));
         assert_eq!(load(&mut store), None);
 
         // A file that cannot be read is reported every time, not once.

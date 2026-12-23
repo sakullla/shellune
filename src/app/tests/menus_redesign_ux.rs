@@ -468,6 +468,260 @@ async fn every_command_of_the_former_menus_has_one_new_place(cx: &mut TestAppCon
     }
 }
 
+/// The rows of the session menu's "Split" submenu.
+const DESKTOP_SPLITS: [&str; 4] = [
+    "session.more.split_right",
+    "session.more.split_down",
+    "session.more.split_right_with",
+    "session.more.split_down_with",
+];
+
+/// The right button of a remote desktop is the remote computer's, so the ways to split it
+/// are in the session's menu, whole at every size and reached from the keyboard. A
+/// terminal has them in its right-click menu only (ADR-1, R1, R9).
+#[gpui::test]
+async fn a_remote_desktop_splits_from_the_session_menu(cx: &mut TestAppContext) {
+    let vnc = shellune_core::ConnectionRecord::Vnc(
+        shellune_core::VncConfig::new("screen", "vnc.example.com").expect("a VNC record"),
+    );
+    for record in [desktop_record("desk"), vnc] {
+        let (view, cx) = remote_view(cx);
+        cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+        let (link, log) = ScriptedLink::new(live_desktop_events());
+        let id = mount_scripted_desktop(&view, cx, &record, link);
+        redraw(cx);
+        let panes = |cx: &mut VisualTestContext| {
+            cx.update(|_window, app| view.read(app).workspace().layout().leaves().len())
+        };
+        assert_eq!(panes(cx), 1);
+
+        for locale in [Locale::English, Locale::Chinese] {
+            speak(&view, cx, locale);
+            for window in [design_window(), narrow_window()] {
+                cx.simulate_resize(window);
+                for zoom in Zoom::ALL {
+                    let what = format!("{locale:?} {window:?} {zoom:?}");
+                    cx.update(|_window, app| {
+                        view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx));
+                    });
+                    cx.run_until_parked();
+                    redraw(cx);
+                    let viewport = cx.update(|window, _app| window.viewport_size());
+                    click(cx, "session.more");
+                    let menu = bounds_of(cx, "session.more.menu");
+                    assert_fits_inside(menu, viewport, &what);
+                    assert_inside_box(bounds_of(cx, "session.more.split"), menu, &what);
+                    click(cx, "session.more.split");
+                    redraw(cx);
+                    let card = bounds_of(cx, "session.more.split.menu");
+                    assert_fits_inside(card, viewport, &what);
+                    let label_size =
+                        cx.update(|_window, app| view.read(app).metrics_for_test().label_size());
+                    let words = cx.update(|_window, app| {
+                        view.read(app).session_more_labels_for_test(id, app)
+                    });
+                    let strings = locale.strings();
+                    let ux = copy::ux_for(locale);
+                    let labels = [
+                        strings.pane_split_right,
+                        strings.pane_split_down,
+                        ux.host_connect_split_right,
+                        ux.host_connect_split_down,
+                    ];
+                    for (item, label) in DESKTOP_SPLITS.into_iter().zip(labels) {
+                        let row = bounds_of(cx, item);
+                        assert_inside_box(row, card, item);
+                        assert!(
+                            row.top() >= card.top() && row.bottom() <= card.bottom() + px(0.5),
+                            "{what}: {item} is on screen"
+                        );
+                        assert!(
+                            row.size.width >= label_size * 0.6 * label.chars().count() as f32,
+                            "{what}: {label:?} is cut in {row:?}"
+                        );
+                        assert_eq!(words.iter().filter(|word| **word == label).count(), 1);
+                    }
+                    press_key(cx, "escape");
+                    press_key(cx, "escape");
+                    assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
+                }
+            }
+        }
+
+        // From the keyboard, with the desktop holding it: "choose, below" asks what opens
+        // under this pane, and "split right" puts a waiting pane of its target beside it.
+        let (more_chord, ..) = interface_keys();
+        let keys_sent = |log: &Arc<std::sync::Mutex<crate::app::desktop::scripted::Log>>| {
+            let log = log.lock().expect("the log");
+            log.inputs
+                .iter()
+                .filter(|input| matches!(input, DesktopInput::Key { .. }))
+                .count()
+        };
+        let sent = keys_sent(&log);
+        for choose in [true, false] {
+            cx.update(|window, app| {
+                let focus = view.read(app).desktop_of(id).expect("the desktop").clone();
+                window.focus(focus.read(app).focus_handle());
+            });
+            cx.run_until_parked();
+            press_key(cx, more_chord);
+            redraw(cx);
+            let viewport = cx.update(|window, _app| window.viewport_size());
+            assert_fits_inside(
+                bounds_of(cx, "session.more.menu"),
+                viewport,
+                "the menu opened by its key",
+            );
+            walk_to_submenu(&view, cx, "split");
+            press_key(cx, "right");
+            assert!(
+                cx.debug_bounds("session.more.split_right.selected")
+                    .is_some()
+            );
+            if choose {
+                press_key(cx, "end");
+                press_key(cx, "enter");
+                assert_eq!(armed(&view, cx), Some(SplitAxis::TopBottom));
+                assert!(cx.update(|_window, app| view.read(app).shell_menu_open()));
+                press_key(cx, "escape");
+                assert_eq!(panes(cx), 1);
+            } else {
+                press_key(cx, "enter");
+                assert_eq!(panes(cx), 2, "a waiting pane beside the desktop");
+            }
+            assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
+        }
+        assert_eq!(
+            keys_sent(&log),
+            sent,
+            "no key of the menu went to the desktop"
+        );
+        close_test_windows(cx);
+    }
+}
+
+/// What the former menus of a remote desktop, a serial line, an SSH and a local terminal
+/// offered is in the session's, the terminal's or the tab's menu of the same session, and
+/// only a remote desktop has "Split" in the session's (ADR-1, R1).
+#[gpui::test]
+async fn every_kind_of_session_keeps_the_commands_of_its_former_menus(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let ssh = live_remote(cx, &view);
+    let local = cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"$ ", Some(window), cx)
+        })
+    });
+    let (link, _device, _peer) = scripted_serial();
+    let serial = mount_scripted_serial(&view, cx, "bench", "COM3", false, link);
+    let (link, _log) = ScriptedLink::new(live_desktop_events());
+    let desktop = mount_scripted_desktop(&view, cx, &desktop_record("desk"), link);
+    redraw(cx);
+
+    let locale = Locale::English;
+    let (strings, ux) = (locale.strings(), copy::ux_for(locale));
+    let redesign = menus_redesign_ux_for(locale);
+    let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
+    let splits = [
+        strings.pane_split_right,
+        strings.pane_split_down,
+        ux.host_connect_split_right,
+        ux.host_connect_split_down,
+    ];
+    // Every session's; then a terminal's, in the session's menu.
+    let shared = [
+        redesign.manage_snippets,
+        ux.hosts_batch_open,
+        strings.nav_transfers,
+        ux.session_global_forwards,
+        strings.session_close,
+    ];
+    let of_terminals = [
+        redesign.insert_snippet,
+        redesign.snippet_bar,
+        ops.history_open_menu,
+        ux.terminal_log_start,
+        redesign.view_logs,
+        copy::inband_for(locale).menu_upload,
+        strings.terminal_mode_blocks,
+        ops.highlights_menu_entry,
+    ];
+    let of_context = [strings.terminal_copy, ux.terminal_clear_scrollback];
+    for (id, what) in [
+        (ssh, "SSH"),
+        (local, "local"),
+        (serial, "serial"),
+        (desktop, "desktop"),
+    ] {
+        show_remote_terminal(cx, &view, id);
+        redraw(cx);
+        let more = cx.update(|_window, app| view.read(app).session_more_labels_for_test(id, app));
+        let pane = cx.update(|_window, app| view.read(app).pane_of(id).cloned());
+        let context = pane.as_ref().map_or_else(Vec::new, |pane| {
+            cx.update(|_window, app| {
+                pane.update(app, |pane, cx| pane.context_menu_labels_for_test(cx))
+            })
+        });
+        assert_eq!(pane.is_none(), what == "desktop");
+        for label in shared {
+            assert!(more.contains(&label), "{what}: {label:?} in {more:?}");
+        }
+        for label in of_terminals {
+            assert_eq!(more.contains(&label), pane.is_some(), "{what}: {label:?}");
+        }
+        for label in of_context {
+            assert_eq!(
+                context.contains(&label),
+                pane.is_some(),
+                "{what}: {label:?}"
+            );
+        }
+        assert_eq!(more.contains(&redesign.host_forwards), what == "SSH");
+        for label in splits.into_iter().chain([redesign.split_submenu]) {
+            assert_eq!(more.contains(&label), pane.is_none(), "{what}: {label:?}");
+            assert_eq!(
+                context.contains(&label),
+                pane.is_some(),
+                "{what}: {label:?}"
+            );
+        }
+        let monitored =
+            cx.update(|_window, app| view.read(app).session_bar_has_monitor_for_test(id, app));
+        assert_eq!(monitored, matches!(what, "SSH" | "local"), "{what}");
+
+        // The tab's own commands, in the tab's menu.
+        let index = cx
+            .update(|_window, app| view.read(app).open_tabs())
+            .iter()
+            .position(|tab| *tab == id)
+            .expect("its tab");
+        let tab = cx.update(|_window, app| view.read(app).tab_menu_selectors_for_test(id, app));
+        for selector in [
+            "tab.menu.duplicate",
+            "tab.menu.rename",
+            "tab.menu.accents",
+            "tab.menu.close",
+            "tab.menu.close_others",
+            "tab.menu.close_right",
+        ] {
+            let last = index == 3 && selector == "tab.menu.close_right";
+            assert!(tab.contains(&(selector, !last)), "{what}: {selector}");
+        }
+        // Split, its pane can leave the tab again.
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.split_active_for_test(SplitAxis::LeftRight, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        if what != "local" {
+            let tab = cx.update(|_window, app| view.read(app).tab_menu_selectors_for_test(id, app));
+            assert!(tab.contains(&("tab.menu.detach_pane", true)), "{what}");
+        }
+    }
+}
+
 /// The session's menu and its submenus stay whole or scroll inside the window at every
 /// size, text size and language, and hold no command of another menu (ADR-1, R1).
 #[gpui::test]

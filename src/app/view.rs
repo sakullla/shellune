@@ -8783,6 +8783,8 @@ impl ShelluneView {
         let Some(tag) = self.workspace.session(session).map(Session::tag) else {
             return;
         };
+        // The terminal stays, but what was sent over the old line ends unseen (R2).
+        self.forget_pane_command_runs(pane.entity_id());
         // Release the existing exclusive serial port handle BEFORE spawning open_for (R11).
         pane.update(cx, |pane, cx| {
             let _ = pane.release_serial(cx);
@@ -9228,11 +9230,12 @@ impl ShelluneView {
                 exit_code,
                 run,
             } => {
+                let run = run.map(|run| (pane.entity_id(), run));
                 self.record_pane_command_history(id, command, automated, cwd, exit_code, run, cx);
                 return;
             }
             terminal::PaneRequest::FinishCommandHistory { run, exit_code } => {
-                self.finish_pane_command_history(id, run, exit_code, cx);
+                self.finish_pane_command_history(pane.entity_id(), run, exit_code, cx);
                 return;
             }
             terminal::PaneRequest::HighlightSelection(text) => {
@@ -9378,6 +9381,7 @@ impl ShelluneView {
         match &open.content {
             PaneContent::Terminal(pane) => {
                 let pane = pane.clone();
+                self.forget_pane_command_runs(pane.entity_id());
                 // A log is closed first and its last write is checked, so a failure
                 // that only showed at the end is still reported (R3).
                 let log = pane.update(cx, |pane, cx| pane.stop_log(cx));

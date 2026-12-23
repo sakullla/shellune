@@ -2091,6 +2091,201 @@ fn an_automated_command_gets_its_result_when_its_block_ends(app_cx: &mut TestApp
     assert_eq!(newest.exit_code, Some(0));
 }
 
+/// The exit code each command of the history shows, by its text.
+fn results(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Vec<(String, Option<i32>)> {
+    let mut results: Vec<_> = history(cx, view)
+        .into_iter()
+        .map(|entry| (entry.command, entry.exit_code))
+        .collect();
+    results.sort();
+    results
+}
+
+/// The terminal of `id` before a reconnect, for output that arrives late.
+fn terminal_of(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+) -> Entity<TerminalPane> {
+    cx.update(|_w, app| view.read(app).pane_for_test(id).unwrap().clone())
+}
+
+/// The old terminal still reads how its command ended.
+fn feed_late(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>, output: &str) {
+    cx.update(|_w, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(output.as_bytes(), cx)
+        });
+    });
+    cx.run_until_parked();
+}
+
+/// A command cut off by a lost SSH connection stays unknown: neither the first command of
+/// the next connection nor the old terminal fills in its result (R2).
+#[gpui::test]
+fn a_reconnected_ssh_session_leaves_the_lost_command_unknown(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t8-history-ssh");
+    let (view, cx, id, remember) =
+        connected_remote_tab(app_cx, &dir, X11Forwarding::Off, Vec::new());
+    submit_reviewed(cx, &view, id, "sleep 100");
+    let old = terminal_of(cx, &view, id);
+    lose_remote_session(&view, cx, id);
+    remember();
+    cx.update(|_w, app| view.update(app, |view, cx| view.reconnect_session(id, cx)));
+    cx.run_until_parked();
+    accept_attempt(&view, cx, id);
+    assert_ne!(terminal_of(cx, &view, id), old, "a new terminal");
+
+    submit_reviewed(cx, &view, id, "make broken");
+    feed_late(cx, &old, &finished_block("sleep 100", ";0"));
+    let unknown = [
+        ("make broken".to_owned(), None),
+        ("sleep 100".to_owned(), None),
+    ];
+    assert_eq!(results(cx, &view), unknown);
+    feed(cx, &view, id, &finished_block("make broken", ";2"));
+    let expected = [
+        ("make broken".to_owned(), Some(2)),
+        ("sleep 100".to_owned(), None),
+    ];
+    assert_eq!(results(cx, &view), expected);
+    let saved = CommandHistoryStore::at(dir.path()).load().expect("loads");
+    assert_eq!(saved.entries(), history(cx, &view));
+}
+
+/// The same for a local shell that ended and is started again in its tab (R2).
+#[gpui::test]
+fn a_restarted_local_shell_leaves_the_lost_command_unknown(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t8-history-local");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::LocalShells);
+    // The restart really starts it: a program that is on every machine of its kind, and
+    // that says nothing about commands.
+    let program = if cfg!(windows) { "cmd.exe" } else { "/bin/cat" };
+    let id = cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            let shell = LocalShell::new("Test shell", program);
+            view.attach_local_shell_for_test(shell, b"", Some(window), cx)
+        })
+    });
+    cx.run_until_parked();
+    submit_reviewed(cx, &view, id, "sleep 100");
+    let old = terminal_of(cx, &view, id);
+    lose_remote_session(&view, cx, id);
+    cx.update(|_w, app| view.update(app, |view, cx| view.reconnect_session(id, cx)));
+    cx.run_until_parked();
+    let new = terminal_of(cx, &view, id);
+    assert_ne!(new, old, "a new terminal");
+
+    // The new terminal's own first command, as it asks the window to record it.
+    let ask = |cx: &mut VisualTestContext, request: crate::app::terminal::PaneRequest| {
+        cx.update(|_w, app| new.update(app, |_pane, cx| cx.emit(request)));
+        cx.run_until_parked();
+    };
+    ask(
+        cx,
+        crate::app::terminal::PaneRequest::RecordCommandHistory {
+            command: "make broken".to_owned(),
+            automated: true,
+            cwd: None,
+            exit_code: None,
+            run: Some(1),
+        },
+    );
+    feed_late(cx, &old, &finished_block("sleep 100", ";0"));
+    let unknown = [
+        ("make broken".to_owned(), None),
+        ("sleep 100".to_owned(), None),
+    ];
+    assert_eq!(results(cx, &view), unknown);
+    ask(
+        cx,
+        crate::app::terminal::PaneRequest::FinishCommandHistory {
+            run: 1,
+            exit_code: 2,
+        },
+    );
+    let expected = [
+        ("make broken".to_owned(), Some(2)),
+        ("sleep 100".to_owned(), None),
+    ];
+    assert_eq!(results(cx, &view), expected);
+    cx.update(|_w, app| view.update(app, |view, cx| view.close_session(id, cx)));
+    cx.run_until_parked();
+}
+
+/// Closing a terminal ends the wait for its commands, and only its own (R2).
+#[gpui::test]
+fn a_closed_terminal_leaves_its_commands_unknown(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t8-history-closed");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::LocalShells);
+    let [closed, kept] = [(); 2].map(|()| {
+        let id = cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.attach_local_session_for_test(b"", Some(window), cx)
+            })
+        });
+        cx.run_until_parked();
+        id
+    });
+    submit_reviewed(cx, &view, closed, "sleep 100");
+    submit_reviewed(cx, &view, kept, "make broken");
+    let old = terminal_of(cx, &view, closed);
+    cx.update(|_w, app| view.update(app, |view, cx| view.close_session(closed, cx)));
+    cx.run_until_parked();
+
+    feed_late(cx, &old, &finished_block("sleep 100", ";0"));
+    feed(cx, &view, kept, &finished_block("make broken", ";2"));
+    let expected = [
+        ("make broken".to_owned(), Some(2)),
+        ("sleep 100".to_owned(), None),
+    ];
+    assert_eq!(results(cx, &view), expected);
+}
+
+/// A serial line opened again keeps its terminal; what was sent over the old one stays
+/// unknown all the same (R2).
+#[gpui::test]
+fn a_reopened_serial_line_leaves_the_lost_command_unknown(app_cx: &mut TestAppContext) {
+    let dir = TempDir::new("t8-history-serial");
+    let record = serial_record("bench", "COM3");
+    let mut book = HostBook::new();
+    book.insert_connection(record.clone()).expect("saved");
+    dir.store().save(&book).expect("the book saves");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
+    let (link, _device, _peer) = scripted_serial();
+    let id = cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.attach_scripted_serial_for_test(&record, link, "COM3", "115200 8N1", false, cx)
+        })
+    });
+    cx.run_until_parked();
+    submit_reviewed(cx, &view, id, "sleep 100");
+    let pane = terminal_of(cx, &view, id);
+    let (link, _device, _peer) = scripted_serial();
+    cx.update(|_w, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test("COM3", link);
+            view.switch_serial_baud_for_test(id, 9600, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(terminal_of(cx, &view, id), pane, "the same terminal");
+    assert_eq!(session_state(cx, &view, id), Some(SessionState::Connected));
+
+    feed(cx, &view, id, &finished_block("sleep 100", ";0"));
+    assert_eq!(results(cx, &view), [("sleep 100".to_owned(), None)]);
+    submit_reviewed(cx, &view, id, "make broken");
+    feed(cx, &view, id, &finished_block("make broken", ";2"));
+    let expected = [
+        ("make broken".to_owned(), Some(2)),
+        ("sleep 100".to_owned(), None),
+    ];
+    assert_eq!(results(cx, &view), expected);
+}
+
 /// Marks, the two switches, the chosen row's details and a row that keeps its layout
 /// (R2), in both languages and at the smallest window.
 #[gpui::test]
