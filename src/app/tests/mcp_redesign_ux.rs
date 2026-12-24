@@ -423,6 +423,44 @@ fn the_approval_card_is_neutral_hides_the_reason_and_rejects_from_its_menu(
         cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
         0
     );
+
+    // Minimizing a review returns focus to the terminal without accidentally approving on Enter,
+    // and F6 restores keyboard focus onto the approval card's Reject control (R3).
+    let (fourth, mut fourth_call) = mcp_injected_approval(exec("pwd"), 120);
+    cx.update(|window, app| {
+        let handle = view
+            .read(app)
+            .pane_for_test(session)
+            .unwrap()
+            .read(app)
+            .focus_handle()
+            .clone();
+        window.focus(&handle);
+        view.update(app, |v, cx| v.mcp_push_approval_for_test(fourth, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "mcp.approval.toggle");
+    assert!(cx.update(|_, app| view.read(app).mcp_review_minimized_for_test()));
+    assert!(cx.debug_bounds("mcp.approval.countdown").is_some());
+    assert!(cx.update(|window, app| {
+        view.read(app)
+            .pane_for_test(session)
+            .unwrap()
+            .read(app)
+            .focus_handle()
+            .is_focused(window)
+    }));
+    cx.simulate_keystrokes("x enter");
+    assert!(mcp_injected_decision(&mut fourth_call).is_none());
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalDeny));
+    assert!(mcp_injected_decision(&mut fourth_call).is_none());
+    click(cx, "mcp.approval.deny");
+    assert!(matches!(
+        mcp_injected_decision(&mut fourth_call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
 }
 
 #[gpui::test]

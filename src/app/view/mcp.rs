@@ -10189,6 +10189,13 @@ impl ShelluneView {
         self.mcp.token_revealed
     }
 
+    /// Whether the displayed approval is minimized.
+    #[cfg(test)]
+    pub(crate) fn mcp_review_minimized_for_test(&self) -> bool {
+        self.mcp.approval_minimized.is_some()
+            && self.mcp.approval_minimized == self.mcp.displayed_approval_id()
+    }
+
     #[cfg(test)]
     pub(crate) fn mcp_displayed_approval_id_for_test(&self) -> Option<Uuid> {
         self.mcp.displayed_approval_id()

@@ -22253,6 +22253,52 @@ async fn a_desktop_connection_binds_a_vault_password_and_dials_with_it(cx: &mut 
         None,
         "saving the cleared form unbinds the record"
     );
+
+    // Fail-closed guard: a desktop connection naming an unreachable vault CredentialId
+    // refuses to dial with an empty password and reports the vault error directly (R1).
+    let starts_before = cx.update(|_window, app| view.read(app).desktop_start_count_for_test());
+    let mut missing_rdp =
+        shellune_core::RdpConfig::new("office-missing", "127.0.0.1", Some("desk"))
+            .expect("a valid record");
+    missing_rdp.set_port(1).expect("a closed port");
+    missing_rdp.set_credential_id(Some(shellune_core::CredentialId::new()));
+    let missing_id = missing_rdp.id();
+    let mut updated_book = cx.update(|_window, app| view.read(app).book().clone());
+    updated_book
+        .insert_connection(shellune_core::ConnectionRecord::Rdp(missing_rdp))
+        .expect("insert missing-credential RDP");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.adopt_hosts_for_test(updated_book, cx);
+            view.connect_saved_connection(missing_id, cx);
+        });
+    });
+    cx.run_until_parked();
+    let refused_session = cx
+        .update(|_window, app| view.read(app).open_tabs().last().copied())
+        .expect("the refused attempt was recorded");
+    let refused_state = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .session(refused_session)
+            .map(|session| session.state().clone())
+    });
+    match refused_state {
+        Some(shellune_core::SessionState::Failed(
+            shellune_core::SessionFailure::ReconnectUnavailable { reason },
+        )) => {
+            assert!(
+                reason.contains("vault cannot hand this password over"),
+                "the refusal names the vault, not the server: {reason}"
+            );
+        }
+        other => panic!("the start was refused where the user can read it: {other:?}"),
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).desktop_start_count_for_test()),
+        starts_before,
+        "nothing was dialled with a password the record never chose"
+    );
 }
 
 /// A shared password reaches every desktop connection that names it, and an
@@ -44833,6 +44879,22 @@ async fn broadcast_skips_disconnected_members_and_closes_cleanly(cx: &mut TestAp
             lost,
             "and nothing waits to be sent later"
         );
+
+        // Moving a broadcasting tab out of the window ends its group and unmarks all panes (R1).
+        let tab = cx
+            .update(|_window, app| view.read(app).workspace().layout().active_tab_id())
+            .expect("a tab");
+        let detached =
+            cx.update(|_window, app| view.update(app, |view, cx| view.detach_tab(tab, cx)));
+        assert!(detached.is_some(), "the tab can leave");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).broadcast_group_count_for_test()),
+            0
+        );
+        for pane in &panes {
+            assert!(!broadcasting(cx, pane), "the moved panes are unmarked");
+        }
+        drop(detached);
     }
     close_test_windows(cx);
     // --- the_broadcast_count_leaves_out_skipped_members ---

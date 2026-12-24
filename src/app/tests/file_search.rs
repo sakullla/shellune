@@ -633,14 +633,84 @@ async fn bookmarks_manage_and_navigate_only_on_explicit_open(cx: &mut TestAppCon
     press_key(cx, "enter");
     let request = requested(&remote, "/home/deploy");
     assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home"));
-    remote.reply(request, "/home/deploy", &[("docs", Directory)]);
+    remote.reply(
+        request,
+        "/home/deploy",
+        &[("docs", Directory), ("notes.txt", File)],
+    );
     pump_files(cx, &view);
     assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
     click(cx, "files.bookmarks");
     click(cx, "bookmarks.remove");
+    click(cx, "bookmarks.close");
     assert!(Bookmark::load(&dir.path(), &location).unwrap().is_empty());
     assert_eq!(remote.requests().len(), 3);
     assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
+
+    // Opening a rename or delete confirmation cancels any in-flight bookmark listing so a late
+    // response for a same-named folder cannot hijack the operation target.
+    for (idx, deleting) in [false, true].into_iter().enumerate() {
+        if idx == 0 {
+            fixture_bookmark(cx, &view, &dir);
+        } else {
+            click(cx, "files.bookmarks");
+            click(cx, "bookmarks.open");
+        }
+        let old = requested(&remote, "/other");
+        if deleting {
+            click(cx, "files.delete.1");
+            remote.reply(old, "/other", &[("new.txt", Directory)]);
+        } else {
+            click(cx, "files.rename.1");
+            clear_field(cx, "files.question.input", "notes.txt".len());
+            type_into(cx, "files.question.input", "new.txt");
+            remote.reply(old, "/other", &[("notes.txt", Directory)]);
+        }
+        pump_files(cx, &view);
+        assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
+        click(cx, "files.question.confirm");
+        match remote.requests().last().unwrap() {
+            BrowseRequest::Rename {
+                request: op,
+                from,
+                to,
+            } if !deleting => {
+                assert_eq!(from, "/home/deploy/notes.txt");
+                assert_eq!(to, "/home/deploy/new.txt");
+                remote.changed(
+                    *op,
+                    shellune_core::MutationOutcome::new(
+                        shellune_core::MutationAction::Rename {
+                            from: "/home/deploy/notes.txt".into(),
+                            to: "/home/deploy/new.txt".into(),
+                        },
+                        vec![shellune_core::MutationStep::done(
+                            "/home/deploy/new.txt",
+                            None,
+                        )],
+                    ),
+                );
+                pump_files(cx, &view);
+                let refresh = requested(&remote, "/home/deploy");
+                remote.reply(
+                    refresh,
+                    "/home/deploy",
+                    &[("docs", Directory), ("new.txt", File)],
+                );
+                pump_files(cx, &view);
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_secs(10));
+                cx.run_until_parked();
+                redraw(cx);
+            }
+            BrowseRequest::Delete {
+                path, kind: File, ..
+            } if deleting => {
+                assert_eq!(path, "/home/deploy/new.txt");
+            }
+            request => panic!("unexpected operation {request:?}"),
+        }
+    }
 }
 
 #[gpui::test]
