@@ -102,10 +102,8 @@ impl TerminalPane {
         } else {
             self.refresh_search(true);
         }
-        self.search_focused = true;
         self.blocks_focused = false;
-        self.search_part = SearchPart::Query;
-        window.focus(&self.focus);
+        self.focus_search_query(window, cx);
         cx.notify();
     }
 
@@ -314,12 +312,11 @@ impl TerminalPane {
                     target.search_scroll = target.core.parked_viewport();
                 }
                 target.search_open = true;
-                target.search_focused = true;
                 target.blocks_focused = false;
-                target.search_part = SearchPart::Query;
                 target.search_query = query;
                 target.search_cursor = target.search_query.len();
                 target.search_selection = None;
+                target.sync_to_search_field(cx);
                 target.search_options = options;
                 target.search_mark = Some(SearchMark::Window {
                     anchor: target.core.anchor_search(position.line, position.column),
@@ -328,7 +325,7 @@ impl TerminalPane {
                 target.search_evicted = false;
                 target.refresh_search(false);
                 target.reveal_current();
-                window.focus(&target.focus);
+                target.focus_search_query(window, cx);
                 cx.notify();
             });
         });

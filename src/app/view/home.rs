@@ -54,12 +54,6 @@ pub(crate) const SIDEBAR_WIDTH: f32 = 220.0;
 /// How wide the sidebar is when it is folded to its icons, before zoom.
 pub(crate) const SIDEBAR_FOLDED_WIDTH: f32 = 56.0;
 
-/// The window width below which the sidebar starts folded.
-///
-/// Narrower than this the words would take more room than the hosts they navigate; the
-/// icons reach the same places with one press, and the fold button opens the words again.
-const SIDEBAR_FOLD_BELOW: f32 = 900.0;
-
 /// How many groups the sidebar needs before it offers to filter them.
 const GROUP_LOCATOR_FROM: usize = 8;
 
@@ -109,6 +103,13 @@ const MENU_MIN_HEIGHT: f32 = 120.0;
 /// The width of the filter panel: the five protocols on one line at the default text
 /// size.
 const FILTER_PANEL_WIDTH: f32 = 380.0;
+
+/// Wide-screen breakpoint above which Home expands its horizontal content cap (R1).
+const HOME_WIDE_VIEWPORT: f32 = 1600.0;
+/// Expanded content cap for Home list layout on wide screens (R1).
+const CONTENT_WIDE_MAX_WIDTH: f32 = 1480.0;
+/// Expanded content cap for Home grid layout on wide screens (R1).
+const GRID_CONTENT_WIDE_MAX_WIDTH: f32 = 1680.0;
 
 /// The widest the toolbar and the list become. Past it a wide window centres them
 /// instead of pulling a row's name, facts and actions apart across the screen.
@@ -928,40 +929,30 @@ impl ShelluneView {
     // The places, the search and the menus
     // -----------------------------------------------------------------------
 
-    /// Whether the sidebar is folded to its icons: what the user chose last, or, until
-    /// they chose, whether the window is narrow.
+    /// Whether the unified left sidebar is folded to its icon rail or hidden (R2).
     #[must_use]
     pub fn home_sidebar_folded(&self) -> bool {
-        self.home_sidebar_fold
-            .unwrap_or_else(|| self.viewport_width < self.metrics().scale(SIDEBAR_FOLD_BELOW))
+        self.workbench_left_effective_mode() != crate::app::workbench::WorkbenchLeftMode::Expanded
     }
 
     /// The widest the page's column is drawn: the grid of cards takes a wider one than
-    /// a list of rows, whose name, facts and actions are not pulled apart across a
-    /// wide screen.
+    /// a list of rows, and wide viewports (`>= 1600px`) expand cleanly instead of wasting
+    /// horizontal gutters (R1).
     fn content_max_width(&self) -> f32 {
-        if self.host_layout == HostLayout::Grid {
-            GRID_CONTENT_MAX_WIDTH
-        } else {
-            CONTENT_MAX_WIDTH
+        let wide = self.viewport_width >= self.metrics().scale(HOME_WIDE_VIEWPORT);
+        match (self.host_layout, wide) {
+            (HostLayout::Grid, true) => GRID_CONTENT_WIDE_MAX_WIDTH,
+            (HostLayout::Grid, false) => GRID_CONTENT_MAX_WIDTH,
+            (HostLayout::List, true) => CONTENT_WIDE_MAX_WIDTH,
+            (HostLayout::List, false) => CONTENT_MAX_WIDTH,
         }
     }
 
-    /// The space remaining for the records after navigation and page margins.
+    /// The space remaining for the records after the single unified left sidebar and page margins (R2).
     fn home_records_width(&self) -> Pixels {
         let metrics = self.metrics();
-        let sidebar = if self.home_sidebar_folded() {
-            SIDEBAR_FOLDED_WIDTH
-        } else {
-            SIDEBAR_WIDTH
-        };
-        let rail = if self.shows_activity_rail() {
-            components::ACTIVITY_RAIL_WIDTH
-        } else {
-            0.0
-        };
-        (self.viewport_width - metrics.scale(sidebar + rail))
-            .min(metrics.scale(self.content_max_width()))
+        let left_width = self.workbench_left_inline_width();
+        (self.viewport_width - left_width).min(metrics.scale(self.content_max_width()))
             - metrics.scale(spacing::WIDE * 2.0)
     }
 
@@ -1007,11 +998,9 @@ impl ShelluneView {
         }
     }
 
-    /// Folds the sidebar to its icons, or opens its words again, and persists the choice.
+    /// Folds the unified left sidebar to its icons, or opens its words again, and persists the choice (R2).
     pub(super) fn toggle_home_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.home_sidebar_fold = Some(!self.home_sidebar_folded());
-        self.persist_preferences();
-        cx.notify();
+        self.toggle_workbench_left(cx);
     }
 
     /// Formats a secondary-modifier shortcut (`Cmd+<key>` on macOS, `Ctrl+<key>` elsewhere)
@@ -1318,14 +1307,9 @@ impl ShelluneView {
         } else {
             self.home_main(&list, window, cx)
         };
-        // Behind the fading start the sidebar arrives first and the list just after it
-        // (R3); at any other time both are simply there.
+        // Home content card sits directly beside the single unified left workbench sidebar
+        // (eliminating double-sidebar stacking, R2).
         page.flex_row()
-            .child(self.home_entrance(
-                self.home_sidebar(&list, window, cx),
-                "startup.page.sidebar",
-                0,
-            ))
             .child(self.home_entrance(self.home_card(main), "startup.page.list", 1))
     }
 
@@ -1345,37 +1329,29 @@ impl ShelluneView {
             .child(main)
     }
 
-    /// The sidebar: every record, the favourites, the recent hosts, the groups, and the
-    /// local terminal at its foot. Folded, it is a rail of the same places as icons.
-    fn home_sidebar(&self, list: &HostList, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// Contextual Home sidebar content (All, Favorites, Recent, Vault, Groups tree, and
+    /// Local Shell launcher) hosted inside the unified left workbench sidebar (R2).
+    pub(super) fn home_sidebar_body(
+        &self,
+        list: &HostList,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
-        let folded = self.home_sidebar_folded();
+        let folded = false;
         let section = self.hosts.section();
-        let width = metrics.scale(if folded {
-            SIDEBAR_FOLDED_WIDTH
-        } else {
-            SIDEBAR_WIDTH
-        });
 
         let mut bar = div()
-            .debug_selector(move || {
-                if folded {
-                    "home.sidebar.folded".to_owned()
-                } else {
-                    "home.sidebar".to_owned()
-                }
-            })
             .flex()
             .flex_col()
-            .flex_none()
-            .w(width)
+            .flex_1()
+            .w_full()
             .min_h_0()
-            .gap(metrics.scale(spacing::HALF))
-            .p(metrics.scale(spacing::TIGHT))
-            .bg(theme::swatch(palette::CHROME))
-            .when(folded, |bar| bar.items_center());
+            .gap(metrics.space(spacing::HALF))
+            .p(metrics.space(spacing::TIGHT))
+            .bg(theme::swatch(palette::CHROME));
 
         let ring = theme::swatch(palette::FOCUS_RING);
         let keyboard_ring = self.sidebar_keyboard_focus;
@@ -1512,9 +1488,10 @@ impl ShelluneView {
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.sidebar_keyboard_focus = false;
                         window.focus(&groups_focus_click);
-                        this.home_sidebar_fold = Some(false);
-                        this.persist_preferences();
-                        cx.notify();
+                        this.set_workbench_left_mode(
+                            crate::app::workbench::WorkbenchLeftMode::Expanded,
+                            cx,
+                        );
                     })),
             );
         } else {
@@ -2153,8 +2130,10 @@ impl ShelluneView {
                 true
             }
             (SidebarStop::Groups, "enter" | "space") => {
-                self.home_sidebar_fold = Some(false);
-                self.persist_preferences();
+                self.set_workbench_left_mode(
+                    crate::app::workbench::WorkbenchLeftMode::Expanded,
+                    cx,
+                );
                 let drawn = self.drawn_group_paths();
                 if let Some(first) = drawn.first().cloned() {
                     self.focus_group_row(&first, window, cx);
@@ -2449,12 +2428,14 @@ impl ShelluneView {
         };
         let connected =
             copy::session_state_label(&SessionState::Connected, self.workspace.locale());
-        let gap = metrics.scale(spacing::SNUG);
+        let gap = metrics.space(spacing::SNUG);
         let mut heading = div()
             .flex()
             .flex_none()
             .items_center()
             .h(metrics.control_height())
+            .border_1()
+            .border_color(theme::clear())
             .px(gap)
             .gap(gap)
             .text_size(metrics.caption_size())
@@ -2510,7 +2491,10 @@ impl ShelluneView {
                         .when(columns.tag, |row| {
                             row.child(
                                 div()
+                                    .flex_none()
                                     .w(metrics.scale(ROW_TAG_WIDTH))
+                                    .min_w_0()
+                                    .truncate()
                                     .debug_selector(|| "hosts.column.group".to_owned())
                                     .child(self.strings().host_field_group),
                             )
@@ -2518,17 +2502,21 @@ impl ShelluneView {
                         .when(columns.time, |row| {
                             row.child(
                                 div()
+                                    .flex()
+                                    .flex_none()
+                                    .justify_end()
                                     .w(metrics.scale(ROW_TIME_WIDTH))
-                                    .text_right()
+                                    .min_w_0()
+                                    .truncate()
                                     .debug_selector(|| "hosts.column.time".to_owned())
                                     .child(labels.host_last_column),
                             )
                         })
-                        .child(div().w(metrics.small_icon_size()))
-                        .child(div().w(metrics.scale(ROW_ACTION_WIDTH))),
+                        .child(div().flex_none().w(metrics.small_icon_size()))
+                        .child(div().flex_none().w(metrics.scale(ROW_ACTION_WIDTH))),
                 )
-                .child(div().w(metrics.scale(STAR_TARGET_SIZE)))
-                .child(div().w(metrics.hit_target()));
+                .child(div().flex_none().w(metrics.scale(STAR_TARGET_SIZE)))
+                .child(div().flex_none().w(metrics.hit_target()));
         }
         heading
     }

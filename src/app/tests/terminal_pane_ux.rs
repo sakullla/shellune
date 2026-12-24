@@ -56,7 +56,7 @@ async fn terminal_search_refocus_editing_clear_and_scroll_bottom_pill_ux(cx: &mu
         "Ctrl+Right jumps across a word in the search field"
     );
 
-    // Ctrl/Cmd+A selects all, copies cleanly without shell leak, and typing replaces all.
+    // Ctrl/Cmd+A selects all in the TextField, copies cleanly without shell leak, and typing replaces all.
     let select_all_stroke = format!("{}-a", Platform::current().keystroke_modifier());
     cx.simulate_keystrokes(&select_all_stroke);
     cx.run_until_parked();
@@ -64,7 +64,7 @@ async fn terminal_search_refocus_editing_clear_and_scroll_bottom_pill_ux(cx: &mu
         cx.update(|_window, app| pane.read(app).search_selection_for_test()),
         Some(0.."alpha beta".len()),
     );
-    assert!(cx.debug_bounds("terminal.search.selection").is_some());
+    assert!(cx.debug_bounds("terminal.search.query").is_some());
     cx.dispatch_action(crate::app::actions::TerminalCopy);
     cx.run_until_parked();
     assert_eq!(
@@ -711,13 +711,17 @@ async fn the_terminal_bar_keeps_files_sidebar_monitor_and_more_and_its_tools_are
         "terminal.font.reset",
         "terminal.font.increase",
         "terminal.more",
-        "terminal.search",
     ] {
         assert!(
             cx.debug_bounds(gone).is_none(),
             "{gone} is in a menu, not on the bar"
         );
     }
+    // R4: Discoverable quick triggers live on the wide unified bottom bar.
+    assert!(
+        cx.debug_bounds("terminal.search").is_some(),
+        "R4: terminal.search quick trigger is discoverable on the wide unified bottom bar"
+    );
     assert_bar_controls_inside(cx, &drawn_bar_controls(true));
     for old in ["session.ai", "session.notes", "session.snippets"] {
         assert!(
@@ -1895,7 +1899,15 @@ fn jump_to_wrapped_match_in_hidden_split(cx: &mut TestAppContext, widen: bool, q
         Some(right)
     );
     if anchored {
-        assert!(cx.debug_bounds("terminal.window.stale").is_some());
+        assert!(
+            cx.debug_bounds("terminal.window.stale").is_some(),
+            "stale bounds missing: target_note={:?} target_cols={} old_cols={} target_query={:?} target_open={}",
+            search_state_of(&target, cx).note,
+            cx.update(|_, app| target.read(app).grid().cols),
+            cols,
+            search_state_of(&target, cx).query,
+            search_state_of(&target, cx).open,
+        );
         assert_eq!(search_state_of(&target, cx).note, SearchNote::Stale);
         cx.update(|_, app| target.update(app, |pane, cx| pane.feed_for_test(b"\r\nmore\r\n", cx)));
         cx.run_until_parked();

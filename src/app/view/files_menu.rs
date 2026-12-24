@@ -126,6 +126,134 @@ impl ShelluneView {
         }
     }
 
+    /// Attaches an SFTP remote or local text file to the AI chat composer with binary/size
+    /// protection and default secret redaction (R4, R5). Never auto-sends.
+    pub(super) fn files_attach_entry_to_ai(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        const AI_ATTACH_MAX_BYTES: u64 = 256 * 1024;
+        if !self.ai_enabled {
+            return;
+        }
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let Some(display_path) = self.files_path_text(session, source, Some(name)) else {
+            return;
+        };
+        let session_label = self
+            .workspace
+            .session(session)
+            .map(|s| s.title().to_owned());
+        match source {
+            FileSource::Local => {
+                let path = std::path::PathBuf::from(&display_path);
+                let meta_size = std::fs::metadata(&path).map(|m| m.len()).ok();
+                if let Some(size) = meta_size
+                    && size > AI_ATTACH_MAX_BYTES
+                {
+                    self.toast(Tone::Warning, wb.ai_file_too_large, Some(display_path), cx);
+                    return;
+                }
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        self.attach_file_bytes_to_ai(
+                            display_path,
+                            shellune_ai::FileContextSource::Local,
+                            session_label,
+                            &bytes,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        self.toast(
+                            Tone::Danger,
+                            self.strings().failed_title,
+                            Some(error.to_string()),
+                            cx,
+                        );
+                    }
+                }
+            }
+            FileSource::Remote => {
+                // Fast path: reuse an already-downloaded preview temp file if present.
+                let cached_temp = self
+                    .active_remote_edits
+                    .iter()
+                    .find(|e| {
+                        e.session == session
+                            && e.remote_path == display_path
+                            && !e.local_temp_path.as_os_str().is_empty()
+                            && e.local_temp_path.exists()
+                    })
+                    .map(|e| e.local_temp_path.clone());
+                if let Some(temp_path) = cached_temp
+                    && let Ok(bytes) = std::fs::read(&temp_path)
+                {
+                    self.attach_file_bytes_to_ai(
+                        display_path,
+                        shellune_ai::FileContextSource::Sftp,
+                        session_label,
+                        &bytes,
+                        cx,
+                    );
+                    return;
+                }
+                if let Some(size) = self
+                    .files
+                    .browser_in(session, FileSource::Remote)
+                    .and_then(|browser| browser.entry(name))
+                    .and_then(shellune_core::DirEntry::size)
+                    && size > AI_ATTACH_MAX_BYTES
+                {
+                    self.toast(Tone::Warning, wb.ai_file_too_large, Some(display_path), cx);
+                    return;
+                }
+                self.start_remote_ai_file_attach(session, display_path, AI_ATTACH_MAX_BYTES, cx);
+            }
+        }
+    }
+
+    /// Validates, redacts, and attaches file bytes as a `ContextChip::File` and opens the AI
+    /// panel in the right dock without closing SFTP or auto-sending (R4, R5).
+    pub(super) fn attach_file_bytes_to_ai(
+        &mut self,
+        path: String,
+        source: shellune_ai::FileContextSource,
+        session_label: Option<String>,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) {
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        match shellune_ai::FileContext::from_bytes(path.clone(), source, session_label, bytes) {
+            Ok(file_ctx) => {
+                let truncated = file_ctx.truncated;
+                let conv_id = self.ai_conversation_id();
+                self.ai_sync_composer_draft(&conv_id, cx);
+                let pushed = self
+                    .ai_panel
+                    .push_context_chip_dedup(shellune_ai::ContextChip::File(file_ctx));
+                if !pushed {
+                    self.toast(
+                        Tone::Info,
+                        copy::ai_for(self.workspace.locale()).chip_already_attached,
+                        None,
+                        cx,
+                    );
+                } else if truncated {
+                    self.toast(Tone::Info, wb.ai_file_truncated_notice, Some(path), cx);
+                }
+                self.open_ai_panel(cx);
+            }
+            Err(shellune_ai::FileContextError::BinaryFile { path }) => {
+                self.toast(Tone::Warning, wb.ai_file_binary_rejected, Some(path), cx);
+            }
+            Err(shellune_ai::FileContextError::InvalidPath) => {}
+        }
+    }
+
     fn files_menu_lines(&self, menu: &FilesMenu) -> Vec<Line> {
         let strings = self.strings();
         let ux = copy::ux();
@@ -292,6 +420,25 @@ impl ShelluneView {
                                     view.files_send_entry_path_to_terminal(id, &send_name, cx);
                                 }),
                             )));
+                            if self.ai_enabled {
+                                let attach_name = name.clone();
+                                let wb =
+                                    copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                                lines.push(Some((
+                                    wb.sftp_attach_to_ai,
+                                    Icon::Sparkle,
+                                    false,
+                                    "files.menu.attach_ai",
+                                    Box::new(move |view, cx| {
+                                        view.files_attach_entry_to_ai(
+                                            id,
+                                            FileSource::Remote,
+                                            &attach_name,
+                                            cx,
+                                        );
+                                    }),
+                                )));
+                            }
                         }
                         FileSource::Local => {
                             let reveal_name = name.clone();
@@ -318,6 +465,25 @@ impl ShelluneView {
                                     view.files_reveal_local(id, Some(&reveal_name), cx);
                                 }),
                             )));
+                            if self.ai_enabled {
+                                let attach_name = name.clone();
+                                let wb =
+                                    copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                                lines.push(Some((
+                                    wb.sftp_attach_to_ai,
+                                    Icon::Sparkle,
+                                    false,
+                                    "files.menu.attach_ai",
+                                    Box::new(move |view, cx| {
+                                        view.files_attach_entry_to_ai(
+                                            id,
+                                            FileSource::Local,
+                                            &attach_name,
+                                            cx,
+                                        );
+                                    }),
+                                )));
+                            }
                         }
                     }
                 }

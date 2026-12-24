@@ -1109,9 +1109,11 @@ fn terminal_block_for_control_focus(id: &str) -> Option<usize> {
 }
 
 impl ShelluneView {
-    /// Whether the sidebar folds into the single-row top category bar (`< 780px`) (R13).
+    /// Whether Settings shows the single-row top category bar because the unified left
+    /// workbench sidebar is collapsed (`Rail`/`Hidden`) or the viewport is narrow (R2, R13).
     fn settings_folded(&self) -> bool {
-        self.viewport_width < self.metrics().scale(TWO_COLUMN_WIDTH)
+        self.workbench_left_effective_mode() != crate::app::workbench::WorkbenchLeftMode::Expanded
+            || self.viewport_width < self.metrics().scale(TWO_COLUMN_WIDTH)
     }
 
     /// Whether the Terminal live preview stays pinned above the scrolling controls (R12).
@@ -1214,14 +1216,14 @@ impl ShelluneView {
                 .child(self.settings_narrow_bar(cx))
                 .child(right_pane)
         } else {
+            // Settings categories live in the single unified left workbench sidebar (R2),
+            // eliminating double-sidebar stacking while preserving the full settings canvas.
             div()
                 .flex()
                 .flex_1()
                 .w_full()
                 .min_w_0()
                 .min_h_0()
-                .gap(metrics.space(spacing::LOOSE))
-                .child(self.settings_navigation(active, cx))
                 .child(right_pane)
         };
 
@@ -1886,8 +1888,13 @@ impl ShelluneView {
         section
     }
 
-    /// Quiet grouped single-level category rail on the left with pinned global search (R13).
-    fn settings_navigation(&self, active: Category, cx: &mut Context<Self>) -> Div {
+    /// Returns the currently selected Settings category for the unified left workbench sidebar (R2).
+    pub(super) fn settings_active_category(&self) -> Category {
+        self.settings_nav.category
+    }
+
+    /// Quiet grouped single-level category rail hosted in the unified left workbench sidebar (R2, R13).
+    pub(super) fn settings_navigation(&self, active: Category, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let ringed = self.settings_nav_ringed();
@@ -1935,9 +1942,10 @@ impl ShelluneView {
                         let selector = selector.clone();
                         move || selector.clone()
                     })
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.remember_ai_provider_editor_focus(_window, cx);
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.remember_ai_provider_editor_focus(window, cx);
                         this.settings_select_category(category, cx);
+                        window.focus(this.destination_focus(Destination::Settings));
                     })),
                 );
             }

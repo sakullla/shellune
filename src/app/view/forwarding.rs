@@ -116,7 +116,8 @@ impl ShelluneView {
     /// Whether the through-host picker is open over a tunnel form on screen.
     pub(super) fn forward_host_picker_shown(&self) -> bool {
         self.forward_host_picker.is_some()
-            && self.tool == Some(super::shell::Tool::Forwards)
+            && (self.tool == Some(super::shell::Tool::Forwards)
+                || self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::Forwards))
             && self.forwards.editor().is_some()
     }
 
@@ -1806,6 +1807,13 @@ impl ShelluneView {
             editor.auto_start = enabled;
             cx.notify();
         }
+    }
+
+    /// Reads whether a saved forward rule currently has `auto_start` enabled, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn forward_auto_start_for_test(&self, id: ForwardId) -> Option<bool> {
+        self.forwards.book().rule(id).map(ForwardRule::auto_start)
     }
 
     /// Records live traffic stats on one listening forward rule, for tests.

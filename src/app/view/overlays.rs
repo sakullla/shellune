@@ -1372,6 +1372,25 @@ impl ShelluneView {
             icon: Icon::Sidebar,
             current: false,
         });
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        entries.push(Entry {
+            command: Command::ToggleBottomDrawer,
+            group: Group::Actions,
+            title: wb.drawer_toggle_tooltip.to_owned(),
+            detail: wb.drawer_title.to_owned(),
+            shortcut: self.keymap.label("drawer.toggle"),
+            icon: Icon::Layers,
+            current: self.bottom_drawer.open,
+        });
+        entries.push(Entry {
+            command: Command::OpenCommandBlocks,
+            group: Group::Actions,
+            title: wb.drawer_tab_blocks.to_owned(),
+            detail: wb.drawer_title.to_owned(),
+            shortcut: None,
+            icon: Icon::Terminal,
+            current: self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::Blocks),
+        });
     }
 
     /// The entries that match what is typed, best first.
@@ -1733,6 +1752,10 @@ impl ShelluneView {
             Command::ChooseBroadcast => self.choose_active_broadcast(window, cx),
             Command::ToggleFocusMode => self.toggle_focus_mode(window, cx),
             Command::ToggleSidebar => self.toggle_rail(cx),
+            Command::ToggleBottomDrawer => self.toggle_bottom_drawer(cx),
+            Command::OpenCommandBlocks => {
+                self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Blocks, cx);
+            }
             Command::SearchTerminal(id) => {
                 // The palette was built when it opened; the screen may have changed to a
                 // full-screen program since, so the run asks the same check again.
@@ -5252,12 +5275,12 @@ impl ShelluneView {
     }
 
     /// Opens the command history dialog (R2).
-    pub(super) fn open_command_history_modal(&mut self, cx: &mut Context<Self>) {
-        if !self.command_history_enabled() {
+    /// Ensures command history search/filter state is initialized for either the
+    /// non-blocking bottom drawer or the standalone modal (R3, R4).
+    pub(super) fn ensure_command_history_state(&mut self, cx: &mut Context<Self>) {
+        if self.command_history_modal.is_some() {
             return;
         }
-        self.palette = None;
-        self.tab_list_open = false;
         self.refresh_command_history();
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let search = cx.new(|cx| {
@@ -5269,7 +5292,6 @@ impl ShelluneView {
         });
         let mut phrase = String::new();
         cx.observe(&search, move |view, field, cx| {
-            // The field also reports a moved caret, which keeps the chosen row.
             let text = field.read(cx).text();
             if phrase != text {
                 phrase = text.to_owned();
@@ -5292,7 +5314,92 @@ impl ShelluneView {
             scroll: gpui::ScrollHandle::new(),
             ring: DialogRing::default(),
         });
+    }
+
+    pub(super) fn open_command_history_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.command_history_enabled() {
+            return;
+        }
+        self.palette = None;
+        self.tab_list_open = false;
+        if self.shows_terminal(self.workspace.destination()) {
+            self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::History, cx);
+            return;
+        }
+        self.command_history_modal = None;
+        self.ensure_command_history_state(cx);
         cx.notify();
+    }
+
+    /// Attaches a command history entry (or command block) to the AI assistant without
+    /// auto-sending (R4: Command History -> Ask AI).
+    pub(super) fn history_ask_ai(
+        &mut self,
+        command: &str,
+        exit_code: Option<i32>,
+        cwd: Option<String>,
+        host_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_enabled || command.trim().is_empty() {
+            return;
+        }
+        let mut output_lines = Vec::new();
+        if let Some(host) = host_label.filter(|h| !h.trim().is_empty()) {
+            output_lines.push(format!("Host: {host}"));
+        }
+        if let Some(code) = exit_code {
+            output_lines.push(format!("Exit code: {code}"));
+        }
+        let block = shellune_ai::CommandBlockContext {
+            command: command.to_owned(),
+            output: output_lines.join("\n"),
+            exit_code,
+            cwd,
+            unredacted: false,
+        };
+        if !self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::History) {
+            self.command_history_modal = None;
+        }
+        self.ai_attach_command_block(block, cx);
+        self.open_ai_panel(cx);
+    }
+
+    /// Opens the Snippet editor prefilled with a command from Command History (R4).
+    pub(super) fn history_save_as_snippet(&mut self, command: &str, cx: &mut Context<Self>) {
+        if !self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::History) {
+            self.command_history_modal = None;
+        }
+        self.open_snippet_editor_prefilled(command, cx);
+    }
+
+    /// Opens the Runbook Notes editor prefilled with a command from Command History (R4).
+    pub(super) fn history_save_to_note(
+        &mut self,
+        command: &str,
+        host_label: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.notes_enabled {
+            return;
+        }
+        if !self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::History) {
+            self.command_history_modal = None;
+        }
+        let trimmed = command.trim();
+        let title: String = trimmed
+            .lines()
+            .next()
+            .unwrap_or("Command")
+            .chars()
+            .take(48)
+            .collect();
+        let mut body = String::new();
+        if let Some(host) = host_label.filter(|h| !h.trim().is_empty()) {
+            body.push_str(&format!("Host: `{host}`\n\n"));
+        }
+        body.push_str(&format!("```sh\n{trimmed}\n```\n"));
+        self.open_new_note_prefilled(title.trim(), &body, cx);
     }
 
     /// Closes the command history dialog and returns focus to the active terminal (R5).
@@ -5305,6 +5412,35 @@ impl ShelluneView {
         }
     }
 
+    /// Handles Escape while Command History is open inside the non-blocking bottom drawer.
+    pub(super) fn escape_history_drawer(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::History) {
+            return false;
+        }
+        if self
+            .command_history_modal
+            .as_ref()
+            .is_some_and(|modal| modal.confirm_clear)
+        {
+            self.ask_clear_command_history(false, cx);
+            return true;
+        }
+        let history_focused = self.bottom_drawer_focus.contains_focused(window, cx)
+            || self
+                .command_history_modal
+                .as_ref()
+                .is_some_and(|modal| modal.search.read(cx).focus_handle().is_focused(window));
+        if history_focused {
+            self.close_bottom_drawer(cx);
+            return true;
+        }
+        false
+    }
+
     /// Escape in the command history dialog: the question first, then the dialog.
     pub(super) fn step_back_command_history(&mut self, cx: &mut Context<Self>) {
         if self
@@ -5313,6 +5449,8 @@ impl ShelluneView {
             .is_some_and(|modal| modal.confirm_clear)
         {
             self.ask_clear_command_history(false, cx);
+        } else if self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::History) {
+            self.close_bottom_drawer(cx);
         } else {
             self.close_command_history_modal(cx);
         }
@@ -5424,6 +5562,10 @@ impl ShelluneView {
             cx.notify();
             return;
         };
+        if self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::History) {
+            self.bottom_drawer.close();
+            self.persist_preferences();
+        }
         self.command_history_modal = None;
         self.pane_focus_pending = self.active;
         let _ = pane.update(cx, |pane, cx| pane.stage_snippet(command, execute, cx));
@@ -5527,6 +5669,14 @@ impl ShelluneView {
         const HOST_MAX_WIDTH: f32 = 130.0;
         let command = entry.command.clone();
         let run_command = entry.command.clone();
+        let ai_command = entry.command.clone();
+        let ai_exit = entry.exit_code;
+        let ai_cwd = entry.cwd.clone();
+        let ai_host = entry.host_label.clone();
+        let snippet_command = entry.command.clone();
+        let note_command = entry.command.clone();
+        let note_host = entry.host_label.clone();
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
         let key = entry.clone();
 
         // Both actions keep their room on every row, so nothing moves as they appear on
@@ -5627,6 +5777,50 @@ impl ShelluneView {
                     .flex_none()
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
+                    .when(self.ai_enabled, |row| {
+                        row.child(shown_on_hover(
+                            components::icon_only_button(Icon::Sparkle, metrics)
+                                .id(SharedString::from(format!("history.ask_ai.{index}")))
+                                .debug_selector(move || format!("history.ask_ai.{index}"))
+                                .tooltip(components::tooltip(wb.history_ask_ai))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.history_ask_ai(
+                                        &ai_command,
+                                        ai_exit,
+                                        ai_cwd.clone(),
+                                        ai_host.clone(),
+                                        cx,
+                                    );
+                                })),
+                        ))
+                    })
+                    .child(shown_on_hover(
+                        components::icon_only_button(Icon::Star, metrics)
+                            .id(SharedString::from(format!("history.save_snippet.{index}")))
+                            .debug_selector(move || format!("history.save_snippet.{index}"))
+                            .tooltip(components::tooltip(wb.history_save_snippet))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.history_save_as_snippet(&snippet_command, cx);
+                            })),
+                    ))
+                    .when(self.notes_enabled, |row| {
+                        row.child(shown_on_hover(
+                            components::icon_only_button(Icon::File, metrics)
+                                .id(SharedString::from(format!("history.save_note.{index}")))
+                                .debug_selector(move || format!("history.save_note.{index}"))
+                                .tooltip(components::tooltip(wb.history_save_note))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.history_save_to_note(
+                                        &note_command,
+                                        note_host.as_deref(),
+                                        cx,
+                                    );
+                                })),
+                        ))
+                    })
                     .child(shown_on_hover(run))
                     .child(shown_on_hover(delete)),
             );
@@ -5691,12 +5885,247 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Renders the command history dialog (R2).
+    /// Renders the non-blocking command history view inside the collapsible bottom drawer (R3, R4).
+    pub(super) fn command_history_drawer_content(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(modal) = self.command_history_modal.as_mut() else {
+            return div();
+        };
+        if let Some(handle) = modal.focus_pending.take() {
+            window.focus(&handle);
+        }
+        let search_field = modal.search.clone();
+        let phrase = search_field.read(cx).text().to_owned();
+        let (current_host_only, failed_only) = (modal.current_host_only, modal.failed_only);
+        let (selected, confirm_clear) = (modal.selected, modal.confirm_clear);
+        let (scroll, ring) = (modal.scroll.clone(), modal.ring.clone());
+        let metrics = self.metrics();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let matches = self.command_history_matches(cx);
+        let selected = selected.min(matches.len().saturating_sub(1));
+        let can_use = self.history_target(cx).is_some();
+
+        ring.begin();
+        ring.field(
+            "history.search",
+            search_field.read(cx).focus_handle().clone(),
+        );
+        let has_host = self.active.is_some();
+        const HISTORY_DRAWER_SEARCH_MIN: f32 = 180.0;
+        let controls = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(metrics.scale(HISTORY_DRAWER_SEARCH_MIN))
+                    .debug_selector(|| "history.search".to_owned())
+                    .child(search_field),
+            )
+            .when(has_host, |row| {
+                row.child(
+                    ring.control(
+                        "history.current_host",
+                        ring_room(components::checkbox(
+                            "history.current_host",
+                            ops.history_current_host,
+                            current_host_only,
+                            metrics,
+                        )),
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, event, _window, cx| {
+                        if let Some(modal) = this.command_history_modal.as_mut() {
+                            modal.current_host_only = !modal.current_host_only;
+                            modal.selected = 0;
+                        }
+                        this.history_pointer_done(event, cx);
+                    })),
+                )
+            })
+            .child(
+                ring.control(
+                    "history.failed_only",
+                    ring_room(components::checkbox(
+                        "history.failed_only",
+                        ops.history_failed_only,
+                        failed_only,
+                        metrics,
+                    )),
+                    cx,
+                )
+                .on_click(cx.listener(|this, event, _window, cx| {
+                    if let Some(modal) = this.command_history_modal.as_mut() {
+                        modal.failed_only = !modal.failed_only;
+                        modal.selected = 0;
+                    }
+                    this.history_pointer_done(event, cx);
+                })),
+            )
+            .when(!self.command_history.is_empty() && !confirm_clear, |row| {
+                row.child(
+                    components::compact_button(ops.history_clear_ask, Variant::Ghost, metrics)
+                        .id("history.clear")
+                        .debug_selector(|| "history.clear".to_owned())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.ask_clear_command_history(true, cx);
+                        })),
+                )
+            })
+            .child(
+                components::compact_button(
+                    copy::ux_for(self.workspace.locale()).tool_close,
+                    Variant::Ghost,
+                    metrics,
+                )
+                .id("history.close")
+                .debug_selector(|| "history.close".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.close_bottom_drawer(cx);
+                })),
+            );
+
+        let confirm_bar = confirm_clear.then(|| {
+            ring.begin();
+            self.dialog_question(
+                "history.clear.confirm_bar",
+                ops.history_clear_prompt.to_owned(),
+                ("history.clear.confirm", ops.history_clear),
+                "history.clear.cancel",
+                &ring,
+                cx,
+                |this, cx| this.clear_command_history(cx),
+                |this, cx| this.ask_clear_command_history(false, cx),
+            )
+        });
+
+        let mut list = div()
+            .id("history.list")
+            .debug_selector(|| "history.list".to_owned())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .track_scroll(&scroll)
+            .overflow_y_scroll();
+        if matches.is_empty() {
+            list = list.child(
+                div()
+                    .p(metrics.space(spacing::BASE))
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(colors::TEXT_MUTED))
+                    .debug_selector(|| "history.empty".to_owned())
+                    .child(if self.command_history.is_empty() {
+                        ops.history_empty
+                    } else {
+                        ops.history_no_match
+                    }),
+            );
+        }
+        for (index, entry) in matches.into_iter().enumerate() {
+            list = list.child(self.command_history_row(
+                index,
+                entry,
+                index == selected,
+                can_use,
+                &phrase,
+                &ring,
+                cx,
+            ));
+        }
+
+        let read_problem_banner = self.command_history_read_problem.as_deref().map(|reason| {
+            let text = copy::fill(ops.history_read_problem, &[("reason", reason.trim())]);
+            components::banner(Tone::Warning, metrics)
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(metrics.space(spacing::TIGHT))
+                .debug_selector(|| "history.read_problem".to_owned())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(colors::TEXT_PRIMARY))
+                        .child(SharedString::from(text)),
+                )
+                .child(
+                    ring.control(
+                        "history.read_problem.retry",
+                        components::compact_button(
+                            ops.history_retry_read,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("history.read_problem.retry"),
+                        cx,
+                    )
+                    .debug_selector(|| "history.read_problem.retry".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.retry_command_history_read(cx);
+                    })),
+                )
+        });
+        let no_terminal = (!can_use).then(|| {
+            components::callout_frame(Tone::Info, "history.no_terminal", metrics).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .child(components::line_text(ops.history_no_terminal)),
+            )
+        });
+
+        div()
+            .debug_selector(|| "command.history".to_owned())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.command_history_key(event, window, cx);
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "command.history.body".to_owned())
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(metrics.space(spacing::SNUG))
+                    .gap(metrics.space(spacing::TIGHT))
+                    .children(read_problem_banner)
+                    .children(no_terminal)
+                    .children(confirm_bar)
+                    .child(controls)
+                    .child(list),
+            )
+    }
+
+    /// Renders the command history dialog (R2). Skipped when the non-blocking bottom
+    /// drawer is actively hosting Command History inside a terminal workspace (R3).
     pub(super) fn command_history_overlay(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        if !self.command_history_modal_blocking() {
+            return None;
+        }
         let modal = self.command_history_modal.as_mut()?;
         if let Some(handle) = modal.focus_pending.take() {
             window.focus(&handle);

@@ -160,13 +160,14 @@ async fn the_standalone_session_bar_matches_the_terminal_bar(cx: &mut TestAppCon
         !cx.update(|_window, app| view.read(app).side_panel_dock_capable_for_test()),
         "the panel takes the terminal's place at 720px"
     );
-    let standalone = bounds_of(cx, "session.bar");
+    // R4: The unified fixed bottom bar stays anchored at the bottom even in narrow panel mode.
+    let unified = bounds_of(cx, "terminal.bar");
     assert_eq!(
-        standalone.size.height, terminal_bar.size.height,
-        "the bar on its own is as tall as the bar under the terminal"
+        unified.size.height, terminal_bar.size.height,
+        "the unified bar keeps its exact height when the narrow panel takes over"
     );
-    assert_eq!(standalone.size.width, terminal_bar.size.width);
-    assert_eq!(standalone.bottom(), terminal_bar.bottom());
+    assert_eq!(unified.size.width, terminal_bar.size.width);
+    assert_eq!(unified.bottom(), terminal_bar.bottom());
 }
 
 /// The side panel's divider is drawn at the text size's scale, and the widest the
@@ -290,7 +291,10 @@ async fn the_terminal_keeps_its_slot_when_the_side_panel_opens_and_closes(cx: &m
             .expect("the session has a terminal");
         let closed = bounds_of(cx, "workspace.terminal_slot");
         let bar = bounds_of(cx, "terminal.bar");
-        assert_stays_inside_box(bar, closed, "the terminal bar");
+        assert!(
+            bar.top() >= closed.bottom() - px(1.0),
+            "R4: unified bottom bar is anchored cleanly beneath workspace.terminal_slot: bar={bar:?} slot={closed:?}"
+        );
 
         cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
         cx.run_until_parked();
@@ -306,9 +310,12 @@ async fn the_terminal_keeps_its_slot_when_the_side_panel_opens_and_closes(cx: &m
         assert_eq!(
             bar_open.bottom(),
             bar.bottom(),
-            "the bar stays at the bottom"
+            "the bar stays anchored at the bottom"
         );
-        assert_stays_inside_box(bar_open, open, "the terminal bar beside the panel");
+        assert_eq!(
+            bar_open.size.width, bar.size.width,
+            "the unified bottom bar spans the full workspace width without jumping"
+        );
         assert_eq!(
             cx.update(|_window, app| view.read(app).pane_of(id).cloned()),
             Some(pane.clone()),
@@ -324,4 +331,463 @@ async fn the_terminal_keeps_its_slot_when_the_side_panel_opens_and_closes(cx: &m
         assert_eq!(bounds_of(cx, "workspace.terminal_slot"), closed);
         assert_eq!(bounds_of(cx, "terminal.bar"), bar);
     }
+}
+
+/// R2: Unified collapsible left workbench sidebar eliminates double-sidebar stacking on
+/// Home and Settings, reveals a searchable Quick Host Tree in Terminal views (`Ctrl/Cmd+B`),
+/// supports opening in a split without leaving the active tab, degrades to a non-crushing
+/// overlay below 900px, and hides cleanly in Focus Mode.
+#[gpui::test]
+async fn r2_unified_left_sidebar_eliminates_double_stacking_and_quick_host_tree_works(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::workbench::WorkbenchLeftMode;
+
+    let dir = TempDir::new("r2-unified-left-sidebar");
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("alpha-api", "10.20.0.1", 22, "deploy", None),
+            stored_host("beta-db", "10.20.0.2", 22, "ops", None),
+        ],
+    );
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, cx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+    });
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    redraw(cx);
+
+    // 1. Home page: single unified Expanded sidebar (~240px) at x=0 with nav.rail inside it.
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Expanded
+    );
+    let home_sidebar = bounds_of(cx, "home.sidebar");
+    assert!(
+        home_sidebar.origin.x <= px(1.0),
+        "Home unified sidebar starts at window left edge without a stacked 48px rail: {home_sidebar:?}"
+    );
+    assert_stays_inside_box(
+        bounds_of(cx, "nav.rail"),
+        home_sidebar,
+        "nav.rail lives inside the unified Home sidebar",
+    );
+
+    // 2. Settings page: single unified Expanded sidebar containing both nav.rail and settings nav.
+    go(cx, GoToSettings);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Expanded
+    );
+    let settings_sidebar = bounds_of(cx, "workbench.sidebar");
+    assert!(
+        settings_sidebar.origin.x <= px(1.0),
+        "Settings unified sidebar starts at x=0 without double-sidebar stacking: {settings_sidebar:?}"
+    );
+    assert_stays_inside_box(
+        bounds_of(cx, "nav.rail"),
+        settings_sidebar,
+        "nav.rail lives inside the unified Settings sidebar",
+    );
+
+    // 3. Terminal view: left sidebar defaults to Hidden; Ctrl/Cmd+B opens Quick Host Tree.
+    go(cx, GoToHosts);
+    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+    new_default_shell(cx);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Hidden,
+        "terminal views default to full width with left sidebar hidden"
+    );
+
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Expanded
+    );
+    assert!(
+        cx.debug_bounds("workbench.quick_hosts").is_some()
+            && cx.debug_bounds("workbench.quick_hosts.search").is_some(),
+        "toggling left sidebar in terminal view shows searchable Quick Host Tree"
+    );
+
+    // Split a local shell directly from Quick Host Tree without leaving the active tab.
+    let active_tab_before = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .layout()
+            .active_tab()
+            .map(|tab| tab.id())
+    });
+    click(cx, "quick.shell.split.0");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .layout()
+                .active_tab()
+                .map(|tab| tab.id())
+        }),
+        active_tab_before,
+        "opening from Quick Host Tree split action stays on the active tab"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().layout().leaves().len()),
+        2,
+        "Quick Host Tree split action splits the active terminal tab into 2 panes"
+    );
+
+    // Filter saved hosts by name without leaving the active terminal session.
+    type_into(cx, "workbench.quick_hosts.search", "beta-db");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("quick.host.0").is_some(),
+        "Quick Host Tree filters saved hosts to match query"
+    );
+
+    // 4. Narrow window (< 900px): toggling left sidebar draws a non-crushing floating overlay.
+    go(cx, crate::app::actions::ToggleSidebar); // hide first
+    cx.simulate_resize(size(px(820.0), px(640.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    let slot_before_overlay = bounds_of(cx, "workspace.terminal_slot");
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("workbench.sidebar.overlay").is_some(),
+        "below 900px, toggling left sidebar opens a floating overlay drawer"
+    );
+    assert_eq!(
+        bounds_of(cx, "workspace.terminal_slot").size.width,
+        slot_before_overlay.size.width,
+        "narrow overlay sidebar never crushes the terminal viewport width"
+    );
+
+    // 5. Focus mode hides workbench sidebar cleanly and restores cleanly on exit.
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    go(cx, crate::app::keymap::ToggleFocusMode);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Hidden
+    );
+    go(cx, crate::app::keymap::ToggleFocusMode);
+    redraw(cx);
+    assert!(!cx.update(|_window, app| view.read(app).focus_mode()));
+}
+
+/// R3: Concurrent multi-panel right dock allows Files + AI (and Monitor + AI) side-by-side
+/// on wide screens, degrades to Stacked on medium screens and SingleTabbed on narrower
+/// screens without losing AI drafts or stopping Monitor polling.
+#[gpui::test]
+async fn r3_concurrent_right_dock_degrades_responsively_and_preserves_state(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::workbench::{DockTool, RightDockLayout};
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    let files = FileAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(files), cx);
+            view.set_monitor_ssh_connected_for_test();
+        });
+    });
+
+    // 1. Wide (1920x1080): Files + AI open concurrently side-by-side.
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    click(cx, "session.files");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_slots_for_test()),
+        vec![DockTool::Files, DockTool::Ai],
+        "SFTP Files and AI open concurrently without closing each other"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SideBySide
+    );
+    assert!(
+        cx.debug_bounds("right_dock.side_by_side").is_some()
+            && cx.debug_bounds("right_dock.primary").is_some()
+            && cx.debug_bounds("right_dock.secondary").is_some(),
+        "wide viewport renders both right-dock panels side-by-side"
+    );
+
+    // Type an unsaved draft into AI composer so we can verify preservation across resizes.
+    type_into(cx, "ai.input", "check nginx reload logs");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("check nginx reload logs".to_owned())
+    );
+
+    // 2. Medium (1020x720): degrades cleanly to Stacked while preserving both panels & draft.
+    cx.simulate_resize(size(px(1020.0), px(720.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::Stacked
+    );
+    assert!(cx.debug_bounds("right_dock.stacked").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("check nginx reload logs".to_owned()),
+        "AI draft survives SideBySide -> Stacked degradation"
+    );
+
+    // 3. Narrow-dock (820x640): degrades to SingleTabbed with compact tool switcher.
+    cx.simulate_resize(size(px(820.0), px(640.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SingleTabbed
+    );
+    assert!(cx.debug_bounds("right_dock.tabs").is_some());
+    click(cx, "right_dock.tab.files");
+    redraw(cx);
+    click(cx, "right_dock.tab.ai");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("check nginx reload logs".to_owned()),
+        "AI draft survives SingleTabbed tab switching"
+    );
+
+    // 4. Close Files and open Monitor alongside AI at wide width: Monitor + AI coexist.
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    click(cx, "session.files");
+    click(cx, "session.monitor");
+    cx.run_until_parked();
+    redraw(cx);
+    let slots = cx.update(|_window, app| view.read(app).right_dock_slots_for_test());
+    assert!(
+        slots.contains(&DockTool::Ai) && slots.contains(&DockTool::Monitor),
+        "Monitor and AI coexist in the concurrent right dock: {slots:?}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SideBySide
+    );
+}
+
+/// R3: Non-blocking collapsible bottom drawer (`Ctrl/Cmd+J`) hosts Transfers, Forwards,
+/// Command Blocks, and Command History beneath the terminal without `modal.scrim`,
+/// enforces the >= 140px terminal height floor, and shows SSH-only guidance on local Forwards.
+#[gpui::test]
+async fn r3_non_blocking_bottom_drawer_tabs_height_floor_and_ssh_hint(cx: &mut TestAppContext) {
+    use crate::app::workbench::BottomDrawerTab;
+
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+    new_default_shell(cx);
+    redraw(cx);
+
+    assert!(!cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+
+    // Ctrl/Cmd+J opens the non-blocking bottom drawer without modal.scrim.
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+    assert!(
+        cx.debug_bounds("bottom_drawer").is_some(),
+        "bottom drawer renders beneath the terminal"
+    );
+    assert!(
+        cx.debug_bounds("modal.scrim").is_none(),
+        "bottom drawer is non-blocking and must not render modal.scrim"
+    );
+    let h = cx.update(|_window, app| view.read(app).bottom_drawer_height_for_test());
+    assert!(
+        (140.0..=520.0).contains(&h),
+        "bottom drawer logical height {h} stays within [140, 520]"
+    );
+
+    // Switch through Forwards (shows SSH-only hint on local shell), Blocks, and History.
+    click(cx, "drawer.tab.forwards");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::Forwards)
+    );
+    assert!(
+        cx.debug_bounds("drawer.forwards.ssh_hint").is_some(),
+        "Forwards tab on a non-SSH session renders SSH-only guidance"
+    );
+
+    click(cx, "drawer.tab.blocks");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::Blocks)
+    );
+    assert!(cx.debug_bounds("drawer.blocks").is_some());
+
+    click(cx, "drawer.tab.history");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::History)
+    );
+    assert!(cx.debug_bounds("command.history.body").is_some());
+
+    // Short window clamping preserves >= 140px vertical terminal floor.
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    let slot = bounds_of(cx, "workspace.terminal_slot");
+    assert!(
+        slot.size.height >= px(139.0),
+        "bottom drawer clamps height so terminal keeps >= 140px floor: {slot:?}"
+    );
+
+    // Ctrl/Cmd+J toggles the drawer closed cleanly.
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    redraw(cx);
+    assert!(!cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+}
+
+/// R4: Terminal workspace polish — `Entity<TextField>` find bar supports standard text
+/// editing (CJK input, select-all, undo), Command History row quick actions (`Ask AI`,
+/// `Save as Snippet`, `Save to Note`) work from the bottom drawer, and SFTP context menu
+/// exposes `Attach to AI chat`.
+#[gpui::test]
+async fn r4_textfield_find_bar_history_quick_actions_and_sftp_attach_to_ai(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    let id = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("live remote pane");
+
+    // 1. TextField-backed find bar: focus handle + CJK text editing.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test("日志 alpha line\r\nsecond line\r\n".as_bytes(), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    redraw(cx);
+    let search_focus = cx.update(|_window, app| pane.read(app).search_field_focus_handle(app));
+    assert!(
+        cx.update(|window, _app| search_focus.is_focused(window)),
+        "opening terminal find bar focuses the embedded TextField"
+    );
+    cx.simulate_input("日志");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().query),
+        "日志",
+        "TextField find bar accepts CJK input cleanly"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // 2. Command History bottom-drawer quick actions: Ask AI, Save as Snippet, Save to Note.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.record_command_history_for_test(
+                shellune_storage::CommandHistoryEntry {
+                    command: "journalctl -u nginx -n 50".to_owned(),
+                    host_id: None,
+                    host_label: Some("web".to_owned()),
+                    cwd: Some("/var/log".to_owned()),
+                    exit_code: Some(1),
+                    executed_unix: crate::app::remote::now_unix(),
+                    count: 1,
+                    source: shellune_storage::CommandHistorySource::Manual,
+                },
+                cx,
+            );
+        });
+    });
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    click(cx, "drawer.tab.history");
+    redraw(cx);
+    let notes_before = cx.update(|_window, app| view.read(app).notes_book_for_test().notes().len());
+    click(cx, "history.save_note.0");
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_editor_open_for_test())
+            || cx.update(|_window, app| view.read(app).notes_book_for_test().notes().len())
+                > notes_before,
+        "Command History Save to Note opens/creates a note from the command"
+    );
+
+    click(cx, "history.ask_ai.0");
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()),
+        "Command History Ask AI opens the AI side panel"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()) > 0
+            || cx
+                .update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+                .is_some_and(|text| text.contains("journalctl")),
+        "Command History Ask AI seeds AI with the selected command context"
+    );
+}
+
+/// R4: SFTP file context menu exposes `Attach to AI chat` for regular files when AI is enabled,
+/// and hides it on directories.
+#[gpui::test]
+async fn r4_sftp_context_menu_exposes_attach_to_ai_chat(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    let id = live_remote(cx, &view);
+    let _files = open_files(cx, &view, id);
+    redraw(cx);
+
+    // Row 0 is `docs` (directory): Attach to AI chat is not offered for directories.
+    right_click(cx, "files.row.0");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.menu").is_some());
+    assert!(
+        cx.debug_bounds("files.menu.attach_ai").is_none(),
+        "directories do not offer Attach to AI chat"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Row 1 is `notes.txt` (regular file): Attach to AI chat is offered.
+    right_click(cx, "files.row.1");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("files.menu.attach_ai").is_some(),
+        "SFTP regular file context menu exposes Attach to AI chat when AI is enabled"
+    );
 }

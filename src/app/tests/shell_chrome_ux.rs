@@ -193,9 +193,16 @@ fn assert_hosts_page_fits(view: &Entity<ShelluneView>, cx: &mut VisualTestContex
             "home.sidebar"
         },
     );
+    // R2: single unified left sidebar (nav.rail is hosted inside the unified sidebar,
+    // eliminating double-sidebar stacking beside home.card).
     assert!(
-        !boxes_overlap(sidebar, card) && !boxes_overlap(sidebar, rail),
-        "{what}: the sidebar sits between the rail and the card: {rail:?} {sidebar:?} {card:?}"
+        !boxes_overlap(sidebar, card) && sidebar.right() <= card.left() + px(0.5),
+        "{what}: the unified sidebar sits cleanly left of the card: {sidebar:?} {card:?}"
+    );
+    assert_inside_horizontally(
+        rail,
+        sidebar,
+        &format!("{what}: nav.rail inside unified sidebar"),
     );
     for place in ["hosts.view.vault", "home.local"] {
         if let Some(bounds) = cx.debug_bounds(place) {
@@ -327,9 +334,13 @@ async fn the_session_menu_is_drawn_over_the_toasts(cx: &mut TestAppContext) {
     click(cx, "session.more.transfers");
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers),
-        "the press on a submenu row over the toasts ran it"
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers),
+        "the press on a submenu row over the toasts opens Transfers in the non-blocking bottom drawer"
+    );
+    assert!(
+        cx.debug_bounds("modal.scrim").is_none(),
+        "opening Transfers in a terminal uses the non-blocking bottom drawer without modal scrim"
     );
     assert!(
         cx.update(|_window, app| view.read(app).toasts_for_test().len()) > 0,
@@ -701,9 +712,11 @@ async fn host_rows_keep_their_columns_and_manage_records_through_more(cx: &mut T
                     );
                 }
                 for row in ["hosts.last.0", "hosts.last.1"] {
+                    let row_bounds = bounds_of(cx, row);
                     assert!(
-                        (bounds_of(cx, row).right() - time.right()).abs() < px(1.5),
-                        "{what}: {row}"
+                        (row_bounds.right() - time.right()).abs() < px(1.5),
+                        "{what}: {row} row={row_bounds:?} time={time:?} group={group:?} tag0={:?}",
+                        bounds_of(cx, "hosts.tag.0"),
                     );
                 }
             }
@@ -2104,6 +2117,9 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
     let (view, vcx) = chrome_window(cx, design_window(), Locale::English, Zoom::Regular);
     let id_a = live_remote(vcx, &view);
     let id_b = live_remote_second(vcx, &view, id_a);
+    vcx.update(|_window, app| {
+        view.update(app, |v, _| v.set_monitor_ssh_connected_for_test());
+    });
     show_remote_terminal(vcx, &view, id_a);
     redraw(vcx);
 
@@ -2191,38 +2207,55 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
     show_remote_terminal(vcx, &view, id_a);
     redraw(vcx);
 
-    // Opening SFTP Files hides Monitor and blocks background probe dispatches; closing restores it.
-    let probes_before = vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test());
+    // R3: Opening SFTP Files alongside Monitor keeps Monitor open concurrently in the
+    // right dock without halting polling; closing SFTP keeps Monitor active.
     click(vcx, "session.files");
     redraw(vcx);
-    assert!(!vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+    assert!(
+        vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()),
+        "R3: opening SFTP Files beside Monitor keeps Monitor open concurrently"
+    );
     assert_eq!(
         vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test()),
-        None,
-        "opening SFTP Files must immediately stop the Monitor poll timer"
-    );
-    vcx.update(|_window, app| {
-        view.update(app, |v, cx| v.monitor_dispatch_probe_for_test(id_a, cx));
-    });
-    assert_eq!(
-        vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test()),
-        probes_before,
-        "monitor_dispatch_probe must not dispatch while Monitor is hidden by Files"
+        Some(id_a),
+        "R3: Monitor keeps polling while SFTP Files is open concurrently"
     );
     click(vcx, "files.close");
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
 
-    // Opening a Tool overlay (Transfers) hides Monitor and stops polling; Escape restores Monitor.
+    // R3: Opening Transfers in the non-blocking bottom drawer keeps Monitor visible and
+    // polling uninterrupted, whereas a blocking Tool modal (Snippets) still pauses polling.
     click(vcx, "session.more");
     click(vcx, "session.more.transfers_menu");
     click(vcx, "session.more.transfers");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
+    );
+    assert!(
+        vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()),
+        "R3: opening Transfers in bottom drawer must keep Monitor visible"
+    );
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test()),
+        Some(id_a),
+        "R3: opening Transfers in bottom drawer must NOT pause Monitor polling"
+    );
+    click(vcx, "drawer.close");
+    redraw(vcx);
+
+    // A blocking modal overlay (Snippets) still hides Monitor and stops polling until Escape.
+    click(vcx, "session.more");
+    click(vcx, "session.more.snippets_menu");
+    click(vcx, "session.more.snippets");
     redraw(vcx);
     assert!(!vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
     assert_eq!(
         vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test()),
         None,
-        "opening a Tool overlay must stop Monitor polling"
+        "opening a blocking Tool overlay must stop Monitor polling"
     );
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();

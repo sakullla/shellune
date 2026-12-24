@@ -46,7 +46,7 @@ use crate::app::actions::{
     OpenPalette, PreviousDestination, PreviousTab, ReconnectSession, ResizePaneDown,
     ResizePaneLeft, ResizePaneRight, ResizePaneUp, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
     SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitPaneDown, SplitPaneRight,
-    ToggleLanguage, ToggleSidebar, ZoomPane,
+    ToggleBottomDrawer, ToggleLanguage, ToggleSidebar, ZoomPane,
 };
 use crate::app::ai::{AiHistoryLibrary, AiPanelState, AiProviderEditor, AiProviderLibrary};
 use crate::app::components::{ControlState, Variant};
@@ -91,6 +91,9 @@ use crate::app::transfers::TransferChannel;
 use crate::app::transfers::{
     PathProblem, TransferProblem, TransferViews, default_download_directory, file_name,
 };
+use crate::app::workbench::{
+    BottomDrawerState, BottomDrawerTab, DockTool, RightDockState, WorkbenchLeftState,
+};
 use crate::app::workspace::{
     AttentionKind, Failure, NotifyAdmission, NotifyKind, Recovery, SectionState, SectionStatus,
     SessionPhase, SessionStatus, SessionStep, UnreadNotices, Workspace,
@@ -111,6 +114,7 @@ mod block_draft;
 pub(crate) mod broadcast;
 mod data_guard;
 mod desktop;
+mod drawer;
 mod file_bookmarks;
 mod file_search;
 mod files_menu;
@@ -140,6 +144,7 @@ mod toasts;
 mod tool_policy;
 mod transfer_details;
 mod update;
+mod workbench;
 
 // The steps a desktop pane reports, for the tests that check the tab, the session
 // bar and the pane all say the same thing (R19).
@@ -522,6 +527,10 @@ enum PendingRemoteEditKind {
     ExternalOpenReadOnly {
         remote_path: String,
     },
+    /// Bounded remote SFTP download destined for AI `@file` attachment (R4, R5).
+    AttachToAi {
+        remote_path: String,
+    },
 }
 
 /// Pending download request before a remote file preview/external edit becomes active.
@@ -620,13 +629,6 @@ struct TransferScrollTracker {
 /// Active drag of the divider between the terminal and the docked file rail.
 #[derive(Clone, Copy)]
 struct FilesDockDrag {
-    origin_x: f32,
-    origin_width: f32,
-}
-
-/// Active drag of the divider between the terminal and the docked AI/Notes side panel.
-#[derive(Clone, Copy)]
-struct SidePanelDrag {
     origin_x: f32,
     origin_width: f32,
 }
@@ -805,8 +807,6 @@ pub const SIDE_PANEL_MIN_TERMINAL_WIDTH: f32 = 420.0;
 pub const SIDE_PANEL_DOCK_MIN_WIDTH: f32 = 760.0;
 /// Hit target width of the draggable side-panel splitter in logical pixels.
 const SIDE_PANEL_DIVIDER_HIT_WIDTH: f32 = 6.0;
-/// Active line thickness of the draggable side-panel splitter when hovered or dragged.
-const SIDE_PANEL_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
 /// Duration transient "Copied" micro-feedback stays visible on copy controls (R1).
 const COPY_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -1046,10 +1046,6 @@ pub struct ShelluneView {
     /// User-dragged width of the docked AI/Notes side panel (logical pixels), persisted
     /// to device-local `Preferences::side_panel_width` (R1).
     side_panel_width: Option<f32>,
-    /// Active drag state for the divider between terminal and docked AI/Notes side panel.
-    side_panel_drag: Option<SidePanelDrag>,
-    /// Whether the pointer is hovering the docked AI/Notes side panel divider.
-    side_panel_divider_hovered: bool,
     /// Transient copy micro-feedback `(control_key, timestamp)` cleared after 1.5s (R1).
     copied_feedback: Option<(SharedString, std::time::Instant)>,
     /// Monotonic counter so stale copy-feedback timers never clear newer feedback.
@@ -1422,6 +1418,26 @@ pub struct ShelluneView {
     bottom_drawer_tab_pref: Option<String>,
     /// Persisted visibility toggle for the bottom-bar live telemetry status pill (R8).
     monitor_status_pill_pref: Option<bool>,
+    /// Unified collapsible left workbench sidebar state (R2).
+    workbench_left: WorkbenchLeftState,
+    /// Quick Host Tree filter input in the expanded left sidebar (R2).
+    workbench_quick_search: Entity<TextField>,
+    /// Scroll handle for the Quick Host Tree list in the left sidebar (R2).
+    workbench_quick_scroll: gpui::ScrollHandle,
+    /// Concurrent multi-panel right dock state lifting SFTP vs AI/Notes/Monitor exclusion (R3).
+    right_dock: RightDockState,
+    /// Active pointer drag resizing one boundary of the right dock (R3).
+    right_dock_drag: Option<workbench::RightDockDrag>,
+    /// Collapsible non-blocking bottom workbench drawer state (R3).
+    bottom_drawer: BottomDrawerState,
+    /// Active pointer drag resizing the bottom drawer vertically (R3).
+    bottom_drawer_drag: Option<drawer::BottomDrawerDrag>,
+    /// Scroll handle for the Command Blocks list inside the bottom drawer (R3).
+    bottom_drawer_blocks_scroll: gpui::ScrollHandle,
+    /// Focus handle for keyboard navigation inside the bottom drawer (R3).
+    bottom_drawer_focus: FocusHandle,
+    /// Count of trailing right controls folded out of the unified bottom bar on narrow viewports (R4).
+    unified_bar_hidden: std::cell::Cell<usize>,
     /// The allow and deny list fields of the AI action permissions page (R4).
     tool_policy_fields: tool_policy::ToolPolicyFields,
     /// What clicked local paths would have opened, instead of opening them (R6).
@@ -3795,8 +3811,14 @@ impl ShelluneView {
     /// Folds the home sidebar to its icons, or opens it, the way its button does.
     #[cfg(feature = "ui-capture")]
     pub fn capture_home_fold(&mut self, folded: bool, cx: &mut Context<Self>) {
-        self.home_sidebar_fold = Some(folded);
-        cx.notify();
+        self.set_workbench_left_mode(
+            if folded {
+                crate::app::workbench::WorkbenchLeftMode::Rail
+            } else {
+                crate::app::workbench::WorkbenchLeftMode::Expanded
+            },
+            cx,
+        );
     }
 
     /// Narrows the list to a group, the way the tree does (R18).
@@ -4294,8 +4316,6 @@ impl ShelluneView {
             files_column_widths: files::columns::FileColumnWidths::load_from(&data_root),
             files_col_drag: None,
             side_panel_width: None,
-            side_panel_drag: None,
-            side_panel_divider_hovered: false,
             copied_feedback: None,
             copied_feedback_generation: 0,
             focus_ai_prompt_pending: false,
@@ -4483,6 +4503,27 @@ impl ShelluneView {
             bottom_drawer_height_pref: None,
             bottom_drawer_tab_pref: None,
             monitor_status_pill_pref: None,
+            workbench_left: WorkbenchLeftState::default(),
+            workbench_quick_search: {
+                let placeholder =
+                    copy::workbench_ux::workbench_ux().sidebar_quick_search_placeholder;
+                let field = cx.new(|cx| {
+                    let mut field = TextField::new(placeholder, cx);
+                    field.set_leading_icon(Icon::Search, cx);
+                    field.set_clearable(true, cx);
+                    field
+                });
+                cx.observe(&field, |_view, _field, cx| cx.notify()).detach();
+                field
+            },
+            workbench_quick_scroll: gpui::ScrollHandle::new(),
+            right_dock: RightDockState::new(),
+            right_dock_drag: None,
+            bottom_drawer: BottomDrawerState::new(),
+            bottom_drawer_drag: None,
+            bottom_drawer_blocks_scroll: gpui::ScrollHandle::new(),
+            bottom_drawer_focus: cx.focus_handle(),
+            unified_bar_hidden: std::cell::Cell::new(0),
             tool_policy_fields,
             #[cfg(test)]
             opened_paths: Vec::new(),
@@ -5021,9 +5062,8 @@ impl ShelluneView {
         self.monitor_prefs = crate::app::monitor::MonitorPrefs::from_preferences(&saved);
         self.monitor.reconcile_all(&self.monitor_prefs);
         if !self.monitor_prefs.any_enabled() {
-            if self.session_side_panel == Some(SessionSidePanel::Monitor) {
-                self.session_side_panel = None;
-            }
+            self.right_dock.close(DockTool::Monitor);
+            self.sync_session_side_panel_from_dock();
             self.monitor.stop_all_polling();
         }
         self.ai_send_on_enter = saved.ai_send_on_enter.unwrap_or(false);
@@ -5035,6 +5075,9 @@ impl ShelluneView {
         self.side_panel_width = saved
             .side_panel_width
             .filter(|width| width.is_finite() && *width >= SIDE_PANEL_MIN_WIDTH);
+        if let Some(width) = self.side_panel_width {
+            self.right_dock.primary_width = width;
+        }
         self.files_dock_width = saved
             .files_dock_width
             .filter(|width| width.is_finite() && *width >= FILES_PANEL_WIDTH);
@@ -5053,6 +5096,10 @@ impl ShelluneView {
         );
         self.workbench_left_mode_pref
             .clone_from(&saved.workbench_left_mode);
+        self.workbench_left = WorkbenchLeftState::from_preferences(
+            saved.workbench_left_mode.as_deref(),
+            saved.sidebar_collapsed,
+        );
         self.terminal_padding_pref
             .clone_from(&saved.terminal_padding);
         self.terminal_padding = saved
@@ -5064,6 +5111,11 @@ impl ShelluneView {
         self.bottom_drawer_height_pref = saved.bottom_drawer_height;
         self.bottom_drawer_tab_pref
             .clone_from(&saved.bottom_drawer_tab);
+        self.bottom_drawer = BottomDrawerState::from_preferences(
+            saved.bottom_drawer_open,
+            saved.bottom_drawer_height,
+            saved.bottom_drawer_tab.as_deref(),
+        );
         self.monitor_status_pill_pref = saved.monitor_status_pill;
         self.files
             .set_default_show_hidden(saved.local_show_hidden(), saved.remote_show_hidden());
@@ -6201,7 +6253,7 @@ impl ShelluneView {
             || self.tool.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
-            || self.command_history_modal.is_some()
+            || self.command_history_modal_blocking()
             || self.custom_highlights_modal.is_some()
             || self.batch.view().is_open()
             || self.custom_shell_open
@@ -7997,6 +8049,23 @@ impl ShelluneView {
     fn reclaim_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.is_some() || self.has_blocking_modal(cx) {
             let handle = self.blocking_modal_fallback_focus(cx);
+            window.focus(&handle);
+            cx.notify();
+            return;
+        }
+        if self.bottom_drawer_drawn()
+            && matches!(
+                self.bottom_drawer.tab,
+                BottomDrawerTab::Forwards | BottomDrawerTab::Transfers
+            )
+        {
+            let handle = if self.bottom_drawer.tab == BottomDrawerTab::Transfers
+                && self.workspace.state(Destination::Transfers) == SectionState::Populated
+            {
+                self.transfer_inspection.center_focus.clone()
+            } else {
+                self.bottom_drawer_focus.clone()
+            };
             window.focus(&handle);
             cx.notify();
             return;
@@ -21634,7 +21703,7 @@ impl ShelluneView {
             || self.notes_panel.template_manager.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
-            || self.command_history_modal.is_some()
+            || self.command_history_modal_blocking()
             || self.custom_highlights_modal.is_some()
             || self.batch.view().is_open()
             || self.import.is_open()
@@ -21728,7 +21797,7 @@ impl ShelluneView {
         if self.tool == Some(shell::Tool::Snippets) {
             return self.snippet_focus.clone();
         }
-        if self.tool == Some(shell::Tool::Transfers)
+        if self.transfers_surface_open()
             && self.workspace.state(Destination::Transfers) == SectionState::Populated
         {
             return self.transfer_inspection.center_focus.clone();
@@ -21912,13 +21981,19 @@ impl ShelluneView {
                 && (matches!(
                     self.tool,
                     Some(shell::Tool::Transfers | shell::Tool::Forwards)
-                ) || self.batch.view().is_open()
+                ) || self.bottom_drawer_showing(BottomDrawerTab::Transfers)
+                    || self.bottom_drawer_showing(BottomDrawerTab::Forwards)
+                    || self.batch.view().is_open()
                     || self.import.is_open())
             {
-                if self.tool == Some(shell::Tool::Transfers)
+                if self.transfers_surface_open()
                     && self.workspace.state(Destination::Transfers) == SectionState::Populated
                 {
                     window.focus(&self.transfer_inspection.center_focus);
+                } else if self.bottom_drawer_showing(BottomDrawerTab::Transfers)
+                    || self.bottom_drawer_showing(BottomDrawerTab::Forwards)
+                {
+                    window.focus(&self.bottom_drawer_focus);
                 } else if self.import.is_open()
                     && self.tool.is_none()
                     && !self.batch.view().is_open()
@@ -22018,10 +22093,10 @@ impl ShelluneView {
         }
     }
 
-    /// Collapses the sidebar to its icons, or expands it again, using the single
-    /// sidebar fold state shared with the home/vault toolbar and preferences.
+    /// Collapses the sidebar to its icons, or expands it again, using the unified
+    /// workbench left sidebar state shared across Home, Settings, and Terminal views (R2).
     pub fn toggle_rail(&mut self, cx: &mut Context<Self>) {
-        self.toggle_home_sidebar(cx);
+        self.toggle_workbench_left(cx);
     }
 
     /// Whether the sidebar is collapsed.
@@ -22215,7 +22290,14 @@ impl ShelluneView {
     fn dismiss_window_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
-        if self.command_history_modal.is_some() {
+        if self.workbench_left.close_overlay() {
+            cx.notify();
+            return true;
+        }
+        if self.escape_history_drawer(window, cx) {
+            return true;
+        }
+        if self.command_history_modal_blocking() {
             self.step_back_command_history(cx);
             return true;
         }
@@ -22416,11 +22498,14 @@ impl ShelluneView {
             return true;
         }
         if self.forwards.editor().is_some()
-            && (self.tool == Some(shell::Tool::Forwards)
+            && (self.forwards_surface_open()
                 || self.workspace.destination() == Destination::Forwards)
         {
             self.forwards.close_editor();
-            if self.tool == Some(shell::Tool::Forwards) {
+            if self.bottom_drawer_showing(BottomDrawerTab::Forwards) {
+                let drawer = self.bottom_drawer_focus.clone();
+                window.focus(&drawer);
+            } else if self.tool == Some(shell::Tool::Forwards) {
                 let root = self.root_focus.clone();
                 window.focus(&root);
             }
@@ -22461,8 +22546,7 @@ impl ShelluneView {
             cx.notify();
             return true;
         }
-        if self.tool == Some(shell::Tool::Transfers) && self.close_transfer_detail(None, window, cx)
-        {
+        if self.transfers_surface_open() && self.close_transfer_detail(None, window, cx) {
             return true;
         }
         // Parameter-fill dialog and custom template manager close before the notes surface beneath (R2, R5, R6).
@@ -22550,6 +22634,13 @@ impl ShelluneView {
         if self.monitor_fullscreen_drawn() && self.monitor_handle_escape_layer(cx) {
             return true;
         }
+        if self.bottom_drawer_drawn()
+            && !self.active_pane_owns_focus(window, cx)
+            && self.bottom_drawer_holds_focus(window, cx)
+        {
+            self.close_bottom_drawer(cx);
+            return true;
+        }
         // Docked AI/Notes side-panel layers sit below floating session/tab menus:
         // cancel inline confirmations, step out of an editor draft, then close the panel
         // when keyboard focus is not in the terminal (or on narrow full-width fallback) (R2).
@@ -22578,12 +22669,7 @@ impl ShelluneView {
                     return true;
                 }
                 SessionSidePanel::Ai if self.ai_side_panel_drawn() => {
-                    self.session_side_panel = None;
-                    self.drop_ai_pickers();
-                    self.ai_reset_non_draft_transient_ui();
-                    self.markdown_selection.clear();
-                    self.pane_focus_pending = self.active;
-                    cx.notify();
+                    self.close_right_dock_tool(DockTool::Ai, cx);
                     return true;
                 }
                 SessionSidePanel::Monitor if self.monitor_side_panel_drawn() => {
@@ -24526,7 +24612,7 @@ impl ShelluneView {
     }
 
     /// Draggable divider between the terminal and the docked file rail.
-    fn files_dock_divider(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn files_dock_divider(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         const FILES_DOCK_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
         const FILES_DOCK_DIVIDER_HIT_WIDTH: f32 = 6.0;
         let active = self.files_dock_drag.is_some() || self.files_dock_divider_hovered;
@@ -24579,7 +24665,7 @@ impl ShelluneView {
     }
 
     /// Tracks pointer motion while the user drags the docked file rail divider.
-    fn files_dock_drag_canvas(
+    pub(super) fn files_dock_drag_canvas(
         &self,
         cx: &mut Context<Self>,
     ) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
@@ -24674,115 +24760,6 @@ impl ShelluneView {
         px(scaled.clamp(min_panel, max_panel))
     }
 
-    /// Draggable 6px splitter between the terminal and the docked AI/Notes side panel.
-    /// Double-clicking resets to [`SIDE_PANEL_DEFAULT_WIDTH`] and persists the reset.
-    pub(super) fn side_panel_divider(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.side_panel_drag.is_some() || self.side_panel_divider_hovered;
-        let line_color = if active {
-            theme::swatch(palette::ACCENT)
-        } else {
-            theme::swatch(palette::BORDER)
-        };
-        let line_width = if active {
-            px(SIDE_PANEL_DIVIDER_ACTIVE_WIDTH)
-        } else {
-            px(components::HAIRLINE_WIDTH)
-        };
-        div()
-            .id("side_panel.divider")
-            .debug_selector(|| "side_panel.divider".to_owned())
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .w(self.metrics().scale(SIDE_PANEL_DIVIDER_HIT_WIDTH))
-            .h_full()
-            .cursor_col_resize()
-            .tooltip(components::tooltip(
-                copy::shared_for(self.workspace.locale()).side_panel_divider_hint,
-            ))
-            .on_hover(cx.listener(|view, hovered: &bool, _window, cx| {
-                if view.side_panel_divider_hovered != *hovered {
-                    view.side_panel_divider_hovered = *hovered;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|view, event: &gpui::MouseDownEvent, _window, cx| {
-                    cx.stop_propagation();
-                    if event.click_count >= 2 {
-                        view.side_panel_drag = None;
-                        view.side_panel_width = None;
-                        view.persist_preferences();
-                        cx.notify();
-                    } else {
-                        view.side_panel_drag = Some(SidePanelDrag {
-                            origin_x: f32::from(event.position.x),
-                            origin_width: f32::from(view.side_panel_width()),
-                        });
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(div().w(line_width).h_full().bg(line_color))
-    }
-
-    /// Tracks pointer motion while dragging the docked AI/Notes side panel splitter.
-    pub(super) fn side_panel_drag_canvas(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
-        let view = cx.entity().downgrade();
-        gpui::canvas(
-            |bounds, _window, _app| bounds,
-            move |_bounds, _prepaint, window, _app| {
-                let view_move = view.clone();
-                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _window, app| {
-                    if phase != gpui::DispatchPhase::Bubble {
-                        return;
-                    }
-                    let _ = view_move.update(app, |this, cx| {
-                        this.side_panel_drag_to(event.position.x, cx);
-                    });
-                });
-                let view_up = view.clone();
-                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _window, app| {
-                    if phase != gpui::DispatchPhase::Bubble
-                        || event.button != gpui::MouseButton::Left
-                    {
-                        return;
-                    }
-                    let _ = view_up.update(app, |this, cx| {
-                        if this.side_panel_drag.take().is_some() {
-                            this.persist_preferences();
-                            cx.notify();
-                        }
-                    });
-                });
-            },
-        )
-    }
-
-    fn side_panel_drag_to(&mut self, pointer_x: gpui::Pixels, cx: &mut Context<Self>) {
-        const SCALE_UNIT: f32 = 1.0;
-        let Some(drag) = self.side_panel_drag else {
-            return;
-        };
-        let (min_panel, max_panel) = self.side_panel_bounds();
-        let delta = drag.origin_x - f32::from(pointer_x);
-        let next_scaled = (drag.origin_width + delta).clamp(min_panel, max_panel);
-        let scale = f32::from(self.metrics().scale(SCALE_UNIT)).max(0.5);
-        let next_logical = (next_scaled / scale).round();
-        if self
-            .side_panel_width
-            .is_none_or(|current| (current - next_logical).abs() >= 1.0)
-        {
-            self.side_panel_width = Some(next_logical);
-            cx.notify();
-        }
-    }
-
     /// Whether AI and Notes open in the session's side panel here rather than in a
     /// dialog: a session's terminal page is on screen (ADR-1). Pages without a
     /// terminal (hosts, settings) keep the dialogs.
@@ -24807,8 +24784,8 @@ impl ShelluneView {
 
     /// Shows the session side panel on `tab`, keeping both modules as they were: the
     /// AI draft and chips, and the notes list, open note or editor (ADR-1, ADR-3).
-    /// The files view, which shares the session's side, and an AI or Notes dialog
-    /// make way for it.
+    /// Lifts the hard SFTP exclusion so Files, AI, Notes, and Monitor can coexist in
+    /// the concurrent right dock (R3).
     pub(super) fn show_side_panel_tab(&mut self, tab: SessionSidePanel, cx: &mut Context<Self>) {
         let enabled = match tab {
             SessionSidePanel::Ai => self.ai_enabled,
@@ -24818,11 +24795,6 @@ impl ShelluneView {
         if !enabled {
             return;
         }
-        if let Some(session_id) = self.active
-            && self.files.is_open(session_id)
-        {
-            self.toggle_files(session_id, cx);
-        }
         if matches!(self.tool, Some(shell::Tool::Ai | shell::Tool::Notes)) {
             self.tool = None;
             self.remember_tool_focus_pending = false;
@@ -24831,31 +24803,88 @@ impl ShelluneView {
             self.markdown_selection.clear();
             self.drop_ai_pickers();
         }
-        // The sidebar toggle reopens AI or Notes as they were left; Monitor is a tool
-        // of its own and never becomes the page it returns to (R1).
         if tab != SessionSidePanel::Monitor {
             self.last_side_panel = tab;
         }
-        self.session_side_panel = Some(tab);
+        let tool = Self::side_panel_to_dock_tool(tab);
+        match tool {
+            crate::app::workbench::DockTool::Ai
+                if self
+                    .right_dock
+                    .contains(crate::app::workbench::DockTool::Notes) =>
+            {
+                self.right_dock.replace_slot(
+                    crate::app::workbench::DockTool::Notes,
+                    crate::app::workbench::DockTool::Ai,
+                );
+            }
+            crate::app::workbench::DockTool::Notes
+                if self
+                    .right_dock
+                    .contains(crate::app::workbench::DockTool::Ai) =>
+            {
+                self.right_dock.replace_slot(
+                    crate::app::workbench::DockTool::Ai,
+                    crate::app::workbench::DockTool::Notes,
+                );
+            }
+            _ => self.right_dock.open(tool),
+        }
+        self.sync_session_side_panel_from_dock();
         match tab {
             SessionSidePanel::Ai => {
-                self.monitor.stop_all_polling();
                 self.ai_prepare_for_display(cx);
+                self.monitor_follow_surface(cx);
             }
             SessionSidePanel::Notes => {
-                self.monitor.stop_all_polling();
                 self.ensure_notes_search_field(cx);
+                self.monitor_follow_surface(cx);
             }
             SessionSidePanel::Monitor => self.monitor_prepare_for_display(cx),
         }
         cx.notify();
     }
 
+    /// Switches between AI and Notes in-place inside the shared AI/Notes header (R3).
+    pub(super) fn switch_ai_notes_slot(
+        &mut self,
+        from: SessionSidePanel,
+        to: SessionSidePanel,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = match to {
+            SessionSidePanel::Ai => self.ai_enabled,
+            SessionSidePanel::Notes => self.notes_enabled,
+            SessionSidePanel::Monitor => self.monitor_available_for_active(),
+        };
+        if !enabled {
+            return;
+        }
+        self.markdown_selection.clear();
+        self.drop_ai_pickers();
+        if to != SessionSidePanel::Monitor {
+            self.last_side_panel = to;
+        }
+        self.right_dock.replace_slot(
+            Self::side_panel_to_dock_tool(from),
+            Self::side_panel_to_dock_tool(to),
+        );
+        self.sync_session_side_panel_from_dock();
+        match to {
+            SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
+            SessionSidePanel::Notes => self.ensure_notes_search_field(cx),
+            SessionSidePanel::Monitor => self.monitor_prepare_for_display(cx),
+        }
+        self.monitor_follow_surface(cx);
+        cx.notify();
+    }
+
     /// Opens the side panel on `tab`, or closes it when it already shows `tab`: what
-    /// the module's shortcut and buttons do beside a terminal (ADR-1).
+    /// the module's shortcut and buttons do beside a terminal (ADR-1, R3).
     pub(super) fn toggle_side_panel_tab(&mut self, tab: SessionSidePanel, cx: &mut Context<Self>) {
-        if self.session_side_panel == Some(tab) && self.side_panel_tab_drawn(tab) {
-            self.close_side_panel(cx);
+        let tool = Self::side_panel_to_dock_tool(tab);
+        if self.right_dock.contains(tool) && self.side_panel_tab_drawn(tab) {
+            self.close_right_dock_tool(tool, cx);
             return;
         }
         match tab {
@@ -24865,33 +24894,25 @@ impl ShelluneView {
         }
     }
 
-    /// Closes the session side panel and gives the keyboard back to the terminal.
-    /// Closed on the Notes tab, an edited draft asks first; closed on the AI tab, a
-    /// draft kept behind it stays for the next time the notes are shown (ADR-1).
+    /// Closes the active non-file session side panel and gives the keyboard back to the
+    /// terminal when the right dock becomes empty.
     pub(super) fn close_side_panel(&mut self, cx: &mut Context<Self>) {
-        match self.session_side_panel {
-            Some(SessionSidePanel::Notes) => self.notes_close_side_panel(cx),
-            Some(SessionSidePanel::Ai) => {
-                self.session_side_panel = None;
-                self.drop_ai_pickers();
-                self.ai_reset_non_draft_transient_ui();
-            }
-            Some(SessionSidePanel::Monitor) => {
-                self.session_side_panel = None;
-                self.monitor.stop_all_polling();
-            }
-            None => return,
+        if let Some(tab) = self.session_side_panel {
+            self.close_right_dock_tool(Self::side_panel_to_dock_tool(tab), cx);
         }
-        if self.session_side_panel.is_none() {
-            self.markdown_selection.clear();
-            self.pane_focus_pending = self.active;
-        }
-        cx.notify();
     }
 
     /// Whether a terminal session tab exists that full-screen AI/Notes can dock back beside (R1).
     pub(super) fn can_dock_to_side_panel(&self) -> bool {
         self.active.is_some() && self.workspace.layout().active_tab().is_some()
+    }
+
+    /// Whether the standalone blocking Command History modal is active (false when
+    /// Command History is hosted non-blockingly inside the collapsible bottom drawer, R3).
+    pub(super) fn command_history_modal_blocking(&self) -> bool {
+        self.command_history_modal.is_some()
+            && !self.bottom_drawer_showing(BottomDrawerTab::History)
+            && !(self.bottom_drawer.open && self.bottom_drawer.tab == BottomDrawerTab::History)
     }
 
     /// Expands the active terminal side panel (`Ai`, `Notes` or `Monitor`) into its
@@ -24911,6 +24932,7 @@ impl ShelluneView {
             SessionSidePanel::Monitor => Destination::Monitor,
         };
         self.select(target, window, cx);
+        window.focus(self.destination_focus(target));
     }
 
     /// Docks a full-screen AI, Notes or Monitor workspace back into the active terminal's
@@ -24932,15 +24954,11 @@ impl ShelluneView {
         if !enabled {
             return;
         }
-        if let Some(session_id) = self.active
-            && self.files.is_open(session_id)
-        {
-            self.toggle_files(session_id, cx);
-        }
         if tab != SessionSidePanel::Monitor {
             self.last_side_panel = tab;
         }
-        self.session_side_panel = Some(tab);
+        self.right_dock.open(Self::side_panel_to_dock_tool(tab));
+        self.sync_session_side_panel_from_dock();
         match tab {
             SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
             SessionSidePanel::Notes => {
@@ -24984,7 +25002,8 @@ impl ShelluneView {
             return true;
         }
         if !self.side_panel_dock_capable() {
-            self.session_side_panel = None;
+            self.right_dock.close(Self::side_panel_to_dock_tool(panel));
+            self.sync_session_side_panel_from_dock();
             self.monitor_follow_surface(cx);
         }
         // Docking by its button leaves the keyboard in the panel; Escape goes back to
@@ -25109,7 +25128,11 @@ impl ShelluneView {
                                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
                         })
                         .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.show_side_panel_tab(SessionSidePanel::Ai, cx);
+                            this.switch_ai_notes_slot(
+                                SessionSidePanel::Notes,
+                                SessionSidePanel::Ai,
+                                cx,
+                            );
                         }))
                         .map(|seg| self.panel_stop(seg));
                 }
@@ -25187,7 +25210,11 @@ impl ShelluneView {
                                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
                         })
                         .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.show_side_panel_tab(SessionSidePanel::Notes, cx);
+                            this.switch_ai_notes_slot(
+                                SessionSidePanel::Ai,
+                                SessionSidePanel::Notes,
+                                cx,
+                            );
                             if !this.pointer_input {
                                 this.focus_notes_panel();
                             }
@@ -25301,8 +25328,8 @@ impl ShelluneView {
                 )
                 .debug_selector(move || close_id.to_owned())
                 .tooltip(components::tooltip(shared.close_panel))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.close_side_panel(cx);
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.close_right_dock_tool(Self::side_panel_to_dock_tool(active), cx);
                 })),
             )
     }
@@ -25564,7 +25591,7 @@ impl ShelluneView {
             || self.notes_panel.template_manager.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
-            || self.command_history_modal.is_some()
+            || self.command_history_modal_blocking()
             || self.custom_highlights_modal.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
@@ -25923,11 +25950,15 @@ impl ShelluneView {
             self.files.close(id);
             self.forget_files_filters(id);
             self.files_on_close();
+            if self.active == Some(id) {
+                self.right_dock.close(DockTool::Files);
+                self.sync_session_side_panel_from_dock();
+            }
         } else if self.files.open(id) {
             self.ensure_files_filters(id, cx);
-            // A reopened single-column view may be showing the local side.
-            // Never focus a hidden column or steal focus from another tab.
             if self.active == Some(id) {
+                self.right_dock.open(DockTool::Files);
+                self.sync_session_side_panel_from_dock();
                 self.files_panel_focus_pending = self.files.shown(id);
             }
             self.watch_files(cx);
@@ -25946,6 +25977,42 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn files_focused_for_test(&self) -> bool {
         self.files_focused
+    }
+
+    /// Effective display mode of the unified left workbench sidebar, for tests (R2).
+    #[cfg(test)]
+    pub fn workbench_left_mode_for_test(&self) -> crate::app::workbench::WorkbenchLeftMode {
+        self.workbench_left_effective_mode()
+    }
+
+    /// Currently open tools in the concurrent right dock, for tests (R3).
+    #[cfg(test)]
+    pub fn right_dock_slots_for_test(&self) -> Vec<crate::app::workbench::DockTool> {
+        self.effective_right_dock_tools()
+    }
+
+    /// Resolved responsive layout of the right dock, for tests (R3).
+    #[cfg(test)]
+    pub fn right_dock_layout_for_test(&self) -> crate::app::workbench::RightDockLayout {
+        self.right_dock_layout()
+    }
+
+    /// Whether the collapsible bottom drawer is open and drawn, for tests (R3).
+    #[cfg(test)]
+    pub fn bottom_drawer_open_for_test(&self) -> bool {
+        self.bottom_drawer_drawn()
+    }
+
+    /// Active tab of the collapsible bottom drawer when open, for tests (R3).
+    #[cfg(test)]
+    pub fn bottom_drawer_tab_for_test(&self) -> Option<crate::app::workbench::BottomDrawerTab> {
+        self.bottom_drawer_drawn().then_some(self.bottom_drawer.tab)
+    }
+
+    /// Logical height of the collapsible bottom drawer, for tests (R3).
+    #[cfg(test)]
+    pub fn bottom_drawer_height_for_test(&self) -> f32 {
+        self.bottom_drawer.height
     }
 
     /// Whether this window has room to dock the files beside the terminal at all.
@@ -26005,7 +26072,20 @@ impl ShelluneView {
     /// rail (~420px) so the terminal keeps generous width; on ultra-wide screens (>=1640px)
     /// defaults to half the viewport so dual-pane opens automatically. User-dragged widths
     /// are stored in logical pixels and clamped to current viewport bounds.
-    fn files_area_width(&self) -> gpui::Pixels {
+    /// Whether the Transfers surface is currently shown (modal or bottom drawer, R3).
+    pub(super) fn transfers_surface_open(&self) -> bool {
+        self.tool == Some(shell::Tool::Transfers)
+            || self.bottom_drawer_showing(BottomDrawerTab::Transfers)
+    }
+
+    /// Whether the Forwards surface is currently shown (modal or bottom drawer, R3).
+    pub(super) fn forwards_surface_open(&self) -> bool {
+        self.tool == Some(shell::Tool::Forwards)
+            || self.bottom_drawer_showing(BottomDrawerTab::Forwards)
+    }
+
+    /// Logical width of the docked files workspace rail.
+    pub(super) fn files_area_width(&self) -> gpui::Pixels {
         const ULTRA_WIDE_DUAL_MIN: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
         const DEFAULT_SINGLE_DOCK_WIDTH: f32 = 460.0;
         if self.files_docked() {
@@ -26889,6 +26969,39 @@ impl ShelluneView {
                     session: id,
                     local_temp_path,
                     kind: PendingRemoteEditKind::ExternalInitial,
+                },
+            );
+            self.watch_files(cx);
+            cx.notify();
+        }
+    }
+
+    /// Downloads a remote SFTP file into a temporary file to attach as an AI `@file` chip (R4, R5).
+    pub(super) fn start_remote_ai_file_attach(
+        &mut self,
+        id: SessionId,
+        remote_path: String,
+        max_bytes: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let leaf = remote_path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("file");
+        let local_temp_path = Self::remote_edit_temp_path(leaf);
+        if let Some(request) = self.files.download_to_temp(
+            id,
+            remote_path.clone(),
+            local_temp_path.clone(),
+            Some(max_bytes),
+        ) {
+            self.pending_remote_edits.insert(
+                (id, request),
+                PendingRemoteEdit {
+                    session: id,
+                    local_temp_path,
+                    kind: PendingRemoteEditKind::AttachToAi { remote_path },
                 },
             );
             self.watch_files(cx);
@@ -28520,6 +28633,35 @@ impl ShelluneView {
                                 cx,
                             );
                         }
+                        PendingRemoteEditKind::AttachToAi {
+                            remote_path: target,
+                        } => {
+                            let bytes = std::fs::read(&local_temp_path);
+                            let _ = std::fs::remove_file(&local_temp_path);
+                            let session_label = self
+                                .workspace
+                                .session(session)
+                                .map(|s| s.title().to_owned());
+                            match bytes {
+                                Ok(raw) => {
+                                    self.attach_file_bytes_to_ai(
+                                        target,
+                                        shellune_ai::FileContextSource::Sftp,
+                                        session_label,
+                                        &raw,
+                                        cx,
+                                    );
+                                }
+                                Err(error) => {
+                                    self.toast(
+                                        Tone::Danger,
+                                        self.strings().failed_title,
+                                        Some(error.to_string()),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 shellune_ssh::FileOpResponse::UploadedFromTemp {
@@ -28609,7 +28751,8 @@ impl ShelluneView {
                                 }
                             }
                             PendingRemoteEditKind::ExternalInitial
-                            | PendingRemoteEditKind::ExternalOpenReadOnly { .. } => {
+                            | PendingRemoteEditKind::ExternalOpenReadOnly { .. }
+                            | PendingRemoteEditKind::AttachToAi { .. } => {
                                 let _ = std::fs::remove_file(&pending.local_temp_path);
                                 self.toast(
                                     Tone::Danger,
@@ -36620,7 +36763,10 @@ impl Render for ShelluneView {
             && self.shows_terminal(self.workspace.destination())
             && let Some(handle) = self.work_focus_for(id, cx)
         {
-            if self.palette.is_some() || self.has_blocking_modal(cx) {
+            if self.palette.is_some()
+                || self.has_blocking_modal(cx)
+                || self.bottom_drawer_holds_focus(window, cx)
+            {
                 self.focus_return = Some(handle.downgrade());
             } else if !handle.is_focused(window) {
                 window.focus(&handle);
@@ -37212,14 +37358,23 @@ impl Render for ShelluneView {
                 this.open_new_window(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
-                this.toggle_rail(cx);
+                this.toggle_workbench_left(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBottomDrawer, _window, cx| {
+                this.toggle_bottom_drawer(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &keymap::OpenCommandHistory, _window, cx| {
-                    if this.command_history_modal.is_some() {
+                    if this.shows_terminal(this.workspace.destination()) {
+                        if this.bottom_drawer_showing(BottomDrawerTab::History) {
+                            this.close_bottom_drawer(cx);
+                        } else if this.command_history_enabled() {
+                            this.open_bottom_drawer_tab(BottomDrawerTab::History, cx);
+                        }
+                    } else if this.command_history_modal.is_some() {
                         this.close_command_history_modal(cx);
                     } else if this.command_history_enabled() {
                         this.open_command_history_modal(cx);
@@ -37477,6 +37632,7 @@ impl Render for ShelluneView {
                 layers.push(layer);
             }
         };
+        push_layer(self.workbench_left_overlay(window, cx));
         push_layer(self.connection_overlay(window, cx));
         push_layer(self.import_overlay(window, cx));
         push_layer(self.tool_overlay(window, cx));
@@ -37547,15 +37703,17 @@ impl Render for ShelluneView {
         let floating_approval = modal_drawn
             .then(|| self.mcp_approval_banner(true, cx))
             .flatten();
-        let rail = self.shows_activity_rail().then(|| self.activity_rail(cx));
+        let left_sidebar = self.workbench_left_sidebar(window, cx);
         let workspace_row = div()
             .flex()
             .flex_row()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .when(rail.is_some(), |row| row.bg(theme::swatch(palette::CHROME)))
-            .children(rail)
+            .when(left_sidebar.is_some(), |row| {
+                row.bg(theme::swatch(palette::CHROME))
+            })
+            .children(left_sidebar)
             .child(
                 div()
                     .flex()

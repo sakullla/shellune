@@ -212,7 +212,8 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
         vcx.update(|_window, app| view.read(app).notes_side_panel_open_for_test())
     };
 
-    // AI with a draft, then Monitor by its shortcut action: AI makes way.
+    // R3: AI with a draft, then Monitor by its shortcut action: Monitor and AI coexist
+    // concurrently in the right dock while preserving AI's draft and Monitor's state.
     vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
     vcx.run_until_parked();
     vcx.update(|_window, app| {
@@ -224,7 +225,10 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
     vcx.run_until_parked();
     redraw(vcx);
     assert!(monitor_open(vcx, &view));
-    assert!(!ai_open(vcx));
+    assert!(
+        ai_open(vcx),
+        "R3: opening Monitor keeps AI open concurrently in the right dock"
+    );
 
     // Leave the monitor somewhere particular.
     click(vcx, "monitor.tab.processes");
@@ -240,18 +244,26 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
     });
     redraw(vcx);
 
-    // The sidebar toggle brings AI back in Monitor's place, with its draft.
+    // Closing AI via the sidebar toggle keeps Monitor open; reopening restores AI's draft.
+    click(vcx, "session.sidebar");
+    redraw(vcx);
+    assert!(!ai_open(vcx));
+    assert!(monitor_open(vcx, &view));
     click(vcx, "session.sidebar");
     redraw(vcx);
     assert!(ai_open(vcx));
-    assert!(!monitor_open(vcx, &view));
+    assert!(monitor_open(vcx, &view));
     assert_eq!(
         vcx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
             .as_deref(),
         Some("check disk usage")
     );
 
-    // Monitor again: the same sub-tab, filter, sort and trend history.
+    // Toggling Monitor closed and reopening keeps its sub-tab, filter, sort and trend history.
+    vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(!monitor_open(vcx, &view));
     vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
     vcx.run_until_parked();
     redraw(vcx);
@@ -272,26 +284,22 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
     assert_eq!(sort, ProcessSortKey::Mem);
     assert_eq!(history, 1);
 
-    // Notes takes its turn too, and the sidebar returns to Notes after Monitor.
-    vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
-    vcx.run_until_parked();
-    assert!(!monitor_open(vcx, &view));
-    click(vcx, "session.sidebar");
-    redraw(vcx);
-    assert!(ai_open(vcx));
+    // Notes shares the AI/Notes slot while coexisting with Monitor, and sidebar remembers Notes.
     click(vcx, "ai.side.switch_notes");
     redraw(vcx);
     assert!(notes_open(vcx));
-    toggle_monitor_from_bar(vcx);
     assert!(monitor_open(vcx, &view));
+    click(vcx, "session.sidebar");
+    redraw(vcx);
     assert!(!notes_open(vcx));
+    assert!(monitor_open(vcx, &view));
     click(vcx, "session.sidebar");
     redraw(vcx);
     assert!(
         notes_open(vcx),
         "the sidebar reopens the page last used: Notes"
     );
-    assert!(!monitor_open(vcx, &view));
+    assert!(monitor_open(vcx, &view));
 }
 
 /// With AI and Notes both off, the bar has no sidebar toggle even though Monitor stays

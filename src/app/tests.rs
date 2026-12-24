@@ -1868,7 +1868,8 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 9
             + 1
             + 11
-            + 1,
+            + 1
+            + 2,
         "three primary pages (Hosts, LocalShells, Settings) and the settings comma, next and previous, zoom, new shell, new window, \
          language and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
          tabs overview, move to the tab strip; one jump per tab digit; split right and split down, zoom pane, broadcast \
@@ -1877,10 +1878,11 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
          and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \
          new note, focus MCP approval, return from MCP approval); \
          command history search; \
-         and the eleven terminal actions (search, copy, paste, jump to bottom, context menu, \
+         the eleven terminal actions (search, copy, paste, jump to bottom, context menu, \
          tools menu, focus blocks, inline command generator, and the font's larger, smaller \
          and reset); \
-         and the hosts page's own new host"
+         the hosts page's own new host; \
+         and the two workbench layout shortcuts (toggle sidebar, toggle bottom drawer)"
     );
 }
 
@@ -11895,8 +11897,8 @@ async fn the_transfer_center_keeps_a_task_after_the_file_view_closes(cx: &mut Te
     );
     go(cx, crate::app::actions::GoToTransfers);
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
     );
     assert!(
         cx.debug_bounds("transfers.center.summary.0").is_some(),
@@ -12625,7 +12627,7 @@ async fn the_tab_list_control_appears_only_when_a_tab_is_out_of_sight(cx: &mut T
             cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()),
             "tab overview control stays reachable whenever tabs exist at {viewport:?}"
         );
-        let metrics = Metrics::new(Zoom::Regular);
+        let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
         let last = bounds_of(cx, "session.tab.1");
         let list = bounds_of(cx, "tabs.list.open");
         let plus = bounds_of(cx, "header.primary");
@@ -25747,11 +25749,11 @@ async fn the_home_is_a_sidebar_a_toolbar_and_one_list(cx: &mut TestAppContext) {
     seed_dashboard(&dir);
     let (_view, cx) = hosts_view_with_trust(cx, &dir);
 
-    // The sidebar: the places, the groups and the local terminal at its foot.
+    // The unified left workbench sidebar: 240px wide on a wide window (R2).
     let sidebar = bounds_of(cx, "home.sidebar");
     assert!(
-        (sidebar.size.width - Metrics::default().scale(220.0)).abs() < px(1.0),
-        "the sidebar is 220 wide on a wide window: {sidebar:?}"
+        (sidebar.size.width - Metrics::default().scale(240.0)).abs() < px(1.0),
+        "the unified sidebar is 240 wide on a wide window: {sidebar:?}"
     );
     for entry in [
         "hosts.view.all",
@@ -36457,40 +36459,29 @@ async fn focus_mode_hides_bottom_bars_prevents_overlap_supports_search_and_resto
     ssh_cx.simulate_keystrokes("escape");
     ssh_cx.run_until_parked();
 
-    // 2. Multi-pane split tab in focus mode: neither pane renders a bottom bar or terminal.more hitbox.
-    let Some((split_view, split_cx, left_split_id, right_split_id)) = split_tab(cx) else {
+    // 2. Multi-pane split tab in focus mode: the unified bottom status bar and its
+    //    `session.more` hitbox hide cleanly and restore on exit (R4).
+    let Some((split_view, split_cx, _left_split_id, _right_split_id)) = split_tab(cx) else {
         return;
     };
-    let left_split_pane = split_cx
-        .update(|_window, app| split_view.read(app).pane_of(left_split_id).cloned())
-        .expect("left split pane");
-    let right_split_pane = split_cx
-        .update(|_window, app| split_view.read(app).pane_of(right_split_id).cloned())
-        .expect("right split pane");
-    let tmore_before = bounds_of(split_cx, "terminal.more");
+    let smore_split_before = bounds_of(split_cx, "session.more");
     split_cx.dispatch_action(crate::app::keymap::ToggleFocusMode);
     split_cx.run_until_parked();
     redraw(split_cx);
     split_cx.run_until_parked();
     assert!(split_cx.update(|_window, app| split_view.read(app).focus_mode()));
-    split_cx.simulate_click(tmore_before.center(), Modifiers::default());
+    split_cx.simulate_click(smore_split_before.center(), Modifiers::default());
     split_cx.run_until_parked();
     assert!(
-        !split_cx.update(|_window, app| {
-            left_split_pane.read(app).more_menu_open_for_test()
-                || right_split_pane.read(app).more_menu_open_for_test()
-        }),
-        "inactive split pane hides its bottom bar and terminal.more hitbox in focus mode"
+        !split_cx.update(|_window, app| split_view.read(app).session_more_open()),
+        "split tab hides the unified bottom bar and session.more hitbox in focus mode"
     );
     split_cx.dispatch_action(crate::app::keymap::ToggleFocusMode);
     split_cx.run_until_parked();
-    click(split_cx, "terminal.more");
+    click(split_cx, "session.more");
     assert!(
-        split_cx.update(|_window, app| {
-            left_split_pane.read(app).more_menu_open_for_test()
-                || right_split_pane.read(app).more_menu_open_for_test()
-        }),
-        "exiting focus mode restores split pane bottom bars and terminal.more"
+        split_cx.update(|_window, app| split_view.read(app).session_more_open()),
+        "exiting focus mode restores the unified bottom bar and session.more for split tabs"
     );
 }
 
@@ -37479,10 +37470,20 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
     cx.run_until_parked();
 
     // Global tool entry points: 1) Command Palette ("snippets", "transfers", "forwards", "batch")
-    for (query, expected_tool) in [
-        ("snippets", Some(crate::app::view::Tool::Snippets)),
-        ("transfers", Some(crate::app::view::Tool::Transfers)),
-        ("forwards", Some(crate::app::view::Tool::Forwards)),
+    // In a terminal workspace, Snippets opens as a Tool modal while Transfers/Forwards open in
+    // the non-blocking bottom workbench drawer (R3).
+    for (query, expected_tool, expected_drawer) in [
+        ("snippets", Some(crate::app::view::Tool::Snippets), None),
+        (
+            "transfers",
+            None,
+            Some(crate::app::workbench::BottomDrawerTab::Transfers),
+        ),
+        (
+            "forwards",
+            None,
+            Some(crate::app::workbench::BottomDrawerTab::Forwards),
+        ),
     ] {
         go(cx, crate::app::actions::OpenPalette);
         cx.simulate_input(query);
@@ -37496,7 +37497,12 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
         assert_eq!(
             cx.update(|_window, app| view.read(app).tool_for_test()),
             expected_tool,
-            "palette query {query:?} opens {expected_tool:?}"
+            "palette query {query:?} modal state"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+            expected_drawer,
+            "palette query {query:?} drawer state"
         );
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
@@ -37537,8 +37543,8 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
     }
     click(cx, "session.more.transfers");
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
     );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -38740,8 +38746,8 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
     click(cx, "session.more.transfers");
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
     );
     cx.simulate_input("echo leaked");
     cx.simulate_keystrokes("enter");
@@ -38971,9 +38977,9 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).palette_open()));
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers),
-        "Transfers stays open after cancelling Command Palette"
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers),
+        "Transfers stays open in the bottom drawer after cancelling Command Palette"
     );
     assert!(
         !terminal_focused(cx),
@@ -39009,8 +39015,8 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).palette_open()));
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Forwards),
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Forwards),
     );
     assert!(
         !terminal_focused(cx),
@@ -39349,8 +39355,8 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
         "clicking forwards.form.close closes the tunnel editor"
     );
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Forwards)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Forwards)
     );
     assert!(
         !session_focused(cx, session),
@@ -39548,8 +39554,8 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Forwards)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Forwards)
     );
 
     // Now complete the async SSH handshake while Forwards stays open.
@@ -39605,8 +39611,8 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     click(cx, "session.more.transfers");
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
     );
     go(cx, crate::app::actions::OpenPalette);
     cx.simulate_input(ENGLISH.tab_menu_rename);
@@ -39617,8 +39623,8 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     cx.run_until_parked();
     redraw(cx);
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
     );
     assert!(
         !session_focused(cx, session) && !session_focused(cx, second_session),
@@ -44824,7 +44830,7 @@ fn notes_and_ai_side_panels_close_sftp_files_and_relabel_placeholders_on_locale_
     });
     cx.run_until_parked();
 
-    // Open SFTP Files, then open Notes side panel: Files closes and Notes side panel renders.
+    // R3: Open SFTP Files, then open Notes side panel: Files and Notes coexist concurrently.
     click(cx, "session.files");
     cx.run_until_parked();
     assert!(cx.update(|_window, app| view.read(app).files_open_for_test(id)));
@@ -44834,26 +44840,22 @@ fn notes_and_ai_side_panels_close_sftp_files_and_relabel_placeholders_on_locale_
     });
     cx.run_until_parked();
     assert!(
-        !cx.update(|_window, app| view.read(app).files_open_for_test(id)),
-        "opening Notes side panel closes SFTP Files"
+        cx.update(|_window, app| view.read(app).files_open_for_test(id)),
+        "R3: opening Notes side panel keeps SFTP Files open concurrently"
     );
     assert!(
         cx.debug_bounds("notes.side_panel").is_some(),
         "Notes side panel is visible"
     );
 
-    // Re-open SFTP Files, then open AI side panel: Files closes and AI side panel renders.
-    click(cx, "session.files");
-    cx.run_until_parked();
-    assert!(cx.update(|_window, app| view.read(app).files_open_for_test(id)));
-
+    // Open AI side panel alongside SFTP Files: Files stays open concurrently and AI renders.
     cx.update(|_window, app| {
         view.update(app, |view, cx| view.open_ai_panel(cx));
     });
     cx.run_until_parked();
     assert!(
-        !cx.update(|_window, app| view.read(app).files_open_for_test(id)),
-        "opening AI side panel closes SFTP Files"
+        cx.update(|_window, app| view.read(app).files_open_for_test(id)),
+        "R3: opening AI side panel keeps SFTP Files open concurrently"
     );
     assert!(
         cx.debug_bounds("ai.side_panel").is_some(),
@@ -49154,9 +49156,9 @@ fn open_narrow_note_editor(
 #[gpui::test]
 fn a_short_note_editor_brings_the_focused_field_row_into_view(cx: &mut TestAppContext) {
     // R8 condenses metadata to 2 compact rows (title + inline scope/tags) and a single-row
-    // formatting ribbon; at 420px height each row fits inside `notes.editor.fields` while
-    // both rows together still force scrolling.
-    let (view, cx) = open_narrow_note_editor(cx, Locale::English, true, 420.0);
+    // formatting ribbon; at 400px height (Compact density) each row fits inside
+    // `notes.editor.fields` while both rows together still force scrolling.
+    let (view, cx) = open_narrow_note_editor(cx, Locale::English, true, 400.0);
     let row_visible = |cx: &mut VisualTestContext, row: usize| {
         let (area, rows, offset) = cx
             .update(|_window, app| view.read(app).notes_editor_fields_for_test())
@@ -57950,8 +57952,8 @@ async fn t7_a5_transfer_topbar_pill_routes_to_owner_window_and_respects_priority
         "clicking cross-window pill in Window 1 must NOT open an empty Transfers modal on Window 1"
     );
     assert_eq!(
-        vcx3.update(|_window, app| view3.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers),
+        vcx3.update(|_window, app| view3.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers),
         "click routes to Window 3 (awaiting_overwrite beats Window 2's running transfer)"
     );
     assert_eq!(
@@ -57975,8 +57977,8 @@ async fn t7_a5_transfer_topbar_pill_routes_to_owner_window_and_respects_priority
         "Window 1 still does not open an empty Transfers modal"
     );
     assert_eq!(
-        vcx2.update(|_window, app| view2.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers),
+        vcx2.update(|_window, app| view2.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers),
         "after Window 3 closes, click routes to Window 2 (running transfer)"
     );
     assert_eq!(
@@ -58304,26 +58306,26 @@ async fn t7_a6_transfer_section_synced_across_windows_on_tab_move_and_open_tool(
         None
     );
     assert_eq!(
-        vcx2.update(|_window, app| view2.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+        vcx2.update(|_window, app| view2.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
     );
     assert!(
-        vcx2.debug_bounds("transfers.dialog").is_some()
+        vcx2.debug_bounds("drawer.transfers").is_some()
             && vcx2.debug_bounds("transfers.center.summary.0").is_some()
             && vcx2.debug_bounds("transfers.empty").is_none(),
-        "Window 2 Transfers modal renders populated transfer rows (never empty)"
+        "Window 2 Transfers drawer renders populated transfer rows (never empty)"
     );
 
-    // Dismiss and click topbar pill directly in Window 2 -> also renders populated modal!
-    click(&mut vcx2, "transfers.dialog.close");
+    // Dismiss and click topbar pill directly in Window 2 -> also renders populated drawer!
+    click(&mut vcx2, "drawer.close");
     vcx2.run_until_parked();
     click(&mut vcx2, "topbar.transfers");
     vcx2.run_until_parked();
     assert!(
-        vcx2.debug_bounds("transfers.dialog").is_some()
+        vcx2.debug_bounds("drawer.transfers").is_some()
             && vcx2.debug_bounds("transfers.center.summary.0").is_some()
             && vcx2.debug_bounds("transfers.empty").is_none(),
-        "Window 2 direct topbar pill click opens populated Transfers modal"
+        "Window 2 direct topbar pill click opens populated Transfers drawer"
     );
 }
 
@@ -65400,10 +65402,11 @@ fn r1_activity_rail_visibility_auto_hide_module_toggles_and_draft_guard(cx: &mut
         }
     }
 
-    // Module toggles immediately remove/restore their icons on the left rail.
+    // Module toggles immediately remove/restore their icons on the unified left nav strip
+    // (horizontal on Expanded Home sidebar, R2).
     let ai_bounds = bounds_of(cx, "nav.ai");
     let notes_bounds = bounds_of(cx, "nav.notes");
-    assert!(notes_bounds.top() > ai_bounds.bottom());
+    assert!(notes_bounds.left() > ai_bounds.right() - px(1.0));
 
     cx.update(|_window, app| {
         view.update(app, |view, cx| view.set_ai_enabled(false, cx));
@@ -65411,11 +65414,11 @@ fn r1_activity_rail_visibility_auto_hide_module_toggles_and_draft_guard(cx: &mut
     cx.run_until_parked();
     redraw(cx);
     assert!(!cx.update(|_window, app| view.read(app).ai_enabled()));
-    // Notes shifts up into AI's slot when AI is hidden from the rail.
+    // Notes shifts left into AI's slot when AI is hidden from the nav strip.
     let notes_shifted = bounds_of(cx, "nav.notes");
     assert!(
-        notes_shifted.top() < notes_bounds.top() - px(10.0),
-        "disabling AI removes nav.ai immediately so nav.notes moves up: {notes_shifted:?} vs {notes_bounds:?}"
+        notes_shifted.left() < notes_bounds.left() - px(10.0),
+        "disabling AI removes nav.ai immediately so nav.notes moves left: {notes_shifted:?} vs {notes_bounds:?}"
     );
 
     cx.update(|_window, app| {
@@ -65440,7 +65443,7 @@ fn r1_activity_rail_visibility_auto_hide_module_toggles_and_draft_guard(cx: &mut
     });
     cx.run_until_parked();
     redraw(cx);
-    assert!(bounds_of(cx, "nav.notes").top() > bounds_of(cx, "nav.ai").bottom());
+    assert!(bounds_of(cx, "nav.notes").left() > bounds_of(cx, "nav.ai").right() - px(1.0));
 
     // Unsaved note draft guard intercepts leaving Notes via the left rail.
     click(cx, "nav.notes");
@@ -68011,11 +68014,18 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
             ))
         );
         click(cx, "notes.discard.keep");
-        // With the files in the side panel's place the draft is out of sight, and the
-        // page changes without a question.
+        // R3: Opening SFTP Files alongside Notes keeps the Notes dirty draft visible
+        // concurrently, so leaving the page still protects the draft until confirmed.
         click(cx, "session.files");
         cx.run_until_parked();
         go(cx, crate::app::actions::GoToHosts);
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+            Some(crate::app::notes::LeaveEditor::Destination(
+                Destination::Hosts
+            ))
+        );
+        click(cx, "notes.discard.confirm");
         assert_eq!(
             cx.update(|_window, app| view.read(app).workspace().destination()),
             Destination::Hosts
@@ -68024,8 +68034,6 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
         cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
         cx.run_until_parked();
         assert_eq!(destination_of(&view, cx), Destination::Notes);
-        assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
-        click(cx, "notes.discard.confirm");
         assert_eq!(
             cx.update(|_window, app| view.read(app).shown_note_for_test()),
             Some(target)

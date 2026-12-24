@@ -1,0 +1,1838 @@
+//! Unified IDE-style left workbench sidebar, concurrent multi-panel right dock,
+//! and fixed unified terminal bottom status bar (R2, R3, R4).
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Context, DispatchPhase, Div, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, SharedString, Stateful, Window, div, px,
+};
+use shellune_core::{HostId, SessionId, SplitAxis};
+
+use super::shell::{NoticeForm, notice_badge};
+use super::{SessionSidePanel, ShelluneView};
+use crate::app::components::{self, Variant};
+use crate::app::copy;
+use crate::app::copy::workbench_ux::workbench_ux_for;
+use crate::app::icons::{self, Icon};
+use crate::app::nav::Destination;
+use crate::app::terminal::SHELL_BAR_HEIGHT;
+use crate::app::theme::{self, Elevated as _, Tone, palette, spacing};
+use crate::app::workbench::{
+    BottomDrawerTab, DockTool, RightDockLayout, RightDockState, WorkbenchLeftMode,
+    WorkbenchLeftState,
+};
+
+/// Unit scale constant for computing the active metrics scale factor.
+const SCALE_UNIT: f32 = 1.0;
+/// Subtle border opacity separating the left workbench sidebar from the workspace canvas.
+const SIDEBAR_BORDER_ALPHA: f32 = 0.55;
+/// Width of the draggable divider between right-dock panels, before scaling.
+const DOCK_DIVIDER_BAND: f32 = 6.0;
+/// Crisp 1px divider line inside the right-dock split handle.
+const DOCK_DIVIDER_LINE: f32 = 1.0;
+/// Width of the narrow-window floating left sidebar overlay, before scaling.
+const OVERLAY_SIDEBAR_WIDTH: f32 = 264.0;
+/// Height of the compact primary navigation strip at the top of the expanded sidebar, before scaling.
+const COMPACT_NAV_STRIP_HEIGHT: f32 = 34.0;
+/// Minimum viewport width to keep secondary quick triggers inline on the unified bottom bar.
+const QUICK_BAR_FULL_MIN_WIDTH: f32 = 1040.0;
+/// Minimum viewport width to keep primary quick triggers inline on the unified bottom bar.
+const QUICK_BAR_COMPACT_MIN_WIDTH: f32 = 800.0;
+/// Maximum recent/local/host rows rendered inside each Quick Host Tree section.
+const QUICK_TREE_MAX_RECENT: usize = 6;
+/// Maximum saved hosts rendered in Quick Host Tree before asking the user to refine the filter.
+const QUICK_TREE_MAX_HOSTS: usize = 40;
+/// Height of the right-dock compact tool switcher header when 2 tools share 1 column.
+const DOCK_TABS_HEADER_HEIGHT: f32 = 28.0;
+
+/// Which boundary of [`RightDockState`] is currently being dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RightDockDragTarget {
+    /// Resizes the primary docked panel horizontally.
+    PrimaryWidth,
+    /// Resizes the secondary docked panel horizontally in `SideBySide` mode.
+    SecondaryWidth,
+    /// Resizes the vertical split ratio in `Stacked` mode.
+    StackedSplit,
+}
+
+/// Active pointer drag state for right-dock resizing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RightDockDrag {
+    pub target: RightDockDragTarget,
+    pub origin_pos: f32,
+    pub origin_value: f32,
+}
+
+impl ShelluneView {
+    // -----------------------------------------------------------------------
+    // Unified Left Workbench Sidebar (R2)
+    // -----------------------------------------------------------------------
+
+    /// Whether the current destination is a full-screen tool workspace (AI, Notes, Monitor).
+    pub(super) fn is_fullscreen_tool_destination(&self) -> bool {
+        matches!(
+            self.workspace.destination(),
+            Destination::Ai | Destination::Notes | Destination::Monitor
+        )
+    }
+
+    /// Resolves the active inline display mode of the unified left workbench sidebar (R2).
+    pub(super) fn workbench_left_effective_mode(&self) -> WorkbenchLeftMode {
+        let dest = self.workspace.destination();
+        let is_terminal = self.shows_terminal(dest);
+        self.workbench_left.effective_inline_mode(
+            self.viewport_width,
+            self.metrics(),
+            is_terminal,
+            self.is_fullscreen_tool_destination(),
+            self.focus_mode,
+            self.desktop_fullscreen.is_some(),
+        )
+    }
+
+    /// Whether the unified left sidebar is currently drawn as a narrow-window overlay drawer.
+    pub(super) fn workbench_left_overlay_drawn(&self) -> bool {
+        let dest = self.workspace.destination();
+        self.workbench_left.overlay_drawn(
+            self.viewport_width,
+            self.metrics(),
+            self.shows_terminal(dest),
+            self.focus_mode,
+            self.desktop_fullscreen.is_some(),
+        )
+    }
+
+    /// Horizontal logical width currently consumed inline by the unified left sidebar.
+    pub(super) fn workbench_left_inline_width(&self) -> Pixels {
+        let mode = self.workbench_left_effective_mode();
+        self.metrics()
+            .scale(WorkbenchLeftState::width_for_mode(mode))
+    }
+
+    /// Toggles the unified left workbench sidebar (`Ctrl/Cmd+B` or topbar button, R2).
+    pub(super) fn toggle_workbench_left(&mut self, cx: &mut Context<Self>) {
+        if self.focus_mode || self.desktop_fullscreen.is_some() {
+            return;
+        }
+        let dest = self.workspace.destination();
+        let is_terminal = self.shows_terminal(dest);
+        self.workbench_left.toggle(
+            self.viewport_width,
+            self.metrics(),
+            is_terminal,
+            self.is_fullscreen_tool_destination(),
+        );
+        self.sync_left_sidebar_prefs();
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Explicitly sets the unified left workbench sidebar mode (`Expanded` / `Rail` / `Hidden`).
+    pub(super) fn set_workbench_left_mode(
+        &mut self,
+        mode: WorkbenchLeftMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench_left.set_mode(mode);
+        self.sync_left_sidebar_prefs();
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Keeps legacy `home_sidebar_fold` and `workbench_left_mode_pref` synchronized with
+    /// [`Self::workbench_left`].
+    pub(super) fn sync_left_sidebar_prefs(&mut self) {
+        match self.workbench_left.mode {
+            Some(mode) => {
+                self.workbench_left_mode_pref = Some(mode.id().to_owned());
+                self.home_sidebar_fold = Some(mode.is_collapsed());
+            }
+            None => {
+                self.workbench_left_mode_pref = None;
+                self.home_sidebar_fold = None;
+            }
+        }
+    }
+
+    /// Renders the unified collapsible left workbench sidebar inline (R2).
+    ///
+    /// Eliminates double-sidebar stacking on Home and Settings by combining primary
+    /// navigation with the page's contextual tree (Home sections/groups, Settings
+    /// categories, or Terminal Quick Host Tree) inside one sidebar container.
+    pub(super) fn workbench_left_sidebar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mode = self.workbench_left_effective_mode();
+        let on_home = self.home_is_shown();
+        match mode {
+            WorkbenchLeftMode::Hidden => None,
+            WorkbenchLeftMode::Rail => {
+                let rail = self.workbench_left_rail(cx);
+                Some(if on_home {
+                    self.home_entrance(rail, "startup.page.sidebar", 0)
+                } else {
+                    rail.into_any_element()
+                })
+            }
+            WorkbenchLeftMode::Expanded => {
+                let expanded = self.workbench_left_expanded(false, window, cx);
+                Some(if on_home {
+                    self.home_entrance(expanded, "startup.page.sidebar", 0)
+                } else {
+                    expanded.into_any_element()
+                })
+            }
+        }
+    }
+
+    /// Renders the narrow-window floating overlay drawer for the unified left sidebar (R2).
+    pub(super) fn workbench_left_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.workbench_left_overlay_drawn() {
+            return None;
+        }
+        let metrics = self.metrics();
+        let panel = self
+            .workbench_left_expanded(true, window, cx)
+            .w(metrics.scale(OVERLAY_SIDEBAR_WIDTH))
+            .h_full()
+            .border_r_1()
+            .border_color(theme::swatch(palette::BORDER_STRONG))
+            .elevation(theme::Elevation::Overlay);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .debug_selector(|| "workbench.sidebar.overlay".to_owned())
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .flex()
+                        .h_full()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(panel),
+                )
+                .child(div().flex_1().h_full().bg(theme::scrim()).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.workbench_left.close_overlay() {
+                            cx.notify();
+                        }
+                    }),
+                )),
+        )
+    }
+
+    /// Compact 48px icon rail mode of the unified left workbench sidebar (R2).
+    fn workbench_left_rail(&self, cx: &mut Context<Self>) -> Div {
+        let on_home = self.home_is_shown();
+        let rail = self.activity_rail(cx);
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h_full()
+            .debug_selector(move || {
+                if on_home {
+                    "home.sidebar.folded".to_owned()
+                } else {
+                    "workbench.sidebar.rail".to_owned()
+                }
+            })
+            .child(rail)
+    }
+
+    /// Expanded 240px unified left workbench sidebar (primary nav strip + contextual tree).
+    fn workbench_left_expanded(
+        &self,
+        is_overlay: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let dest = self.workspace.destination();
+        let on_home = self.home_is_shown();
+        let on_settings = dest == Destination::Settings;
+        let width = metrics.scale(WorkbenchLeftState::EXPANDED_WIDTH);
+
+        let nav_strip = self.workbench_primary_nav_strip(is_overlay, cx);
+        let body: AnyElement = if on_home {
+            let list = self
+                .hosts
+                .list(&self.book, &self.groups, &|id| self.record_is_open(id));
+            self.home_sidebar_body(&list, window, cx).into_any_element()
+        } else if on_settings {
+            self.settings_navigation(self.settings_active_category(), cx)
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .px(metrics.space(spacing::TIGHT))
+                .py(metrics.space(spacing::TIGHT))
+                .into_any_element()
+        } else {
+            self.workbench_quick_host_tree(cx).into_any_element()
+        };
+
+        div()
+            .id("workbench.sidebar")
+            .debug_selector(move || {
+                if on_home {
+                    "home.sidebar".to_owned()
+                } else {
+                    "workbench.sidebar".to_owned()
+                }
+            })
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(width)
+            .h_full()
+            .min_h_0()
+            .bg(theme::swatch(palette::CHROME))
+            .border_r_1()
+            .border_color(theme::faded(
+                theme::swatch(palette::BORDER),
+                SIDEBAR_BORDER_ALPHA,
+            ))
+            .child(nav_strip)
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(components::HAIRLINE_WIDTH))
+                    .bg(theme::swatch(palette::BORDER)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(body),
+            )
+    }
+
+    /// Compact single-row primary navigation bar at the top of the expanded left sidebar.
+    ///
+    /// Preserves every primary workspace destination (`nav.hosts`, `nav.ai`, `nav.notes`,
+    /// `topbar.batch`, `topbar.vault`, `nav.settings`) and its debug selector without
+    /// stacking a second 48px vertical rail beside the sidebar (R2).
+    fn workbench_primary_nav_strip(&self, is_overlay: bool, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = self.strings();
+        let locale = self.workspace.locale();
+        let ux = copy::ux_for(locale);
+        let wb = workbench_ux_for(locale);
+        let dest = self.workspace.destination();
+
+        let hosts_selected = self.home_is_shown();
+        let hosts_btn = components::toggle_icon_button(Icon::Server, hosts_selected, metrics)
+            .id("nav.hosts")
+            .debug_selector(|| "nav.hosts".to_owned())
+            .size(metrics.hit_target())
+            .tooltip(components::tooltip(strings.nav_hosts))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.workbench_left.close_overlay();
+                this.select(Destination::Hosts, window, cx);
+            }));
+
+        let ai_btn = self.ai_enabled.then(|| {
+            let ai_strings = copy::ai_for(locale);
+            let selected = dest == Destination::Ai;
+            components::toggle_icon_button(Icon::Sparkle, selected, metrics)
+                .id("nav.ai")
+                .debug_selector(|| "nav.ai".to_owned())
+                .size(metrics.hit_target())
+                .tooltip(components::tooltip(ai_strings.panel_title))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.workbench_left.close_overlay();
+                    this.select(Destination::Ai, window, cx);
+                }))
+        });
+
+        let notes_btn = self.notes_enabled.then(|| {
+            let notes_strings = copy::notes_for(locale);
+            let selected = dest == Destination::Notes;
+            components::toggle_icon_button(Icon::File, selected, metrics)
+                .id("nav.notes")
+                .debug_selector(|| "nav.notes".to_owned())
+                .size(metrics.hit_target())
+                .tooltip(components::tooltip(notes_strings.title))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.workbench_left.close_overlay();
+                    this.select(Destination::Notes, window, cx);
+                }))
+        });
+
+        let batch_selected = self.batch.view().is_open();
+        let batch_folded = self
+            .batch_notice()
+            .filter(|_| self.topbar_notice_form() == NoticeForm::Folded);
+        let batch_btn = components::toggle_icon_button(Icon::Layers, batch_selected, metrics)
+            .id("topbar.batch")
+            .debug_selector(|| "topbar.batch".to_owned())
+            .size(metrics.hit_target())
+            .relative()
+            .tooltip(components::tooltip(ux.batch_center_open))
+            .when_some(batch_folded.clone(), |btn, (_, tone)| {
+                btn.child(notice_badge(tone, "topbar.batch.active", metrics))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.workbench_left.close_overlay();
+                if batch_folded.is_some() && this.batch.show_active_run() {
+                    cx.notify();
+                } else {
+                    this.open_batch_library(cx);
+                }
+            }));
+
+        let vault_btn = self.security_topbar_lock_shown().then(|| {
+            let (icon, tip, locked) = self.vault_control_parts();
+            components::toggle_icon_button(icon, locked, metrics)
+                .id("topbar.vault")
+                .debug_selector(|| "topbar.vault".to_owned())
+                .size(metrics.hit_target())
+                .relative()
+                .tooltip(components::tooltip(SharedString::from(tip)))
+                .when(locked, |btn| {
+                    btn.child(notice_badge(Tone::Warning, "topbar.vault.locked", metrics))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workbench_left.close_overlay();
+                    this.toggle_vault_lock_control(cx);
+                }))
+        });
+
+        let settings_selected = dest == Destination::Settings;
+        let (settings_tip, sync, leads_to_update) = self.settings_control_parts();
+        let leads_to_sync = sync.is_some();
+        let settings_btn =
+            components::toggle_icon_button(Icon::Settings, settings_selected, metrics)
+                .id("nav.settings")
+                .debug_selector(|| "nav.settings".to_owned())
+                .size(metrics.hit_target())
+                .relative()
+                .tooltip(components::tooltip(SharedString::from(settings_tip)))
+                .when_some(sync, |btn, (_, tone)| {
+                    btn.child(notice_badge(tone, "topbar.sync", metrics))
+                })
+                .when(leads_to_update, |btn| {
+                    let tone = sync.map_or(Tone::Accent, |(_, tone)| tone);
+                    btn.child(notice_badge(tone, "topbar.update", metrics))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.workbench_left.close_overlay();
+                    this.activate_settings_control(leads_to_sync, leads_to_update, window, cx);
+                }));
+
+        let collapse_tip = if is_overlay {
+            wb.sidebar_hide
+        } else {
+            wb.sidebar_collapse_rail
+        };
+        let collapse_btn = components::icon_only_button(Icon::ChevronLeft, metrics)
+            .id("workbench.sidebar.collapse")
+            .debug_selector(|| "workbench.sidebar.collapse".to_owned())
+            .size(metrics.hit_target())
+            .tooltip(components::tooltip(collapse_tip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if is_overlay {
+                    this.workbench_left.close_overlay();
+                    cx.notify();
+                } else {
+                    this.toggle_workbench_left(cx);
+                }
+            }));
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_h(metrics.scale(COMPACT_NAV_STRIP_HEIGHT))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
+            .debug_selector(|| "nav.rail".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .child(hosts_btn)
+                    .children(ai_btn)
+                    .children(notes_btn),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .child(batch_btn)
+                    .children(vault_btn)
+                    .child(settings_btn)
+                    .child(collapse_btn),
+            )
+    }
+
+    /// Quick Host Tree rendered inside the unified left sidebar while in terminal views (R2).
+    ///
+    /// Allows searching and launching local shells, recent sessions, or saved hosts in a new
+    /// tab or split pane without leaving the active terminal session.
+    fn workbench_quick_host_tree(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+        let query = self
+            .workbench_quick_search
+            .read(cx)
+            .text()
+            .trim()
+            .to_lowercase();
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px(metrics.space(spacing::TIGHT))
+            .pt(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::HAIRLINE))
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(wb.sidebar_hosts_title),
+            );
+
+        let search_box = div()
+            .flex_none()
+            .px(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::TIGHT))
+            .debug_selector(|| "workbench.quick_hosts.search".to_owned())
+            .child(self.workbench_quick_search.clone());
+
+        let vault_hint = self.vault_locked().then(|| {
+            div()
+                .flex_none()
+                .mx(metrics.space(spacing::TIGHT))
+                .mb(metrics.space(spacing::TIGHT))
+                .p(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_small())
+                .bg(Tone::Warning.chip_background())
+                .text_size(metrics.caption_size())
+                .text_color(Tone::Warning.text())
+                .debug_selector(|| "workbench.quick_hosts.vault_locked".to_owned())
+                .child(wb.sidebar_vault_locked_hint)
+        });
+
+        let mut list = div()
+            .id("workbench.quick_hosts.list")
+            .debug_selector(|| "workbench.quick_hosts.list".to_owned())
+            .track_scroll(&self.workbench_quick_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::BASE))
+            .gap(metrics.space(spacing::HAIRLINE));
+
+        // 1. Local shells quick launch
+        let matching_shells: Vec<(usize, String)> = self
+            .workspace
+            .shells()
+            .iter()
+            .enumerate()
+            .filter(|(_, shell)| query.is_empty() || shell.name().to_lowercase().contains(&query))
+            .map(|(idx, shell)| (idx, shell.name().to_owned()))
+            .collect();
+        if !matching_shells.is_empty() {
+            list = list.child(self.quick_tree_section_label(wb.sidebar_local_shells_group));
+            for (idx, name) in matching_shells {
+                let name_label = name.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("quick.shell.{idx}")))
+                        .debug_selector(move || format!("quick.shell.{idx}"))
+                        .group("quick-host-row")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .px(metrics.space(spacing::TIGHT))
+                        .min_h(metrics.hit_target())
+                        .rounded(metrics.radius_small())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.workbench_left.close_overlay();
+                            this.open_shell_by_index(idx, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(metrics.space(spacing::TIGHT))
+                                .child(icons::icon(
+                                    Icon::Terminal,
+                                    metrics.small_icon_size(),
+                                    theme::swatch(palette::TEXT_SECONDARY),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .child(SharedString::from(name_label)),
+                                ),
+                        )
+                        .child(
+                            components::icon_only_button(Icon::SplitRight, metrics)
+                                .id(SharedString::from(format!("quick.shell.split.{idx}")))
+                                .debug_selector(move || format!("quick.shell.split.{idx}"))
+                                .size(metrics.hit_target())
+                                .tooltip(components::tooltip(wb.sidebar_open_split))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.workbench_left.close_overlay();
+                                    this.open_shell_in_split(idx, SplitAxis::LeftRight, window, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+
+        // 2. Saved hosts (grouped/filtered)
+        let matching_hosts: Vec<(HostId, String, String, Option<String>)> = self
+            .book
+            .hosts()
+            .iter()
+            .filter(|host| {
+                if query.is_empty() {
+                    return true;
+                }
+                let q = query.as_str();
+                host.name().to_lowercase().contains(q)
+                    || host.target().to_lowercase().contains(q)
+                    || host
+                        .group()
+                        .is_some_and(|g| g.to_string().to_lowercase().contains(q))
+            })
+            .take(QUICK_TREE_MAX_HOSTS)
+            .map(|host| {
+                (
+                    host.id(),
+                    host.name().to_owned(),
+                    host.target(),
+                    host.group().map(|g| g.to_string()),
+                )
+            })
+            .collect();
+
+        // 3. Recent hosts (when query is empty)
+        if query.is_empty() {
+            let recent_hosts: Vec<(HostId, String, String)> = self
+                .book
+                .recent_records()
+                .into_iter()
+                .filter_map(|(record, _, _)| match record {
+                    shellune_core::ConnectionRecord::Ssh(host) => {
+                        Some((host.id(), host.name().to_owned(), host.target()))
+                    }
+                    _ => None,
+                })
+                .take(QUICK_TREE_MAX_RECENT)
+                .collect();
+            if !recent_hosts.is_empty() {
+                list = list.child(self.quick_tree_section_label(wb.sidebar_recent_group));
+                for (index, (host_id, name, target)) in recent_hosts.into_iter().enumerate() {
+                    list = list.child(
+                        self.quick_host_row("recent", index, host_id, name, target, None, cx),
+                    );
+                }
+            }
+        }
+
+        list = list.child(self.quick_tree_section_label(wb.sidebar_all_hosts_group));
+        if matching_hosts.is_empty() {
+            list = list.child(
+                div()
+                    .px(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::SNUG))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "workbench.quick_hosts.empty".to_owned())
+                    .child(wb.sidebar_empty_hosts),
+            );
+        } else {
+            for (index, (host_id, name, target, group)) in matching_hosts.into_iter().enumerate() {
+                list = list
+                    .child(self.quick_host_row("host", index, host_id, name, target, group, cx));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .debug_selector(|| "workbench.quick_hosts".to_owned())
+            .child(header)
+            .child(search_box)
+            .children(vault_hint)
+            .child(list)
+    }
+
+    fn quick_tree_section_label(&self, label: &'static str) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex_none()
+            .px(metrics.space(spacing::TIGHT))
+            .pt(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::HAIRLINE))
+            .text_size(metrics.caption_size())
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .child(label)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quick_host_row(
+        &self,
+        prefix: &'static str,
+        index: usize,
+        host_id: HostId,
+        name: String,
+        target: String,
+        group: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let wb = workbench_ux_for(self.workspace.locale());
+        let connected = self.record_is_open(host_id);
+        let subtitle = match group {
+            Some(group) if !group.is_empty() => format!("{group} · {target}"),
+            _ => target,
+        };
+        div()
+            .id(SharedString::from(format!("quick.{prefix}.{index}")))
+            .debug_selector(move || format!("quick.{prefix}.{index}"))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
+            .min_h(metrics.hit_target())
+            .rounded(metrics.radius_small())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.workbench_left.close_overlay();
+                this.connect_saved_host_from_quick_tree(host_id, false, window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(components::status_dot(
+                        if connected {
+                            Tone::Positive
+                        } else {
+                            Tone::Neutral
+                        },
+                        metrics,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(metrics.caption_size())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .child(SharedString::from(name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(SharedString::from(subtitle)),
+                            ),
+                    ),
+            )
+            .child(
+                components::icon_only_button(Icon::SplitRight, metrics)
+                    .id(SharedString::from(format!("quick.{prefix}.split.{index}")))
+                    .debug_selector(move || format!("quick.{prefix}.split.{index}"))
+                    .size(metrics.hit_target())
+                    .tooltip(components::tooltip(wb.sidebar_open_split))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.workbench_left.close_overlay();
+                        this.connect_saved_host_from_quick_tree(host_id, true, window, cx);
+                    })),
+            )
+    }
+
+    /// Launches a local shell from the Quick Host Tree into a new tab without leaving active context.
+    fn open_shell_by_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx < self.workspace.shells().len() {
+            self.launch_choice(idx, window, cx);
+        }
+    }
+
+    /// Launches a local shell from the Quick Host Tree into a split pane beside the active terminal.
+    fn open_shell_in_split(
+        &mut self,
+        idx: usize,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx < self.workspace.shells().len() && self.workspace.arm_split(axis) {
+            self.launch_choice(idx, window, cx);
+        }
+    }
+
+    /// Connects a saved SSH host from the Quick Host Tree (new tab or split pane) without
+    /// interrupting the currently active terminal session (R2).
+    pub(super) fn connect_saved_host_from_quick_tree(
+        &mut self,
+        host_id: HostId,
+        in_split: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.book.host(host_id).cloned() else {
+            return;
+        };
+        if in_split && self.workspace.layout().active_tab().is_some() {
+            let _ = self.workspace.arm_split(SplitAxis::LeftRight);
+        }
+        self.open_remote(&host, cx);
+    }
+
+    // -----------------------------------------------------------------------
+    // Concurrent Multi-Panel Right Dock (R3)
+    // -----------------------------------------------------------------------
+
+    /// Returns the valid open tools in [`Self::right_dock`] for the active session,
+    /// reconciling SFTP (`self.files.is_open(active)`) and feature toggles (`ai_enabled`,
+    /// `notes_enabled`, `monitor_available_for_active`).
+    pub(super) fn effective_right_dock_tools(&self) -> Vec<DockTool> {
+        let files_open = self.active.is_some_and(|id| self.files.is_open(id));
+        let mut tools: Vec<DockTool> = self
+            .right_dock
+            .slots()
+            .iter()
+            .copied()
+            .filter(|tool| match tool {
+                DockTool::Files => files_open,
+                DockTool::Ai => self.ai_enabled,
+                DockTool::Notes => self.notes_enabled,
+                DockTool::Monitor => self.monitor_available_for_active(),
+            })
+            .collect();
+        if files_open && !tools.contains(&DockTool::Files) {
+            if tools.len() >= 2 {
+                tools.remove(0);
+            }
+            tools.insert(0, DockTool::Files);
+        }
+        tools
+    }
+
+    /// Computes the responsive [`RightDockLayout`] for the current terminal workspace.
+    pub(super) fn right_dock_layout(&self) -> RightDockLayout {
+        if !self.side_panel_context() || self.focus_mode || self.desktop_fullscreen.is_some() {
+            return RightDockLayout::Hidden;
+        }
+        let tools = self.effective_right_dock_tools();
+        if tools.is_empty() {
+            return RightDockLayout::Hidden;
+        }
+        let available_w = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
+        let mut effective_dock = self.right_dock.clone();
+        effective_dock.retain(|tool| tools.contains(&tool));
+        for tool in &tools {
+            if !effective_dock.contains(*tool) {
+                effective_dock.open(*tool);
+            }
+        }
+        effective_dock.layout_for(
+            available_w,
+            self.metrics(),
+            self.files_focused(),
+            self.files_dock_capable(),
+        )
+    }
+
+    /// Whether `tool` is currently open AND visibly rendered in the right dock (R3).
+    pub(super) fn right_dock_tool_drawn(&self, tool: DockTool) -> bool {
+        if self.tool.is_some() {
+            return false;
+        }
+        let layout = self.right_dock_layout();
+        if layout == RightDockLayout::Hidden {
+            return false;
+        }
+        let tools = self.effective_right_dock_tools();
+        if !tools.contains(&tool) {
+            return false;
+        }
+        match layout {
+            RightDockLayout::Hidden => false,
+            RightDockLayout::SideBySide | RightDockLayout::Stacked => true,
+            RightDockLayout::SingleTabbed | RightDockLayout::NarrowFull => {
+                let active = self
+                    .right_dock
+                    .active()
+                    .filter(|t| tools.contains(t))
+                    .or_else(|| tools.last().copied());
+                active == Some(tool)
+            }
+        }
+    }
+
+    /// Synchronizes legacy `self.session_side_panel` from [`Self::right_dock`].
+    pub(super) fn sync_session_side_panel_from_dock(&mut self) {
+        let active_non_files = self
+            .right_dock
+            .active()
+            .and_then(Self::dock_tool_to_side_panel)
+            .or_else(|| {
+                self.right_dock
+                    .slots()
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find_map(Self::dock_tool_to_side_panel)
+            });
+        self.session_side_panel = active_non_files;
+    }
+
+    pub(super) fn side_panel_to_dock_tool(tab: SessionSidePanel) -> DockTool {
+        match tab {
+            SessionSidePanel::Ai => DockTool::Ai,
+            SessionSidePanel::Notes => DockTool::Notes,
+            SessionSidePanel::Monitor => DockTool::Monitor,
+        }
+    }
+
+    pub(super) fn dock_tool_to_side_panel(tool: DockTool) -> Option<SessionSidePanel> {
+        match tool {
+            DockTool::Files => None,
+            DockTool::Ai => Some(SessionSidePanel::Ai),
+            DockTool::Notes => Some(SessionSidePanel::Notes),
+            DockTool::Monitor => Some(SessionSidePanel::Monitor),
+        }
+    }
+
+    /// Closes one specific tool from the right dock while leaving any partner tool open (R3).
+    pub(super) fn close_right_dock_tool(&mut self, tool: DockTool, cx: &mut Context<Self>) {
+        match tool {
+            DockTool::Files => {
+                if let Some(id) = self.active
+                    && self.files.is_open(id)
+                {
+                    self.toggle_files(id, cx);
+                    return;
+                }
+                self.right_dock.close(DockTool::Files);
+            }
+            DockTool::Notes => {
+                self.notes_close_side_panel(cx);
+                return;
+            }
+            DockTool::Ai => {
+                self.right_dock.close(DockTool::Ai);
+                self.drop_ai_pickers();
+                self.ai_reset_non_draft_transient_ui();
+            }
+            DockTool::Monitor => {
+                self.right_dock.close(DockTool::Monitor);
+                self.monitor.stop_all_polling();
+            }
+        }
+        self.sync_session_side_panel_from_dock();
+        if self.right_dock.is_empty() {
+            self.markdown_selection.clear();
+            self.pane_focus_pending = self.active;
+        }
+        self.monitor_follow_surface(cx);
+        cx.notify();
+    }
+
+    /// Renders one tool panel for the right dock.
+    fn render_right_dock_tool(
+        &mut self,
+        tool: DockTool,
+        session_id: Option<SessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match tool {
+            DockTool::Files => {
+                let id = session_id.filter(|id| self.files.is_open(*id))?;
+                Some(self.files_view(id, window, cx).into_any_element())
+            }
+            DockTool::Ai if self.ai_enabled => {
+                Some(self.ai_side_panel(window, cx).into_any_element())
+            }
+            DockTool::Notes if self.notes_enabled => {
+                Some(self.notes_side_panel(cx).into_any_element())
+            }
+            DockTool::Monitor if self.monitor_available_for_active() => {
+                Some(self.monitor_side_panel(cx).into_any_element())
+            }
+            _ => None,
+        }
+    }
+
+    /// Compact switcher tab header shown when 2 open tools collapse into 1 column on narrow screens.
+    fn right_dock_tab_strip(
+        &self,
+        tools: &[DockTool],
+        active: DockTool,
+        narrow_full: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+        let ux = copy::ux_for(locale);
+
+        let mut tabs = div()
+            .flex()
+            .items_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .min_w_0();
+        for &tool in tools {
+            let selected = tool == active;
+            let (icon, label) = self.dock_tool_label(tool);
+            let selector = format!("right_dock.tab.{}", tool.id());
+            tabs = tabs.child(
+                components::icon_label_button_sized(
+                    icon,
+                    label,
+                    if selected {
+                        Variant::Secondary
+                    } else {
+                        Variant::Ghost
+                    },
+                    components::ButtonSize::Compact,
+                    metrics,
+                )
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .h(metrics.hit_target())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.right_dock.focus(tool);
+                    this.sync_session_side_panel_from_dock();
+                    this.monitor_follow_surface(cx);
+                    cx.notify();
+                })),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_h(metrics.scale(DOCK_TABS_HEADER_HEIGHT))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
+            .bg(theme::swatch(palette::CHROME))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "right_dock.tabs".to_owned())
+            .child(tabs)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .when(narrow_full, |row| {
+                        row.child(
+                            components::compact_button(
+                                ux.settings_terminal,
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id("right_dock.back_to_terminal")
+                            .debug_selector(|| "right_dock.back_to_terminal".to_owned())
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.close_right_dock_tool(active, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        components::icon_only_button(Icon::Close, metrics)
+                            .id("right_dock.close_active")
+                            .debug_selector(|| "right_dock.close_active".to_owned())
+                            .size(metrics.hit_target())
+                            .tooltip(components::tooltip(wb.right_dock_close_panel))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_right_dock_tool(active, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn dock_tool_label(&self, tool: DockTool) -> (Icon, &'static str) {
+        let locale = self.workspace.locale();
+        match tool {
+            DockTool::Files => (Icon::Folder, self.strings().files_open),
+            DockTool::Ai => (Icon::Sparkle, copy::ai_for(locale).panel_title),
+            DockTool::Notes => (Icon::File, copy::notes_for(locale).title),
+            DockTool::Monitor => (
+                Icon::Monitor,
+                copy::monitor_ux::monitor_ux_for(locale).panel_title,
+            ),
+        }
+    }
+
+    /// Composes the central terminal column (including optional collapsible bottom drawer)
+    /// with the concurrent multi-panel right dock (R3).
+    pub(super) fn compose_terminal_workbench_body(
+        &mut self,
+        session_id: Option<SessionId>,
+        tree: AnyElement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let tools = self.effective_right_dock_tools();
+        let layout = self.right_dock_layout();
+        let drawer = self.bottom_drawer_view(window, cx);
+
+        let center_column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .debug_selector(|| "workspace.terminal_slot".to_owned())
+                    .child(tree),
+            )
+            .children(drawer);
+
+        let available_w = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
+
+        match layout {
+            RightDockLayout::Hidden => div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .size_full()
+                .child(center_column),
+            RightDockLayout::NarrowFull => {
+                let active = self
+                    .right_dock
+                    .active()
+                    .filter(|t| tools.contains(t))
+                    .or_else(|| tools.last().copied())
+                    .unwrap_or(DockTool::Ai);
+                let panel = self.render_right_dock_tool(active, session_id, window, cx);
+                let show_strip = tools.len() >= 2;
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .debug_selector(|| "right_dock.narrow".to_owned())
+                    .when(show_strip, |col| {
+                        col.child(self.right_dock_tab_strip(&tools, active, true, cx))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .children(panel),
+                    )
+            }
+            RightDockLayout::SingleTabbed => {
+                let active = self
+                    .right_dock
+                    .active()
+                    .filter(|t| tools.contains(t))
+                    .or_else(|| tools.last().copied())
+                    .unwrap_or(DockTool::Ai);
+                let solo_files = active == DockTool::Files && tools.len() == 1;
+                let panel = self.render_right_dock_tool(active, session_id, window, cx);
+                let show_strip = tools.len() >= 2;
+                let width = if solo_files {
+                    self.files_area_width()
+                } else {
+                    self.side_panel_width()
+                };
+                let divider: AnyElement = if solo_files {
+                    self.files_dock_divider(cx).into_any_element()
+                } else {
+                    self.right_dock_vertical_divider(
+                        RightDockDragTarget::PrimaryWidth,
+                        "side_panel.divider",
+                        cx,
+                    )
+                    .into_any_element()
+                };
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .debug_selector(move || {
+                        if solo_files {
+                            "files.split".to_owned()
+                        } else {
+                            "side_panel.split".to_owned()
+                        }
+                    })
+                    .child(center_column)
+                    .child(divider)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(width)
+                            .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .debug_selector(|| "right_dock.primary".to_owned())
+                            .when(show_strip, |col| {
+                                col.child(self.right_dock_tab_strip(&tools, active, false, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .children(panel),
+                            ),
+                    );
+                if solo_files && self.files_dock_drag.is_some() {
+                    row = row.child(self.files_dock_drag_canvas(cx));
+                }
+                if self.right_dock_drag.is_some() {
+                    row = row.child(self.right_dock_drag_canvas(cx));
+                }
+                row
+            }
+            RightDockLayout::Stacked => {
+                let first = tools[0];
+                let second = tools.get(1).copied().unwrap_or(first);
+                let top_panel = self.render_right_dock_tool(first, session_id, window, cx);
+                let bottom_panel = self.render_right_dock_tool(second, session_id, window, cx);
+                let width = self.side_panel_width();
+                let top_grow = self.right_dock.stacked_ratio.clamp(
+                    RightDockState::MIN_STACKED_RATIO,
+                    RightDockState::MAX_STACKED_RATIO,
+                );
+                let bottom_grow = (1.0 - top_grow).max(0.1);
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .debug_selector(|| "side_panel.split".to_owned())
+                    .child(center_column)
+                    .child(self.right_dock_vertical_divider(
+                        RightDockDragTarget::PrimaryWidth,
+                        "side_panel.divider",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(width)
+                            .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .debug_selector(|| "right_dock.stacked".to_owned())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_basis(px(0.0))
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .debug_selector(|| "right_dock.primary".to_owned())
+                                    .map(|mut el| {
+                                        el.style().flex_grow = Some(top_grow);
+                                        el
+                                    })
+                                    .children(top_panel),
+                            )
+                            .child(self.right_dock_horizontal_divider(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_basis(px(0.0))
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .debug_selector(|| "right_dock.secondary".to_owned())
+                                    .map(|mut el| {
+                                        el.style().flex_grow = Some(bottom_grow);
+                                        el
+                                    })
+                                    .children(bottom_panel),
+                            ),
+                    );
+                if self.right_dock_drag.is_some() {
+                    row = row.child(self.right_dock_drag_canvas(cx));
+                }
+                row
+            }
+            RightDockLayout::SideBySide => {
+                let first = tools[0];
+                let second = tools.get(1).copied().unwrap_or(first);
+                let primary_panel = self.render_right_dock_tool(first, session_id, window, cx);
+                let secondary_panel = self.render_right_dock_tool(second, session_id, window, cx);
+                let (primary_w, secondary_w) =
+                    self.right_dock.side_by_side_widths(available_w, metrics);
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .debug_selector(|| "right_dock.side_by_side".to_owned())
+                    .child(center_column)
+                    .child(self.right_dock_vertical_divider(
+                        RightDockDragTarget::PrimaryWidth,
+                        "side_panel.divider",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(primary_w)
+                            .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .debug_selector(|| "right_dock.primary".to_owned())
+                            .children(primary_panel),
+                    )
+                    .child(self.right_dock_vertical_divider(
+                        RightDockDragTarget::SecondaryWidth,
+                        "right_dock.divider.secondary",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(secondary_w)
+                            .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .debug_selector(|| "right_dock.secondary".to_owned())
+                            .children(secondary_panel),
+                    );
+                if self.right_dock_drag.is_some() {
+                    row = row.child(self.right_dock_drag_canvas(cx));
+                }
+                row
+            }
+        }
+    }
+
+    fn right_dock_vertical_divider(
+        &self,
+        target: RightDockDragTarget,
+        selector: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let active = self
+            .right_dock_drag
+            .is_some_and(|drag| drag.target == target);
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+            .relative()
+            .flex()
+            .flex_none()
+            .w(metrics.scale(DOCK_DIVIDER_BAND))
+            .h_full()
+            .cursor_col_resize()
+            .when(active, |d| d.bg(theme::swatch(palette::SURFACE_HOVER)))
+            .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 && target == RightDockDragTarget::PrimaryWidth {
+                        this.side_panel_width = None;
+                        this.right_dock.primary_width = RightDockState::DEFAULT_PRIMARY_WIDTH;
+                        this.right_dock_drag = None;
+                        this.persist_preferences();
+                        cx.notify();
+                        return;
+                    }
+                    let origin_value = match target {
+                        RightDockDragTarget::PrimaryWidth => f32::from(this.side_panel_width()),
+                        RightDockDragTarget::SecondaryWidth => {
+                            f32::from(this.metrics().scale(this.right_dock.secondary_width))
+                        }
+                        RightDockDragTarget::StackedSplit => this.right_dock.stacked_ratio,
+                    };
+                    this.right_dock_drag = Some(RightDockDrag {
+                        target,
+                        origin_pos: f32::from(event.position.x),
+                        origin_value,
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left((metrics.scale(DOCK_DIVIDER_BAND) - px(DOCK_DIVIDER_LINE)) / 2.0)
+                    .w(px(DOCK_DIVIDER_LINE))
+                    .bg(theme::swatch(if active {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    })),
+            )
+    }
+
+    fn right_dock_horizontal_divider(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let active = self
+            .right_dock_drag
+            .is_some_and(|drag| drag.target == RightDockDragTarget::StackedSplit);
+        div()
+            .id("right_dock.divider.stacked")
+            .debug_selector(|| "right_dock.divider.stacked".to_owned())
+            .relative()
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(metrics.scale(DOCK_DIVIDER_BAND))
+            .cursor_row_resize()
+            .when(active, |d| d.bg(theme::swatch(palette::SURFACE_HOVER)))
+            .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.right_dock_drag = Some(RightDockDrag {
+                        target: RightDockDragTarget::StackedSplit,
+                        origin_pos: f32::from(event.position.y),
+                        origin_value: this.right_dock.stacked_ratio,
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top((metrics.scale(DOCK_DIVIDER_BAND) - px(DOCK_DIVIDER_LINE)) / 2.0)
+                    .h(px(DOCK_DIVIDER_LINE))
+                    .bg(theme::swatch(if active {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    })),
+            )
+    }
+
+    fn right_dock_drag_canvas(&self, cx: &mut Context<Self>) -> gpui::Canvas<()> {
+        let view_move = cx.entity().downgrade();
+        let view_up = cx.entity().downgrade();
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let height = f32::from(bounds.size.height).max(1.0);
+                let view_move = view_move.clone();
+                let view_up = view_up.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, app| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = view_move.update(app, |this, cx| {
+                        this.right_dock_drag_to(event.position.x, event.position.y, height, cx);
+                    });
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, app| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let _ = view_up.update(app, |this, cx| {
+                        if this.right_dock_drag.take().is_some() {
+                            this.persist_preferences();
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+    }
+
+    fn right_dock_drag_to(
+        &mut self,
+        pointer_x: Pixels,
+        pointer_y: Pixels,
+        container_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        const SCALE_UNIT: f32 = 1.0;
+        let Some(drag) = self.right_dock_drag else {
+            return;
+        };
+        let scale = f32::from(self.metrics().scale(SCALE_UNIT)).max(0.5);
+        match drag.target {
+            RightDockDragTarget::PrimaryWidth => {
+                let (min_panel, max_panel) = self.side_panel_bounds();
+                let delta = drag.origin_pos - f32::from(pointer_x);
+                let next_scaled = (drag.origin_value + delta).clamp(min_panel, max_panel);
+                let next_logical = (next_scaled / scale).round();
+                self.right_dock.primary_width = next_logical;
+                self.side_panel_width = Some(next_logical);
+                cx.notify();
+            }
+            RightDockDragTarget::SecondaryWidth => {
+                let min_w = RightDockState::PANEL_MIN_WIDTH * scale;
+                let max_w = RightDockState::PANEL_MAX_WIDTH * scale;
+                let delta = drag.origin_pos - f32::from(pointer_x);
+                let next_scaled = (drag.origin_value + delta).clamp(min_w, max_w);
+                self.right_dock.secondary_width = (next_scaled / scale).round();
+                cx.notify();
+            }
+            RightDockDragTarget::StackedSplit => {
+                let delta = f32::from(pointer_y) - drag.origin_pos;
+                let next_ratio = drag.origin_value + delta / container_height.max(120.0);
+                self.right_dock.set_stacked_ratio(next_ratio);
+                cx.notify();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified Fixed Terminal Bottom Status Bar (R4)
+    // -----------------------------------------------------------------------
+
+    /// Renders the single unified bottom status bar anchored to the terminal workspace (R4).
+    ///
+    /// Always reflects the currently focused pane (`self.bar_session()`), never jumps when
+    /// switching focus between split panes, and hosts width-adaptive quick triggers for
+    /// Search, Split H/V, Broadcast, Bottom Drawer, Highlights, and Snippets Bar alongside
+    /// the session's SFTP, AI/Notes, Monitor, and More menu controls.
+    pub(super) fn unified_terminal_bottom_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.focus_mode || self.desktop_fullscreen.is_some() {
+            return None;
+        }
+        let id = self.bar_session()?;
+        let parts = self.session_bar_parts(cx)?;
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+        let available_w = f32::from(self.viewport_width - self.workbench_left_inline_width());
+        let scale = f32::from(metrics.scale(SCALE_UNIT)).max(0.5);
+        let logical_w = available_w / scale;
+
+        let pane_handle = self.pane_for(id).cloned();
+        let search_open = pane_handle
+            .as_ref()
+            .is_some_and(|pane| pane.read(cx).is_search_open());
+        let can_search = pane_handle
+            .as_ref()
+            .is_some_and(|pane| pane.read(cx).can_search());
+        let broadcast_on = self.broadcast_badge(id, true, cx).is_some();
+        let drawer_open = self.bottom_drawer.open;
+
+        let show_primary_quick = logical_w >= QUICK_BAR_COMPACT_MIN_WIDTH;
+        let show_secondary_quick = logical_w >= QUICK_BAR_FULL_MIN_WIDTH;
+
+        let mut quick = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .debug_selector(|| "terminal.bar.quick".to_owned());
+
+        if show_primary_quick {
+            if can_search {
+                let pane_for_search = pane_handle.clone();
+                let tip = match self.keymap.label("terminal.search") {
+                    Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_find),
+                    None => wb.terminal_bar_find.to_owned(),
+                };
+                quick = quick.child(
+                    self.bar_icon("terminal.search", Icon::Search, tip, search_open)
+                        .size(metrics.hit_target())
+                        .on_click(cx.listener(move |_this, _, window, cx| {
+                            if let Some(pane) = pane_for_search.as_ref() {
+                                pane.update(cx, |pane, cx| pane.toggle_search(window, cx));
+                            }
+                        })),
+                );
+            }
+            let split_h_tip = match self.keymap.label("pane.split-right") {
+                Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_split_h),
+                None => wb.terminal_bar_split_h.to_owned(),
+            };
+            quick = quick.child(
+                self.bar_icon("terminal.bar.split_h", Icon::SplitRight, split_h_tip, false)
+                    .size(metrics.hit_target())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.split_active(SplitAxis::LeftRight, window, cx);
+                    })),
+            );
+            let split_v_tip = match self.keymap.label("pane.split-down") {
+                Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_split_v),
+                None => wb.terminal_bar_split_v.to_owned(),
+            };
+            quick = quick.child(
+                self.bar_icon("terminal.bar.split_v", Icon::SplitDown, split_v_tip, false)
+                    .size(metrics.hit_target())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.split_active(SplitAxis::TopBottom, window, cx);
+                    })),
+            );
+            let drawer_tip = match self.keymap.label("drawer.toggle") {
+                Some(shortcut) => format!("{} ({shortcut})", wb.drawer_toggle_tooltip),
+                None => wb.drawer_toggle_tooltip.to_owned(),
+            };
+            quick = quick.child(
+                self.bar_icon("drawer.toggle", Icon::Layers, drawer_tip, drawer_open)
+                    .size(metrics.hit_target())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_bottom_drawer(cx);
+                    })),
+            );
+        }
+
+        if show_secondary_quick {
+            let bcast_tip = match self.keymap.label("broadcast.toggle") {
+                Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_broadcast),
+                None => wb.terminal_bar_broadcast.to_owned(),
+            };
+            quick = quick.child(
+                self.bar_icon(
+                    "terminal.bar.broadcast",
+                    Icon::Broadcast,
+                    bcast_tip,
+                    broadcast_on,
+                )
+                .size(metrics.hit_target())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_active_broadcast(window, cx);
+                })),
+            );
+            let history_tip = match self.keymap.label("history.open") {
+                Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_history),
+                None => wb.terminal_bar_history.to_owned(),
+            };
+            quick = quick.child(
+                self.bar_icon(
+                    "terminal.bar.history",
+                    Icon::Clock,
+                    history_tip,
+                    self.bottom_drawer_showing(BottomDrawerTab::History),
+                )
+                .size(metrics.hit_target())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_bottom_drawer_tab(BottomDrawerTab::History, cx);
+                })),
+            );
+            quick = quick.child(
+                self.bar_icon(
+                    "terminal.bar.blocks",
+                    Icon::Terminal,
+                    wb.terminal_bar_blocks.to_owned(),
+                    self.bottom_drawer_showing(BottomDrawerTab::Blocks),
+                )
+                .size(metrics.hit_target())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_bottom_drawer_tab(BottomDrawerTab::Blocks, cx);
+                })),
+            );
+            quick = quick.child(
+                self.bar_icon(
+                    "terminal.bar.highlights",
+                    Icon::Filter,
+                    wb.terminal_bar_highlights.to_owned(),
+                    self.custom_highlights_modal.is_some(),
+                )
+                .size(metrics.hit_target())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx);
+                })),
+            );
+            quick = quick.child(
+                self.bar_icon(
+                    "terminal.bar.snippets",
+                    Icon::Star,
+                    wb.terminal_bar_snippets.to_owned(),
+                    self.snippet_quick_bar_open,
+                )
+                .size(metrics.hit_target())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_snippet_quick_bar(cx);
+                })),
+            );
+        }
+
+        // Compute how many trailing right controls fit cleanly at narrow widths so
+        // `session.more` offers any folded controls cleanly without clipping.
+        let total_controls = parts.controls.len();
+        let max_visible_controls = if logical_w < 460.0 {
+            0
+        } else if logical_w < 540.0 {
+            total_controls.min(1)
+        } else {
+            total_controls
+        };
+        let hidden = total_controls.saturating_sub(max_visible_controls);
+        self.unified_bar_hidden.set(hidden);
+        if let Some(pane) = pane_handle.as_ref() {
+            pane.read(cx).set_bar_hidden_controls(hidden);
+        }
+
+        let log_badge = pane_handle
+            .as_ref()
+            .and_then(|pane| pane.read(cx).log_badge(metrics));
+
+        let mut right_row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::HALF))
+            .debug_selector(|| "terminal.bar.tools".to_owned())
+            .children(log_badge);
+        for control in parts.controls.into_iter().take(max_visible_controls) {
+            right_row = right_row.child(control);
+        }
+        for pinned in parts.pinned {
+            right_row = right_row.child(pinned);
+        }
+        let ux = copy::ux_for(locale);
+        let focus_tip = match self.keymap.label("view.focus") {
+            Some(shortcut) => format!("{} ({shortcut})", ux.focus_mode_enter),
+            None => ux.focus_mode_enter.to_owned(),
+        };
+        right_row = right_row.child(
+            self.bar_icon("terminal.bar.focus", Icon::Maximize, focus_tip, false)
+                .size(metrics.hit_target())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_focus_mode(window, cx);
+                })),
+        );
+
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_h(metrics.hit_target().max(metrics.scale(SHELL_BAR_HEIGHT)))
+                .px(metrics.space(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
+                .bg(theme::swatch(palette::CHROME))
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .debug_selector(|| "terminal.bar".to_owned())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .debug_selector(|| "terminal.bar.left".to_owned())
+                        .child(parts.left),
+                )
+                .child(quick.debug_selector(|| "terminal.bar.middle".to_owned()))
+                .child(right_row),
+        )
+    }
+
+    /// Topbar button for toggling the unified left workbench sidebar in terminal views (R2).
+    pub(super) fn workbench_sidebar_topbar_button(&self, cx: &mut Context<Self>) -> Div {
+        let wb = workbench_ux_for(self.workspace.locale());
+        let active = self.workbench_left_effective_mode() == WorkbenchLeftMode::Expanded
+            || self.workbench_left_overlay_drawn();
+        let tip = match self.keymap.label("sidebar.toggle") {
+            Some(shortcut) => format!("{} ({shortcut})", wb.sidebar_toggle_tooltip),
+            None => wb.sidebar_toggle_tooltip.to_owned(),
+        };
+        div().flex().flex_none().items_center().child(
+            self.bar_icon("workbench.sidebar.toggle", Icon::Sidebar, tip, active)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_workbench_left(cx);
+                })),
+        )
+    }
+}

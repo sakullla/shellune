@@ -616,8 +616,10 @@ impl ShelluneView {
                 self.workspace.select(fallback);
                 self.stop_inactive_line_senders(cx);
             }
-            if self.session_side_panel == Some(super::SessionSidePanel::Ai) {
-                self.session_side_panel = None;
+            if self.right_dock.close(crate::app::workbench::DockTool::Ai)
+                || self.session_side_panel == Some(super::SessionSidePanel::Ai)
+            {
+                self.sync_session_side_panel_from_dock();
             }
             self.drop_ai_pickers();
             self.ai_reset_transient_ui();
@@ -1272,13 +1274,9 @@ impl ShelluneView {
         self.focus_ai_prompt_pending = true;
     }
 
-    /// Whether the session's AI side panel is currently drawn on screen.
+    /// Whether the session's AI side panel is currently drawn on screen (R3: allows coexistence with SFTP/Monitor).
     pub(super) fn ai_side_panel_drawn(&self) -> bool {
-        self.session_side_panel == Some(super::SessionSidePanel::Ai)
-            && self.ai_enabled
-            && self.tool.is_none()
-            && self.side_panel_context()
-            && !self.active.is_some_and(|id| self.files.is_open(id))
+        self.ai_enabled && self.right_dock_tool_drawn(crate::app::workbench::DockTool::Ai)
     }
 
     /// Before the full-screen AI docks beside the terminal: the conversation on the

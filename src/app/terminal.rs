@@ -2584,12 +2584,20 @@ pub struct TerminalPane {
     /// Enter or Space.
     search_part: SearchPart,
     search_query: String,
+    /// Standardized single-line text field backing the find bar (R4).
+    search_field: gpui::Entity<crate::app::text_field::TextField>,
+    /// True while the enclosing workbench draws the unified bottom status bar
+    /// so this pane omits its own per-pane bar (R4).
+    workbench_bar_managed: std::cell::Cell<bool>,
+    /// Trailing right-side controls hidden by the workbench unified bottom bar.
+    unified_bar_hidden: std::cell::Cell<usize>,
+    /// True right after `open_search` seeds the query from terminal selection so typing
+    /// replaces it and `search_selection_for_test` reports the full seeded span.
+    search_seed_selected: bool,
     /// Byte offset of the editing caret inside [`Self::search_query`].
     search_cursor: usize,
     /// Active byte selection inside [`Self::search_query`] (e.g. `Ctrl/Cmd+A`).
     search_selection: Option<Range<usize>>,
-    /// Measured screen bounds of the search query text container for click caret placement.
-    search_text_bounds: std::cell::Cell<Option<Bounds<Pixels>>>,
     /// Whether new output arrived on the primary screen while parked in scrollback.
     unseen_output: bool,
     /// Why the query could not be compiled, in the expression engine's words.
@@ -3114,6 +3122,21 @@ impl TerminalShortcuts {
 ///
 /// A paste into the bar and a selection that opens it go through this one rule, so the
 /// same text always becomes the same query (R1).
+fn utf16_to_utf8_offset(text: &str, utf16: usize) -> usize {
+    let mut seen = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if seen >= utf16 {
+            return byte_idx;
+        }
+        seen += ch.len_utf16();
+    }
+    text.len()
+}
+
+fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
+    text[..byte_offset.min(text.len())].encode_utf16().count()
+}
+
 fn single_line_query(text: &str) -> String {
     text.lines().collect::<Vec<_>>().join(" ")
 }
@@ -3978,9 +4001,12 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_field: Self::new_search_field(locale, cx),
+            workbench_bar_managed: std::cell::Cell::new(false),
+            unified_bar_hidden: std::cell::Cell::new(0),
+            search_seed_selected: false,
             search_cursor: 0,
             search_selection: None,
-            search_text_bounds: std::cell::Cell::new(None),
             unseen_output: false,
             search_error: None,
             input_busy: false,
@@ -4158,9 +4184,12 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_field: Self::new_search_field(locale, cx),
+            workbench_bar_managed: std::cell::Cell::new(false),
+            unified_bar_hidden: std::cell::Cell::new(0),
+            search_seed_selected: false,
             search_cursor: 0,
             search_selection: None,
-            search_text_bounds: std::cell::Cell::new(None),
             unseen_output: false,
             search_error: None,
             input_busy: false,
@@ -4338,9 +4367,12 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_field: Self::new_search_field(locale, cx),
+            workbench_bar_managed: std::cell::Cell::new(false),
+            unified_bar_hidden: std::cell::Cell::new(0),
+            search_seed_selected: false,
             search_cursor: 0,
             search_selection: None,
-            search_text_bounds: std::cell::Cell::new(None),
             unseen_output: false,
             search_error: None,
             input_busy: false,
@@ -4515,9 +4547,12 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_field: Self::new_search_field(locale, cx),
+            workbench_bar_managed: std::cell::Cell::new(false),
+            unified_bar_hidden: std::cell::Cell::new(0),
+            search_seed_selected: false,
             search_cursor: 0,
             search_selection: None,
-            search_text_bounds: std::cell::Cell::new(None),
             unseen_output: false,
             search_error: None,
             input_busy: false,
@@ -4727,9 +4762,12 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_field: Self::new_search_field(locale, cx),
+            workbench_bar_managed: std::cell::Cell::new(false),
+            unified_bar_hidden: std::cell::Cell::new(0),
+            search_seed_selected: false,
             search_cursor: 0,
             search_selection: None,
-            search_text_bounds: std::cell::Cell::new(None),
             unseen_output: false,
             search_error: None,
             input_busy: false,
@@ -4999,9 +5037,12 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_field: Self::new_search_field(locale, cx),
+            workbench_bar_managed: std::cell::Cell::new(false),
+            unified_bar_hidden: std::cell::Cell::new(0),
+            search_seed_selected: false,
             search_cursor: 0,
             search_selection: None,
-            search_text_bounds: std::cell::Cell::new(None),
             unseen_output: false,
             search_error: None,
             input_busy: false,
@@ -5590,9 +5631,12 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_field: Self::new_search_field(locale, cx),
+            workbench_bar_managed: std::cell::Cell::new(false),
+            unified_bar_hidden: std::cell::Cell::new(0),
+            search_seed_selected: false,
             search_cursor: 0,
             search_selection: None,
-            search_text_bounds: std::cell::Cell::new(None),
             unseen_output: false,
             search_error: None,
             input_busy: false,
@@ -5839,8 +5883,200 @@ impl TerminalPane {
     pub fn set_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
         if self.locale != locale {
             self.locale = locale;
+            let placeholder = locale.strings().terminal_search;
+            self.search_field
+                .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
             cx.notify();
         }
+    }
+
+    /// Creates and wires the [`crate::app::text_field::TextField`] backing the terminal find bar (R4).
+    fn new_search_field(
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<crate::app::text_field::TextField> {
+        let placeholder = locale.strings().terminal_search;
+        let weak_submit = cx.entity().downgrade();
+        let weak_tab = cx.entity().downgrade();
+        let field = cx.new(|cx| {
+            let mut field = crate::app::text_field::TextField::new(placeholder, cx);
+            field.set_bare(true, cx);
+            field.set_clear_on_escape(false, cx);
+            field.set_bubbles_vertical_arrows(true);
+            field.on_submit(move |_text, window, app| {
+                let _ = weak_submit.update(app, |pane, cx| {
+                    pane.search_field_submit(window, cx);
+                });
+                false
+            });
+            field.on_tab(move |shift, window, app| {
+                let _ = weak_tab.update(app, |pane, cx| {
+                    pane.search_field_tab(shift, window, cx);
+                });
+                true
+            });
+            field
+        });
+        cx.observe(&field, |this, field, cx| {
+            this.sync_from_search_field(&field, cx);
+        })
+        .detach();
+        field
+    }
+
+    fn search_field_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_search.is_some() {
+            self.choose_window_result(window, cx);
+        } else {
+            self.next_search_hit(cx);
+        }
+    }
+
+    fn search_field_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.core.shows_command_blocks() && !shift && self.search_part == SearchPart::Close {
+            self.search_focused = false;
+            self.enter_blocks(cx);
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        self.step_search_part(!shift, cx);
+        if self.search_part == SearchPart::Query {
+            window.focus(self.search_field.read(cx).focus_handle());
+        } else {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    /// Synchronizes `self.search_query` when the embedded `TextField` changes (R4).
+    fn sync_from_search_field(
+        &mut self,
+        field: &gpui::Entity<crate::app::text_field::TextField>,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = field.read(cx).text().to_owned();
+        let mut sanitized = single_line_query(&raw);
+        if self.search_seed_selected && sanitized != self.search_query {
+            self.search_seed_selected = false;
+            if !self.search_query.is_empty() && sanitized.starts_with(&self.search_query) {
+                let replacement = sanitized[self.search_query.len()..].to_owned();
+                sanitized = replacement;
+            }
+        }
+        if sanitized != raw {
+            let next = sanitized.clone();
+            field.update(cx, |field, cx| field.set_text(next, cx));
+        }
+        if sanitized != self.search_query {
+            self.search_query = sanitized;
+            self.search_cursor = self.search_query.len();
+            self.search_selection = None;
+            self.search_error = None;
+            self.search_evicted = false;
+            self.refresh_search(true);
+            cx.notify();
+        }
+    }
+
+    /// Pushes `self.search_query` into the embedded `TextField` when mutated programmatically.
+    pub(super) fn sync_to_search_field(&mut self, cx: &mut Context<Self>) {
+        let current = self.search_field.read(cx).text().to_owned();
+        if current != self.search_query {
+            let next = self.search_query.clone();
+            self.search_field
+                .update(cx, |field, cx| field.set_text(next, cx));
+        }
+    }
+
+    /// Focuses the find bar's `TextField` input (R4).
+    pub(super) fn focus_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_focused = true;
+        self.search_part = SearchPart::Query;
+        window.focus(self.search_field.read(cx).focus_handle());
+    }
+
+    /// Synchronizes cached UTF-8 caret and selection offsets from the embedded `TextField`.
+    fn sync_search_selection_from_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::EntityInputHandler as _;
+        let sel = self
+            .search_field
+            .update(cx, |field, cx| field.selected_text_range(false, window, cx));
+        let Some(sel) = sel else {
+            return;
+        };
+        let text = self.search_query.as_str();
+        let start = utf16_to_utf8_offset(text, sel.range.start);
+        let end = utf16_to_utf8_offset(text, sel.range.end);
+        if self.search_seed_selected && start == end && end == text.len() && !text.is_empty() {
+            self.search_cursor = text.len();
+            self.search_selection = Some(0..text.len());
+            return;
+        }
+        if start != text.len() || end != text.len() {
+            self.search_seed_selected = false;
+        }
+        self.search_cursor = if sel.reversed { start } else { end };
+        self.search_selection = (start != end).then_some(start..end);
+    }
+
+    fn search_field_kill_to_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::EntityInputHandler as _;
+        self.sync_search_selection_from_field(window, cx);
+        let cut_from = self.normalized_search_selection().map_or_else(
+            || self.clamp_char_boundary(self.search_cursor),
+            |sel| sel.start,
+        );
+        let total_utf16 = self.search_query.encode_utf16().count();
+        let from_utf16 = utf8_to_utf16_offset(&self.search_query, cut_from);
+        if from_utf16 < total_utf16 {
+            self.search_field.update(cx, |field, cx| {
+                field.replace_text_in_range(Some(from_utf16..total_utf16), "", window, cx);
+            });
+            self.sync_search_selection_from_field(window, cx);
+        }
+    }
+
+    fn search_field_kill_to_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::EntityInputHandler as _;
+        self.sync_search_selection_from_field(window, cx);
+        let cut_to = self.normalized_search_selection().map_or_else(
+            || self.clamp_char_boundary(self.search_cursor),
+            |sel| sel.end,
+        );
+        let to_utf16 = utf8_to_utf16_offset(&self.search_query, cut_to);
+        if to_utf16 > 0 {
+            self.search_field.update(cx, |field, cx| {
+                field.replace_text_in_range(Some(0..to_utf16), "", window, cx);
+            });
+            self.sync_search_selection_from_field(window, cx);
+        }
+    }
+
+    fn search_field_move_to_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.search_query.clone();
+        self.search_field
+            .update(cx, |field, cx| field.set_text(text, cx));
+        self.sync_search_selection_from_field(window, cx);
+    }
+
+    /// Marks whether the enclosing workbench renders a unified bottom status bar
+    /// for this pane (suppressing the duplicate per-pane bar, R4).
+    pub fn set_workbench_bar_managed(&self, managed: bool) {
+        self.workbench_bar_managed.set(managed);
+    }
+
+    /// Whether this pane's find bar is currently open.
+    #[must_use]
+    pub fn is_search_open(&self) -> bool {
+        self.search_open
+    }
+
+    /// Focus handle of the embedded find-bar `TextField`, for focus checks and tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn search_field_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
+        self.search_field.read(cx).focus_handle().clone()
     }
 
     /// The grid the pane is showing, for tests that assert the layout.
@@ -7681,6 +7917,9 @@ impl TerminalPane {
                     self.enter_blocks(cx);
                 } else {
                     self.step_search_part(!modifiers.shift, cx);
+                    if self.search_part == SearchPart::Query {
+                        window.focus(self.search_field.read(cx).focus_handle());
+                    }
                 }
                 cx.stop_propagation();
                 return;
@@ -8159,8 +8398,9 @@ impl TerminalPane {
 
     /// The keyboard copy: copies a selection and clears it, so a second press is the
     /// program's interrupt. Returns whether there was anything to copy.
-    fn copy_selection_from_key(&mut self, cx: &mut Context<Self>) -> bool {
+    fn copy_selection_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.search_captures_keyboard() {
+            self.sync_search_selection_from_field(window, cx);
             if let Some(sel) = self.normalized_search_selection() {
                 let text = self.search_query[sel].to_owned();
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -9327,7 +9567,6 @@ impl TerminalPane {
 
     /// Command blocks recorded from shell integration, including a running one (R6, R8).
     #[must_use]
-    #[cfg(test)]
     pub fn command_blocks(&self) -> Vec<CommandBlock> {
         self.core.command_blocks()
     }
@@ -9581,9 +9820,8 @@ impl TerminalPane {
             if self.search_focused {
                 self.close_search(window, cx);
             } else {
-                self.search_focused = true;
                 self.clamp_search_cursor();
-                window.focus(&self.focus);
+                self.focus_search_query(window, cx);
                 cx.notify();
             }
         } else {
@@ -10090,7 +10328,7 @@ impl TerminalPane {
     /// pane carries the session's half of the bar, or would if focus mode did not hide
     /// the bar.
     fn tools_in_session_menu(&self) -> bool {
-        self.bar_has_slot.get() || self.focus_mode.get()
+        self.bar_has_slot.get() || self.workbench_bar_managed.get() || self.focus_mode.get()
     }
 
     /// The end of the bar, where a "more" menu opened from the keyboard is put.
@@ -10340,6 +10578,7 @@ impl TerminalPane {
             self.search_cursor = 0;
             self.search_selection = None;
             self.search_evicted = false;
+            self.sync_to_search_field(cx);
             self.refresh_search(false);
         }
         cx.notify();
@@ -11003,12 +11242,12 @@ impl TerminalPane {
         self.search_query.clear();
         self.search_cursor = 0;
         self.search_selection = None;
+        self.search_seed_selected = false;
         self.marked = None;
-        self.search_focused = true;
-        self.search_part = SearchPart::Query;
         self.search_evicted = false;
+        self.sync_to_search_field(cx);
         self.refresh_search(false);
-        window.focus(&self.focus);
+        self.focus_search_query(window, cx);
         cx.notify();
     }
 
@@ -11023,6 +11262,7 @@ impl TerminalPane {
         self.search_focused = true;
         self.search_part = SearchPart::Query;
         self.search_selection = None;
+        self.search_seed_selected = false;
         self.search_evicted = false;
         let selected = if self.can_search() {
             self.core
@@ -11048,6 +11288,7 @@ impl TerminalPane {
             self.search_mark = mark;
             if !self.search_query.is_empty() {
                 self.search_selection = Some(0..self.search_query.len());
+                self.search_seed_selected = true;
             }
         }
         self.search_cursor = self.search_query.len();
@@ -11056,8 +11297,9 @@ impl TerminalPane {
         // shell. The anchor, not the display offset: new output while this row is
         // parked in history grows the offset and would otherwise close lower.
         self.search_scroll = self.core.parked_viewport();
+        self.sync_to_search_field(cx);
         self.refresh_search(true);
-        window.focus(&self.focus);
+        self.focus_search_query(window, cx);
         cx.notify();
     }
 
@@ -11418,6 +11660,7 @@ impl TerminalPane {
         }
         self.search_query.insert_str(self.search_cursor, text);
         self.search_cursor += text.len();
+        self.sync_to_search_field(cx);
         self.refresh_search(true);
         cx.notify();
     }
@@ -11684,12 +11927,15 @@ impl TerminalPane {
     }
 
     /// Applies a measured viewport, resizing the grid and the PTY when it changed.
-    fn apply_viewport(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+    /// Returns whether the grid dimensions changed.
+    fn apply_viewport(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) -> bool {
         if self.viewport == Some(bounds) {
-            return;
+            return false;
         }
         self.viewport = Some(bounds);
+        let before = self.grid;
         self.resize_grid(bounds.size, cx);
+        self.grid != before
     }
 
     fn resize_grid(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) {
@@ -12793,18 +13039,21 @@ impl TerminalPane {
         self.bar_room.get().width
     }
 
-    /// Hands the pane the session's half of its bar for the next draw (R3).
-    pub fn set_session_slot(&self, slot: SessionSlot) {
-        *self.session_slot.borrow_mut() = Some(slot);
+    /// Updates the count of trailing controls hidden by the enclosing workbench bottom bar.
+    pub(crate) fn set_bar_hidden_controls(&self, hidden: usize) {
+        self.unified_bar_hidden.set(hidden);
     }
 
     /// How many of the session's controls, counted from the end of the list the window
     /// handed in, the bar had no room for at its last layout (R3, R9).
     ///
     /// The window offers those in the session's menu, which always stays on the bar.
+    #[cfg(test)]
     #[must_use]
     pub fn bar_hidden_controls(&self) -> usize {
-        if self.bar_has_slot.get() {
+        if self.workbench_bar_managed.get() {
+            self.unified_bar_hidden.get()
+        } else if self.bar_has_slot.get() {
             self.bar_room.get().hidden
         } else {
             0
@@ -15192,7 +15441,7 @@ impl TerminalPane {
             failure_hint_height: Self::failure_hint_height(metrics),
             focus_mode: self.focus_mode.get(),
             focus_exit_height: f32::from(metrics.scale(FOCUS_EXIT_BAR_HEIGHT)),
-            bottom_exit_height: f32::from(metrics.hit_target()),
+            bottom_exit_height: f32::from(metrics.hit_target() + metrics.scale(spacing::TIGHT)),
             inset: f32::from(metrics.scale(spacing::SNUG)),
             narrow: width < f32::from(metrics.scale(OVERLAY_NARROW_PANE_WIDTH)),
         })
@@ -15903,14 +16152,6 @@ impl TerminalPane {
             None
         };
         let empty_query = self.search_query.is_empty() && inline_marked.is_none();
-        let cursor = self.clamp_char_boundary(self.search_cursor);
-        let selection = if inline_marked.is_none() {
-            self.normalized_search_selection()
-        } else {
-            None
-        };
-        let before = &self.search_query[..cursor];
-        let after = &self.search_query[cursor..];
         // The count, the empty result and the invalid-expression reason are whole
         // sentences. The reason for `a{2,1}` is wider than one pane of a sideways
         // split (354 px at the minimum window). A note that cannot shrink is drawn
@@ -16008,112 +16249,36 @@ impl TerminalPane {
         let query_field_floor = query_text_floor
             + metrics.scale(spacing::HAIRLINE) * 2.0
             + px(components::HAIRLINE_WIDTH * 2.0);
-        let query_content = if empty_query {
-            div()
-                .flex_1()
-                .min_w(query_text_floor)
-                .whitespace_normal()
-                .debug_selector(|| "terminal.search.query".to_owned())
-                .font_family(monospace_family())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                .child(SharedString::from(strings.terminal_search.to_owned()))
-        } else if let Some(sel) = selection {
-            let sel_before = &self.search_query[..sel.start];
-            let sel_text = &self.search_query[sel.clone()];
-            let sel_after = &self.search_query[sel.end..];
-            div()
-                .flex()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .debug_selector(|| "terminal.search.query".to_owned())
-                .font_family(monospace_family())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                .when(!sel_before.is_empty(), |row| {
-                    row.child(SharedString::from(sel_before.to_owned()))
-                })
-                .child(
+        let query_content = div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w(if empty_query {
+                query_text_floor
+            } else {
+                px(0.0)
+            })
+            .overflow_hidden()
+            .debug_selector(|| "terminal.search.query".to_owned())
+            .font_family(monospace_family())
+            .text_size(metrics.caption_size())
+            .child(div().flex_1().min_w_0().child(self.search_field.clone()))
+            .when_some(inline_marked, |row, marked| {
+                row.child(
                     div()
                         .flex_none()
-                        .rounded(metrics.scale(spacing::HALF))
+                        .px(px(spacing::HALF))
                         .bg(theme::swatch_over(
-                            shell_palette::ACCENT_TINT,
+                            shell_palette::SURFACE_SELECTED,
                             shell_palette::SURFACE,
                         ))
-                        .text_color(theme::swatch(shell_palette::ACCENT_ON_TINT))
-                        .debug_selector(|| "terminal.search.selection".to_owned())
-                        .child(SharedString::from(sel_text.to_owned())),
+                        .border_b_1()
+                        .border_color(accent)
+                        .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                        .debug_selector(|| "terminal.search.composition".to_owned())
+                        .child(SharedString::from(marked.to_owned())),
                 )
-                .when(query_active, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .w(px(CARET_WIDTH))
-                            .h(metrics.caption_size())
-                            .bg(accent)
-                            .debug_selector(|| "terminal.search.caret".to_owned()),
-                    )
-                })
-                .when(!sel_after.is_empty(), |row| {
-                    row.child(SharedString::from(sel_after.to_owned()))
-                })
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .debug_selector(|| "terminal.search.query".to_owned())
-                .font_family(monospace_family())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                .when(!before.is_empty(), |row| {
-                    row.child(SharedString::from(before.to_owned()))
-                })
-                .when_some(inline_marked, |row, marked| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .px(px(spacing::HALF))
-                            .bg(theme::swatch_over(
-                                shell_palette::SURFACE_SELECTED,
-                                shell_palette::SURFACE,
-                            ))
-                            .border_b_1()
-                            .border_color(accent)
-                            .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                            .debug_selector(|| "terminal.search.composition".to_owned())
-                            .child(SharedString::from(marked.to_owned())),
-                    )
-                })
-                .when(query_active, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .w(px(CARET_WIDTH))
-                            .h(metrics.caption_size())
-                            .bg(accent)
-                            .debug_selector(|| "terminal.search.caret".to_owned()),
-                    )
-                })
-                .when(!after.is_empty(), |row| {
-                    row.child(SharedString::from(after.to_owned()))
-                })
-        };
-        let weak_field = cx.entity().downgrade();
-        let measure_search_text =
-            move |bounds: Vec<Bounds<Pixels>>, _window: &mut Window, app: &mut App| {
-                let first = bounds.first().copied();
-                let _ = weak_field.update(app, |pane, _cx| {
-                    pane.search_text_bounds.set(first);
-                });
-            };
+            });
         let has_query_to_clear = !self.search_query.is_empty();
         let mut bar = div()
             .flex()
@@ -16124,54 +16289,144 @@ impl TerminalPane {
             // lines (R4, token v2's 28 px compact height).
             .gap(metrics.scale(spacing::NARROW))
             .debug_selector(|| "terminal.search.bar".to_owned())
+            .on_action(cx.listener(|this, _: &TerminalSearch, window, cx| {
+                if !this.can_search() {
+                    cx.propagate();
+                    return;
+                }
+                this.toggle_search(window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &TerminalCopy, window, cx| {
+                if this.copy_selection_from_key(window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TerminalPaste, window, cx| {
+                if cx.read_from_clipboard().is_none() {
+                    cx.propagate();
+                    return;
+                }
+                this.paste(window, cx);
+                cx.stop_propagation();
+            }))
             // The field the keys are going to says so, and says it twice: an accent
             // border with a soft ring while the bar holds the keyboard, a neutral one
             // once the terminal has it back, and the hint beside it names where the
             // keys go in words as well (R4).
             .child(
                 div()
-                    .on_children_prepainted(measure_search_text)
                     .id("terminal.search.field")
                     .flex()
                     .items_center()
                     .cursor_text()
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        use gpui::EntityInputHandler as _;
+                        let keystroke = &event.keystroke;
+                        let modifiers = &keystroke.modifiers;
+                        let key = keystroke.key.as_str();
+                        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+                        let ctrl_only = modifiers.control && !modifiers.alt && !modifiers.platform;
+                        let mac = crate::app::nav::Platform::current()
+                            == crate::app::nav::Platform::MacOs;
+                        let bar_alt = if mac {
+                            modifiers.control && modifiers.alt && !modifiers.platform
+                        } else {
+                            modifiers.alt && !modifiers.control && !modifiers.platform
+                        };
+                        let field_composing = this
+                            .search_field
+                            .update(cx, |field, cx| field.marked_text_range(window, cx))
+                            .is_some();
+                        if matches!(key, "backspace" | "delete")
+                            && plain
+                            && this.search_seed_selected
+                        {
+                            this.clear_search_query(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "escape" && plain {
+                            if this.marked.is_none() && !field_composing {
+                                this.close_search(window, cx);
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
+                        if key == "enter" && plain && modifiers.shift {
+                            this.previous_search_hit(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if matches!(key, "up" | "down") && plain && this.window_search.is_some() {
+                            this.step_window_result(if key == "up" { -1 } else { 1 }, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "k" && ctrl_only && !modifiers.shift {
+                            this.search_field_kill_to_end(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "u" && ctrl_only && !modifiers.shift {
+                            this.search_field_kill_to_start(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "e" && ctrl_only && !modifiers.shift {
+                            this.search_field_move_to_end(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "w" && ctrl_only && !modifiers.shift {
+                            this.sync_search_selection_from_field(window, cx);
+                            this.delete_search_word_backward(cx);
+                            this.sync_to_search_field(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "c" && bar_alt && !modifiers.shift {
+                            this.toggle_case_sensitive(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "r" && bar_alt && !modifiers.shift {
+                            this.toggle_regex(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "w" && bar_alt && !modifiers.shift {
+                            this.toggle_window_search(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "c"
+                            && (if mac {
+                                modifiers.platform
+                            } else {
+                                modifiers.control
+                            })
+                            && !modifiers.alt
+                            && !modifiers.shift
+                            && !this.search_field.read(cx).has_selection()
+                        {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if matches!(key, "up" | "down" | "pageup" | "pagedown")
+                            || (key == "l" && ctrl_only && !modifiers.shift)
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.listener(move |this, _event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            if this.search_query.is_empty() {
-                                this.search_selection = None;
-                                this.search_cursor = 0;
-                            } else if event.click_count >= 2 {
-                                let len = this.search_query.len();
-                                this.search_selection = Some(0..len);
-                                this.search_cursor = len;
-                            } else if let Some(bounds) = this.search_text_bounds.get() {
-                                let run = gpui::TextRun {
-                                    len: this.search_query.len(),
-                                    font: gpui::font(monospace_family()),
-                                    color: gpui::Hsla::default(),
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                };
-                                let line = window.text_system().shape_line(
-                                    SharedString::from(this.search_query.clone()),
-                                    metrics.caption_size(),
-                                    &[run],
-                                    None,
-                                );
-                                let rel_x = (event.position.x - bounds.left()).max(px(0.0));
-                                let idx = line.closest_index_for_x(rel_x);
-                                this.search_selection = None;
-                                this.search_cursor = this.clamp_char_boundary(idx);
-                            } else {
-                                this.search_selection = None;
-                                this.search_cursor = this.search_query.len();
-                            }
-                            this.search_focused = true;
-                            this.search_part = SearchPart::Query;
-                            window.focus(&this.focus);
+                            this.search_seed_selected = false;
+                            this.focus_search_query(window, cx);
                             cx.notify();
                         }),
                     )
@@ -16180,6 +16435,7 @@ impl TerminalPane {
                     // controls sit far away. An empty field never goes below its
                     // placeholder, so that sentence is not cut through a word (R4).
                     .flex_1()
+                    .h(metrics.hit_target())
                     .min_w(if empty_query {
                         query_field_floor
                     } else {
@@ -16834,7 +17090,7 @@ impl TerminalPane {
 
     /// A small badge in the terminal's bar while its output is being logged, with the
     /// file in its tooltip (R3). It sits with the bar's tools, never over the grid.
-    fn log_badge(&self, metrics: Metrics) -> Option<gpui::Stateful<gpui::Div>> {
+    pub(crate) fn log_badge(&self, metrics: Metrics) -> Option<gpui::Stateful<gpui::Div>> {
         let (path, _format) = self.logging()?;
         let elapsed = self.log.as_ref()?.started.elapsed().as_secs();
         let ux = crate::app::copy::ux_for(self.locale);
@@ -17190,9 +17446,16 @@ impl TerminalPane {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let capture = weak.clone();
-        let listener = move |bounds: Vec<Bounds<Pixels>>, _window: &mut Window, cx: &mut App| {
-            if let Some(bounds) = bounds.first() {
-                let _ = weak.update(cx, |pane, cx| pane.apply_viewport(*bounds, cx));
+        let listener = move |bounds: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
+            if let Some(bounds) = bounds.first()
+                && weak
+                    .update(cx, |pane, cx| {
+                        let changed = pane.apply_viewport(*bounds, cx);
+                        changed && pane.search_open
+                    })
+                    .unwrap_or(false)
+            {
+                window.defer(cx, |window, _cx| window.refresh());
             }
         };
 
@@ -17415,7 +17678,7 @@ impl TerminalPane {
             // other terminals. With nothing to copy, the key falls through to the
             // program untouched - the one combination whose bytes are exactly what
             // the unbound key would send.
-            .on_action(cx.listener(|this, _: &TerminalCopy, _window, cx| {
+            .on_action(cx.listener(|this, _: &TerminalCopy, window, cx| {
                 // A menu or the blocks panel owns every key while it is open: the
                 // action dispatch runs before the key listener that would consume
                 // the chord, so the guard has to live here (ADR-5).
@@ -17423,7 +17686,7 @@ impl TerminalPane {
                     cx.stop_propagation();
                     return;
                 }
-                if this.copy_selection_from_key(cx) {
+                if this.copy_selection_from_key(window, cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -18549,6 +18812,12 @@ fn flush_shapes(
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_search_window(window);
+        if self.alternate_screen() && self.search_field.read(cx).focus_handle().is_focused(window) {
+            window.focus(&self.focus);
+        }
+        if self.search_open {
+            self.sync_search_selection_from_field(window, cx);
+        }
         // The frame around the grid, the bar under it and the overlays all follow the
         // window's text size: larger text means larger captions, padding and pointer
         // targets rather than a find bar frozen at 100%. Widths and heights are not
@@ -18696,7 +18965,9 @@ impl Render for TerminalPane {
                     }))
                 })
             })
-            .when(!focus_mode, |pane| pane.child(self.bar(metrics, cx)))
+            .when(!focus_mode && !self.workbench_bar_managed.get(), |pane| {
+                pane.child(self.bar(metrics, cx))
+            })
             .children(self.context_menu(window, cx))
             // The tools menu is drawn in focus mode too: the keyboard shortcut opens
             // it there, and a menu whose keys are answered must be the menu the user
@@ -20521,12 +20792,12 @@ mod history_view_and_block_tests {
             cx.simulate_mouse_move(to, Some(MouseButton::Left), alt);
             cx.run_until_parked();
             // The copy key and the menu's copy, before the button is up.
-            let held = cx.update(|_, app| {
+            let held = cx.update(|window, app| {
                 pane.update(app, |pane, cx| {
                     assert_eq!(pane.core.selection_kind(), Some(SelectionType::Block));
                     pane.copy_selection(cx);
                     let text = pane.core.selection_text();
-                    assert_eq!(pane.copy_selection_from_key(cx), text.is_some());
+                    assert_eq!(pane.copy_selection_from_key(window, cx), text.is_some());
                     text
                 })
             });

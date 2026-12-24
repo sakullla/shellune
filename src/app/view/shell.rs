@@ -316,14 +316,9 @@ impl ShelluneView {
             .child(self.top_bar(window, cx))
     }
 
-    /// Whether the left global activity rail is shown in the current frame (R1).
-    ///
-    /// Shown across all non-terminal workspaces (Hosts, AI Assistant, Runbook Notes,
-    /// Settings) and automatically hidden in terminal sessions, focus mode, and desktop
-    /// fullscreen so terminals keep 100% of the window width.
+    /// Whether the left global activity rail is shown in the current frame (R1, R2).
     pub(super) fn shows_activity_rail(&self) -> bool {
-        let destination = self.workspace.destination();
-        !self.shows_terminal(destination) && self.desktop_fullscreen.is_none() && !self.focus_mode
+        self.workbench_left_effective_mode() == crate::app::workbench::WorkbenchLeftMode::Rail
     }
 
     /// The slender 48px left global activity rail rendered on `CHROME` in non-terminal
@@ -485,6 +480,83 @@ impl ShelluneView {
             metrics,
         );
 
+        let home_vault_slot = self.home_is_shown().then(|| {
+            let security = copy::security_for(locale);
+            let vault_chosen = self.hosts.section() == crate::app::hosts::HomeSection::Vault;
+            let vault_locked = self.vault_locked();
+            let vault_icon = if vault_locked { Icon::Lock } else { Icon::Key };
+            let vault_focus = self.sidebar_place_focus[3].clone();
+            let vault_focus_click = vault_focus.clone();
+            let vault_tip = if vault_locked {
+                format!(
+                    "{} · {}",
+                    security.vault_nav_title, security.vault_locked_badge
+                )
+            } else {
+                format!(
+                    "{} ({})",
+                    security.vault_nav_title,
+                    self.security_record_count()
+                )
+            };
+            components::activity_rail_slot(
+                vault_chosen,
+                components::activity_rail_button(vault_icon, vault_chosen, metrics)
+                    .id("hosts.view.vault")
+                    .debug_selector(|| "hosts.view.vault".to_owned())
+                    .track_focus(&vault_focus)
+                    .tooltip(components::tooltip(SharedString::from(vault_tip)))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.sidebar_keyboard_focus = false;
+                        window.focus(&vault_focus_click);
+                        this.show_home_section(crate::app::hosts::HomeSection::Vault, cx);
+                    })),
+                metrics,
+            )
+        });
+
+        let home_groups_slot = self.home_is_shown().then(|| {
+            let chosen = matches!(
+                self.hosts.section(),
+                crate::app::hosts::HomeSection::Group(_)
+            );
+            let groups_focus = self.sidebar_groups_focus.clone();
+            let groups_focus_click = groups_focus.clone();
+            components::activity_rail_slot(
+                chosen,
+                components::activity_rail_button(Icon::Folder, chosen, metrics)
+                    .id("home.sidebar.groups")
+                    .debug_selector(|| "home.sidebar.groups".to_owned())
+                    .track_focus(&groups_focus)
+                    .tooltip(components::tooltip(ux.hosts_groups_title))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.sidebar_keyboard_focus = false;
+                        window.focus(&groups_focus_click);
+                        this.set_workbench_left_mode(
+                            crate::app::workbench::WorkbenchLeftMode::Expanded,
+                            cx,
+                        );
+                    })),
+                metrics,
+            )
+        });
+
+        let home_local_slot = self.home_is_shown().then(|| {
+            let local_focus = self.sidebar_place_focus[4].clone();
+            components::activity_rail_slot(
+                false,
+                components::activity_rail_button(Icon::Terminal, false, metrics)
+                    .id("home.local")
+                    .debug_selector(|| "home.local".to_owned())
+                    .track_focus(&local_focus)
+                    .tooltip(components::tooltip(strings.nav_local))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.launch_choice(0, window, cx);
+                    })),
+                metrics,
+            )
+        });
+
         let top_group = div()
             .flex()
             .flex_col()
@@ -493,7 +565,10 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HAIRLINE))
             .child(hosts_slot)
             .children(ai_slot)
-            .children(notes_slot);
+            .children(notes_slot)
+            .children(home_vault_slot)
+            .children(home_groups_slot)
+            .children(home_local_slot);
 
         let bottom_group = div()
             .mt_auto()
@@ -590,10 +665,11 @@ impl ShelluneView {
         let rail_lead_spacer = (shows_rail && platform != Platform::MacOs && !compact)
             .then(|| div().flex_none().w(metrics.scale(spacing::TIGHT)));
 
-        // In terminal views the left activity rail auto-hides for 100% terminal width;
-        // a single concise workspace-return button restores Hosts and expands the rail (R2).
+        // In terminal views offer a quick toggle for the unified left workbench sidebar
+        // (Quick Host Tree) plus a concise workspace-return button (R2).
+        let is_terminal_view = self.shows_terminal(self.workspace.destination());
         let has_tabs = !self.workspace.layout().tabs().is_empty();
-        let workspace_return = (!shows_rail).then(|| {
+        let workspace_return = is_terminal_view.then(|| {
             let shortcut = crate::app::keymap::page_action(Destination::Hosts)
                 .and_then(|spec| self.keymap.label(spec.id));
             let tooltip = match shortcut {
@@ -606,6 +682,7 @@ impl ShelluneView {
                 .flex_none()
                 .gap(metrics.scale(spacing::HALF))
                 .h(height)
+                .child(self.workbench_sidebar_topbar_button(cx))
                 .child(
                     self.bar_icon("nav.hosts", Icon::Grid, tooltip, false)
                         .on_click(cx.listener(|this, _event, window, cx| {
@@ -638,6 +715,11 @@ impl ShelluneView {
         // The page tools keep a margin from the window's edge; the window buttons that
         // follow them on Windows are their own margin, and a compact row gives that
         // room to the current tab instead (R2, R9).
+        let sidebar_hosts_nav = matches!(
+            self.workbench_left_effective_mode(),
+            crate::app::workbench::WorkbenchLeftMode::Expanded
+                | crate::app::workbench::WorkbenchLeftMode::Rail
+        );
         let trailing_margin = !(compact && controls.is_some());
         let trailing = div()
             .flex()
@@ -647,20 +729,25 @@ impl ShelluneView {
             .when(trailing_margin, |row| {
                 row.pr(metrics.scale(spacing::HAIRLINE))
             })
-            .when(!shows_rail && !compact && self.can_focus_mode(), |row| {
-                let tooltip = match self.keymap.label("view.focus") {
-                    Some(shortcut) => format!("{} ({shortcut})", ux.focus_mode_enter),
-                    None => ux.focus_mode_enter.to_owned(),
-                };
-                row.child(
-                    self.bar_icon("view.focus", Icon::Focus, tooltip, self.focus_mode)
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.toggle_focus_mode(window, cx);
-                        })),
-                )
-            })
+            .when(
+                !sidebar_hosts_nav && !compact && self.can_focus_mode(),
+                |row| {
+                    let tooltip = match self.keymap.label("view.focus") {
+                        Some(shortcut) => format!("{} ({shortcut})", ux.focus_mode_enter),
+                        None => ux.focus_mode_enter.to_owned(),
+                    };
+                    row.child(
+                        self.bar_icon("view.focus", Icon::Focus, tooltip, self.focus_mode)
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.toggle_focus_mode(window, cx);
+                            })),
+                    )
+                },
+            )
             .child(self.palette_control(cx))
-            .when(!shows_rail, |row| row.child(self.settings_button(cx)));
+            .when(!sidebar_hosts_nav, |row| {
+                row.child(self.settings_button(cx))
+            });
 
         div()
             .flex()
@@ -966,9 +1053,8 @@ impl ShelluneView {
         if kinds.contains(&BarControl::Sidebar) {
             let (label, icon) = self.session_sidebar_label();
             let pending = self.sidebar_approval().is_some();
-            let active = self.session_side_panel.is_some_and(|tab| {
-                tab != super::SessionSidePanel::Monitor && self.side_panel_tab_drawn(tab)
-            });
+            let active = self.right_dock_tool_drawn(crate::app::workbench::DockTool::Ai)
+                || self.right_dock_tool_drawn(crate::app::workbench::DockTool::Notes);
             right.push(
                 self.bar_icon("session.sidebar", icon, label.to_owned(), active)
                     .size(metrics.hit_target())
@@ -1075,9 +1161,10 @@ impl ShelluneView {
     }
 
     /// The bar's sidebar toggle: closes AI or Notes when one is shown, otherwise opens
-    /// the one last used. With Monitor open it brings AI or Notes back in its place (R1).
+    /// the one last used without displacing Monitor or SFTP (R3).
     pub(super) fn toggle_session_sidebar(&mut self, cx: &mut Context<Self>) {
         use super::SessionSidePanel::{Ai, Notes};
+        use crate::app::workbench::DockTool;
         if let Some(id) = self.sidebar_approval()
             && (!self.side_panel_tab_drawn(Ai) || id != self.ai_conversation_id())
         {
@@ -1085,12 +1172,12 @@ impl ShelluneView {
             self.open_ai_panel(cx);
             return;
         }
-        if let Some(tab) = self
-            .session_side_panel
-            .filter(|tab| matches!(tab, Ai | Notes) && self.side_panel_tab_drawn(*tab))
-        {
-            self.last_side_panel = tab;
-            self.close_side_panel(cx);
+        if self.right_dock.contains(DockTool::Ai) && self.side_panel_tab_drawn(Ai) {
+            self.last_side_panel = Ai;
+            self.close_right_dock_tool(DockTool::Ai, cx);
+        } else if self.right_dock.contains(DockTool::Notes) && self.side_panel_tab_drawn(Notes) {
+            self.last_side_panel = Notes;
+            self.close_right_dock_tool(DockTool::Notes, cx);
         } else if self.notes_enabled && (!self.ai_enabled || self.last_side_panel == Notes) {
             self.toggle_notes_side_panel(cx);
         } else if self.ai_enabled {
@@ -1172,10 +1259,7 @@ impl ShelluneView {
         if self.bar_session() != Some(id) {
             return Vec::new();
         }
-        let Some(pane) = self.pane_for(id) else {
-            return Vec::new();
-        };
-        let hidden = pane.read(cx).bar_hidden_controls();
+        let hidden = self.unified_bar_hidden.get();
         if hidden == 0 {
             return Vec::new();
         }
@@ -1448,7 +1532,7 @@ impl ShelluneView {
     }
 
     /// Icon, tooltip and locked state shared by the rail and terminal top-bar vault buttons.
-    fn vault_control_parts(&self) -> (Icon, String, bool) {
+    pub(super) fn vault_control_parts(&self) -> (Icon, String, bool) {
         let security = copy::security_for(self.workspace.locale());
         let locked = self.vault_locked();
         let verifying = self.security_verifying();
@@ -1463,7 +1547,7 @@ impl ShelluneView {
     }
 
     /// Toggles the vault lock/unlock flow from either the left rail or terminal top bar.
-    fn toggle_vault_lock_control(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_vault_lock_control(&mut self, cx: &mut Context<Self>) {
         if self.vault_locked() {
             self.security_begin(Vec::new(), cx);
         } else {
@@ -1473,7 +1557,7 @@ impl ShelluneView {
 
     /// Tooltip and folded sync/update notice state shared by the rail and terminal top-bar
     /// settings controls.
-    fn settings_control_parts(&self) -> (String, Option<(&'static str, Tone)>, bool) {
+    pub(super) fn settings_control_parts(&self) -> (String, Option<(&'static str, Tone)>, bool) {
         let ux = copy::ux();
         let folded = self.topbar_notice_form() == NoticeForm::Folded;
         let sync = self.sync_notice().filter(|_| folded);
@@ -1497,7 +1581,7 @@ impl ShelluneView {
 
     /// Routes a click on the settings button directly to sync/update settings when those
     /// notices are folded onto it, otherwise to Settings.
-    fn activate_settings_control(
+    pub(super) fn activate_settings_control(
         &mut self,
         leads_to_sync: bool,
         leads_to_update: bool,
@@ -1571,7 +1655,7 @@ impl ShelluneView {
     }
 
     /// A square icon button of the top bar.
-    fn bar_icon(
+    pub(super) fn bar_icon(
         &self,
         id: &'static str,
         icon: Icon,
@@ -2986,8 +3070,33 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens a tool over the current page.
+    /// Opens a tool over the current page, routing Transfers and Forwards into the
+    /// non-blocking collapsible bottom drawer when inside a terminal workspace (R3).
     pub(super) fn open_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if self.shows_terminal(self.workspace.destination()) {
+            match tool {
+                Tool::Transfers => {
+                    if !self.transfers.transfers().is_empty() {
+                        self.sync_transfer_section();
+                    }
+                    self.dismiss_open_launcher();
+                    self.open_bottom_drawer_tab(
+                        crate::app::workbench::BottomDrawerTab::Transfers,
+                        cx,
+                    );
+                    return;
+                }
+                Tool::Forwards => {
+                    self.dismiss_open_launcher();
+                    self.open_bottom_drawer_tab(
+                        crate::app::workbench::BottomDrawerTab::Forwards,
+                        cx,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.batch.view().is_open() {
             self.retire_batch_focus(cx);
             let _ = self.batch.close() || self.batch.hide();

@@ -254,13 +254,10 @@ impl ShelluneView {
         self.active.is_some_and(|id| self.monitor_available_for(id))
     }
 
-    /// Whether the monitor side panel is currently open and drawn beside a terminal.
+    /// Whether the monitor side panel is currently open and drawn beside a terminal (R3: allows coexistence with SFTP/AI).
     pub(super) fn monitor_side_panel_drawn(&self) -> bool {
-        self.session_side_panel == Some(SessionSidePanel::Monitor)
-            && self.monitor_available_for_active()
-            && self.tool.is_none()
-            && self.side_panel_context()
-            && !self.active.is_some_and(|id| self.files.is_open(id))
+        self.monitor_available_for_active()
+            && self.right_dock_tool_drawn(crate::app::workbench::DockTool::Monitor)
     }
 
     /// Whether the full-screen monitor is on screen for the session it was opened for,
@@ -454,7 +451,10 @@ impl ShelluneView {
     /// Updates Monitor filter fields and polling whenever the active session changes (R1, R2).
     pub(super) fn monitor_on_active_session_changed(&mut self, cx: &mut Context<Self>) {
         self.monitor_settle_fullscreen(cx);
-        if self.session_side_panel == Some(SessionSidePanel::Monitor) {
+        if self
+            .right_dock
+            .contains(crate::app::workbench::DockTool::Monitor)
+        {
             self.monitor_sync_filter_fields(cx);
         }
         self.monitor_follow_surface(cx);
@@ -882,9 +882,15 @@ impl ShelluneView {
         if self.monitor_prefs.any_enabled() {
             self.monitor_sync_polling(true, cx);
         } else {
-            if self.session_side_panel == Some(SessionSidePanel::Monitor) {
-                self.session_side_panel = None;
-                self.pane_focus_pending = self.active;
+            if self
+                .right_dock
+                .close(crate::app::workbench::DockTool::Monitor)
+                || self.session_side_panel == Some(SessionSidePanel::Monitor)
+            {
+                self.sync_session_side_panel_from_dock();
+                if self.right_dock.is_empty() {
+                    self.pane_focus_pending = self.active;
+                }
             }
             self.monitor_settle_fullscreen(cx);
             self.monitor.stop_all_polling();
@@ -1380,9 +1386,14 @@ impl ShelluneView {
         if sent {
             if self.workspace.destination() == Destination::Monitor {
                 // The command runs in the terminal the full screen hides: show it.
-                self.session_side_panel = self
-                    .side_panel_dock_capable()
-                    .then_some(SessionSidePanel::Monitor);
+                if self.side_panel_dock_capable() {
+                    self.right_dock
+                        .open(crate::app::workbench::DockTool::Monitor);
+                } else {
+                    self.right_dock
+                        .close(crate::app::workbench::DockTool::Monitor);
+                }
+                self.sync_session_side_panel_from_dock();
                 self.workspace.select(Destination::LocalShells);
                 self.monitor_follow_surface(cx);
             }

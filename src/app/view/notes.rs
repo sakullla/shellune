@@ -268,8 +268,12 @@ impl ShelluneView {
                 };
                 self.workspace.select(fallback);
             }
-            if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
-                self.session_side_panel = None;
+            if self
+                .right_dock
+                .close(crate::app::workbench::DockTool::Notes)
+                || self.session_side_panel == Some(super::SessionSidePanel::Notes)
+            {
+                self.sync_session_side_panel_from_dock();
             }
             self.notes_panel.reset_transient();
             self.markdown_selection.clear();
@@ -647,14 +651,9 @@ impl ShelluneView {
         hides && self.notes_ask_before(LeaveEditor::Destination(destination), cx)
     }
 
-    /// Whether the session's notes side panel is on screen now: no dialog over it,
-    /// the session's page shown, and the files not in its place.
+    /// Whether the session's notes side panel is on screen now (R3: allows coexistence with SFTP/Monitor).
     pub(super) fn notes_side_panel_drawn(&self) -> bool {
-        self.session_side_panel == Some(super::SessionSidePanel::Notes)
-            && self.notes_enabled
-            && self.tool.is_none()
-            && self.side_panel_context()
-            && !self.active.is_some_and(|id| self.files.is_open(id))
+        self.notes_enabled && self.right_dock_tool_drawn(crate::app::workbench::DockTool::Notes)
     }
 
     /// Opens the standalone Runbook notes tool pre-filtered to one saved host (R2).
@@ -679,6 +678,22 @@ impl ShelluneView {
             return;
         }
         self.open_new_note_now(cx);
+    }
+
+    /// Opens a new Runbook note prefilled with `title` and `body` (R4: Command History -> Save to Note).
+    pub(super) fn open_new_note_prefilled(
+        &mut self,
+        title: &str,
+        body: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.notes_enabled || !self.notes.can_write() {
+            return;
+        }
+        self.ensure_notes_search_field(cx);
+        let default_scope = self.default_scope_for_active_session();
+        self.start_note_editor(None, default_scope, title, "", body, cx);
+        self.notes_show_editor(cx);
     }
 
     fn open_new_note_now(&mut self, cx: &mut Context<Self>) {
@@ -1601,10 +1616,16 @@ impl ShelluneView {
                 self.notes_panel.reset_transient();
             }
             LeaveEditor::CloseSidePanel => {
-                if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
-                    self.session_side_panel = None;
-                    // The terminal the panel stood beside takes the keyboard back.
-                    self.pane_focus_pending = self.active;
+                if self
+                    .right_dock
+                    .close(crate::app::workbench::DockTool::Notes)
+                    || self.session_side_panel == Some(super::SessionSidePanel::Notes)
+                {
+                    self.sync_session_side_panel_from_dock();
+                    if self.right_dock.is_empty() {
+                        // The terminal the panel stood beside takes the keyboard back.
+                        self.pane_focus_pending = self.active;
+                    }
                 }
                 self.markdown_selection.clear();
                 self.notes_panel.reset_transient();
@@ -2667,7 +2688,8 @@ impl ShelluneView {
         self.notes_panel.pending_mismatch_run = None;
         if let Some(session_id) = self.find_matching_open_session(scope) {
             if self.workspace.destination() == Destination::Notes {
-                self.session_side_panel = Some(super::SessionSidePanel::Notes);
+                self.right_dock.open(crate::app::workbench::DockTool::Notes);
+                self.sync_session_side_panel_from_dock();
                 if self.notes_panel.editor.is_none() {
                     self.notes_panel.side_detail = self.notes_panel.selected;
                     self.notes_panel.list_focus_pending = true;
@@ -6954,7 +6976,9 @@ impl ShelluneView {
     fn notes_base_scope(&self) -> NotesFilter {
         if self.workspace.destination() != Destination::Notes
             && self.tool != Some(Tool::Notes)
-            && self.session_side_panel == Some(super::SessionSidePanel::Notes)
+            && self
+                .right_dock
+                .contains(crate::app::workbench::DockTool::Notes)
         {
             NotesFilter::Session
         } else {
@@ -10412,7 +10436,8 @@ impl ShelluneView {
     /// Whether the session's notes side panel is open, for a test.
     #[cfg(test)]
     pub(crate) fn notes_side_panel_open_for_test(&self) -> bool {
-        self.session_side_panel == Some(super::SessionSidePanel::Notes)
+        self.right_dock
+            .contains(crate::app::workbench::DockTool::Notes)
     }
 
     /// The scope the notes list is narrowed to, for a test.

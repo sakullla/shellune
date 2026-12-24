@@ -26,8 +26,8 @@ use crate::app::terminal::FOCUS_EXIT_BAR_HEIGHT;
 use crate::app::theme::{self, Tone, palette, radius, spacing};
 use crate::app::view::{ShelluneView, SplitDrag};
 
-/// The width of the band between two split panes that the pointer drags, before zoom.
-const DIVIDER_BAND: f32 = 12.0;
+/// The width of the band between two split panes that the pointer drags, before scaling (R4).
+const DIVIDER_BAND: f32 = 6.0;
 
 /// The crisp 1px centre hairline drawn inside the split divider band.
 const DIVIDER_LINE: f32 = 1.0;
@@ -35,8 +35,8 @@ const DIVIDER_LINE: f32 = 1.0;
 /// The gap between the grip dots on a split divider, before zoom.
 const DIVIDER_GRIP_GAP: f32 = 1.0;
 
-/// The height of a split pane's own head, before zoom.
-const PANE_HEAD_HEIGHT: f32 = 26.0;
+/// The height of a split pane's own head, before density scaling (R4).
+const PANE_HEAD_HEIGHT: f32 = 22.0;
 
 /// The edge of the emblem on a pane still waiting to start, before zoom.
 const PENDING_EMBLEM_SIZE: f32 = 40.0;
@@ -1283,117 +1283,24 @@ impl ShelluneView {
                     .child(notice),
             );
         }
-        if let Some(id) = files {
-            // A wide window keeps the terminal on screen beside the files, and a narrow
-            // one shows the files in its place: the session behind either arrangement is
-            // the same one, so switching cannot stop it (R14).
-            let docked = self
-                .files_docked()
-                .then(|| self.active_tab_tree(cx))
-                .flatten();
-            match docked {
-                Some(tree) => {
-                    // When docked beside the terminal, the terminal tree already carries the
-                    // session bar at the bottom of its pane; adding a standalone bar would
-                    // duplicate the entire status/action bar across the bottom of the window.
-                    column = column.child(self.files_with_terminal(id, tree, window, cx));
-                }
-                None => {
-                    column = column
-                        .child(self.files_view(id, window, cx))
-                        .children(self.standalone_session_bar(cx));
-                }
+        if let Some(tree) = self.active_tab_tree(cx) {
+            column =
+                column.child(self.compose_terminal_workbench_body(session_id, tree, window, cx));
+            let show_unified =
+                !desktop || (!desktop_without_picture && self.desktop_fullscreen.is_none());
+            if show_unified {
+                column = column.children(self.unified_terminal_bottom_bar(cx));
             }
-        } else if let Some(tree) = self.active_tab_tree(cx) {
-            // Terminal panes host their own bar. A windowed desktop needs the
-            // same account and endpoint outside the remote input surface.
-            let mut standalone =
-                desktop && !desktop_without_picture && self.desktop_fullscreen.is_none();
-            let side = match self.session_side_panel {
-                Some(super::SessionSidePanel::Notes) if self.notes_enabled => {
-                    Some(self.notes_side_panel(cx))
-                }
-                Some(super::SessionSidePanel::Ai) if self.ai_enabled => {
-                    Some(self.ai_side_panel(window, cx))
-                }
-                Some(super::SessionSidePanel::Monitor) if self.monitor_available_for_active() => {
-                    Some(self.monitor_side_panel(cx))
-                }
-                _ => None,
-            };
-            // The terminal keeps one parent arrangement whether a side panel is open or
-            // not - a row with the terminal slot first, the same depth the docked files
-            // use - so opening or closing the panel only resizes the slot and never
-            // moves the terminal under a different parent (R5).
-            let workspace_row = |tree: gpui::AnyElement| {
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .size_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .h_full()
-                            .debug_selector(|| "workspace.terminal_slot".to_owned())
-                            .child(tree),
-                    )
-            };
-            if let Some(panel) = side {
-                if self.side_panel_dock_capable() {
-                    let mut split = workspace_row(tree)
-                        .debug_selector(|| "side_panel.split".to_owned())
-                        .child(self.side_panel_divider(cx))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_none()
-                                .w(self.side_panel_width())
-                                .h_full()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(panel),
-                        );
-                    if self.side_panel_drag.is_some() {
-                        split = split.child(self.side_panel_drag_canvas(cx));
-                    }
-                    column = column.child(split);
-                } else {
-                    standalone = true;
-                    column = column.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .size_full()
-                            .child(panel),
-                    );
-                }
-            } else {
-                column = column.child(workspace_row(tree));
-            }
-            if standalone {
-                column = column.children(self.standalone_session_bar(cx));
-            }
-        }
-        // A session with no terminal on screen - still connecting, or ended without one
-        // - keeps its bar at the bottom all the same.
-        if files.is_none()
-            && let Some(id) = session_id
+        } else if let Some(id) = files {
+            column = column
+                .child(self.files_view(id, window, cx))
+                .children(self.unified_terminal_bottom_bar(cx));
+        } else if let Some(id) = session_id
             && self.pane_for(id).is_none()
             && self.desktop_for(id).is_none()
             && self.workspace.session(id).is_some()
         {
-            column = column.children(self.standalone_session_bar(cx));
+            column = column.children(self.unified_terminal_bottom_bar(cx));
         }
         if self.split_drag.is_some() {
             column = column.child(self.split_drag_canvas(cx));
@@ -2149,11 +2056,10 @@ impl ShelluneView {
             .size_full()
             .overflow_hidden()
             .when(!solo, |frame| {
-                // Both states draw the same width and only the colour changes, so the
-                // pane's content keeps its origin when focus moves between panes.
+                // Crisp 1px split frame with accent highlight on active pane (R4).
                 frame
-                    .rounded(px(radius::MEDIUM))
-                    .border_2()
+                    .rounded(self.metrics().radius_small())
+                    .border_1()
                     .border_color(theme::swatch(if active {
                         palette::ACCENT
                     } else {
@@ -2205,21 +2111,7 @@ impl ShelluneView {
             && let Some(terminal) = self.pane_for(id)
         {
             terminal.read(cx).set_focus_mode(self.focus_mode);
-            // The pane the keys are in carries the session's half of the bar under its
-            // grid; the others keep their own bar alone. In focus mode the session chrome
-            // is hidden so the terminal keeps maximum room (R1).
-            if active
-                && !self.focus_mode
-                && let Some(parts) = self.session_bar_parts(cx)
-            {
-                terminal
-                    .read(cx)
-                    .set_session_slot(crate::app::terminal::SessionSlot {
-                        left: parts.left.into_any_element(),
-                        controls: parts.controls,
-                        pinned: parts.pinned,
-                    });
-            }
+            terminal.read(cx).set_workbench_bar_managed(true);
             // Every visible split pane states why its session ended in a banner above
             // the grid it ended on, including background panes before activation (ADR-6).
             self.hand_banner(id, terminal, cx);
@@ -2233,18 +2125,7 @@ impl ShelluneView {
             // A remote session that is reconnecting keeps its last screen under the
             // banner that says so, until the new terminal takes its place (ADR-6).
             screen.read(cx).set_focus_mode(self.focus_mode);
-            if active
-                && !self.focus_mode
-                && let Some(parts) = self.session_bar_parts(cx)
-            {
-                screen
-                    .read(cx)
-                    .set_session_slot(crate::app::terminal::SessionSlot {
-                        left: parts.left.into_any_element(),
-                        controls: parts.controls,
-                        pinned: parts.pinned,
-                    });
-            }
+            screen.read(cx).set_workbench_bar_managed(true);
             self.hand_banner(id, &screen, cx);
             if let Some(mark) = corner_mark.take() {
                 screen.read(cx).set_corner_mark(mark.into_any_element());
@@ -2411,7 +2292,7 @@ impl ShelluneView {
             .items_center()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .h(metrics.scale(PANE_HEAD_HEIGHT))
+            .h(metrics.space(PANE_HEAD_HEIGHT))
             .px(metrics.scale(spacing::TIGHT))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))

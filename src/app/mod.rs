@@ -84,6 +84,8 @@ pub mod update;
 mod view;
 #[cfg(test)]
 pub use view::custom_titlebar as titlebar_for_test;
+/// IDE-style unified workbench layout state (R2, R3).
+pub mod workbench;
 pub mod workspace;
 
 #[cfg(test)]
@@ -144,6 +146,7 @@ pub mod actions {
             SelectTab8,
             SelectTab9,
             ToggleSidebar,
+            ToggleBottomDrawer,
             SplitPaneRight,
             SplitPaneDown,
             ZoomPane,

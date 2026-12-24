@@ -213,6 +213,8 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::ChooseBroadcast => "action:choose_broadcast_panes".to_owned(),
         Command::ToggleFocusMode => "action:toggle_focus_mode".to_owned(),
         Command::ToggleSidebar => "action:toggle_sidebar".to_owned(),
+        Command::ToggleBottomDrawer => "action:toggle_bottom_drawer".to_owned(),
+        Command::OpenCommandBlocks => "action:open_command_blocks".to_owned(),
         Command::ToggleLanguage => "action:toggle_language".to_owned(),
         Command::CycleTextSize => "action:cycle_text_size".to_owned(),
         Command::CycleTheme => "action:cycle_theme".to_owned(),
@@ -348,6 +350,10 @@ pub enum Command {
     ToggleFocusMode,
     /// Collapses the sidebar to its icons, or expands it.
     ToggleSidebar,
+    /// Toggles the collapsible bottom workbench drawer (R3).
+    ToggleBottomDrawer,
+    /// Opens the Command Blocks tab in the bottom workbench drawer (R3, R4).
+    OpenCommandBlocks,
     /// Opens the search bar of the terminal on screen.
     SearchTerminal(SessionId),
     /// Starts logging the output of the terminal on screen (R3).

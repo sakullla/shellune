@@ -27,7 +27,7 @@ use crate::app::actions::{
     PreviousTab, ReconnectSession, ResizePaneDown, ResizePaneLeft, ResizePaneRight, ResizePaneUp,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8,
     SelectTab9, SplitPaneDown, SplitPaneRight, TerminalCopy, TerminalPaste, TerminalSearch,
-    ToggleLanguage, ToggleSidebar, ZoomPane,
+    ToggleBottomDrawer, ToggleLanguage, ToggleSidebar, ZoomPane,
 };
 
 gpui::actions!(
@@ -525,7 +525,14 @@ pub const ACTIONS: &[ActionSpec] = &[
         context: Context::Shell,
         name_en: "Collapse or expand the sidebar",
         name_zh: "折叠或展开侧栏",
-        defaults: &[],
+        defaults: &[DefaultKey::Modifier("b")],
+    },
+    ActionSpec {
+        id: "drawer.toggle",
+        context: Context::Shell,
+        name_en: "Toggle bottom workbench drawer",
+        name_zh: "切换底部工作抽屉",
+        defaults: &[DefaultKey::Modifier("j")],
     },
     ActionSpec {
         id: "view.focus",
@@ -1521,6 +1528,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "tab.select.8" => KeyBinding::new(keystroke, SelectTab8, context),
         "tab.select.9" => KeyBinding::new(keystroke, SelectTab9, context),
         "sidebar.toggle" => KeyBinding::new(keystroke, ToggleSidebar, context),
+        "drawer.toggle" => KeyBinding::new(keystroke, ToggleBottomDrawer, context),
         "view.focus" => KeyBinding::new(keystroke, ToggleFocusMode, context),
         "pane.split-right" => KeyBinding::new(keystroke, SplitPaneRight, context),
         "pane.split-down" => KeyBinding::new(keystroke, SplitPaneDown, context),

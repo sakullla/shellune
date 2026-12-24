@@ -1120,8 +1120,8 @@ async fn the_session_menu_and_its_submenus_answer_the_keyboard(cx: &mut TestAppC
     press_key(cx, "enter");
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
     );
     assert_eq!(
         cx.update(|_window, app| pane.read(app).sent().to_vec()),
@@ -1371,8 +1371,8 @@ async fn the_session_menu_is_layered_and_every_command_is_two_presses_away(
     click(cx, "session.more.transfers");
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Transfers)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
     );
 }
 

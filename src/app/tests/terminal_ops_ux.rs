@@ -731,7 +731,11 @@ fn forwarding_auto_start_starts_loopback_skips_exposed_and_shows_live_stats(
         });
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("forwards.auto_start_badge.0").is_none());
+    assert_eq!(
+        cx.update(|_w, app| view.read(app).forward_auto_start_for_test(loopback_id)),
+        Some(false),
+        "saving edited rule clears auto_start flag"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,15 +1038,16 @@ fn command_history_modal_opens_via_keyboard_shortcut_and_displays_binding_in_pal
         "default command history shortcut must open CommandHistoryModal from a live terminal"
     );
 
-    // Pressing the shortcut again toggles the modal closed.
+    // Pressing the shortcut again toggles the non-blocking History drawer closed.
     #[cfg(target_os = "macos")]
     cx.simulate_keystrokes("cmd-shift-h");
     #[cfg(not(target_os = "macos"))]
     cx.simulate_keystrokes("ctrl-shift-h");
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("history.row.0").is_none(),
-        "pressing the command history shortcut again must close CommandHistoryModal"
+        !cx.update(|_, app| view.read(app).bottom_drawer_open_for_test())
+            && !cx.update(|_, app| view.read(app).has_blocking_modal(app)),
+        "pressing the command history shortcut again must close CommandHistory drawer/modal"
     );
 }
 
