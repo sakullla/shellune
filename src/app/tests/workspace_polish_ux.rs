@@ -732,8 +732,21 @@ async fn t5_a2_left_sidebar_hidden_guard_narrow_home_overlay_and_quick_tree_keyb
         "closing Quick Host Tree with Escape restores focus to the active terminal"
     );
 
-    // Persisted `Hidden` from terminal must never hide navigation on Home, Settings, or AI/Notes.
+    // Closing Quick Host Tree in terminal keeps Home's own sidebar state intact (independent).
     go(cx, GoToHosts);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Expanded,
+        "closing terminal Quick Host Tree must not collapse Home's sidebar"
+    );
+
+    // Explicitly persisted `Hidden` still maps Home and Settings to Rail so navigation is never lost.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_workbench_left_mode_for_test(WorkbenchLeftMode::Hidden, cx);
+        });
+    });
     redraw(cx);
     assert_eq!(
         cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
@@ -1871,4 +1884,88 @@ async fn r3_keyboard_f6_cycles_workbench_regions_without_closing_panels(cx: &mut
         ),
         "once no MCP approval is waiting, F6 resumes cycling workbench regions"
     );
+}
+
+/// Regression test: many saved hosts in the Quick Host Tree must never vertically
+/// compress or overlap inside the scrollable sidebar, and the terminal bottom bar
+/// stays minimal with secondary actions tucked into the `More` menu.
+#[gpui::test]
+async fn quick_host_rows_never_overlap_and_bottom_bar_keeps_tools_in_more_menu(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("quick-host-no-overlap");
+    let hosts: Vec<_> = (0..16)
+        .map(|i| {
+            stored_host(
+                &format!("node-{i:02}"),
+                &format!("10.0.1.{}", 10 + i),
+                22,
+                "root",
+                None,
+            )
+        })
+        .collect();
+    seed(&dir.store(), hosts);
+
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, cx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+    });
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(size(px(1280.0), px(720.0)));
+    cx.run_until_parked();
+
+    let id = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, id);
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+
+    // Consecutive two-line host rows in the overflowing scrollable sidebar must never overlap.
+    let mut prev_bottom: Option<Pixels> = None;
+    for sel in [
+        "quick.host.0",
+        "quick.host.1",
+        "quick.host.2",
+        "quick.host.3",
+        "quick.host.4",
+        "quick.host.5",
+    ] {
+        let row = bounds_of(cx, sel);
+        if let Some(prev) = prev_bottom {
+            assert!(
+                row.top() >= prev - px(0.5),
+                "quick host row {sel} ({row:?}) vertically overlaps previous row (bottom {prev:?})"
+            );
+        }
+        prev_bottom = Some(row.bottom());
+    }
+
+    // Bottom bar stays clean without the old quick-action icon row or duplicate focus button.
+    for removed in [
+        "terminal.bar.quick",
+        "terminal.bar.split_h",
+        "terminal.bar.split_v",
+        "terminal.bar.broadcast",
+        "terminal.bar.history",
+        "terminal.bar.blocks",
+        "terminal.bar.highlights",
+        "terminal.bar.snippets",
+        "terminal.bar.focus",
+        "drawer.toggle",
+    ] {
+        assert!(
+            cx.debug_bounds(removed).is_none(),
+            "bottom bar must stay uncluttered and omit {removed}"
+        );
+    }
+
+    // Secondary tools are cleanly accessible inside the `More` menu.
+    click(cx, "session.more");
+    redraw(cx);
+    assert!(cx.debug_bounds("session.more.find").is_some());
+    assert!(cx.debug_bounds("session.more.broadcast").is_some());
+    click(cx, "session.more.display");
+    redraw(cx);
+    assert!(cx.debug_bounds("session.more.bottom_drawer").is_some());
 }

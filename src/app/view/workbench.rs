@@ -34,10 +34,6 @@ const DOCK_DIVIDER_LINE: f32 = 1.0;
 const OVERLAY_SIDEBAR_WIDTH: f32 = 264.0;
 /// Height of the compact primary navigation strip at the top of the expanded sidebar, before scaling.
 const COMPACT_NAV_STRIP_HEIGHT: f32 = 34.0;
-/// Minimum viewport width to keep secondary quick triggers inline on the unified bottom bar.
-const QUICK_BAR_FULL_MIN_WIDTH: f32 = 1040.0;
-/// Minimum viewport width to keep primary quick triggers inline on the unified bottom bar.
-const QUICK_BAR_COMPACT_MIN_WIDTH: f32 = 800.0;
 /// Maximum recent/local/host rows rendered inside each Quick Host Tree section.
 const QUICK_TREE_MAX_RECENT: usize = 6;
 /// Maximum saved hosts rendered in Quick Host Tree before asking the user to refine the filter.
@@ -157,17 +153,31 @@ impl ShelluneView {
             && !self.focus_mode
             && self.desktop_fullscreen.is_none()
             && !self.is_fullscreen_tool_destination()
-            && WorkbenchLeftState::is_narrow(self.viewport_width, self.metrics())
         {
-            self.workbench_left.overlay_open = true;
             if self.shows_terminal(self.workspace.destination()) {
+                if WorkbenchLeftState::is_narrow(self.viewport_width, self.metrics()) {
+                    self.workbench_left.overlay_open = true;
+                } else {
+                    self.workbench_left.terminal_open = true;
+                }
                 self.focus_quick_hosts_pending = true;
                 self.workbench_quick_selected = 0;
+            } else if WorkbenchLeftState::is_narrow(self.viewport_width, self.metrics()) {
+                self.workbench_left.overlay_open = true;
             }
         }
         self.sync_left_sidebar_prefs();
         self.persist_preferences();
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn set_workbench_left_mode_for_test(
+        &mut self,
+        mode: WorkbenchLeftMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_workbench_left_mode(mode, cx);
     }
 
     /// Keeps legacy `home_sidebar_fold` and `workbench_left_mode_pref` synchronized with
@@ -692,6 +702,7 @@ impl ShelluneView {
                         .debug_selector(move || format!("quick.shell.{idx}"))
                         .group("quick-host-row")
                         .flex()
+                        .flex_none()
                         .items_center()
                         .justify_between()
                         .gap(metrics.space(spacing::HAIRLINE))
@@ -739,6 +750,10 @@ impl ShelluneView {
                                 .id(SharedString::from(format!("quick.shell.split.{idx}")))
                                 .debug_selector(move || format!("quick.shell.split.{idx}"))
                                 .size(metrics.hit_target())
+                                .when(!row_selected, |btn| {
+                                    btn.opacity(0.0)
+                                        .group_hover("quick-host-row", |s| s.opacity(1.0))
+                                })
                                 .tooltip(components::tooltip(wb.sidebar_open_split))
                                 .on_click(cx.listener(
                                     move |this, event: &gpui::ClickEvent, window, cx| {
@@ -782,6 +797,7 @@ impl ShelluneView {
         if all_matching_hosts.is_empty() {
             list = list.child(
                 div()
+                    .flex_none()
                     .px(metrics.space(spacing::TIGHT))
                     .py(metrics.space(spacing::SNUG))
                     .text_size(metrics.caption_size())
@@ -957,7 +973,9 @@ impl ShelluneView {
         div()
             .id(SharedString::from(format!("quick.{prefix}.{index}")))
             .debug_selector(move || format!("quick.{prefix}.{index}"))
+            .group("quick-host-row")
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
             .gap(metrics.space(spacing::HAIRLINE))
@@ -987,13 +1005,14 @@ impl ShelluneView {
                     .flex_1()
                     .min_w_0()
                     .gap(metrics.space(spacing::TIGHT))
-                    .child(components::status_dot(
-                        if connected {
-                            Tone::Positive
+                    .child(icons::icon(
+                        Icon::Server,
+                        metrics.small_icon_size(),
+                        theme::swatch(if connected {
+                            palette::POSITIVE
                         } else {
-                            Tone::Neutral
-                        },
-                        metrics,
+                            palette::TEXT_MUTED
+                        }),
                     ))
                     .child(
                         div()
@@ -1003,11 +1022,23 @@ impl ShelluneView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_size(metrics.caption_size())
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(SharedString::from(name)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(metrics.space(spacing::HAIRLINE))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(metrics.caption_size())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(name)),
+                                    )
+                                    .when(connected, |row| {
+                                        row.child(components::status_dot(Tone::Positive, metrics))
+                                    }),
                             )
                             .child(
                                 div()
@@ -1023,6 +1054,10 @@ impl ShelluneView {
                     .id(SharedString::from(format!("quick.{prefix}.split.{index}")))
                     .debug_selector(move || format!("quick.{prefix}.split.{index}"))
                     .size(metrics.hit_target())
+                    .when(!selected, |btn| {
+                        btn.opacity(0.0)
+                            .group_hover("quick-host-row", |s| s.opacity(1.0))
+                    })
                     .tooltip(components::tooltip(wb.sidebar_open_split))
                     .on_click(
                         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
@@ -1040,6 +1075,7 @@ impl ShelluneView {
     /// Launches a local shell from the Quick Host Tree into a new tab without leaving active context.
     fn open_shell_by_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.workspace.shells().len() {
+            self.workbench_left.close_terminal_sidebar();
             self.launch_choice(idx, window, cx);
         }
     }
@@ -1071,6 +1107,8 @@ impl ShelluneView {
         };
         if in_split && self.workspace.layout().active_tab().is_some() {
             let _ = self.workspace.arm_split(SplitAxis::LeftRight);
+        } else {
+            self.workbench_left.close_terminal_sidebar();
         }
         self.open_remote(&host, cx);
     }
@@ -1837,9 +1875,12 @@ impl ShelluneView {
     /// Renders the single unified bottom status bar anchored to the terminal workspace (R4).
     ///
     /// Always reflects the currently focused pane (`self.bar_session()`), never jumps when
-    /// switching focus between split panes, and hosts width-adaptive quick triggers for
-    /// Search, Split H/V, Broadcast, Bottom Drawer, Highlights, and Snippets Bar alongside
-    /// the session's SFTP, AI/Notes, Monitor, and More menu controls.
+    /// Unified bottom status bar across all terminal split panes (R4).
+    ///
+    /// Keeps the bar intentionally minimal: session identity on the left, subtle live
+    /// telemetry readout (when enabled) plus the core workspace toggles (`Files`,
+    /// `AI/Notes`, `Monitor`, and `More`) on the right. Secondary terminal tools live
+    /// inside the `More` menu and context menu so the bottom bar stays calm and uncluttered.
     pub(super) fn unified_terminal_bottom_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         if self.focus_mode || self.desktop_fullscreen.is_some() {
             return None;
@@ -1847,154 +1888,11 @@ impl ShelluneView {
         let id = self.bar_session()?;
         let parts = self.session_bar_parts(cx)?;
         let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let wb = workbench_ux_for(locale);
         let available_w = f32::from(self.viewport_width - self.workbench_left_inline_width());
         let scale = f32::from(metrics.scale(SCALE_UNIT)).max(0.5);
         let logical_w = available_w / scale;
 
         let pane_handle = self.pane_for(id).cloned();
-        let search_open = pane_handle
-            .as_ref()
-            .is_some_and(|pane| pane.read(cx).is_search_open());
-        let can_search = pane_handle
-            .as_ref()
-            .is_some_and(|pane| pane.read(cx).can_search());
-        let broadcast_on = self.broadcast_badge(id, true, cx).is_some();
-        let drawer_open = self.bottom_drawer.open;
-
-        let show_primary_quick = logical_w >= QUICK_BAR_COMPACT_MIN_WIDTH;
-        let show_secondary_quick = logical_w >= QUICK_BAR_FULL_MIN_WIDTH;
-
-        let mut quick = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "terminal.bar.quick".to_owned());
-
-        if show_primary_quick {
-            if can_search {
-                let pane_for_search = pane_handle.clone();
-                let tip = match self.keymap.label("terminal.search") {
-                    Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_find),
-                    None => wb.terminal_bar_find.to_owned(),
-                };
-                quick = quick.child(
-                    self.bar_icon("terminal.search", Icon::Search, tip, search_open)
-                        .size(metrics.hit_target())
-                        .on_click(cx.listener(move |_this, _, window, cx| {
-                            if let Some(pane) = pane_for_search.as_ref() {
-                                pane.update(cx, |pane, cx| pane.toggle_search(window, cx));
-                            }
-                        })),
-                );
-            }
-            let split_h_tip = match self.keymap.label("pane.split-right") {
-                Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_split_h),
-                None => wb.terminal_bar_split_h.to_owned(),
-            };
-            quick = quick.child(
-                self.bar_icon("terminal.bar.split_h", Icon::SplitRight, split_h_tip, false)
-                    .size(metrics.hit_target())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.split_active(SplitAxis::LeftRight, window, cx);
-                    })),
-            );
-            let split_v_tip = match self.keymap.label("pane.split-down") {
-                Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_split_v),
-                None => wb.terminal_bar_split_v.to_owned(),
-            };
-            quick = quick.child(
-                self.bar_icon("terminal.bar.split_v", Icon::SplitDown, split_v_tip, false)
-                    .size(metrics.hit_target())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.split_active(SplitAxis::TopBottom, window, cx);
-                    })),
-            );
-            let drawer_tip = match self.keymap.label("drawer.toggle") {
-                Some(shortcut) => format!("{} ({shortcut})", wb.drawer_toggle_tooltip),
-                None => wb.drawer_toggle_tooltip.to_owned(),
-            };
-            quick = quick.child(
-                self.bar_icon("drawer.toggle", Icon::Layers, drawer_tip, drawer_open)
-                    .size(metrics.hit_target())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_bottom_drawer(cx);
-                    })),
-            );
-        }
-
-        if show_secondary_quick {
-            let bcast_tip = match self.keymap.label("broadcast.toggle") {
-                Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_broadcast),
-                None => wb.terminal_bar_broadcast.to_owned(),
-            };
-            quick = quick.child(
-                self.bar_icon(
-                    "terminal.bar.broadcast",
-                    Icon::Broadcast,
-                    bcast_tip,
-                    broadcast_on,
-                )
-                .size(metrics.hit_target())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_active_broadcast(window, cx);
-                })),
-            );
-            let history_tip = match self.keymap.label("history.open") {
-                Some(shortcut) => format!("{} ({shortcut})", wb.terminal_bar_history),
-                None => wb.terminal_bar_history.to_owned(),
-            };
-            quick = quick.child(
-                self.bar_icon(
-                    "terminal.bar.history",
-                    Icon::Clock,
-                    history_tip,
-                    self.bottom_drawer_showing(BottomDrawerTab::History),
-                )
-                .size(metrics.hit_target())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_bottom_drawer_tab(BottomDrawerTab::History, cx);
-                })),
-            );
-            quick = quick.child(
-                self.bar_icon(
-                    "terminal.bar.blocks",
-                    Icon::Terminal,
-                    wb.terminal_bar_blocks.to_owned(),
-                    self.bottom_drawer_showing(BottomDrawerTab::Blocks),
-                )
-                .size(metrics.hit_target())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_bottom_drawer_tab(BottomDrawerTab::Blocks, cx);
-                })),
-            );
-            quick = quick.child(
-                self.bar_icon(
-                    "terminal.bar.highlights",
-                    Icon::Filter,
-                    wb.terminal_bar_highlights.to_owned(),
-                    self.custom_highlights_modal.is_some(),
-                )
-                .size(metrics.hit_target())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx);
-                })),
-            );
-            quick = quick.child(
-                self.bar_icon(
-                    "terminal.bar.snippets",
-                    Icon::Star,
-                    wb.terminal_bar_snippets.to_owned(),
-                    self.snippet_quick_bar_open,
-                )
-                .size(metrics.hit_target())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_snippet_quick_bar(cx);
-                })),
-            );
-        }
 
         // Compute how many trailing right controls fit cleanly at narrow widths so
         // `session.more` offers any folded controls cleanly without clipping.
@@ -2021,7 +1919,7 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.space(spacing::HALF))
+            .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "terminal.bar.tools".to_owned())
             .children(telemetry_pill)
             .children(log_badge);
@@ -2031,18 +1929,6 @@ impl ShelluneView {
         for pinned in parts.pinned {
             right_row = right_row.child(pinned);
         }
-        let ux = copy::ux_for(locale);
-        let focus_tip = match self.keymap.label("view.focus") {
-            Some(shortcut) => format!("{} ({shortcut})", ux.focus_mode_enter),
-            None => ux.focus_mode_enter.to_owned(),
-        };
-        right_row = right_row.child(
-            self.bar_icon("terminal.bar.focus", Icon::Maximize, focus_tip, false)
-                .size(metrics.hit_target())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_focus_mode(window, cx);
-                })),
-        );
 
         Some(
             div()
@@ -2066,7 +1952,11 @@ impl ShelluneView {
                         .debug_selector(|| "terminal.bar.left".to_owned())
                         .child(parts.left),
                 )
-                .child(quick.debug_selector(|| "terminal.bar.middle".to_owned()))
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "terminal.bar.middle".to_owned()),
+                )
                 .child(right_row),
         )
     }

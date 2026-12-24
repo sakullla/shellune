@@ -498,8 +498,16 @@ impl ShelluneView {
                 .then_some(MoreRow::Submenu(submenu))
         };
         rows.extend(submenu(MoreSubmenu::Snippets));
+        if let Some(pane) = self.pane_for(id)
+            && pane.read(cx).can_search()
+        {
+            rows.push(MoreRow::Action(MoreAction::Find));
+        }
         if self.command_history_enabled() && self.pane_for(id).is_some() {
             rows.push(MoreRow::Action(MoreAction::CommandHistory));
+        }
+        if self.pane_for(id).is_some() {
+            rows.push(MoreRow::Action(MoreAction::Broadcast));
         }
         rows.extend(submenu(MoreSubmenu::Logs));
         rows.push(MoreRow::Action(MoreAction::Batch));
@@ -581,6 +589,7 @@ impl ShelluneView {
             }
             MoreSubmenu::Display => pane.map_or_else(Vec::new, |_| {
                 vec![
+                    (MoreAction::BottomDrawer, true),
                     (MoreAction::CommandBlocks, true),
                     (MoreAction::Highlights, true),
                 ]
@@ -598,6 +607,7 @@ impl ShelluneView {
         let strings = self.strings();
         let ux = crate::app::copy::ux_for(locale);
         let ops = crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(locale);
+        let wb = crate::app::copy::workbench_ux::workbench_ux_for(locale);
         let redesign = menus_redesign_ux_for(locale);
         match action {
             MoreAction::Bar(control) => self.session_more_bar_visual(id, control),
@@ -606,6 +616,15 @@ impl ShelluneView {
                 "session.more.files_focus",
                 Icon::Maximize,
             )),
+            MoreAction::Find => (wb.terminal_bar_find, "session.more.find", Icon::Search),
+            MoreAction::Broadcast => (
+                wb.terminal_bar_broadcast,
+                "session.more.broadcast",
+                Icon::Broadcast,
+            ),
+            MoreAction::BottomDrawer => {
+                (wb.drawer_title, "session.more.bottom_drawer", Icon::Layers)
+            }
             MoreAction::InsertSnippet => (
                 redesign.insert_snippet,
                 "session.more.bar_snippets",
@@ -691,6 +710,9 @@ impl ShelluneView {
         let id = match action {
             MoreAction::Bar(BarControl::Reconnect) => "session.reconnect",
             MoreAction::Bar(BarControl::Monitor) => "monitor.toggle_panel",
+            MoreAction::Find => "terminal.search",
+            MoreAction::Broadcast => "broadcast.toggle",
+            MoreAction::BottomDrawer => "drawer.toggle",
             MoreAction::CommandHistory => "history.open",
             MoreAction::Split(SplitAxis::LeftRight) => "pane.split-right",
             MoreAction::Split(SplitAxis::TopBottom) => "pane.split-down",
@@ -714,6 +736,11 @@ impl ShelluneView {
         let metrics = self.metrics();
         let (label, selector, icon) = self.session_more_visual(id, action);
         let checked = match action {
+            MoreAction::Find => self
+                .pane_for(id)
+                .is_some_and(|pane| pane.read(cx).is_search_open()),
+            MoreAction::Broadcast => self.broadcast_badge(id, true, cx).is_some(),
+            MoreAction::BottomDrawer => self.bottom_drawer.open,
             MoreAction::ToggleSnippetQuickBar => self.snippet_quick_bar_open,
             MoreAction::CommandBlocks => self
                 .pane_for(id)
@@ -820,6 +847,13 @@ impl ShelluneView {
                 BarControl::Monitor => self.toggle_session_monitor(id, window, cx),
             },
             MoreAction::FilesMode => self.files_toggle_focus(cx),
+            MoreAction::Find => {
+                if let Some(pane) = self.pane_for(id).cloned() {
+                    pane.update(cx, |pane, cx| pane.toggle_search(window, cx));
+                }
+            }
+            MoreAction::Broadcast => self.toggle_active_broadcast(window, cx),
+            MoreAction::BottomDrawer => self.toggle_bottom_drawer(cx),
             MoreAction::InsertSnippet => self.open_snippet_picker_for(id, cx),
             MoreAction::Snippets => self.open_snippets(false, cx),
             MoreAction::ToggleSnippetQuickBar => self.toggle_snippet_quick_bar(cx),
@@ -1387,6 +1421,9 @@ enum MoreSubmenu {
 enum MoreAction {
     Bar(BarControl),
     FilesMode,
+    Find,
+    Broadcast,
+    BottomDrawer,
     InsertSnippet,
     Snippets,
     ToggleSnippetQuickBar,

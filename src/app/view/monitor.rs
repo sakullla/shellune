@@ -1229,24 +1229,15 @@ impl ShelluneView {
         let tx_text = format_rate(net.and_then(|n| n.tx_bytes_per_sec));
         let show_net = logical_w >= TELEMETRY_PILL_WIDE_MIN_WIDTH;
 
-        let peak_pct = cpu
-            .into_iter()
-            .chain(mem)
-            .fold(0.0_f32, |acc, v| acc.max(v));
-        let (border_tok, icon_tok) = match usage_tone(peak_pct) {
-            Tone::Danger => (palette::DANGER, palette::DANGER),
-            Tone::Warning => (palette::WARNING, palette::WARNING),
-            _ => (palette::BORDER, palette::ACCENT),
-        };
         let cpu_color = match cpu.map(usage_tone) {
             Some(Tone::Danger) => theme::swatch(palette::DANGER),
             Some(Tone::Warning) => theme::swatch(palette::WARNING),
-            _ => theme::swatch(palette::TEXT_PRIMARY),
+            _ => theme::swatch(palette::TEXT_SECONDARY),
         };
         let mem_color = match mem.map(usage_tone) {
             Some(Tone::Danger) => theme::swatch(palette::DANGER),
             Some(Tone::Warning) => theme::swatch(palette::WARNING),
-            _ => theme::swatch(palette::TEXT_PRIMARY),
+            _ => theme::swatch(palette::TEXT_SECONDARY),
         };
         let tip = format!(
             "{}\n{} {cpu_text} · {} {mem_text} · {} ↓{rx_text} ↑{tx_text}",
@@ -1263,20 +1254,12 @@ impl ShelluneView {
             .px(metrics.scale(spacing::TIGHT))
             .gap(metrics.scale(spacing::TIGHT))
             .rounded(metrics.radius_small())
-            .border_1()
-            .border_color(theme::swatch(border_tok))
-            .bg(theme::swatch(palette::SURFACE))
             .cursor_pointer()
             .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
             .tooltip(components::tooltip(tip))
             .on_click(cx.listener(|view, _event, _window, cx| {
                 view.open_monitor_panel(cx);
             }))
-            .child(icons::icon(
-                Icon::Monitor,
-                metrics.small_icon_size(),
-                theme::swatch(icon_tok),
-            ))
             .child(
                 div()
                     .flex()
@@ -1314,7 +1297,7 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .text_size(metrics.caption_size())
                     .font_family(crate::app::terminal::monospace_family())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
                     .debug_selector(|| "terminal.bar.telemetry_pill.net".to_owned())
                     .child(format!("↓{rx_text} ↑{tx_text}")),
             );

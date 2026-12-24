@@ -2876,6 +2876,7 @@ pub struct UxStrings {
     /// Search hosts and commands
     pub search: &'static str,
     /// The word on the top bar's command palette trigger
+    #[allow(dead_code)]
     pub topbar_commands: &'static str,
     /// This computer
     pub home_local_section: &'static str,

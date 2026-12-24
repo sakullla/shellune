@@ -18682,6 +18682,7 @@ impl ShelluneView {
                 list = list.child(
                     div()
                         .flex()
+                        .flex_none()
                         .flex_wrap()
                         .items_center()
                         .w_full()

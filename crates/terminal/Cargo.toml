@@ -39,6 +39,7 @@ sysinfo = { version = "0.31.4", default-features = false, features = ["system", 
 # Win32_System_Memory opens the named file mapping a Kitty `t=s` image is sent in.
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_System_JobObjects",
     "Win32_System_Memory",

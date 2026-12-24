@@ -116,19 +116,6 @@ impl ShelluneView {
         }
     }
 
-    /// Opens `tab`, or collapses the drawer if it is already open on `tab`.
-    pub(super) fn toggle_bottom_drawer_tab(
-        &mut self,
-        tab: BottomDrawerTab,
-        cx: &mut Context<Self>,
-    ) {
-        if self.bottom_drawer.open && self.bottom_drawer.tab == tab {
-            self.close_bottom_drawer(cx);
-        } else {
-            self.open_bottom_drawer_tab(tab, cx);
-        }
-    }
-
     /// Collapses the bottom drawer without disrupting active transfers or port forwards (R3).
     pub(super) fn close_bottom_drawer(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.bottom_drawer.close() {

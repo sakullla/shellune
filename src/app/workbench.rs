@@ -58,8 +58,13 @@ impl WorkbenchLeftMode {
 /// Unified left workbench sidebar state (R2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchLeftState {
-    /// Explicit user mode override (`None` uses responsive defaults).
+    /// Explicit user mode override for non-terminal workspaces (Home / Settings).
     pub mode: Option<WorkbenchLeftMode>,
+    /// Independent opt-in toggle for the Terminal Quick Host Tree sidebar.
+    ///
+    /// Always defaults to `false` so opening a terminal shows a clean full-width
+    /// terminal with nothing on the left, unaffected by Home's sidebar state.
+    pub terminal_open: bool,
     /// Transient overlay drawer flag when the user expands the sidebar on a narrow window.
     pub overlay_open: bool,
 }
@@ -91,6 +96,7 @@ impl WorkbenchLeftState {
             });
         Self {
             mode,
+            terminal_open: false,
             overlay_open: false,
         }
     }
@@ -128,10 +134,10 @@ impl WorkbenchLeftState {
             if narrow {
                 return WorkbenchLeftMode::Hidden;
             }
-            return match self.mode {
-                Some(WorkbenchLeftMode::Expanded) => WorkbenchLeftMode::Expanded,
-                Some(WorkbenchLeftMode::Rail) => WorkbenchLeftMode::Rail,
-                Some(WorkbenchLeftMode::Hidden) | None => WorkbenchLeftMode::Hidden,
+            return if self.terminal_open {
+                WorkbenchLeftMode::Expanded
+            } else {
+                WorkbenchLeftMode::Hidden
             };
         }
         if is_fullscreen_tool {
@@ -194,12 +200,7 @@ impl WorkbenchLeftState {
         }
         if is_terminal {
             self.overlay_open = false;
-            let current =
-                self.effective_inline_mode(viewport_w, metrics, true, false, false, false);
-            self.mode = Some(match current {
-                WorkbenchLeftMode::Expanded => WorkbenchLeftMode::Hidden,
-                WorkbenchLeftMode::Rail | WorkbenchLeftMode::Hidden => WorkbenchLeftMode::Expanded,
-            });
+            self.terminal_open = !self.terminal_open;
             return;
         }
         self.overlay_open = false;
@@ -222,7 +223,15 @@ impl WorkbenchLeftState {
         self.mode = Some(mode);
         if mode != WorkbenchLeftMode::Expanded {
             self.overlay_open = false;
+            self.terminal_open = false;
         }
+    }
+
+    /// Closes the terminal Quick Host Tree sidebar so newly opened terminals always
+    /// start clean with nothing on the left.
+    pub fn close_terminal_sidebar(&mut self) {
+        self.terminal_open = false;
+        self.overlay_open = false;
     }
 
     /// Closes the transient narrow-window overlay drawer.
@@ -770,6 +779,32 @@ mod tests {
         assert_eq!(
             left.effective_inline_mode(px(1440.0), metrics, false, true, false, false),
             WorkbenchLeftMode::Rail
+        );
+
+        // Persisted legacy `sidebar_collapsed = Some(false)` (Home expanded) must NEVER
+        // leak into Terminal views — terminals always default to Hidden (nothing on the left).
+        let legacy_home_expanded = WorkbenchLeftState::from_preferences(None, Some(false));
+        assert_eq!(
+            legacy_home_expanded.effective_inline_mode(
+                px(1440.0),
+                metrics,
+                true,
+                false,
+                false,
+                false
+            ),
+            WorkbenchLeftMode::Hidden
+        );
+        assert_eq!(
+            legacy_home_expanded.effective_inline_mode(
+                px(1440.0),
+                metrics,
+                false,
+                false,
+                false,
+                false
+            ),
+            WorkbenchLeftMode::Expanded
         );
 
         // Persisted `Expanded` still auto-collapses to Rail on Home/Settings below 900px,

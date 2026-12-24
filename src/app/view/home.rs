@@ -2220,14 +2220,26 @@ impl ShelluneView {
                 Tone::Positive
             };
             body = body.child(
-                components::callout_frame(tone, "hosts.message", metrics).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(SharedString::from(message.text().to_owned())),
-                ),
+                components::callout_frame(tone, "hosts.message", metrics)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(message.text().to_owned())),
+                    )
+                    .child(
+                        components::icon_only_button(Icon::Close, metrics)
+                            .id("hosts.message.dismiss")
+                            .debug_selector(|| "hosts.message.dismiss".to_owned())
+                            .size(metrics.hit_target())
+                            .tooltip(components::tooltip(copy::ux().banner_dismiss))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.hosts.clear_message();
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         if let Some(problem) = &self.group_problem {
@@ -2645,6 +2657,8 @@ impl ShelluneView {
             );
 
         components::toolbar_row(metrics)
+            .px(metrics.scale(spacing::WIDE))
+            .py(metrics.space(spacing::TIGHT))
             .debug_selector(|| "hosts.toolbar".to_owned())
             .flex_wrap()
             .child(toggle)

@@ -1352,10 +1352,7 @@ async fn run_readonly_argv(
             stdout_truncated,
         });
     }
-    let diag = sanitize_diagnostic(
-        &String::from_utf8_lossy(&stderr),
-        &String::from_utf8_lossy(&stdout),
-    );
+    let diag = sanitize_diagnostic(&decode_os_stdout(&stderr), &decode_os_stdout(&stdout));
     let lower = diag.to_ascii_lowercase();
     if lower.contains("permission denied")
         || lower.contains("access is denied")
@@ -1534,7 +1531,7 @@ fn interpret_ports_outcome(
     match outcome {
         ArgvOutcome::Success(mut output) => {
             trim_truncated_line(&mut output);
-            let text = String::from_utf8_lossy(&output.stdout);
+            let text = decode_os_stdout(&output.stdout);
             MonitorModuleStatus::Available(parser(&text))
         }
         ArgvOutcome::Exited {
@@ -1548,7 +1545,7 @@ fn interpret_ports_outcome(
             // TCP LISTEN sockets, or zero matching sockets altogether) even though
             // stdout contains a valid `COMMAND ...` table or clean empty result.
             trim_truncated_line(&mut output);
-            let text = String::from_utf8_lossy(&output.stdout);
+            let text = decode_os_stdout(&output.stdout);
             let valid_table = text
                 .lines()
                 .next()
@@ -1682,7 +1679,7 @@ async fn probe_services_with_argv(
     match run_readonly_argv(program, args, envs, timeout, DEFAULT_SERVICES_MAX_BYTES).await {
         ArgvOutcome::Success(mut output) => {
             trim_truncated_line(&mut output);
-            let text = String::from_utf8_lossy(&output.stdout);
+            let text = decode_os_stdout(&output.stdout);
             MonitorModuleStatus::Available(SystemServiceOverview {
                 manager,
                 services: parser(&text),
@@ -1710,6 +1707,66 @@ async fn probe_services_with_argv(
 struct CapturedOutput {
     stdout: Vec<u8>,
     stdout_truncated: bool,
+}
+
+/// Decodes stdout/stderr from local OS utilities (`sc.exe`, `netstat.exe`, etc.).
+///
+/// Prefers strict UTF-8 (zero copy). On Windows, falls back to the system OEM/ANSI
+/// code page (`CP_OEMCP`, then `CP_ACP`) via `MultiByteToWideChar` so localized Windows
+/// service display names (such as Chinese GBK output from `sc.exe`) render cleanly
+/// instead of showing replacement mojibake.
+fn decode_os_stdout(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{
+            CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
+        };
+        if let Ok(len) = i32::try_from(bytes.len())
+            && len > 0
+        {
+            for (code_page, flags) in [
+                (CP_OEMCP, MB_ERR_INVALID_CHARS),
+                (CP_ACP, MB_ERR_INVALID_CHARS),
+                (CP_OEMCP, 0),
+                (CP_ACP, 0),
+            ] {
+                // SAFETY: `bytes.as_ptr()` is valid for `len` bytes; passing null/0 queries
+                // the required UTF-16 output length without writing memory.
+                let needed = unsafe {
+                    MultiByteToWideChar(
+                        code_page,
+                        flags,
+                        bytes.as_ptr(),
+                        len,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if needed > 0 {
+                    let mut wide = vec![0u16; needed as usize];
+                    // SAFETY: `wide` has exact capacity `needed` UTF-16 code units.
+                    let written = unsafe {
+                        MultiByteToWideChar(
+                            code_page,
+                            flags,
+                            bytes.as_ptr(),
+                            len,
+                            wide.as_mut_ptr(),
+                            needed,
+                        )
+                    };
+                    if written > 0 {
+                        wide.truncate(written as usize);
+                        return std::borrow::Cow::Owned(String::from_utf16_lossy(&wide));
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes)
 }
 
 /// Drops any incomplete trailing line when stdout hit the capture byte cap.
@@ -2292,10 +2349,20 @@ esac"#,
         match &services_status {
             MonitorModuleStatus::Available(overview) => {
                 #[cfg(windows)]
-                assert_eq!(
-                    overview.manager,
-                    shellune_core::monitor::ServiceManagerKind::WindowsScm
-                );
+                {
+                    assert_eq!(
+                        overview.manager,
+                        shellune_core::monitor::ServiceManagerKind::WindowsScm
+                    );
+                    for svc in &overview.services {
+                        assert!(
+                            !svc.description.contains('\u{FFFD}'),
+                            "Windows service description must decode cleanly without mojibake: {} => {:?}",
+                            svc.name,
+                            svc.description
+                        );
+                    }
+                }
                 assert!(!overview.services.is_empty());
             }
             MonitorModuleStatus::Unavailable { reason } => {

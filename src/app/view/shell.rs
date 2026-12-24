@@ -1676,63 +1676,17 @@ impl ShelluneView {
 
     /// The top bar's command palette trigger.
     ///
-    /// In a workspace view it is a small pill that names itself and shows its shortcut:
-    /// the palette reaches every session, shell, host and action, and one magnifier in
-    /// the corner of the window did not say that. A terminal view keeps the icon, whose
-    /// room would otherwise come out of the tab strip's.
+    /// Keeps one clean, consistent search icon button across every workspace view (the
+    /// shortcut is shown in its tooltip) so the header never shifts or cramps a nested
+    /// keycap pill next to the window controls.
     fn palette_control(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let metrics = self.metrics();
         let ux = copy::ux();
         let shortcut = self.keymap.label("palette.open");
         let tooltip = match &shortcut {
             Some(shortcut) => format!("{} ({shortcut})", ux.search),
             None => ux.search.to_owned(),
         };
-        if !self.shows_activity_rail() || self.header_compact() {
-            return self
-                .bar_icon("palette.open", Icon::Search, tooltip, false)
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.toggle_palette(window, cx);
-                }));
-        }
-        let resting_ink = theme::swatch(palette::TEXT_MUTED);
-        let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
-        let hover_fill = theme::swatch(palette::SURFACE_HOVER);
-        let hover_border = theme::swatch(palette::BORDER_STRONG);
-        div()
-            .id("palette.open")
-            .debug_selector(|| "palette.open".to_owned())
-            .group(components::ICON_GROUP)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::NARROW))
-            .h(metrics.compact_control_height())
-            .pl(metrics.scale(spacing::TIGHT))
-            .pr(metrics.scale(spacing::HAIRLINE))
-            .rounded_full()
-            .bg(theme::swatch(palette::SURFACE))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .text_size(metrics.caption_size())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(resting_ink)
-            .cursor_pointer()
-            .hover(move |style| {
-                style
-                    .bg(hover_fill)
-                    .border_color(hover_border)
-                    .text_color(hover_ink)
-            })
-            .tooltip(components::tooltip(SharedString::from(tooltip)))
-            .child(
-                icons::icon(Icon::Search, metrics.small_icon_size(), resting_ink)
-                    .group_hover(components::ICON_GROUP, move |style| {
-                        style.text_color(hover_ink)
-                    }),
-            )
-            .child(components::line_text(ux.topbar_commands))
-            .children(shortcut.map(|shortcut| components::kbd(shortcut, metrics)))
+        self.bar_icon("palette.open", Icon::Search, tooltip, false)
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.toggle_palette(window, cx);
             }))

@@ -2717,7 +2717,11 @@ impl ShelluneView {
         let grid = GridSize::initial();
         let font_size = self.workspace.local_font_size();
         let locale = self.workspace.locale();
+        let tabs_before = self.workspace.layout().tabs().len();
         let session = self.workspace.register_local_session(&shell);
+        if self.workspace.layout().tabs().len() > tabs_before {
+            self.workbench_left.close_terminal_sidebar();
+        }
         let id = session.id();
         let tag = session.tag();
         let mode = self.workspace.layout().session_mode(id);
@@ -2777,7 +2781,11 @@ impl ShelluneView {
         let grid = GridSize::initial();
         let font_size = self.workspace.local_font_size();
         let locale = self.workspace.locale();
+        let tabs_before = self.workspace.layout().tabs().len();
         let session = self.workspace.register_local_session(&shell);
+        if self.workspace.layout().tabs().len() > tabs_before {
+            self.workbench_left.close_terminal_sidebar();
+        }
         let id = session.id();
         let tag = session.tag();
         let mode = self.workspace.layout().session_mode(id);
@@ -18266,7 +18274,11 @@ impl ShelluneView {
         let directory = source
             .and_then(|id| self.pane_for(id))
             .and_then(|pane| pane.read(cx).local_directory_report());
+        let tabs_before = self.workspace.layout().tabs().len();
         let session = self.workspace.register_local_session(&shell);
+        if self.workspace.layout().tabs().len() > tabs_before {
+            self.workbench_left.close_terminal_sidebar();
+        }
         let held = self.workspace.layout_mut().take_adopted();
         self.launch_local(session.tag(), shell, LocalLaunch::New(held), directory, cx);
     }
