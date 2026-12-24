@@ -690,6 +690,17 @@ impl ShelluneView {
         self.workspace.selected_shell().cloned()
     }
 
+    /// The shell entry a split or a reconnect of a live local session starts, for
+    /// Unix-only tests.
+    #[cfg(all(test, unix))]
+    pub fn shell_of_session_for_test(&self, id: SessionId) -> Option<LocalShell> {
+        let program = match self.workspace.session(id)?.kind() {
+            SessionKind::Local { shell } => shell.clone(),
+            _ => return None,
+        };
+        self.shell_of_session(id, program)
+    }
+
     /// The shell entry a waiting local pane with `program`, in a tab saved as
     /// `name`, starts, for the tests.
     #[cfg(test)]
