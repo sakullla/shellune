@@ -25985,13 +25985,20 @@ async fn focus_mode_hides_bottom_bars_prevents_overlap_supports_search_and_resto
         vp_focus.origin.y + vp_focus.size.height > bar_before.origin.y + px(10.0),
         "focus mode removes terminal.bar so the terminal viewport expands to the bottom edge: before={vp_before:?} focus={vp_focus:?}"
     );
-    // GPUI retains stale keys in debug_bounds across frames, so verify hitbox absence directly:
-    // clicking where session.more used to sit opens nothing in focus mode.
-    ssh_cx.simulate_click(
-        point(smore_before.origin.x + px(2.0), smore_before.center().y),
-        Modifiers::default(),
-    );
+    // Verify `session.more` is no longer clickable in focus mode (clicking where the
+    // bottom bar sat away from `focus.mode.exit` opens nothing and stays in focus mode;
+    // when `session.more` occupied the bottom-right corner, `focus.mode.exit` now owns it).
+    let click_target = if overlap(smore_before, exit).size.width > px(0.0) {
+        point(bar_before.center().x, bar_before.center().y)
+    } else {
+        point(smore_before.origin.x + px(2.0), smore_before.center().y)
+    };
+    ssh_cx.simulate_click(click_target, Modifiers::default());
     ssh_cx.run_until_parked();
+    assert!(
+        ssh_cx.update(|_window, app| ssh_view.read(app).focus_mode()),
+        "clicking empty bottom-bar area in focus mode must keep focus mode active"
+    );
     assert!(
         !ssh_cx.update(|_window, app| ssh_view.read(app).session_more_open()),
         "session.more hitbox is absent in focus mode so bottom-right never overlaps focus.mode.exit"
@@ -26037,14 +26044,22 @@ async fn focus_mode_hides_bottom_bars_prevents_overlap_supports_search_and_resto
     let Some((split_view, split_cx, _left_split_id, _right_split_id)) = split_tab(cx) else {
         return;
     };
+    let bar_split_before = bounds_of(split_cx, "terminal.bar");
     let smore_split_before = bounds_of(split_cx, "session.more");
     split_cx.dispatch_action(crate::app::keymap::ToggleFocusMode);
     split_cx.run_until_parked();
     redraw(split_cx);
     split_cx.run_until_parked();
     assert!(split_cx.update(|_window, app| split_view.read(app).focus_mode()));
-    split_cx.simulate_click(smore_split_before.center(), Modifiers::default());
+    let exit_split = bounds_of(split_cx, "focus.mode.exit");
+    let split_click = if overlap(smore_split_before, exit_split).size.width > px(0.0) {
+        point(bar_split_before.center().x, bar_split_before.center().y)
+    } else {
+        smore_split_before.center()
+    };
+    split_cx.simulate_click(split_click, Modifiers::default());
     split_cx.run_until_parked();
+    assert!(split_cx.update(|_window, app| split_view.read(app).focus_mode()));
     assert!(
         !split_cx.update(|_window, app| split_view.read(app).session_more_open()),
         "split tab hides the unified bottom bar and session.more hitbox in focus mode"

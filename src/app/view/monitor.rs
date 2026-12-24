@@ -1270,7 +1270,7 @@ impl ShelluneView {
                     .child(
                         div()
                             .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(wb.monitor_pill_cpu),
+                            .child("CPU"),
                     )
                     .child(div().text_color(cpu_color).child(cpu_text)),
             )
@@ -1284,7 +1284,7 @@ impl ShelluneView {
                     .child(
                         div()
                             .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(wb.monitor_pill_mem),
+                            .child("MEM"),
                     )
                     .child(div().text_color(mem_color).child(mem_text)),
             );

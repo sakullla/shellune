@@ -589,10 +589,10 @@ async fn the_terminal_bar_keeps_files_sidebar_monitor_and_more_and_its_tools_are
             "{gone} is in a menu, not on the bar"
         );
     }
-    // R4: Discoverable quick triggers live on the wide unified bottom bar.
+    // Keep the bottom bar minimal: secondary tools like Find live inside `session.more`.
     assert!(
-        cx.debug_bounds("terminal.search").is_some(),
-        "R4: terminal.search quick trigger is discoverable on the wide unified bottom bar"
+        cx.debug_bounds("terminal.search").is_none(),
+        "terminal.search lives in session.more rather than cluttering the bottom bar"
     );
     assert_bar_controls_inside(cx, &drawn_bar_controls(true));
     for old in ["session.ai", "session.notes", "session.snippets"] {

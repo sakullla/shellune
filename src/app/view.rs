@@ -2628,6 +2628,11 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.workbench_left.set_mode(mode);
+        if mode == crate::app::workbench::WorkbenchLeftMode::Expanded
+            && self.shows_terminal(self.workspace.destination())
+        {
+            self.workbench_left.terminal_open = true;
+        }
         cx.notify();
     }
 

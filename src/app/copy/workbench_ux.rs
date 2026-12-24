@@ -149,8 +149,8 @@ locale_table! {
         monitor_pill_toggle_label: "Status bar telemetry pill", "底栏实时指标胶囊";
         monitor_pill_toggle_hint: "Show live CPU, memory, and network rate in the terminal status bar when Monitor is closed.", "监控面板收起时，在终端底栏显示轻量 CPU、内存与网络速率。";
         monitor_pill_tooltip: "Live session telemetry — click to open System Monitor", "会话实时指标 — 点击打开系统监控";
-        monitor_pill_cpu: "CPU", "CPU";
-        monitor_pill_mem: "MEM", "MEM";
+        monitor_pill_cpu: "CPU", "处理器";
+        monitor_pill_mem: "MEM", "内存";
         monitor_pill_net: "NET", "网络";
 
         // R9: Zero-invasive core diagnostics
