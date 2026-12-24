@@ -142,11 +142,15 @@ pub enum Destination {
     /// Full-screen monitor of the active session. Reached from its side panel, never
     /// listed among the pages (R8).
     Monitor,
+    /// Non-blocking Batch task center workspace (R2).
+    Batch,
+    /// Non-blocking Session Logs workspace (R2).
+    Logs,
 }
 
 impl Destination {
     /// Every destination. Each has its own focus handle.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::LocalShells,
         Self::Hosts,
         Self::Sessions,
@@ -156,6 +160,8 @@ impl Destination {
         Self::Ai,
         Self::Notes,
         Self::Monitor,
+        Self::Batch,
+        Self::Logs,
     ];
 
     /// The pages a user moves between: the hosts home (local shells and saved
@@ -210,6 +216,13 @@ impl Destination {
                 crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::current())
                     .panel_title
             }
+            Self::Batch => {
+                crate::app::copy::ux_for(crate::app::copy::Locale::current()).batch_center_open
+            }
+            Self::Logs => crate::app::copy::workbench_ux::workbench_ux_for(
+                crate::app::copy::Locale::current(),
+            )
+            .nav_logs_label,
         }
     }
 
@@ -228,6 +241,13 @@ impl Destination {
                 crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::current())
                     .palette_open_monitor_detail
             }
+            Self::Batch => {
+                crate::app::copy::ux_for(crate::app::copy::Locale::current()).batch_center_open_hint
+            }
+            Self::Logs => crate::app::copy::workbench_ux::workbench_ux_for(
+                crate::app::copy::Locale::current(),
+            )
+            .nav_logs_summary,
         }
     }
 
@@ -244,6 +264,8 @@ impl Destination {
             Self::Ai => "nav.ai",
             Self::Notes => "nav.notes",
             Self::Monitor => "nav.monitor",
+            Self::Batch => "nav.batch",
+            Self::Logs => "nav.logs",
         }
     }
 
@@ -309,6 +331,8 @@ mod tests {
         assert_eq!(Destination::Ai.shortcut_digit(), 0);
         assert_eq!(Destination::Notes.shortcut_digit(), 0);
         assert_eq!(Destination::Monitor.shortcut_digit(), 0);
+        assert_eq!(Destination::Batch.shortcut_digit(), 0);
+        assert_eq!(Destination::Logs.shortcut_digit(), 0);
         assert!(
             !Destination::visible_pages(true, true).contains(&Destination::Monitor),
             "the monitor belongs to a session, so navigation never lists it"

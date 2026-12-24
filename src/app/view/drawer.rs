@@ -43,11 +43,12 @@ pub(super) struct BottomDrawerDrag {
 
 impl ShelluneView {
     /// Whether the collapsible bottom drawer is currently visible on screen.
+    ///
+    /// Mounted at workspace level across Home, Settings, full-screen tools, and
+    /// Terminal so Transfers, Forwards, Blocks, and History open in the same
+    /// non-blocking drawer everywhere without interrupting active tasks/tunnels (R2).
     pub(super) fn bottom_drawer_drawn(&self) -> bool {
-        self.bottom_drawer.open
-            && !self.focus_mode
-            && self.desktop_fullscreen.is_none()
-            && self.shows_terminal(self.workspace.destination())
+        self.bottom_drawer.open && !self.focus_mode && self.desktop_fullscreen.is_none()
     }
 
     /// Whether the collapsible bottom drawer is currently open and showing `tab`.
@@ -152,9 +153,13 @@ impl ShelluneView {
             - DRAWER_CHROME_RESERVE)
             .max(BottomDrawerState::TERMINAL_MIN_HEIGHT);
         let mut logical_h = self.bottom_drawer.clamped_height(available_h);
-        if self.bottom_drawer.tab == BottomDrawerTab::Forwards && self.forwards.editor().is_some() {
-            let max_for_editor = (available_h - BottomDrawerState::TERMINAL_MIN_HEIGHT).max(0.0);
-            logical_h = logical_h.max(DRAWER_EDITOR_MIN_HEIGHT.min(max_for_editor));
+        if self.bottom_drawer.tab == BottomDrawerTab::Forwards {
+            let max_for_panel = (available_h - BottomDrawerState::TERMINAL_MIN_HEIGHT).max(0.0);
+            if self.forwards.editor().is_some() {
+                logical_h = logical_h.max(DRAWER_EDITOR_MIN_HEIGHT.min(max_for_panel));
+            } else if self.forward_confirm.is_some() || self.pending_exposure.is_some() {
+                logical_h = logical_h.max(400.0_f32.min(max_for_panel));
+            }
         }
         if logical_h <= 0.0 {
             px(0.0)
@@ -442,14 +447,43 @@ impl ShelluneView {
                 let card = self.section_card(Destination::Transfers, state);
                 self.rows_for(Destination::Transfers, card, cx)
             }
-            SectionState::Empty => components::empty_state(
-                Icon::Transfer,
-                self.strings().empty_transfers_title,
-                Some(SharedString::from(self.strings().empty_transfers_body)),
-                None,
-                metrics,
-            )
-            .debug_selector(|| "transfers.empty".to_owned()),
+            SectionState::Empty => div()
+                .flex()
+                .items_center()
+                .gap(metrics.space(spacing::SNUG))
+                .px(metrics.space(spacing::SNUG))
+                .py(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_small())
+                .bg(theme::swatch(palette::SURFACE))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .debug_selector(|| "transfers.empty".to_owned())
+                .child(crate::app::icons::icon(
+                    Icon::Transfer,
+                    metrics.icon_size(),
+                    theme::swatch(palette::TEXT_MUTED),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .child(
+                            div()
+                                .text_size(metrics.body_size())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(self.strings().empty_transfers_title)),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(SharedString::from(self.strings().empty_transfers_body)),
+                        ),
+                ),
             _ => self.section_card(Destination::Transfers, state),
         };
         let clear_bar = self.transfers.has_finished().then(|| {
@@ -491,16 +525,17 @@ impl ShelluneView {
             .and_then(|id| self.workspace.session(id))
             .is_some_and(|session| matches!(session.kind(), SessionKind::Remote { .. }));
 
-        let ssh_hint = (!active_is_ssh).then(|| {
-            components::callout_frame(Tone::Info, "drawer.forwards.ssh_hint", metrics).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .child(components::line_text(wb.drawer_ssh_required_hint)),
-            )
-        });
+        let ssh_hint =
+            (self.shows_terminal(self.workspace.destination()) && !active_is_ssh).then(|| {
+                components::callout_frame(Tone::Info, "drawer.forwards.ssh_hint", metrics).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .child(components::line_text(wb.drawer_ssh_required_hint)),
+                )
+            });
 
         let body = if self.forwards.book().rules().is_empty()
             && self.forwards.editor().is_none()

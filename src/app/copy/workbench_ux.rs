@@ -37,6 +37,9 @@ locale_table! {
         sidebar_expand: "Expand sidebar", "展开左侧栏";
         sidebar_collapse_rail: "Collapse to icon rail", "折叠为图标栏";
         sidebar_hide: "Hide sidebar", "隐藏左侧栏";
+        nav_workspace_label: "Workspace", "工作区";
+        nav_logs_label: "Session logs", "会话日志";
+        nav_logs_summary: "Browse and search recorded terminal session logs", "浏览与搜索已录制的终端会话日志";
         sidebar_hosts_title: "Quick hosts", "快速主机";
         sidebar_quick_search_placeholder: "Filter hosts, groups, or shells…", "搜索主机、分组或本地 Shell…";
         sidebar_recent_group: "Recent", "最近连接";
@@ -51,8 +54,14 @@ locale_table! {
         right_dock_split_hint: "Side-by-side panels", "双面板并排显示";
         right_dock_stacked_hint: "Stacked panels", "双面板上下分栏";
         right_dock_single_hint: "Tabbed view (narrow window)", "窄窗口自动折叠为页签";
+        right_dock_layout_cycle: "Switch dock layout ({mode})", "切换停靠栏布局（{mode}）";
+        right_dock_mode_side_by_side: "Side by side", "并排";
+        right_dock_mode_stacked: "Stacked", "上下堆叠";
+        right_dock_mode_tabbed: "Tabbed", "单栏页签";
+        right_dock_replaced_notice: "{opened} replaced {replaced} in the right dock", "右侧停靠栏已用{opened}替换{replaced}";
         right_dock_close_panel: "Close panel", "关闭面板";
         drawer_toggle_tooltip: "Toggle bottom drawer", "切换底部工作抽屉";
+        drawer_toggle_badge_tip: "Toggle bottom drawer ({count} active)", "切换底部工作抽屉（{count} 项进行中）";
         drawer_title: "Workbench drawer", "工作抽屉";
         drawer_tab_transfers: "Transfers", "传输队列";
         drawer_tab_forwards: "Forwards", "端口转发";

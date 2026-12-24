@@ -38,8 +38,6 @@ const COMPACT_NAV_STRIP_HEIGHT: f32 = 34.0;
 const QUICK_TREE_MAX_RECENT: usize = 6;
 /// Maximum saved hosts rendered in Quick Host Tree before asking the user to refine the filter.
 const QUICK_TREE_MAX_HOSTS: usize = 40;
-/// Height of the right-dock compact tool switcher header when 2 tools share 1 column.
-const DOCK_TABS_HEADER_HEIGHT: f32 = 28.0;
 
 /// Ordered selectable target inside the Terminal Quick Host Tree (R2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,11 +70,15 @@ impl ShelluneView {
     // Unified Left Workbench Sidebar (R2)
     // -----------------------------------------------------------------------
 
-    /// Whether the current destination is a full-screen tool workspace (AI, Notes, Monitor).
+    /// Whether the current destination is a full-screen tool workspace (AI, Notes, Monitor, Batch, Logs).
     pub(super) fn is_fullscreen_tool_destination(&self) -> bool {
         matches!(
             self.workspace.destination(),
-            Destination::Ai | Destination::Notes | Destination::Monitor
+            Destination::Ai
+                | Destination::Notes
+                | Destination::Monitor
+                | Destination::Batch
+                | Destination::Logs
         )
     }
 
@@ -307,7 +309,10 @@ impl ShelluneView {
             .child(rail)
     }
 
-    /// Expanded 240px unified left workbench sidebar (primary nav strip + contextual tree).
+    /// Expanded 240px unified left workbench sidebar:
+    /// global workspace switcher at top, contextual tree in the middle, and a
+    /// bottom-pinned footer holding Settings + Vault lock + Collapse (matching Rail
+    /// mode's bottom-left anchor so navigation never teleports, R2).
     fn workbench_left_expanded(
         &self,
         is_overlay: bool,
@@ -320,7 +325,8 @@ impl ShelluneView {
         let on_settings = dest == Destination::Settings;
         let width = metrics.scale(WorkbenchLeftState::EXPANDED_WIDTH);
 
-        let nav_strip = self.workbench_primary_nav_strip(is_overlay, cx);
+        let nav_strip = self.workbench_primary_nav_strip(cx);
+        let footer = self.workbench_sidebar_footer(is_overlay, cx);
         let body: AnyElement = if on_home {
             let list = self
                 .hosts
@@ -378,14 +384,22 @@ impl ShelluneView {
                     .overflow_hidden()
                     .child(body),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(components::HAIRLINE_WIDTH))
+                    .bg(theme::swatch(palette::BORDER)),
+            )
+            .child(footer)
     }
 
-    /// Compact single-row primary navigation bar at the top of the expanded left sidebar.
+    /// Compact single-row global workspace switcher at the top of the expanded left sidebar.
     ///
-    /// Preserves every primary workspace destination (`nav.hosts`, `nav.ai`, `nav.notes`,
-    /// `topbar.batch`, `topbar.vault`, `nav.settings`) and its debug selector without
-    /// stacking a second 48px vertical rail beside the sidebar (R2).
-    fn workbench_primary_nav_strip(&self, is_overlay: bool, cx: &mut Context<Self>) -> Div {
+    /// Keeps only primary global workspaces (`Hosts`, optional `Workspace`, `AI`, `Notes`,
+    /// `Batch`, `Logs`) at the top while anchoring `Settings`, optional `Vault`, and
+    /// `Collapse` in [`Self::workbench_sidebar_footer`] at the bottom-left (R2).
+    fn workbench_primary_nav_strip(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
         let locale = self.workspace.locale();
@@ -403,6 +417,19 @@ impl ShelluneView {
                 this.workbench_left.close_overlay();
                 this.select(Destination::Hosts, window, cx);
             }));
+
+        let workspace_btn = (!self.workspace.layout().tabs().is_empty()).then(|| {
+            let selected = self.shows_terminal(dest);
+            components::toggle_icon_button(Icon::Terminal, selected, metrics)
+                .id("nav.local")
+                .debug_selector(|| "nav.local".to_owned())
+                .size(metrics.hit_target())
+                .tooltip(components::tooltip(wb.nav_workspace_label))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.workbench_left.close_overlay();
+                    this.select(Destination::LocalShells, window, cx);
+                }))
+        });
 
         let ai_btn = self.ai_enabled.then(|| {
             let ai_strings = copy::ai_for(locale);
@@ -432,7 +459,7 @@ impl ShelluneView {
                 }))
         });
 
-        let batch_selected = self.batch.view().is_open();
+        let batch_selected = dest == Destination::Batch;
         let batch_folded = self
             .batch_notice()
             .filter(|_| self.topbar_notice_form() == NoticeForm::Folded);
@@ -448,11 +475,94 @@ impl ShelluneView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.workbench_left.close_overlay();
                 if batch_folded.is_some() && this.batch.show_active_run() {
-                    cx.notify();
+                    this.enter_batch_destination(cx);
                 } else {
                     this.open_batch_library(cx);
                 }
             }));
+
+        let logs_selected = dest == Destination::Logs;
+        let logs_btn = components::toggle_icon_button(Icon::TabList, logs_selected, metrics)
+            .id("nav.logs")
+            .debug_selector(|| "nav.logs".to_owned())
+            .size(metrics.hit_target())
+            .tooltip(components::tooltip(wb.nav_logs_label))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workbench_left.close_overlay();
+                this.open_session_logs(None, cx);
+            }));
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_h(metrics.scale(COMPACT_NAV_STRIP_HEIGHT))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
+            .debug_selector(|| "nav.rail".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .child(hosts_btn)
+                    .children(workspace_btn)
+                    .children(ai_btn)
+                    .children(notes_btn),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .child(batch_btn)
+                    .child(logs_btn),
+            )
+    }
+
+    /// Bottom-pinned footer of the expanded left sidebar anchoring `nav.settings`,
+    /// conditional `topbar.vault`, and `workbench.sidebar.collapse` in the same
+    /// bottom-left location as Rail mode (R2).
+    fn workbench_sidebar_footer(&self, is_overlay: bool, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let ux = copy::ux_for(locale);
+        let wb = workbench_ux_for(locale);
+        let dest = self.workspace.destination();
+
+        let settings_selected = dest == Destination::Settings;
+        let (settings_tip, sync, leads_to_update) = self.settings_control_parts();
+        let leads_to_sync = sync.is_some();
+        let settings_btn = components::icon_label_button_sized(
+            Icon::Settings,
+            ux.settings_title,
+            if settings_selected {
+                Variant::Secondary
+            } else {
+                Variant::Ghost
+            },
+            components::ButtonSize::Compact,
+            metrics,
+        )
+        .id("nav.settings")
+        .debug_selector(|| "nav.settings".to_owned())
+        .h(metrics.hit_target())
+        .relative()
+        .tooltip(components::tooltip(SharedString::from(settings_tip)))
+        .when_some(sync, |btn, (_, tone)| {
+            btn.child(notice_badge(tone, "topbar.sync", metrics))
+        })
+        .when(leads_to_update, |btn| {
+            let tone = sync.map_or(Tone::Accent, |(_, tone)| tone);
+            btn.child(notice_badge(tone, "topbar.update", metrics))
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.workbench_left.close_overlay();
+            this.activate_settings_control(leads_to_sync, leads_to_update, window, cx);
+        }));
 
         let vault_btn = self.security_topbar_lock_shown().then(|| {
             let (icon, tip, locked) = self.vault_control_parts();
@@ -470,28 +580,6 @@ impl ShelluneView {
                     this.toggle_vault_lock_control(cx);
                 }))
         });
-
-        let settings_selected = dest == Destination::Settings;
-        let (settings_tip, sync, leads_to_update) = self.settings_control_parts();
-        let leads_to_sync = sync.is_some();
-        let settings_btn =
-            components::toggle_icon_button(Icon::Settings, settings_selected, metrics)
-                .id("nav.settings")
-                .debug_selector(|| "nav.settings".to_owned())
-                .size(metrics.hit_target())
-                .relative()
-                .tooltip(components::tooltip(SharedString::from(settings_tip)))
-                .when_some(sync, |btn, (_, tone)| {
-                    btn.child(notice_badge(tone, "topbar.sync", metrics))
-                })
-                .when(leads_to_update, |btn| {
-                    let tone = sync.map_or(Tone::Accent, |(_, tone)| tone);
-                    btn.child(notice_badge(tone, "topbar.update", metrics))
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.workbench_left.close_overlay();
-                    this.activate_settings_control(leads_to_sync, leads_to_update, window, cx);
-                }));
 
         let collapse_tip = if is_overlay {
             wb.sidebar_hide
@@ -522,26 +610,17 @@ impl ShelluneView {
             .px(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::HAIRLINE))
             .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "nav.rail".to_owned())
+            .debug_selector(|| "workbench.sidebar.footer".to_owned())
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .min_w_0()
                     .gap(metrics.space(spacing::HAIRLINE))
-                    .child(hosts_btn)
-                    .children(ai_btn)
-                    .children(notes_btn),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .child(batch_btn)
-                    .children(vault_btn)
                     .child(settings_btn)
-                    .child(collapse_btn),
+                    .children(vault_btn),
             )
+            .child(collapse_btn)
     }
 
     /// Quick Host Tree rendered inside the unified left sidebar while in terminal views (R2).
@@ -1292,25 +1371,52 @@ impl ShelluneView {
         }
     }
 
-    /// Compact switcher tab header shown when 2 open tools collapse into 1 column on narrow screens.
-    fn right_dock_tab_strip(
-        &self,
-        tools: &[DockTool],
-        active: DockTool,
-        narrow_full: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// Opens `tool` in the right dock and emits an informative status toast when opening
+    /// a 3rd tool replaces an inactive slot (R2).
+    pub(super) fn open_right_dock_tool(&mut self, tool: DockTool, cx: &mut Context<Self>) {
+        if let Some(replaced) = self.right_dock.open(tool) {
+            let (_, opened_name) = self.dock_tool_label(tool);
+            let (_, replaced_name) = self.dock_tool_label(replaced);
+            let wb = workbench_ux_for(self.workspace.locale());
+            let message = copy::fill(
+                wb.right_dock_replaced_notice,
+                &[("opened", opened_name), ("replaced", replaced_name)],
+            );
+            self.toast(Tone::Info, message, None, cx);
+        }
+    }
+
+    /// Compact switcher tab strip integrated directly into the active panel's single
+    /// header bar when 2 tools share 1 column (`SingleTabbed` or `NarrowFull`),
+    /// eliminating double headers (R2).
+    pub(super) fn right_dock_integrated_tabs(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let layout = self.right_dock_layout();
+        if !matches!(
+            layout,
+            RightDockLayout::SingleTabbed | RightDockLayout::NarrowFull
+        ) {
+            return None;
+        }
+        let tools = self.effective_right_dock_tools();
+        if tools.len() < 2 {
+            return None;
+        }
+        let active = self
+            .right_dock
+            .active()
+            .filter(|t| tools.contains(t))
+            .or_else(|| tools.last().copied())?;
         let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let wb = workbench_ux_for(locale);
-        let ux = copy::ux_for(locale);
 
         let mut tabs = div()
             .flex()
+            .flex_1()
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE))
-            .min_w_0();
-        for &tool in tools {
+            .min_w_0()
+            .overflow_hidden()
+            .debug_selector(|| "right_dock.tabs".to_owned());
+        for &tool in &tools {
             let selected = tool == active;
             let (icon, label) = self.dock_tool_label(tool);
             let selector = format!("right_dock.tab.{}", tool.id());
@@ -1333,7 +1439,7 @@ impl ShelluneView {
                     if this.right_dock.contains(tool) {
                         this.right_dock.focus(tool);
                     } else {
-                        this.right_dock.open(tool);
+                        this.open_right_dock_tool(tool, cx);
                     }
                     this.sync_session_side_panel_from_dock();
                     this.monitor_follow_surface(cx);
@@ -1341,54 +1447,106 @@ impl ShelluneView {
                 })),
             );
         }
+        Some(tabs)
+    }
 
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .min_h(metrics.scale(DOCK_TABS_HEADER_HEIGHT))
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
-            .bg(theme::swatch(palette::CHROME))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(|| "right_dock.tabs".to_owned())
-            .child(tabs)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .when(narrow_full, |row| {
-                        row.child(
-                            components::compact_button(
-                                ux.settings_terminal,
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id("right_dock.back_to_terminal")
-                            .debug_selector(|| "right_dock.back_to_terminal".to_owned())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.right_dock.narrow_hidden = true;
-                                this.pane_focus_pending = this.active;
-                                cx.notify();
-                            })),
-                        )
-                    })
-                    .child(
-                        components::icon_only_button(Icon::Close, metrics)
-                            .id("right_dock.close_active")
-                            .debug_selector(|| "right_dock.close_active".to_owned())
-                            .size(metrics.hit_target())
-                            .tooltip(components::tooltip(wb.right_dock_close_panel))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_right_dock_tool(active, cx);
-                            })),
-                    ),
+    /// Explicit right-dock arrangement toggle (`SideBySide` / `Stacked` / `SingleTabbed`)
+    /// shown in the primary/active panel header when 2 open tools can switch layouts (R2).
+    pub(super) fn right_dock_layout_toggle_button(
+        &self,
+        for_tool: DockTool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let layout = self.right_dock_layout();
+        if matches!(
+            layout,
+            RightDockLayout::Hidden | RightDockLayout::NarrowFull
+        ) {
+            return None;
+        }
+        let tools = self.effective_right_dock_tools();
+        if tools.len() < 2 {
+            return None;
+        }
+        let host_tool = match layout {
+            RightDockLayout::SingleTabbed => self
+                .right_dock
+                .active()
+                .filter(|t| tools.contains(t))
+                .or_else(|| tools.last().copied())?,
+            RightDockLayout::SideBySide | RightDockLayout::Stacked => tools[0],
+            RightDockLayout::Hidden | RightDockLayout::NarrowFull => return None,
+        };
+        if host_tool != for_tool {
+            return None;
+        }
+        let metrics = self.metrics();
+        let available_w = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
+        let mut effective_dock = self.right_dock.clone();
+        effective_dock.retain(|tool| tools.contains(&tool));
+        for tool in &tools {
+            if !effective_dock.contains(*tool) {
+                let _ = effective_dock.open(*tool);
+            }
+        }
+        if !effective_dock.can_toggle_layout(available_w, self.viewport_height, metrics) {
+            return None;
+        }
+        let wb = workbench_ux_for(self.workspace.locale());
+        let (icon, mode_name) = match layout {
+            RightDockLayout::SideBySide => (Icon::SplitRight, wb.right_dock_mode_side_by_side),
+            RightDockLayout::Stacked => (Icon::SplitDown, wb.right_dock_mode_stacked),
+            RightDockLayout::SingleTabbed => (Icon::Layers, wb.right_dock_mode_tabbed),
+            RightDockLayout::Hidden | RightDockLayout::NarrowFull => return None,
+        };
+        let tip = copy::fill(wb.right_dock_layout_cycle, &[("mode", mode_name)]);
+        Some(
+            components::icon_only_button(icon, metrics)
+                .id("right_dock.layout.toggle")
+                .debug_selector(|| "right_dock.layout.toggle".to_owned())
+                .flex_none()
+                .size(metrics.hit_target())
+                .tooltip(components::tooltip(SharedString::from(tip)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let available_w =
+                        (this.viewport_width - this.workbench_left_inline_width()).max(px(0.0));
+                    let metrics = this.metrics();
+                    this.right_dock
+                        .cycle_layout(available_w, this.viewport_height, metrics);
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// Always-visible `Back to terminal` header action when the right dock takes full
+    /// width on narrow windows (`NarrowFull`), for both 1 and 2 open tools (R2).
+    pub(super) fn right_dock_back_to_terminal_button(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if self.right_dock_layout() != RightDockLayout::NarrowFull {
+            return None;
+        }
+        let metrics = self.metrics();
+        let ux = copy::ux_for(self.workspace.locale());
+        Some(
+            components::icon_label_button_sized(
+                Icon::Terminal,
+                ux.settings_terminal,
+                Variant::Ghost,
+                components::ButtonSize::Compact,
+                metrics,
             )
+            .id("right_dock.back_to_terminal")
+            .debug_selector(|| "right_dock.back_to_terminal".to_owned())
+            .flex_none()
+            .h(metrics.hit_target())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.right_dock.narrow_hidden = true;
+                this.pane_focus_pending = this.active;
+                cx.notify();
+            })),
+        )
     }
 
     fn dock_tool_label(&self, tool: DockTool) -> (Icon, &'static str) {
@@ -1458,7 +1616,6 @@ impl ShelluneView {
                     .or_else(|| tools.last().copied())
                     .unwrap_or(DockTool::Ai);
                 let panel = self.render_right_dock_tool(active, session_id, window, cx);
-                let show_strip = tools.len() >= 2;
                 div()
                     .flex()
                     .flex_col()
@@ -1467,9 +1624,6 @@ impl ShelluneView {
                     .min_h_0()
                     .size_full()
                     .debug_selector(|| "right_dock.narrow".to_owned())
-                    .when(show_strip, |col| {
-                        col.child(self.right_dock_tab_strip(&tools, active, true, cx))
-                    })
                     .child(
                         div()
                             .flex()
@@ -1490,7 +1644,6 @@ impl ShelluneView {
                     .unwrap_or(DockTool::Ai);
                 let solo_files = active == DockTool::Files && tools.len() == 1;
                 let panel = self.render_right_dock_tool(active, session_id, window, cx);
-                let show_strip = tools.len() >= 2;
                 let width = if solo_files {
                     self.files_area_width()
                 } else {
@@ -1534,9 +1687,6 @@ impl ShelluneView {
                             .min_h_0()
                             .overflow_hidden()
                             .debug_selector(|| "right_dock.primary".to_owned())
-                            .when(show_strip, |col| {
-                                col.child(self.right_dock_tab_strip(&tools, active, false, cx))
-                            })
                             .child(
                                 div()
                                     .flex()
@@ -1915,6 +2065,7 @@ impl ShelluneView {
             .as_ref()
             .and_then(|pane| pane.read(cx).log_badge(metrics));
         let telemetry_pill = self.monitor_telemetry_pill(id, logical_w, cx);
+        let drawer_toggle = self.workbench_drawer_toggle_button(cx);
 
         let mut right_row = div()
             .flex()
@@ -1927,6 +2078,7 @@ impl ShelluneView {
         for control in parts.controls.into_iter().take(max_visible_controls) {
             right_row = right_row.child(control);
         }
+        right_row = right_row.child(drawer_toggle);
         for pinned in parts.pinned {
             right_row = right_row.child(pinned);
         }
@@ -1960,6 +2112,85 @@ impl ShelluneView {
                 )
                 .child(right_row),
         )
+    }
+
+    /// Explicit bottom-drawer toggle button on the unified terminal bottom bar with
+    /// live active transfer + port-forward count badge (R2).
+    fn workbench_drawer_toggle_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let wb = workbench_ux_for(self.workspace.locale());
+        let open = self.bottom_drawer_drawn();
+        let active_transfers = self
+            .transfers
+            .transfers()
+            .iter()
+            .filter(|t| t.is_active())
+            .count();
+        let active_forwards = self.forwards.active_rules().len();
+        let active_count = active_transfers + active_forwards;
+        let base_tip = if active_count > 0 {
+            copy::fill(
+                wb.drawer_toggle_badge_tip,
+                &[("count", &active_count.to_string())],
+            )
+        } else {
+            wb.drawer_toggle_tooltip.to_owned()
+        };
+        let tip = match self.keymap.label("drawer.toggle") {
+            Some(shortcut) => format!("{base_tip} ({shortcut})"),
+            None => base_tip,
+        };
+        let icon = if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronUp
+        };
+        let ink = theme::swatch(if open {
+            palette::ACCENT_ON_TINT
+        } else {
+            palette::TEXT_SECONDARY
+        });
+
+        div()
+            .id("workbench.drawer.toggle")
+            .debug_selector(|| "workbench.drawer.toggle".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .min_w(metrics.hit_target())
+            .h(metrics.hit_target())
+            .px(metrics.space(if active_count > 0 {
+                spacing::HAIRLINE
+            } else {
+                spacing::HALF
+            }))
+            .gap(metrics.space(spacing::HALF))
+            .rounded(metrics.radius_medium())
+            .cursor_pointer()
+            .when(open, |btn| btn.bg(theme::swatch(palette::ACCENT_TINT)))
+            .when(!open, |btn| {
+                btn.hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+            })
+            .tooltip(components::tooltip(SharedString::from(tip)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_bottom_drawer(cx);
+            }))
+            .child(icons::icon(icon, metrics.small_icon_size(), ink))
+            .when(active_count > 0, |btn| {
+                btn.child(
+                    div()
+                        .flex_none()
+                        .px(metrics.space(spacing::HALF))
+                        .rounded_full()
+                        .bg(theme::swatch(palette::ACCENT_TINT))
+                        .text_size(metrics.caption_size())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                        .debug_selector(|| "workbench.drawer.toggle.badge".to_owned())
+                        .child(SharedString::from(active_count.to_string())),
+                )
+            })
     }
 
     /// Topbar button for toggling the unified left workbench sidebar in terminal views (R2).

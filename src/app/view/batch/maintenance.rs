@@ -283,7 +283,7 @@ impl ShelluneView {
     pub(super) fn review_maintenance(
         &self,
         task: &BatchTask,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -531,16 +531,15 @@ impl ShelluneView {
                     cx,
                 ),
             );
-        self.modal(
-            window,
+        self.batch_workspace_card(
             "batch.dialog",
-            BATCH_DIALOG_WIDTH,
             ModalContent {
                 header,
                 subtitle,
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
+            None,
         )
     }
 }

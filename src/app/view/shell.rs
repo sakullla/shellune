@@ -256,9 +256,12 @@ impl ShelluneView {
     /// Whether the hosts home is what the content area shows.
     pub(super) fn home_is_shown(&self) -> bool {
         match self.workspace.destination() {
-            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor => {
-                false
-            }
+            Destination::Settings
+            | Destination::Ai
+            | Destination::Notes
+            | Destination::Monitor
+            | Destination::Batch
+            | Destination::Logs => false,
             Destination::LocalShells => !self.shows_terminal(Destination::LocalShells),
             _ => true,
         }
@@ -266,12 +269,17 @@ impl ShelluneView {
 
     /// Whether the page under the head is the hosts home itself - the page
     /// [`Self::destination_panel`] falls back to - rather than the settings, full-screen
-    /// AI/Notes workspaces, or a terminal.
+    /// AI/Notes/Batch/Logs workspaces, or a terminal.
     pub(super) fn home_page_shown(&self) -> bool {
         let destination = self.workspace.destination();
         !matches!(
             destination,
-            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor
+            Destination::Settings
+                | Destination::Ai
+                | Destination::Notes
+                | Destination::Monitor
+                | Destination::Batch
+                | Destination::Logs
         ) && !self.shows_terminal(destination)
     }
 
@@ -292,7 +300,12 @@ impl ShelluneView {
         let open_below = self.home_page_shown()
             || matches!(
                 destination,
-                Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor
+                Destination::Settings
+                    | Destination::Ai
+                    | Destination::Notes
+                    | Destination::Monitor
+                    | Destination::Batch
+                    | Destination::Logs
             );
         div()
             .relative()
@@ -322,19 +335,41 @@ impl ShelluneView {
     }
 
     /// The slender 48px left global activity rail rendered on `CHROME` in non-terminal
-    /// workspaces (R1, R3).
+    /// workspaces (R1, R2).
     ///
-    /// Top group holds primary workspaces (`nav.hosts`, conditional `nav.ai`, conditional
-    /// `nav.notes`); bottom group holds global tools (`topbar.batch`, conditional
-    /// `topbar.vault`, and `nav.settings` carrying folded sync/update notices).
+    /// Top group holds global workspaces (`nav.hosts`, conditional `nav.local`,
+    /// conditional `nav.ai`, conditional `nav.notes`, `topbar.batch`, `nav.logs`),
+    /// separated by a subtle 1px divider from Home contextual sub-items (`Vault`,
+    /// `Groups`, `Local shell`); bottom-pinned group holds conditional `topbar.vault`,
+    /// `nav.settings`, and `workbench.sidebar.collapse` (expand toggle).
     pub(super) fn activity_rail(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
         let locale = self.workspace.locale();
         let ux = copy::ux();
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
         let destination = self.workspace.destination();
 
-        let hosts_selected = self.home_is_shown();
+        // Compact vertical rhythm on short viewports (such as 720x480 at 115% zoom)
+        // so every rail control stays inside the window while honoring >=24px hit targets.
+        let tight_rail = self.viewport_height < metrics.scale(560.0);
+        let tight_size = metrics.scale(26.0).max(metrics.hit_target());
+        let rail_gap = metrics.space(if tight_rail {
+            spacing::HALF
+        } else {
+            spacing::HAIRLINE
+        });
+        let rail_btn = |icon: Icon, selected: bool| {
+            components::activity_rail_button(icon, selected, metrics)
+                .when(tight_rail, |btn| btn.size(tight_size))
+        };
+
+        let home_sub_active = self.home_is_shown()
+            && matches!(
+                self.hosts.section(),
+                crate::app::hosts::HomeSection::Vault | crate::app::hosts::HomeSection::Group(_)
+            );
+        let hosts_selected = self.home_is_shown() && !home_sub_active;
         let hosts_count = self.book.hosts().len() + self.book.connections().len();
         let hosts_name = if hosts_count > 0 {
             format!("{} ({hosts_count})", strings.nav_hosts)
@@ -349,15 +384,43 @@ impl ShelluneView {
         };
         let hosts_slot = components::activity_rail_slot(
             hosts_selected,
-            components::activity_rail_button(Icon::Server, hosts_selected, metrics)
+            rail_btn(Icon::Server, hosts_selected)
                 .id("nav.hosts")
                 .debug_selector(|| "nav.hosts".to_owned())
                 .tooltip(components::tooltip(SharedString::from(hosts_tip)))
                 .on_click(cx.listener(|this, _event, window, cx| {
+                    if matches!(
+                        this.hosts.section(),
+                        crate::app::hosts::HomeSection::Vault
+                            | crate::app::hosts::HomeSection::Group(_)
+                    ) {
+                        this.show_home_section(crate::app::hosts::HomeSection::All, cx);
+                    }
                     this.select(Destination::Hosts, window, cx);
                 })),
             metrics,
         );
+
+        let workspace_slot = (!self.workspace.layout().tabs().is_empty()).then(|| {
+            let selected = self.shows_terminal(destination);
+            let tip = match crate::app::keymap::page_action(Destination::LocalShells)
+                .and_then(|spec| self.keymap.label(spec.id))
+            {
+                Some(shortcut) => format!("{} \u{b7} {shortcut}", wb.nav_workspace_label),
+                None => wb.nav_workspace_label.to_owned(),
+            };
+            components::activity_rail_slot(
+                selected,
+                rail_btn(Icon::Terminal, selected)
+                    .id("nav.local")
+                    .debug_selector(|| "nav.local".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(tip)))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.select(Destination::LocalShells, window, cx);
+                    })),
+                metrics,
+            )
+        });
 
         let ai_slot = self.ai_enabled.then(|| {
             let ai_strings = copy::ai_for(locale);
@@ -370,7 +433,7 @@ impl ShelluneView {
             };
             components::activity_rail_slot(
                 selected,
-                components::activity_rail_button(Icon::Sparkle, selected, metrics)
+                rail_btn(Icon::Sparkle, selected)
                     .id("nav.ai")
                     .debug_selector(|| "nav.ai".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tip)))
@@ -398,7 +461,7 @@ impl ShelluneView {
             };
             components::activity_rail_slot(
                 selected,
-                components::activity_rail_button(Icon::File, selected, metrics)
+                rail_btn(Icon::File, selected)
                     .id("nav.notes")
                     .debug_selector(|| "nav.notes".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tip)))
@@ -409,8 +472,7 @@ impl ShelluneView {
             )
         });
 
-        // Bottom utility group: Batch task centre, conditional Vault lock, and Settings.
-        let batch_selected = self.batch.view().is_open();
+        let batch_selected = destination == Destination::Batch;
         let batch_folded = self
             .batch_notice()
             .filter(|_| self.topbar_notice_form() == NoticeForm::Folded);
@@ -422,8 +484,8 @@ impl ShelluneView {
             ),
         };
         let batch_slot = components::activity_rail_slot(
-            false,
-            components::activity_rail_button(Icon::Layers, batch_selected, metrics)
+            batch_selected,
+            rail_btn(Icon::Layers, batch_selected)
                 .id("topbar.batch")
                 .debug_selector(|| "topbar.batch".to_owned())
                 .tooltip(components::tooltip(SharedString::from(batch_tip)))
@@ -432,10 +494,23 @@ impl ShelluneView {
                 })
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     if batch_folded.is_some() && this.batch.show_active_run() {
-                        cx.notify();
+                        this.enter_batch_destination(cx);
                     } else {
                         this.open_batch_library(cx);
                     }
+                })),
+            metrics,
+        );
+
+        let logs_selected = destination == Destination::Logs;
+        let logs_slot = components::activity_rail_slot(
+            logs_selected,
+            rail_btn(Icon::TabList, logs_selected)
+                .id("nav.logs")
+                .debug_selector(|| "nav.logs".to_owned())
+                .tooltip(components::tooltip(SharedString::from(wb.nav_logs_label)))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.open_session_logs(None, cx);
                 })),
             metrics,
         );
@@ -444,7 +519,7 @@ impl ShelluneView {
             let (icon, tip, locked) = self.vault_control_parts();
             components::activity_rail_slot(
                 false,
-                components::activity_rail_button(icon, locked, metrics)
+                rail_btn(icon, locked)
                     .id("topbar.vault")
                     .debug_selector(|| "topbar.vault".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tip)))
@@ -463,7 +538,7 @@ impl ShelluneView {
         let leads_to_sync = sync.is_some();
         let settings_slot = components::activity_rail_slot(
             settings_selected,
-            components::activity_rail_button(Icon::Settings, settings_selected, metrics)
+            rail_btn(Icon::Settings, settings_selected)
                 .id("nav.settings")
                 .debug_selector(|| "nav.settings".to_owned())
                 .tooltip(components::tooltip(SharedString::from(settings_tip)))
@@ -479,6 +554,34 @@ impl ShelluneView {
                 })),
             metrics,
         );
+
+        let expand_slot = (!self.is_fullscreen_tool_destination()).then(|| {
+            let tip = match self.keymap.label("sidebar.toggle") {
+                Some(shortcut) => format!("{} ({shortcut})", wb.sidebar_expand),
+                None => wb.sidebar_expand.to_owned(),
+            };
+            components::activity_rail_slot(
+                false,
+                rail_btn(Icon::ChevronRight, false)
+                    .id("workbench.sidebar.collapse")
+                    .debug_selector(|| "workbench.sidebar.collapse".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(tip)))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_workbench_left(cx);
+                    })),
+                metrics,
+            )
+        });
+
+        let home_divider = self.home_is_shown().then(|| {
+            div()
+                .flex_none()
+                .w(metrics.scale(components::RAIL_DIVIDER_WIDTH))
+                .h(px(components::HAIRLINE_WIDTH))
+                .my(metrics.space(spacing::HALF))
+                .bg(theme::swatch(palette::BORDER))
+                .debug_selector(|| "nav.rail.home_divider".to_owned())
+        });
 
         let home_vault_slot = self.home_is_shown().then(|| {
             let security = copy::security_for(locale);
@@ -501,7 +604,7 @@ impl ShelluneView {
             };
             components::activity_rail_slot(
                 vault_chosen,
-                components::activity_rail_button(vault_icon, vault_chosen, metrics)
+                rail_btn(vault_icon, vault_chosen)
                     .id("hosts.view.vault")
                     .debug_selector(|| "hosts.view.vault".to_owned())
                     .track_focus(&vault_focus)
@@ -524,7 +627,7 @@ impl ShelluneView {
             let groups_focus_click = groups_focus.clone();
             components::activity_rail_slot(
                 chosen,
-                components::activity_rail_button(Icon::Folder, chosen, metrics)
+                rail_btn(Icon::Folder, chosen)
                     .id("home.sidebar.groups")
                     .debug_selector(|| "home.sidebar.groups".to_owned())
                     .track_focus(&groups_focus)
@@ -542,17 +645,33 @@ impl ShelluneView {
         });
 
         let home_local_slot = self.home_is_shown().then(|| {
+            let local_open = self.shell_menu_open && self.shell_menu_home;
+            let anchor = self.home_local_anchor.clone();
             let local_focus = self.sidebar_place_focus[4].clone();
+            let local_focus_click = local_focus.clone();
             components::activity_rail_slot(
-                false,
-                components::activity_rail_button(Icon::Terminal, false, metrics)
+                local_open,
+                rail_btn(Icon::Terminal, local_open)
                     .id("home.local")
                     .debug_selector(|| "home.local".to_owned())
                     .track_focus(&local_focus)
-                    .tooltip(components::tooltip(strings.nav_local))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.launch_choice(0, window, cx);
-                    })),
+                    .when(!local_open, |btn| {
+                        btn.tooltip(components::tooltip(ux.home_local_button))
+                    })
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.sidebar_keyboard_focus = false;
+                        window.focus(&local_focus_click);
+                        this.home_menu = None;
+                        this.toggle_home_local_menu(cx);
+                    }))
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _window, _cx| anchor.set(bounds),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
                 metrics,
             )
         });
@@ -562,10 +681,14 @@ impl ShelluneView {
             .flex_col()
             .items_center()
             .w_full()
-            .gap(metrics.space(spacing::HAIRLINE))
+            .gap(rail_gap)
             .child(hosts_slot)
+            .children(workspace_slot)
             .children(ai_slot)
             .children(notes_slot)
+            .child(batch_slot)
+            .child(logs_slot)
+            .children(home_divider)
             .children(home_vault_slot)
             .children(home_groups_slot)
             .children(home_local_slot);
@@ -576,26 +699,31 @@ impl ShelluneView {
             .flex_col()
             .items_center()
             .w_full()
-            .gap(metrics.space(spacing::HAIRLINE))
+            .gap(rail_gap)
             .child(
                 div()
                     .flex_none()
                     .w(metrics.scale(components::RAIL_DIVIDER_WIDTH))
                     .h(px(components::HAIRLINE_WIDTH))
-                    .mb(metrics.space(spacing::HAIRLINE))
+                    .mb(metrics.space(spacing::HALF))
                     .bg(theme::swatch(palette::BORDER)),
             )
-            .child(batch_slot)
             .children(vault_slot)
-            .child(settings_slot);
+            .child(settings_slot)
+            .children(expand_slot);
 
         div()
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_1()
             .w(metrics.scale(components::ACTIVITY_RAIL_WIDTH))
+            .h_full()
             .min_h_0()
-            .py(metrics.space(spacing::TIGHT))
+            .py(metrics.space(if tight_rail {
+                spacing::HALF
+            } else {
+                spacing::TIGHT
+            }))
             .bg(theme::swatch(palette::CHROME))
             .border_r_1()
             .border_color(theme::faded(
@@ -693,7 +821,7 @@ impl ShelluneView {
                 .child(self.workbench_sidebar_topbar_button(cx))
                 .when(!sidebar_shows_nav, |row| {
                     row.child(
-                        self.bar_icon("nav.hosts", Icon::Grid, tooltip, false)
+                        self.bar_icon("nav.hosts", Icon::Server, tooltip, false)
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.select(Destination::Hosts, window, cx);
                             })),
@@ -1412,13 +1540,13 @@ impl ShelluneView {
         Some((label, Tone::Danger))
     }
 
-    /// Responsive topbar pill surfacing active/paused/prompted/failed transfers (R9).
+    /// Responsive topbar pill surfacing active/paused/prompted/failed transfers (R2, R9).
+    ///
+    /// In `NoticeForm::Folded` keeps a compact hit-target indicator carrying a folded
+    /// `notice_badge` so active or failed transfers never disappear silently on narrow windows.
     pub(super) fn transfer_topbar_pill(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let (label, tone) = self.transfer_notice()?;
         let form = self.topbar_notice_form();
-        if form == NoticeForm::Folded {
-            return None;
-        }
         let metrics = self.metrics();
         let pill = match form {
             NoticeForm::Words => div()
@@ -1445,27 +1573,33 @@ impl ShelluneView {
                     tone.text(),
                 ))
                 .child(SharedString::from(label)),
-            NoticeForm::Icon => div()
-                .id("topbar.transfers")
-                .debug_selector(|| "topbar.transfers".to_owned())
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(metrics.hit_target())
-                .mr(metrics.space(spacing::HAIRLINE))
-                .rounded(metrics.radius_medium())
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
-                .tooltip(components::tooltip(SharedString::from(label)))
-                .child(icons::icon(
-                    Icon::Upload,
-                    metrics.small_icon_size(),
-                    tone.text(),
-                ))
-                .child(notice_badge(tone, "topbar.transfers.dot", metrics)),
-            NoticeForm::Folded => return None,
+            NoticeForm::Icon | NoticeForm::Folded => {
+                let badge_selector = if form == NoticeForm::Folded {
+                    "topbar.transfers.folded"
+                } else {
+                    "topbar.transfers.dot"
+                };
+                div()
+                    .id("topbar.transfers")
+                    .debug_selector(|| "topbar.transfers".to_owned())
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(metrics.hit_target())
+                    .mr(metrics.space(spacing::HAIRLINE))
+                    .rounded(metrics.radius_medium())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                    .tooltip(components::tooltip(SharedString::from(label)))
+                    .child(icons::icon(
+                        Icon::Upload,
+                        metrics.small_icon_size(),
+                        tone.text(),
+                    ))
+                    .child(notice_badge(tone, badge_selector, metrics))
+            }
         };
         Some(pill.on_click(cx.listener(|this, _event, _window, cx| {
             this.open_transfers_from_topbar_pill(cx);
@@ -3025,36 +3159,30 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens a tool over the current page, routing Transfers and Forwards into the
-    /// non-blocking collapsible bottom drawer when inside a terminal workspace (R3).
+    /// Opens a tool over the current page, routing Transfers and Forwards consistently
+    /// into the workspace-level non-blocking collapsible bottom drawer from Home, Settings,
+    /// and Terminal without interrupting active tasks, tunnels, or monitoring (R2, R3).
     pub(super) fn open_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        if self.shows_terminal(self.workspace.destination()) {
-            match tool {
-                Tool::Transfers => {
-                    if !self.transfers.transfers().is_empty() {
-                        self.sync_transfer_section();
-                    }
-                    self.dismiss_open_launcher();
-                    self.open_bottom_drawer_tab(
-                        crate::app::workbench::BottomDrawerTab::Transfers,
-                        cx,
-                    );
-                    return;
+        match tool {
+            Tool::Transfers => {
+                if !self.transfers.transfers().is_empty() {
+                    self.sync_transfer_section();
                 }
-                Tool::Forwards => {
-                    self.dismiss_open_launcher();
-                    self.open_bottom_drawer_tab(
-                        crate::app::workbench::BottomDrawerTab::Forwards,
-                        cx,
-                    );
-                    return;
-                }
-                _ => {}
+                self.dismiss_open_launcher();
+                self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Transfers, cx);
+                return;
             }
+            Tool::Forwards => {
+                self.dismiss_open_launcher();
+                self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Forwards, cx);
+                return;
+            }
+            _ => {}
         }
         if self.batch.view().is_open() {
             self.retire_batch_focus(cx);
             let _ = self.batch.close() || self.batch.hide();
+            self.leave_batch_destination(cx);
         }
         self.close_import_for_replacement(cx);
         self.close_editors_for_replacement(cx);

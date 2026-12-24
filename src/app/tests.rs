@@ -973,9 +973,15 @@ async fn transfers_and_forwards_open_over_the_page_and_close_again(cx: &mut Test
     cx.simulate_resize(design_window());
     focus_root(&view, cx);
 
+    // R2: Transfers and Forwards open consistently in the workspace-level non-blocking
+    // bottom drawer (no blocking modal scrim) from Home, Settings, and Terminal.
     go(cx, GoToTransfers);
     let viewport = cx.update(|window, _app| window.viewport_size());
-    assert_fits_inside(bounds_of(cx, "transfers.dialog"), viewport, "transfers");
+    assert_fits_inside(bounds_of(cx, "bottom_drawer"), viewport, "transfers drawer");
+    assert!(
+        cx.debug_bounds("modal.scrim").is_none(),
+        "workspace bottom drawer is non-blocking"
+    );
     // No transfer yet is the shared empty state (ADR-7), not a failure-shaped card.
     assert_fits_inside(
         bounds_of(cx, "transfers.empty"),
@@ -986,38 +992,18 @@ async fn transfers_and_forwards_open_over_the_page_and_close_again(cx: &mut Test
         cx.debug_bounds("state.card").is_none(),
         "an empty transfer list is not drawn as a state card"
     );
-    let scroll_max = cx.update(|_window, app| {
-        view.read(app)
-            .transfers_center_scroll_for_test()
-            .max_offset()
-    });
+    click(cx, "drawer.close");
     assert!(
-        scroll_max.height <= px(2.5),
-        "empty transfers dialog should not overflow or draw a scrollbar: {scroll_max:?}"
-    );
-    click(cx, "transfers.dialog.close");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        None,
-        "the close button closes the tool"
-    );
-
-    // Clicking outside the read-only Transfers dialog on its scrim dismisses it too.
-    go(cx, GoToTransfers);
-    assert!(cx.debug_bounds("transfers.dialog").is_some());
-    let dialog = bounds_of(cx, "transfers.dialog");
-    let outside = point(px(8.0), dialog.center().y);
-    cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        None,
-        "clicking outside the Transfers dialog dismisses it"
+        !cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()),
+        "the close button closes the bottom drawer"
     );
 
     go(cx, GoToForwards);
-    assert_fits_inside(bounds_of(cx, "forwards.dialog"), viewport, "forwards");
+    assert_fits_inside(bounds_of(cx, "bottom_drawer"), viewport, "forwards drawer");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Forwards)
+    );
     assert!(
         cx.debug_bounds("forwards.empty").is_some(),
         "no rule yet says what a tunnel is"
@@ -13809,8 +13795,8 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
     right_click(cx, "hosts.row.0");
     click(cx, "host.menu.forwards");
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Forwards)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Forwards)
     );
 
     let host = cx.update(|_window, app| view.read(app).book().hosts()[0].id());
@@ -23984,14 +23970,14 @@ async fn home_vault_sidebar_palette_and_topbar_share_one_security_state(cx: &mut
         cx.debug_bounds("hosts.view.vault").is_some(),
         "Home sidebar exposes the first-class Vault entry"
     );
-    click(cx, "home.sidebar.toggle");
+    click(cx, "workbench.sidebar.collapse");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("home.sidebar.folded").is_some()
             && cx.debug_bounds("hosts.view.vault").is_some(),
         "folded Home rail keeps the Vault icon entry"
     );
-    click(cx, "home.sidebar.toggle");
+    click(cx, "workbench.sidebar.collapse");
     cx.run_until_parked();
 
     // Open Home Vault and create a key; verify Settings -> Security -> Keys & passwords sees the same state.
@@ -26982,8 +26968,8 @@ async fn snippets_drawer_keyboard_flow_formatted_hint_and_global_tool_entrypoint
     }
     click(cx, "hosts.more.forwards");
     assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Forwards)
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Forwards)
     );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -28525,8 +28511,13 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
 
     let v_replacement_open = |v: &ShelluneView, label: &str| match label {
         "Snippets" => v.tool_for_test() == Some(crate::app::view::Tool::Snippets),
-        "Transfers" => v.tool_for_test() == Some(crate::app::view::Tool::Transfers),
-        "Forwards" => v.tool_for_test() == Some(crate::app::view::Tool::Forwards),
+        "Transfers" => {
+            v.bottom_drawer_tab_for_test()
+                == Some(crate::app::workbench::BottomDrawerTab::Transfers)
+        }
+        "Forwards" => {
+            v.bottom_drawer_tab_for_test() == Some(crate::app::workbench::BottomDrawerTab::Forwards)
+        }
         "New Host" => v.hosts_state().draft().is_some(),
         "Import" => v.import_open_for_test(),
         _ => false,
@@ -28538,7 +28529,9 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
         (ENGLISH.primary_hosts, "New Host"),
         (ENGLISH.import_open, "Import"),
     ] {
-        if !cx.update(|_window, app| view.read(app).batch_panel().view().is_open()) {
+        let is_drawer = matches!(label, "Transfers" | "Forwards");
+        if cx.update(|_window, app| view.read(app).workspace().destination()) != Destination::Batch
+        {
             click(cx, "hosts.batch.open");
             cx.run_until_parked();
         }
@@ -28553,10 +28546,18 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         redraw(cx);
-        assert!(
-            !cx.update(|_window, app| view.read(app).batch_panel().view().is_open()),
-            "switching from Batch via palette query {palette_query:?} ({label}) closes Batch"
-        );
+        if is_drawer {
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).workspace().destination()),
+                Destination::Batch,
+                "opening non-blocking {label} drawer keeps Destination::Batch open above it"
+            );
+        } else {
+            assert!(
+                !cx.update(|_window, app| view.read(app).batch_panel().view().is_open()),
+                "switching from Batch via palette query {palette_query:?} ({label}) closes Batch"
+            );
+        }
         assert!(
             cx.update(|_window, app| v_replacement_open(view.read(app), label)),
             "palette query {palette_query:?} opens {label}"
@@ -28564,10 +28565,25 @@ async fn modal_palette_cancel_batch_switch_and_pending_split_overlay_focus_isola
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         redraw(cx);
-        assert!(
-            hosts_search_focused(cx),
-            "closing {label} after switching from focused Batch field restores hosts.search"
-        );
+        if is_drawer {
+            assert!(
+                !cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()),
+                "Escape closes the {label} bottom drawer"
+            );
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            redraw(cx);
+            assert!(
+                !cx.update(|_window, app| view.read(app).batch_panel().view().is_open()),
+                "second Escape closes Batch back to Home"
+            );
+            click(cx, "hosts.search");
+        } else {
+            assert!(
+                hosts_search_focused(cx),
+                "closing {label} after switching from focused Batch field restores hosts.search"
+            );
+        }
     }
 
     // 3. Splitting an SSH session via keyboard shortcut (`SplitPaneRight` -> `split_active` ->
@@ -43541,7 +43557,7 @@ async fn a_newer_group_file_refuses_every_save_and_only_a_real_read_lifts_it(
         cx.debug_bounds("forwards.guard").is_some(),
         "the forwarding list says why too"
     );
-    click(cx, "forwards.dialog.close");
+    click(cx, "drawer.close");
 
     // An import.
     cx.update(|_window, app| {

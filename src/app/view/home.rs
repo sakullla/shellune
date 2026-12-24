@@ -992,11 +992,6 @@ impl ShelluneView {
         }
     }
 
-    /// Folds the unified left sidebar to its icons, or opens its words again, and persists the choice (R2).
-    pub(super) fn toggle_home_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.toggle_workbench_left(cx);
-    }
-
     /// Formats a secondary-modifier shortcut (`Cmd+<key>` on macOS, `Ctrl+<key>` elsewhere)
     /// using the active keymap's platform formatter.
     fn secondary_key_label(&self, key: &str) -> String {
@@ -2529,28 +2524,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
-        // The sidebar's fold is a tool of the page, so it leads the page's toolbar, as
-        // in a file manager: the sidebar itself then starts with its places, and the
-        // control is in one spot whether the sidebar is words or a rail.
-        let folded = self.home_sidebar_folded();
-        let toggle_tip = {
-            let base = if folded {
-                ux.home_sidebar_expand
-            } else {
-                ux.home_sidebar_collapse
-            };
-            match self.keymap.label("sidebar.toggle") {
-                Some(shortcut) => SharedString::from(format!("{base} ({shortcut})")),
-                None => SharedString::from(base),
-            }
-        };
-        let toggle = components::icon_only_button(Icon::Sidebar, metrics)
-            .id("home.sidebar.toggle")
-            .debug_selector(|| "home.sidebar.toggle".to_owned())
-            .tooltip(components::tooltip(toggle_tip))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.toggle_home_sidebar(cx);
-            }));
         let focused = self.hosts_search.read(cx).focus_handle().is_focused(window);
         let empty = self.hosts.search().is_empty();
         let search = div()
@@ -2650,7 +2623,6 @@ impl ShelluneView {
             .py(metrics.space(spacing::TIGHT))
             .debug_selector(|| "hosts.toolbar".to_owned())
             .flex_wrap()
-            .child(toggle)
             .child(search)
             .child(
                 div()

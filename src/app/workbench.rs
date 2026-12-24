@@ -286,6 +286,20 @@ pub enum RightDockLayout {
     NarrowFull,
 }
 
+/// User-selected layout preference when 2 tools are open in the right dock (R2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RightDockModePreference {
+    /// Automatically choose SideBySide, Stacked, or SingleTabbed from viewport bounds.
+    #[default]
+    Auto,
+    /// Prefer two columns side-by-side when viewport width permits.
+    SideBySide,
+    /// Prefer two panels stacked vertically when viewport width and height permit.
+    Stacked,
+    /// Prefer one tabbed column beside the terminal to maximize terminal width.
+    SingleTabbed,
+}
+
 /// Concurrent multi-panel right dock state (R3).
 ///
 /// Lifts the hard SFTP vs AI/Notes/Monitor exclusion and holds up to 2 open tools
@@ -302,6 +316,8 @@ pub struct RightDockState {
     pub secondary_width: f32,
     /// Height ratio of the top slot in `Stacked` mode (`0.25..=0.75`).
     pub stacked_ratio: f32,
+    /// Optional user layout preference when 2 tools are open.
+    pub preferred_layout: RightDockModePreference,
     /// Temporarily hides the full-width dock overlay on narrow (`< 760px`) windows so the
     /// user can return to the terminal without closing or losing the open dock slots (R3).
     pub narrow_hidden: bool,
@@ -321,7 +337,7 @@ impl RightDockState {
     pub const STACKED_MIN: f32 = 920.0;
     /// Minimum viewport height (before scaling) to stack 2 right-dock panels vertically
     /// without cramping either panel's header, content, or composer.
-    pub const STACKED_MIN_HEIGHT: f32 = 820.0;
+    pub const STACKED_MIN_HEIGHT: f32 = 680.0;
     /// Minimum available width (before scaling) to dock a single right panel beside the terminal.
     pub const SINGLE_DOCK_MIN: f32 = 760.0;
     /// Minimum horizontal room kept for the terminal pane in docked layouts (before scaling).
@@ -347,6 +363,7 @@ impl RightDockState {
             primary_width: Self::DEFAULT_PRIMARY_WIDTH,
             secondary_width: Self::DEFAULT_SECONDARY_WIDTH,
             stacked_ratio: 0.5,
+            preferred_layout: RightDockModePreference::Auto,
             narrow_hidden: false,
         }
     }
@@ -380,25 +397,89 @@ impl RightDockState {
     /// Opens `tool` in the right dock without closing an existing compatible tool (up to 2 slots).
     ///
     /// If `tool` is already open, makes it the active tool. If 2 different tools are already
-    /// open, replaces the non-active slot so the most recently used partner stays visible.
-    pub fn open(&mut self, tool: DockTool) {
+    /// open, replaces the non-active slot so the most recently used partner stays visible,
+    /// returning the replaced tool so callers can notify the user.
+    pub fn open(&mut self, tool: DockTool) -> Option<DockTool> {
         self.narrow_hidden = false;
         if self.slots.contains(&tool) {
             self.active = Some(tool);
-            return;
+            return None;
         }
-        if self.slots.len() < 2 {
+        let replaced = if self.slots.len() < 2 {
             self.slots.push(tool);
+            None
         } else if let Some(active) = self.active() {
-            if let Some(replace_idx) = self.slots.iter().position(|existing| *existing != active) {
-                self.slots[replace_idx] = tool;
-            } else {
-                self.slots[1] = tool;
-            }
+            let replace_idx = self
+                .slots
+                .iter()
+                .position(|existing| *existing != active)
+                .unwrap_or(1);
+            let old = self.slots[replace_idx];
+            self.slots[replace_idx] = tool;
+            Some(old)
         } else {
+            let old = self.slots[1];
             self.slots[1] = tool;
-        }
+            Some(old)
+        };
         self.active = Some(tool);
+        replaced
+    }
+
+    /// Whether the current viewport supports cycling between at least 2 multi-tool dock layouts.
+    #[must_use]
+    pub fn can_toggle_layout(
+        &self,
+        available_w: Pixels,
+        available_h: Pixels,
+        metrics: Metrics,
+    ) -> bool {
+        if self.slots.len() < 2 {
+            return false;
+        }
+        let wide_min = metrics.scale(Self::WIDE_SIDE_BY_SIDE_MIN);
+        let stacked_min = metrics.scale(Self::STACKED_MIN);
+        let stacked_min_h = metrics.scale(Self::STACKED_MIN_HEIGHT);
+        available_w >= wide_min || (available_w >= stacked_min && available_h >= stacked_min_h)
+    }
+
+    /// Cycles the multi-tool right-dock arrangement through the modes supported at the
+    /// current viewport size (`SideBySide` -> `Stacked` -> `SingleTabbed` -> `SideBySide`,
+    /// omitting modes the viewport cannot fit).
+    pub fn cycle_layout(
+        &mut self,
+        available_w: Pixels,
+        available_h: Pixels,
+        metrics: Metrics,
+    ) -> RightDockLayout {
+        let wide_min = metrics.scale(Self::WIDE_SIDE_BY_SIDE_MIN);
+        let stacked_min = metrics.scale(Self::STACKED_MIN);
+        let stacked_min_h = metrics.scale(Self::STACKED_MIN_HEIGHT);
+        let can_side = available_w >= wide_min;
+        let can_stacked = available_w >= stacked_min && available_h >= stacked_min_h;
+        let current = self.layout_for_size(available_w, available_h, metrics, false, true);
+        let next = match current {
+            RightDockLayout::SideBySide => {
+                if can_stacked {
+                    RightDockModePreference::Stacked
+                } else {
+                    RightDockModePreference::SingleTabbed
+                }
+            }
+            RightDockLayout::Stacked => RightDockModePreference::SingleTabbed,
+            RightDockLayout::SingleTabbed => {
+                if can_side {
+                    RightDockModePreference::SideBySide
+                } else if can_stacked {
+                    RightDockModePreference::Stacked
+                } else {
+                    RightDockModePreference::SingleTabbed
+                }
+            }
+            RightDockLayout::Hidden | RightDockLayout::NarrowFull => RightDockModePreference::Auto,
+        };
+        self.preferred_layout = next;
+        self.layout_for_size(available_w, available_h, metrics, false, true)
     }
 
     /// Replaces `from` with `to` in-place (used when switching between AI and Notes inside
@@ -507,14 +588,29 @@ impl RightDockState {
             let single_min = metrics.scale(Self::SINGLE_DOCK_MIN);
 
             if self.slots.len() >= 2 {
-                if available_w >= wide_min {
-                    RightDockLayout::SideBySide
-                } else if available_w >= stacked_min && available_h >= stacked_min_h {
-                    RightDockLayout::Stacked
-                } else if available_w >= single_min {
-                    RightDockLayout::SingleTabbed
-                } else {
+                let can_side = available_w >= wide_min;
+                let can_stacked = available_w >= stacked_min && available_h >= stacked_min_h;
+                if available_w < single_min {
                     RightDockLayout::NarrowFull
+                } else {
+                    match self.preferred_layout {
+                        RightDockModePreference::SingleTabbed => RightDockLayout::SingleTabbed,
+                        RightDockModePreference::Stacked if can_stacked => RightDockLayout::Stacked,
+                        RightDockModePreference::SideBySide if can_side => {
+                            RightDockLayout::SideBySide
+                        }
+                        RightDockModePreference::Auto
+                        | RightDockModePreference::SideBySide
+                        | RightDockModePreference::Stacked => {
+                            if can_side {
+                                RightDockLayout::SideBySide
+                            } else if can_stacked {
+                                RightDockLayout::Stacked
+                            } else {
+                                RightDockLayout::SingleTabbed
+                            }
+                        }
+                    }
                 }
             } else if available_w >= single_min {
                 RightDockLayout::SingleTabbed
@@ -857,26 +953,40 @@ mod tests {
         );
 
         // Opening Files and AI together keeps both open (exclusion lifted).
-        dock.open(DockTool::Files);
-        dock.open(DockTool::Ai);
+        assert_eq!(dock.open(DockTool::Files), None);
+        assert_eq!(dock.open(DockTool::Ai), None);
         assert_eq!(dock.slots(), &[DockTool::Files, DockTool::Ai]);
         assert_eq!(dock.active(), Some(DockTool::Ai));
 
-        // Wide screen -> SideBySide (both visible).
+        // Wide screen -> SideBySide (both visible), with explicit layout cycling.
         let wide = dock.layout_for(px(1920.0), metrics, false, true);
         assert_eq!(wide, RightDockLayout::SideBySide);
         assert!(dock.is_visible(DockTool::Files, wide));
         assert!(dock.is_visible(DockTool::Ai, wide));
+        assert!(dock.can_toggle_layout(px(1920.0), px(900.0), metrics));
+        assert_eq!(
+            dock.cycle_layout(px(1920.0), px(900.0), metrics),
+            RightDockLayout::Stacked
+        );
+        assert_eq!(
+            dock.cycle_layout(px(1920.0), px(900.0), metrics),
+            RightDockLayout::SingleTabbed
+        );
+        assert_eq!(
+            dock.cycle_layout(px(1920.0), px(900.0), metrics),
+            RightDockLayout::SideBySide
+        );
+        dock.preferred_layout = RightDockModePreference::Auto;
 
-        // Medium-wide & tall -> Stacked (both visible vertically).
-        let stacked = dock.layout_for_size(px(1020.0), px(860.0), metrics, false, true);
+        // Medium-wide & laptop height (>= 680px) -> Stacked (both visible vertically).
+        let stacked = dock.layout_for_size(px(1020.0), px(720.0), metrics, false, true);
         assert_eq!(stacked, RightDockLayout::Stacked);
         assert!(dock.is_visible(DockTool::Files, stacked));
         assert!(dock.is_visible(DockTool::Ai, stacked));
 
-        // Medium-wide but short (e.g. 1080p@150% DPI = 1122x726) -> SingleTabbed so
-        // neither stacked panel gets vertically crushed or clips its bottom controls.
-        let short_medium = dock.layout_for_size(px(1122.0), px(726.0), metrics, false, true);
+        // Medium-wide but very short (< 680px) -> SingleTabbed so neither stacked panel
+        // gets vertically crushed or clips its bottom controls.
+        let short_medium = dock.layout_for_size(px(1122.0), px(640.0), metrics, false, true);
         assert_eq!(short_medium, RightDockLayout::SingleTabbed);
         assert!(dock.is_visible(DockTool::Ai, short_medium));
         assert!(dock.contains(DockTool::Files));
@@ -911,8 +1021,9 @@ mod tests {
             RightDockLayout::NarrowFull
         );
 
-        // Opening a 3rd tool replaces the inactive slot while keeping active partner.
-        dock.open(DockTool::Monitor);
+        // Opening a 3rd tool replaces the inactive slot while keeping active partner
+        // and reports the replaced tool for user feedback.
+        assert_eq!(dock.open(DockTool::Monitor), Some(DockTool::Files));
         assert_eq!(dock.slots().len(), 2);
         assert!(dock.contains(DockTool::Ai));
         assert!(dock.contains(DockTool::Monitor));

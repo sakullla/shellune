@@ -155,8 +155,11 @@ fn assert_hosts_page_fits(view: &Entity<ShelluneView>, cx: &mut VisualTestContex
         }
     }
     assert_apart(cx, &rail_items, &format!("{what}: rail"));
+    assert!(
+        cx.debug_bounds("home.sidebar.toggle").is_none(),
+        "{what}: duplicate home.sidebar.toggle is removed in favor of workbench.sidebar.collapse"
+    );
     let toolbar_items = [
-        "home.sidebar.toggle",
         "hosts.search",
         "hosts.layout",
         "hosts.filter",
@@ -176,6 +179,11 @@ fn assert_hosts_page_fits(view: &Entity<ShelluneView>, cx: &mut VisualTestContex
         } else {
             "home.sidebar"
         },
+    );
+    assert_inside_horizontally(
+        bounds_of(cx, "workbench.sidebar.collapse"),
+        sidebar,
+        &format!("{what}: workbench.sidebar.collapse inside unified sidebar"),
     );
     // R2: single unified left sidebar (nav.rail is hosted inside the unified sidebar,
     // eliminating double-sidebar stacking beside home.card).
@@ -1248,7 +1256,7 @@ async fn proxy_commands_with_the_same_endpoint_have_separate_log_histories(
     );
     assert_eq!(tip(cx, "forwards.host.endpoint"), targets[1]);
     assert!(cx.debug_bounds("forwards.preview.route").is_some());
-    click(cx, "forwards.dialog.close");
+    click(cx, "drawer.close");
     cx.update(|_, app| {
         view.update(app, |view, cx| {
             for (host, target) in hosts.iter().zip(&targets) {

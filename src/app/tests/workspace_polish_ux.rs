@@ -438,9 +438,23 @@ async fn r3_concurrent_right_dock_degrades_responsively_and_preserves_state(
         "AI draft survives SideBySide -> Stacked degradation"
     );
 
-    // 2b. Medium-wide but short (1122x726, e.g. 1080p@150% DPI): degrades to SingleTabbed
-    // instead of vertically crushing both panels and clipping the AI composer.
+    // 2b. Laptop height (1122x726 >= 680px STACKED_MIN_HEIGHT): stays Stacked with both
+    // panels cleanly visible and AI composer unclipped; shorter (1122x640 < 680px) degrades
+    // to SingleTabbed instead of vertically crushing both panels.
     cx.simulate_resize(size(px(1122.0), px(726.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::Stacked
+    );
+    let ai_panel_laptop = bounds_of(cx, "ai.side_panel");
+    let ai_send_laptop = bounds_of(cx, "ai.send");
+    assert!(
+        ai_send_laptop.bottom() <= ai_panel_laptop.bottom() + px(0.5),
+        "AI send button stays completely visible at 1122x726 Stacked: send={ai_send_laptop:?} panel={ai_panel_laptop:?}"
+    );
+    cx.simulate_resize(size(px(1122.0), px(640.0)));
     cx.run_until_parked();
     redraw(cx);
     assert_eq!(
@@ -451,7 +465,7 @@ async fn r3_concurrent_right_dock_degrades_responsively_and_preserves_state(
     let ai_send_short = bounds_of(cx, "ai.send");
     assert!(
         ai_send_short.bottom() <= ai_panel_short.bottom() + px(0.5),
-        "AI send button stays completely visible at 1122x726: send={ai_send_short:?} panel={ai_panel_short:?}"
+        "AI send button stays completely visible at 1122x640 SingleTabbed: send={ai_send_short:?} panel={ai_panel_short:?}"
     );
 
     // 3. Narrow-dock (820x640): degrades to SingleTabbed with compact tool switcher.
@@ -1990,4 +2004,332 @@ async fn quick_host_rows_never_overlap_and_bottom_bar_keeps_tools_in_more_menu(
     click(cx, "session.more.display");
     redraw(cx);
     assert!(cx.debug_bounds("session.more.bottom_drawer").is_some());
+}
+
+/// T2 / R2 end-to-end verification:
+/// 1. Non-teleporting bottom-left Settings + single Collapse toggle across Expanded & Rail modes,
+///    removal of duplicate `home.sidebar.toggle`, Rail divider, and aligned `home.local` menu.
+/// 2. Non-blocking `Destination::Batch` & `Destination::Logs` (zero modal scrim) and
+///    workspace-level Bottom Drawer consistency across Home, Settings, and Terminal.
+/// 3. Explicit `workbench.drawer.toggle` on terminal bottom bar with active count badge.
+/// 4. Single-header `RightDockLayout::SingleTabbed`, always-present `right_dock.back_to_terminal`
+///    in `NarrowFull` for 1 and 2 open tools, explicit `right_dock.layout.toggle` cycling,
+///    and informative replacement toast when a 3rd tool replaces an inactive slot.
+/// 5. Topbar hides `tabs.list.open` when <= 1 tab exists and preserves active transfer badge
+///    in `NoticeForm::Folded`.
+#[gpui::test]
+async fn t2_r2_navigation_stability_nonblocking_workbench_right_dock_and_topbar(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::workbench::{BottomDrawerTab, RightDockLayout, WorkbenchLeftMode};
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(size(px(1280.0), px(720.0)));
+    cx.run_until_parked();
+    redraw(cx);
+
+    // 1. Expanded Home: Settings + Collapse sit at bottom-left, no duplicate home.sidebar.toggle.
+    assert!(
+        cx.debug_bounds("home.sidebar.toggle").is_none(),
+        "duplicate home.sidebar.toggle must be removed"
+    );
+    let expanded_settings = bounds_of(cx, "nav.settings");
+    let expanded_collapse = bounds_of(cx, "workbench.sidebar.collapse");
+    assert!(
+        expanded_settings.origin.y > px(500.0) && expanded_settings.origin.x < px(240.0),
+        "Expanded nav.settings stays anchored at bottom-left: {expanded_settings:?}"
+    );
+    assert!(
+        expanded_collapse.origin.y > px(500.0) && expanded_collapse.origin.x < px(240.0),
+        "Expanded workbench.sidebar.collapse stays anchored at bottom-left: {expanded_collapse:?}"
+    );
+
+    // Switch to Rail mode via the single collapse button.
+    click(cx, "workbench.sidebar.collapse");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Rail
+    );
+    let rail_settings = bounds_of(cx, "nav.settings");
+    let rail_collapse = bounds_of(cx, "workbench.sidebar.collapse");
+    assert!(
+        rail_settings.origin.y > px(500.0) && rail_settings.origin.x < px(60.0),
+        "Rail nav.settings stays anchored at bottom-left: {rail_settings:?}"
+    );
+    assert!(
+        rail_collapse.origin.y > px(500.0) && rail_collapse.origin.x < px(60.0),
+        "Rail expand toggle stays anchored at bottom-left: {rail_collapse:?}"
+    );
+    assert!(
+        cx.debug_bounds("nav.rail.home_divider").is_some(),
+        "Rail mode separates global workspaces from Home sub-items with a divider"
+    );
+
+    // Rail `home.local` aligns with Expanded mode by opening the shell menu instead of launching directly.
+    let tabs_before_local =
+        cx.update(|_window, app| view.read(app).workspace().layout().tabs().len());
+    click(cx, "home.local");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("shell.custom").is_some(),
+        "Rail home.local opens the shell picker menu matching Expanded mode"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().layout().tabs().len()),
+        tabs_before_local,
+        "opening the shell menu must not silently launch shell 0"
+    );
+    // Dismiss shell menu and expand sidebar back.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    click(cx, "workbench.sidebar.collapse");
+    redraw(cx);
+
+    // 2. Non-blocking Destination::Batch and Destination::Logs (no modal.scrim).
+    click(cx, "topbar.batch");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Batch
+    );
+    assert!(
+        cx.debug_bounds("modal.scrim").is_none(),
+        "Destination::Batch must be non-blocking without modal.scrim"
+    );
+    assert!(cx.debug_bounds("batch.library").is_some());
+
+    click(cx, "nav.logs");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Logs
+    );
+    assert!(
+        cx.debug_bounds("modal.scrim").is_none(),
+        "Destination::Logs must be non-blocking without modal.scrim"
+    );
+    assert!(cx.debug_bounds("logs.browser").is_some());
+
+    // 3. Workspace-level Bottom Drawer opens consistently from Home & Settings without modals.
+    click(cx, "nav.hosts");
+    redraw(cx);
+    go(cx, GoToForwards);
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("bottom_drawer").is_some() && cx.debug_bounds("modal.scrim").is_none(),
+        "Forwards from Home opens in the non-blocking workspace Bottom Drawer"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::Forwards)
+    );
+    click(cx, "nav.settings");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("bottom_drawer").is_some(),
+        "Bottom Drawer stays mounted seamlessly across Home -> Settings"
+    );
+    go(cx, GoToTransfers);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::Transfers)
+    );
+    click(cx, "drawer.close");
+    redraw(cx);
+    click(cx, "nav.hosts");
+    redraw(cx);
+
+    // 4. Open 1 remote session -> verify tabs.list.open hidden when <= 1 tab, and
+    //    workbench.drawer.toggle present with active transfer count badge.
+    let first = live_remote(cx, &view);
+    let files = FileAnswers::accepting();
+    let transfers = TransferAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(first, "web", "deploy@10.0.0.5:22", Box::new(files), cx);
+            view.attach_transfers_for_test(first, Box::new(transfers.clone()), cx);
+        });
+    });
+    show_remote_terminal(cx, &view, first);
+    redraw(cx);
+
+    assert!(
+        !cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()),
+        "tabs.list.open must be hidden when only 1 tab is open"
+    );
+    assert!(
+        cx.debug_bounds("workbench.drawer.toggle").is_some(),
+        "terminal bottom bar displays explicit workbench.drawer.toggle"
+    );
+    assert!(
+        cx.debug_bounds("workbench.drawer.toggle.badge").is_none(),
+        "badge stays hidden while no transfers/forwards are active"
+    );
+
+    // Start an active upload -> badge appears on workbench.drawer.toggle AND topbar transfer pill.
+    let tid = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let tid = view
+                .transfers_mut_for_test()
+                .upload_over(
+                    first,
+                    "/tmp/t2-test.bin",
+                    Some("/srv/out"),
+                    shellune_core::TransferProtocol::Sftp,
+                    false,
+                )
+                .expect("transfer started");
+            view.sync_transfer_section_for_test(cx);
+            tid
+        })
+    });
+    transfers.push(shellune_core::TransferEvent::progress(
+        tid,
+        256_000,
+        Some(1_024_000),
+    ));
+    pump_files(cx, &view);
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("workbench.drawer.toggle.badge").is_some(),
+        "active transfer surfaces count badge on workbench.drawer.toggle"
+    );
+
+    // Click workbench.drawer.toggle to open and close bottom drawer.
+    click(cx, "workbench.drawer.toggle");
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+    click(cx, "workbench.drawer.toggle");
+    redraw(cx);
+    assert!(!cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+
+    // In compact/folded topbar mode (NoticeForm::Folded), active transfer badge stays visible.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(Zoom::Comfortable, cx);
+        });
+    });
+    cx.simulate_resize(compact_header_window());
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).header_compact_for_test()));
+    assert!(
+        cx.debug_bounds("topbar.transfers").is_some()
+            && cx.debug_bounds("topbar.transfers.folded").is_some(),
+        "NoticeForm::Folded preserves active transfer indicator as a folded badge"
+    );
+    assert_fits_inside(
+        bounds_of(cx, "topbar.transfers"),
+        compact_header_window(),
+        "folded topbar.transfers",
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(Zoom::Regular, cx);
+        });
+    });
+
+    // 5. Right Dock: SingleTabbed single integrated header, layout toggle cycling,
+    //    3rd-tool replacement feedback, and NarrowFull back button for both 1 and 2 tools.
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    click(cx, "session.files");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SideBySide
+    );
+    assert!(
+        cx.debug_bounds("right_dock.layout.toggle").is_some(),
+        "explicit dock layout toggle appears when 2 tools are open"
+    );
+    click(cx, "right_dock.layout.toggle");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::Stacked
+    );
+    click(cx, "right_dock.layout.toggle");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SingleTabbed
+    );
+    // Integrated single header: right_dock.tabs sits INSIDE side_panel.header (no double header).
+    let tabs_bounds = bounds_of(cx, "right_dock.tabs");
+    let header_bounds = bounds_of(cx, "side_panel.header");
+    assert_stays_inside_box(
+        tabs_bounds,
+        header_bounds,
+        "SingleTabbed integrates right_dock.tabs directly inside side_panel.header",
+    );
+
+    // NarrowFull with 2 open tools renders right_dock.back_to_terminal.
+    cx.simulate_resize(size(px(700.0), px(540.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::NarrowFull
+    );
+    assert!(
+        cx.debug_bounds("right_dock.back_to_terminal").is_some(),
+        "NarrowFull with 2 open tools renders right_dock.back_to_terminal"
+    );
+
+    // Close AI via its header close button so only 1 tool (Files) remains open in NarrowFull
+    // -> right_dock.back_to_terminal STILL renders!
+    click(cx, "ai.side.close");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_slots_for_test().len()),
+        1
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::NarrowFull
+    );
+    assert!(
+        cx.debug_bounds("right_dock.back_to_terminal").is_some(),
+        "NarrowFull with 1 open tool (Files) also renders right_dock.back_to_terminal"
+    );
+
+    // Also test 3rd-tool replacement feedback at wide width: open AI alongside Files, then
+    // open Monitor -> Monitor replaces inactive slot with an informative toast!
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    redraw(cx);
+    click(cx, "session.monitor");
+    redraw(cx);
+    let toasts = cx.update(|_window, app| view.read(app).toast_titles());
+    assert!(
+        toasts
+            .iter()
+            .any(|title| title.contains("replaced") || title.contains("替换")),
+        "opening a 3rd right-dock tool emits an informative replacement toast: {toasts:?}"
+    );
+
+    // Opening a 2nd tab makes tabs.list.open appear.
+    cx.simulate_resize(size(px(1280.0), px(720.0)));
+    cx.run_until_parked();
+    let _second = live_remote_second(cx, &view, first);
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()),
+        "tabs.list.open appears once more than 1 tab is open"
+    );
 }

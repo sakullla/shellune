@@ -43,11 +43,6 @@ enum EditorAction {
     Start,
 }
 
-/// Width of the batch dialog before the minimum window narrows it.
-///
-/// Wide enough for a host row with its steps on one line and an output pane beside the
-/// list; the dialog falls back to the viewport minus its margin at 720 pixels.
-const BATCH_DIALOG_WIDTH: f32 = 1040.0;
 const TWO_COLUMN_MIN_WIDTH: f32 = 900.0;
 const INLINE_TABS_MIN_WIDTH: f32 = 700.0;
 const SIDEBAR_WIDTH: f32 = 352.0;
@@ -247,7 +242,7 @@ impl ShelluneView {
 
     pub(super) fn open_batch_preview(&mut self, cx: &mut Context<Self>) {
         self.prepare_targets(false, cx);
-        cx.notify();
+        self.enter_batch_destination(cx);
     }
 
     pub(super) fn select_batch_scope(&mut self, scope: SelectionScope, cx: &mut Context<Self>) {
@@ -565,18 +560,59 @@ impl ShelluneView {
         self.batch.attach_store(store);
     }
 
+    /// Switches the workspace to the first-class non-blocking `Destination::Batch` view,
+    /// remembering the previous destination so closing/backgrounding returns cleanly (R2).
+    pub(super) fn enter_batch_destination(&mut self, cx: &mut Context<Self>) {
+        let current = self.workspace.destination();
+        if current != crate::app::nav::Destination::Batch {
+            self.batch_return_destination = Some(current);
+            self.open_fullscreen_destination(crate::app::nav::Destination::Batch, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Leaves `Destination::Batch` back to the saved return destination without stopping
+    /// any active background run (R2).
+    pub(super) fn leave_batch_destination_state(&mut self) -> bool {
+        if self.workspace.destination() == crate::app::nav::Destination::Batch {
+            let back = self
+                .batch_return_destination
+                .take()
+                .filter(|dest| *dest != crate::app::nav::Destination::Batch)
+                .unwrap_or_else(|| {
+                    if self.workspace.layout().tabs().is_empty() {
+                        crate::app::nav::Destination::Hosts
+                    } else {
+                        crate::app::nav::Destination::LocalShells
+                    }
+                });
+            self.workspace.select(back);
+            return true;
+        }
+        false
+    }
+
+    /// Leaves `Destination::Batch` back to the saved return destination and updates
+    /// surface-dependent polling (R2).
+    pub(super) fn leave_batch_destination(&mut self, cx: &mut Context<Self>) {
+        if self.leave_batch_destination_state() {
+            self.monitor_follow_surface(cx);
+        }
+    }
+
     /// Opens the saved definitions.
     pub(super) fn open_batch_library(&mut self, cx: &mut Context<Self>) {
         self.attach_batch_store();
         self.batch.show_library();
-        cx.notify();
+        self.enter_batch_destination(cx);
     }
 
     /// Opens the stored runs of the past.
     pub(super) fn open_batch_history(&mut self, cx: &mut Context<Self>) {
         self.attach_batch_store();
         self.batch.show_history();
-        cx.notify();
+        self.enter_batch_destination(cx);
     }
 
     /// Switches the task centre to one of its four surfaces.
@@ -600,13 +636,20 @@ impl ShelluneView {
                 return;
             }
             BatchCenterView::ActiveRun => {
-                self.batch.show_active_run();
+                if self.batch.show_active_run() {
+                    self.enter_batch_destination(cx);
+                    return;
+                }
             }
             BatchCenterView::Editor => {
-                self.batch.show_editor();
+                if self.batch.show_editor() {
+                    self.enter_batch_destination(cx);
+                    return;
+                }
             }
             BatchCenterView::Closed => {
                 self.batch.hide();
+                self.leave_batch_destination(cx);
             }
         }
         cx.notify();
@@ -647,6 +690,7 @@ impl ShelluneView {
         if self.batch.close() || self.batch.hide() {
             self.restore_focus_pending = true;
         }
+        self.leave_batch_destination(cx);
         cx.notify();
     }
 
@@ -654,6 +698,7 @@ impl ShelluneView {
     pub(super) fn background_batch(&mut self, cx: &mut Context<Self>) {
         if self.batch.hide() {
             self.restore_focus_pending = true;
+            self.leave_batch_destination(cx);
             let ux = copy::ux();
             self.toast(
                 Tone::Accent,
@@ -960,6 +1005,9 @@ impl ShelluneView {
         if self.batch.template_browser.is_some() {
             return self.template_key(event, window, cx);
         }
+        if self.workspace.destination() != crate::app::nav::Destination::Batch {
+            return false;
+        }
         if (self.batch.view() == BatchCenterView::Editor
             || (self.batch.view() == BatchCenterView::ActiveRun && self.batch.review.is_some()))
             && self.editor_key(event, window, cx)
@@ -1176,7 +1224,7 @@ impl ShelluneView {
         let mut controls = Vec::new();
         let back = cx.listener(|this, _event: &gpui::ClickEvent, _window, cx| {
             if this.batch.show_active_run() {
-                cx.notify();
+                this.enter_batch_destination(cx);
             }
         });
         match form {
@@ -1230,19 +1278,77 @@ impl ShelluneView {
     // The dialog
     // -----------------------------------------------------------------------
 
-    /// The batch dialog, when one is open.
+    /// Modal overlays owned by the task centre (only the short template picker dialog;
+    /// the Batch workspace itself renders non-blocking inside `Destination::Batch`, R2).
     pub(super) fn batch_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        self.batch
+            .template_browser
+            .as_ref()
+            .map(|browser| self.template_dialog(browser, window, cx))
+    }
+
+    /// Renders the non-blocking Batch workspace (`Destination::Batch`) inside the
+    /// workspace inset sheet (R2).
+    pub(super) fn batch_workspace_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         use crate::app::batch::BatchCenterView;
-        if let Some(browser) = &self.batch.template_browser {
-            return Some(self.template_dialog(browser, window, cx));
-        }
-        match self.batch.view() {
-            BatchCenterView::Closed => None,
-            BatchCenterView::Editor => Some(self.batch_preview_dialog(window, cx)),
-            BatchCenterView::ActiveRun => Some(self.batch_run_dialog(window, cx)),
-            BatchCenterView::Library => Some(self.batch_library_dialog(window, cx)),
-            BatchCenterView::History => Some(self.batch_history_dialog(window, cx)),
-        }
+        let surface = match self.batch.view() {
+            BatchCenterView::Editor => self.batch_preview_dialog(window, cx),
+            BatchCenterView::ActiveRun => self.batch_run_dialog(window, cx),
+            BatchCenterView::History => self.batch_history_dialog(window, cx),
+            BatchCenterView::Library | BatchCenterView::Closed => {
+                self.batch_library_dialog(window, cx)
+            }
+        };
+        super::workspace_inset_sheet(surface, true, Some("batch.workspace.sheet"), self.metrics())
+    }
+
+    /// Non-blocking workspace card for Batch surfaces preserving all header/body/footer
+    /// layout and debug selectors without dimming the rest of the window (R2).
+    pub(super) fn batch_workspace_card(
+        &self,
+        selector: &'static str,
+        content: ModalContent,
+        scroll: Option<gpui::ScrollHandle>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let body_selector = format!("{selector}.body");
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(SharedString::from(body_selector.clone()))
+                    .debug_selector(move || body_selector.clone())
+                    .when_some(scroll, |el, handle| el.track_scroll(&handle))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(metrics.space(spacing::BASE))
+                    .pb(metrics.space(spacing::SNUG))
+                    .children(content.subtitle)
+                    .child(content.body),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(theme::swatch(palette::SURFACE))
+            .debug_selector(move || selector.to_owned())
+            .child(content.header)
+            .child(body)
+            .children(content.footer.map(|footer| footer.flex_none().w_full()))
     }
 
     /// The switch between the four surfaces, drawn at the top of each of them.
@@ -1504,16 +1610,15 @@ impl ShelluneView {
                 ),
             metrics,
         );
-        self.modal(
-            window,
+        self.batch_workspace_card(
             "batch.library",
-            BATCH_DIALOG_WIDTH,
             ModalContent {
                 header,
                 subtitle,
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
+            None,
         )
     }
 
@@ -1734,16 +1839,15 @@ impl ShelluneView {
                 ),
             metrics,
         );
-        self.modal(
-            window,
+        self.batch_workspace_card(
             "batch.history",
-            BATCH_DIALOG_WIDTH,
             ModalContent {
                 header,
                 subtitle,
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
+            None,
         )
     }
 
@@ -2763,20 +2867,15 @@ impl ShelluneView {
                 ),
             metrics,
         );
-        self.modal_with(
-            window,
+        self.batch_workspace_card(
             "batch.dialog",
-            BATCH_DIALOG_WIDTH,
             ModalContent {
                 header,
                 subtitle,
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
-            components::ModalBehaviour {
-                scroll: Some(self.batch_editor_scroll.clone()),
-                ..Default::default()
-            },
+            Some(self.batch_editor_scroll.clone()),
         )
     }
 
@@ -3151,16 +3250,15 @@ impl ShelluneView {
             self.batch_run_controls(page, cx),
             metrics,
         );
-        self.modal(
-            window,
+        self.batch_workspace_card(
             "batch.run",
-            BATCH_DIALOG_WIDTH,
             ModalContent {
                 header,
                 subtitle,
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
+            None,
         )
     }
 

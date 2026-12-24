@@ -1416,19 +1416,6 @@ impl ShelluneView {
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let strings = self.security_strings();
-        let ux = copy::ux();
-        let folded = self.home_sidebar_folded();
-        let toggle = components::icon_only_button(Icon::Sidebar, metrics)
-            .id("home.sidebar.toggle")
-            .debug_selector(|| "home.sidebar.toggle".to_owned())
-            .tooltip(components::tooltip(if folded {
-                ux.home_sidebar_expand
-            } else {
-                ux.home_sidebar_collapse
-            }))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.toggle_home_sidebar(cx);
-            }));
 
         let count_or_state = if self.security.lock.locked {
             components::chip(strings.vault_locked_badge, Tone::Warning, metrics)
@@ -1492,7 +1479,6 @@ impl ShelluneView {
         let toolbar = components::toolbar_row(metrics)
             .debug_selector(|| "security.toolbar".to_owned())
             .flex_wrap()
-            .child(toggle)
             .child(
                 div()
                     .flex()

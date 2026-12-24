@@ -842,7 +842,9 @@ pub fn page_action(destination: Destination) -> Option<&'static ActionSpec> {
         Destination::Sessions
         | Destination::Transfers
         | Destination::Forwards
-        | Destination::Monitor => return None,
+        | Destination::Monitor
+        | Destination::Batch
+        | Destination::Logs => return None,
     };
     action(id)
 }

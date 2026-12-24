@@ -2121,6 +2121,10 @@ pub struct ShelluneView {
     /// On-demand terminal output browser. Closed by default on every page.
     block_draft: Option<block_draft::BlockDraft>,
     log_browser: Option<session_logs::LogBrowser>,
+    /// Destination to return to when closing the non-blocking Batch workspace (R2).
+    batch_return_destination: Option<Destination>,
+    /// Destination to return to when closing the non-blocking Session Logs workspace (R2).
+    logs_return_destination: Option<Destination>,
     /// Whether the operating system asks for reduced motion, as last read. Combined with
     /// the user's preference on every draw; re-read when the window comes back to the
     /// front, which is when a setting changed elsewhere can have changed.
@@ -4921,6 +4925,8 @@ impl ShelluneView {
             skip_workspace_restore: false,
             block_draft: None,
             log_browser: None,
+            batch_return_destination: None,
+            logs_return_destination: None,
             system_reduces_motion: false,
             layout_persist: false,
             layout_error: None,
@@ -6371,7 +6377,7 @@ impl ShelluneView {
             || self.snippet_fill_open()
             || self.command_history_modal_blocking()
             || self.custom_highlights_modal.is_some()
-            || self.batch.view().is_open()
+            || self.batch.template_browser.is_some()
             || self.custom_shell_open
             || self.tab_rename.is_some()
             || self.tab_list_open
@@ -12565,11 +12571,36 @@ impl ShelluneView {
         }
         if matches!(
             destination,
-            Destination::Ai | Destination::Notes | Destination::Monitor
+            Destination::Ai
+                | Destination::Notes
+                | Destination::Monitor
+                | Destination::Batch
+                | Destination::Logs
         ) {
             self.tool = None;
             self.remember_tool_focus_pending = false;
             self.drop_ai_pickers();
+        }
+        let leaving_batch =
+            self.workspace.destination() == Destination::Batch && destination != Destination::Batch;
+        if leaving_batch
+            && self.batch.view() == crate::app::batch::BatchCenterView::ActiveRun
+            && self.batch.is_watching()
+        {
+            let _ = self.batch.hide();
+        }
+        if destination == Destination::Batch {
+            if self.workspace.destination() != Destination::Batch {
+                self.batch_return_destination = Some(self.workspace.destination());
+            }
+            self.attach_batch_store();
+            if !self.batch.view().is_open() && !self.batch.show_active_run() {
+                self.batch.show_library();
+            }
+        }
+        if destination == Destination::Logs && self.log_browser.is_none() {
+            self.open_session_logs(None, cx);
+            return;
         }
         self.workspace.select(destination);
         self.stop_inactive_line_senders(cx);
@@ -12657,6 +12688,14 @@ impl ShelluneView {
         }
         if self.key_capture.is_some() {
             self.keys_capture_cancel(cx);
+        }
+        let leaving_batch =
+            self.workspace.destination() == Destination::Batch && destination != Destination::Batch;
+        if leaving_batch
+            && self.batch.view() == crate::app::batch::BatchCenterView::ActiveRun
+            && self.batch.is_watching()
+        {
+            let _ = self.batch.hide();
         }
         self.workspace.select(destination);
         self.stop_inactive_line_senders(cx);
@@ -21127,7 +21166,9 @@ impl ShelluneView {
             | Destination::Settings
             | Destination::Ai
             | Destination::Notes
-            | Destination::Monitor => self.workspace.item_count(destination),
+            | Destination::Monitor
+            | Destination::Batch
+            | Destination::Logs => self.workspace.item_count(destination),
         }
     }
 
@@ -21706,7 +21747,6 @@ impl ShelluneView {
     fn dialog_over_pickers_open(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
             || self.file_bookmarks.is_some()
-            || self.log_browser.is_some()
             || self.update_confirm_open()
             || self.sync_dialog_open()
             || self.security_dialog_open()
@@ -21720,7 +21760,6 @@ impl ShelluneView {
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
             || self.file_bookmarks.is_some()
-            || self.log_browser.is_some()
             || self.chat_models.is_some()
             || self.tool.is_some()
             || self.notes_panel.template_fill.is_some()
@@ -21729,7 +21768,7 @@ impl ShelluneView {
             || self.snippet_fill_open()
             || self.command_history_modal_blocking()
             || self.custom_highlights_modal.is_some()
-            || self.batch.view().is_open()
+            || self.batch.template_browser.is_some()
             || self.import.is_open()
             || self.quick_open
             || (self.showing_connection_form
@@ -21778,7 +21817,9 @@ impl ShelluneView {
         if let Some(dialog) = &self.file_bookmarks {
             return dialog.focus(&self.root_focus, cx);
         }
-        if let Some(dialog) = &self.log_browser {
+        if self.workspace.destination() == Destination::Logs
+            && let Some(dialog) = &self.log_browser
+        {
             return dialog.focus(&self.root_focus, cx);
         }
         if self.broadcast_picker_open() {
@@ -21791,7 +21832,7 @@ impl ShelluneView {
             || self.backup.is_some()
             || self.update_confirm_open()
             || self.sync_dialog_open()
-            || self.batch.view().is_open()
+            || self.batch.template_browser.is_some()
             || self.custom_shell_open
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
@@ -21986,6 +22027,7 @@ impl ShelluneView {
         if self.batch.view().is_open() {
             self.retire_batch_focus(cx);
             let _ = self.batch.close() || self.batch.hide();
+            self.leave_batch_destination_state();
         }
         self.close_import_for_replacement(cx);
         self.batch_was_open = self.batch.view().is_open();
@@ -22358,7 +22400,17 @@ impl ShelluneView {
             self.close_file_bookmarks(cx);
             return true;
         }
-        if self.log_browser.is_some() {
+        if self.bottom_drawer_drawn()
+            && !self.active_pane_owns_focus(window, cx)
+            && self.bottom_drawer_holds_focus(window, cx)
+            && self.pending_exposure.is_none()
+            && self.forward_confirm.is_none()
+            && self.forwards.editor().is_none()
+        {
+            self.close_bottom_drawer(cx);
+            return true;
+        }
+        if self.workspace.destination() == Destination::Logs && self.log_browser.is_some() {
             self.close_session_logs(cx);
             return true;
         }
@@ -22428,7 +22480,9 @@ impl ShelluneView {
         // has not ended keeps its page even so: closing it would leave a run nobody can
         // see, while the commands it started go on, and the page's own background
         // action is what leaves it (R19, R13).
-        if self.batch.view().is_open() {
+        if self.batch.template_browser.is_some()
+            || (self.workspace.destination() == Destination::Batch && self.batch.view().is_open())
+        {
             if self.batch.view() == crate::app::batch::BatchCenterView::History
                 && self.batch.stored_open().is_some()
             {
@@ -22678,13 +22732,6 @@ impl ShelluneView {
                 .is_focused(window)
         {
             self.toggle_workbench_left(cx);
-            return true;
-        }
-        if self.bottom_drawer_drawn()
-            && !self.active_pane_owns_focus(window, cx)
-            && self.bottom_drawer_holds_focus(window, cx)
-        {
-            self.close_bottom_drawer(cx);
             return true;
         }
         // Docked AI/Notes side-panel layers sit below floating session/tab menus:
@@ -23930,7 +23977,9 @@ impl ShelluneView {
                     Destination::Settings => copy::ux().settings_title,
                     Destination::Ai => copy::shared().nav_ai,
                     Destination::Notes => copy::shared().nav_notes,
-                    Destination::Monitor => destination.label(strings),
+                    Destination::Monitor | Destination::Batch | Destination::Logs => {
+                        destination.label(strings)
+                    }
                 },
                 match destination {
                     Destination::LocalShells => strings.empty_local_body,
@@ -23941,7 +23990,9 @@ impl ShelluneView {
                     Destination::Settings => copy::ux().settings_summary,
                     Destination::Ai => copy::shared().nav_ai_summary,
                     Destination::Notes => copy::shared().nav_notes_summary,
-                    Destination::Monitor => destination.summary(strings),
+                    Destination::Monitor | Destination::Batch | Destination::Logs => {
+                        destination.summary(strings)
+                    }
                 },
                 None,
                 metrics,
@@ -23964,9 +24015,12 @@ impl ShelluneView {
             Destination::Sessions => self.session_rows(list, cx),
             Destination::Transfers => self.transfer_rows(list, cx),
             Destination::Forwards => self.forward_rows(list, cx),
-            Destination::Settings | Destination::Ai | Destination::Notes | Destination::Monitor => {
-                list
-            }
+            Destination::Settings
+            | Destination::Ai
+            | Destination::Notes
+            | Destination::Monitor
+            | Destination::Batch
+            | Destination::Logs => list,
         }
     }
 
@@ -24110,7 +24164,10 @@ impl ShelluneView {
     pub(super) fn home_shown(&self) -> bool {
         let destination = self.workspace.destination();
         match destination {
-            Destination::Settings | Destination::Monitor => false,
+            Destination::Settings
+            | Destination::Monitor
+            | Destination::Batch
+            | Destination::Logs => false,
             Destination::Ai if self.ai_enabled => false,
             Destination::Notes if self.notes_enabled => false,
             _ => !self.shows_terminal(destination),
@@ -24185,6 +24242,34 @@ impl ShelluneView {
                 .min_h_0()
                 .bg(theme::swatch(palette::CHROME))
                 .child(self.monitor_fullscreen_page(cx));
+        }
+        if destination == Destination::Batch {
+            return div()
+                .id("batch.frame")
+                .track_focus(self.destination_focus(Destination::Batch))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(theme::swatch(palette::CHROME))
+                .child(self.batch_workspace_page(window, cx));
+        }
+        if destination == Destination::Logs {
+            return div()
+                .id("logs.frame")
+                .track_focus(self.destination_focus(Destination::Logs))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(theme::swatch(palette::CHROME))
+                .child(self.session_logs_workspace_page(window, cx));
         }
         if self.shows_terminal(destination) {
             return div()
@@ -24492,6 +24577,11 @@ impl ShelluneView {
                     view.toggle_files_dual_pane(cx);
                 }))
         };
+        let integrated_tabs = self.right_dock_integrated_tabs(cx);
+        let dock_layout_toggle =
+            self.right_dock_layout_toggle_button(crate::app::workbench::DockTool::Files, cx);
+        let narrow_back = self.right_dock_back_to_terminal_button(cx);
+        let has_integrated_tabs = integrated_tabs.is_some();
         let toolbar = Some(
             components::toolbar(metrics)
                 .when(compact, |el| {
@@ -24500,9 +24590,14 @@ impl ShelluneView {
                 })
                 .bg(theme::swatch(palette::CHROME))
                 .debug_selector(|| "files.toolbar".to_owned())
+                .children(integrated_tabs)
                 .children(switch)
-                .child(div().flex_1())
+                .when(!has_integrated_tabs, |toolbar| {
+                    toolbar.child(div().flex_1())
+                })
                 .child(layout_toggle)
+                .children(dock_layout_toggle)
+                .children(narrow_back)
                 .when(self.files_dock_capable(), |toolbar| {
                     let (key, label, icon) = if self.files_focused() {
                         ("files.mode.dock", strings.files_mode_dock, Icon::Terminal)
@@ -24875,7 +24970,7 @@ impl ShelluneView {
                     crate::app::workbench::DockTool::Notes,
                 );
             }
-            _ => self.right_dock.open(tool),
+            _ => self.open_right_dock_tool(tool, cx),
         }
         self.sync_session_side_panel_from_dock();
         match tab {
@@ -25004,7 +25099,7 @@ impl ShelluneView {
         if tab != SessionSidePanel::Monitor {
             self.last_side_panel = tab;
         }
-        self.right_dock.open(Self::side_panel_to_dock_tool(tab));
+        self.open_right_dock_tool(Self::side_panel_to_dock_tool(tab), cx);
         self.sync_session_side_panel_from_dock();
         match tab {
             SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
@@ -25345,6 +25440,15 @@ impl ShelluneView {
             SessionSidePanel::Ai | SessionSidePanel::Notes => self.panel_stop(button),
         };
 
+        let dock_tool = Self::side_panel_to_dock_tool(active);
+        let integrated_tabs = self.right_dock_integrated_tabs(cx);
+        let leading = match integrated_tabs {
+            Some(tabs) => tabs.into_any_element(),
+            None => leading,
+        };
+        let dock_layout_toggle = self.right_dock_layout_toggle_button(dock_tool, cx);
+        let narrow_back = self.right_dock_back_to_terminal_button(cx);
+
         div()
             .flex()
             .flex_none()
@@ -25357,6 +25461,8 @@ impl ShelluneView {
             .debug_selector(|| "side_panel.header".to_owned())
             .child(leading)
             .children(action)
+            .children(dock_layout_toggle)
+            .children(narrow_back)
             .child(
                 stop(
                     components::icon_only_button(Icon::Maximize, metrics)
@@ -25378,7 +25484,7 @@ impl ShelluneView {
                 .debug_selector(move || close_id.to_owned())
                 .tooltip(components::tooltip(shared.close_panel))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.close_right_dock_tool(Self::side_panel_to_dock_tool(active), cx);
+                    this.close_right_dock_tool(dock_tool, cx);
                 })),
             )
     }
@@ -25651,7 +25757,7 @@ impl ShelluneView {
             || self.import.is_open()
             || self.custom_shell_open
             || self.tab_rename.is_some()
-            || self.batch.view().is_open()
+            || self.batch.template_browser.is_some()
             || self.paste_prompt_open(cx)
     }
 
@@ -25983,7 +26089,7 @@ impl ShelluneView {
         } else if self.files.open(id) {
             self.ensure_files_filters(id, cx);
             if self.active == Some(id) {
-                self.right_dock.open(DockTool::Files);
+                self.open_right_dock_tool(DockTool::Files, cx);
                 self.sync_session_side_panel_from_dock();
                 self.files_panel_focus_pending = self.files.shown(id);
             }
@@ -26017,7 +26123,7 @@ impl ShelluneView {
             self.ensure_files_filters(id, cx);
         }
         if self.active == Some(id) {
-            self.right_dock.open(DockTool::Files);
+            self.open_right_dock_tool(DockTool::Files, cx);
             self.sync_session_side_panel_from_dock();
             self.files_panel_focus_pending = Some(crate::app::files::FileSource::Remote);
         }
@@ -34953,6 +35059,12 @@ impl ShelluneView {
             Destination::Monitor => Some(std::borrow::Cow::Borrowed(
                 copy::monitor_ux::monitor_ux_for(locale).panel_title,
             )),
+            Destination::Batch => Some(std::borrow::Cow::Borrowed(
+                copy::ux_for(locale).batch_center_open,
+            )),
+            Destination::Logs => Some(std::borrow::Cow::Borrowed(
+                copy::workbench_ux::workbench_ux_for(locale).nav_logs_label,
+            )),
             destination => self
                 .active
                 .filter(|_| self.shows_terminal(destination))
@@ -36686,7 +36798,6 @@ impl Render for ShelluneView {
         }
         let any_form_modal_open = self.host_fields.is_some()
             || self.file_bookmarks.is_some()
-            || self.log_browser.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
             || self.security_dialog_open()
@@ -37078,10 +37189,13 @@ impl Render for ShelluneView {
                     }
                     return;
                 }
-                if !mcp_banner_focused && !this.palette_open() && this.log_browser.is_some() {
-                    if this.session_logs_key(event, window, cx) {
-                        cx.stop_propagation();
-                    }
+                if !mcp_banner_focused
+                    && !this.palette_open()
+                    && this.workspace.destination() == Destination::Logs
+                    && this.log_browser.is_some()
+                    && this.session_logs_key(event, window, cx)
+                {
+                    cx.stop_propagation();
                     return;
                 }
                 // The task centre's lists are a keyboard walk of their own: Up and Down
@@ -37588,7 +37702,6 @@ impl Render for ShelluneView {
         let session_more = self.session_more_overlay(window, cx);
         push_layer(self.session_security_popover_overlay(window, cx));
         push_layer(self.mcp_status_popover_overlay(window, cx));
-        push_layer(self.session_logs_overlay(window, cx));
         push_layer(self.file_bookmarks_overlay(window, cx));
         push_layer(self.palette_overlay(window, cx));
         push_layer(self.key_capture_overlay(window, cx));
@@ -37622,6 +37735,9 @@ impl Render for ShelluneView {
             .then(|| self.mcp_approval_banner(true, cx))
             .flatten();
         let left_sidebar = self.workbench_left_sidebar(window, cx);
+        let workspace_drawer = (!self.shows_terminal(self.workspace.destination()))
+            .then(|| self.bottom_drawer_view(window, cx))
+            .flatten();
         let workspace_row = div()
             .flex()
             .flex_row()
@@ -37637,9 +37753,11 @@ impl Render for ShelluneView {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .child(page),
+                    .child(page)
+                    .children(workspace_drawer),
             );
         let inline = !modal_drawn && self.needs_inline_notices(cx);
         let mut toasts = self.toast_stack(inline, window, cx);
@@ -38157,7 +38275,9 @@ pub(super) fn workspace_inset_sheet(
     let gutter = metrics.space(SESSION_SHEET_GUTTER);
     div()
         .flex()
+        .flex_col()
         .flex_1()
+        .size_full()
         .min_w_0()
         .min_h_0()
         .when(left_gutter, |frame| frame.pl(gutter))
@@ -38171,6 +38291,7 @@ pub(super) fn workspace_inset_sheet(
                 .flex()
                 .flex_col()
                 .flex_1()
+                .w_full()
                 .min_w_0()
                 .min_h_0()
                 .rounded(metrics.radius_xlarge())
@@ -39026,6 +39147,8 @@ fn destination_icon(destination: Destination) -> Icon {
         Destination::Ai => Icon::Sparkle,
         Destination::Notes => Icon::File,
         Destination::Monitor => Icon::Monitor,
+        Destination::Batch => Icon::Layers,
+        Destination::Logs => Icon::TabList,
     }
 }
 

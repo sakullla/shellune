@@ -429,7 +429,11 @@ impl ShelluneView {
         let target = id
             .and_then(|id| self.workspace.session(id))
             .map(|session| self.log_target(session));
-        self.field_focus_pending = Some(search.read(cx).focus_handle().clone());
+        let current = self.workspace.destination();
+        if current != crate::app::nav::Destination::Logs {
+            self.logs_return_destination = Some(current);
+        }
+        let search_focus = search.read(cx).focus_handle().clone();
         self.toasts_hovered = false;
         self.toast_cards_hovered.clear();
         self.log_browser = Some(LogBrowser {
@@ -446,6 +450,11 @@ impl ShelluneView {
             reveal: Default::default(),
             button: None,
         });
+        if current != crate::app::nav::Destination::Logs {
+            self.open_fullscreen_destination(crate::app::nav::Destination::Logs, cx);
+        }
+        self.restore_focus_pending = false;
+        self.field_focus_pending = Some(search_focus);
         cx.notify();
     }
 
@@ -512,6 +521,21 @@ impl ShelluneView {
 
     pub(super) fn close_session_logs(&mut self, cx: &mut Context<Self>) {
         self.log_browser = None;
+        if self.workspace.destination() == crate::app::nav::Destination::Logs {
+            let back = self
+                .logs_return_destination
+                .take()
+                .filter(|dest| *dest != crate::app::nav::Destination::Logs)
+                .unwrap_or_else(|| {
+                    if self.workspace.layout().tabs().is_empty() {
+                        crate::app::nav::Destination::Hosts
+                    } else {
+                        crate::app::nav::Destination::LocalShells
+                    }
+                });
+            self.workspace.select(back);
+            self.monitor_follow_surface(cx);
+        }
         self.restore_focus_pending = true;
         cx.notify();
     }
@@ -718,6 +742,9 @@ impl ShelluneView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.workspace.destination() != crate::app::nav::Destination::Logs {
+            return false;
+        }
         let Some(browser) = self.log_browser.as_mut() else {
             return false;
         };
@@ -783,6 +810,9 @@ impl ShelluneView {
                 cx.notify();
             }
             _ => {
+                if event.keystroke.modifiers.secondary() {
+                    return false;
+                }
                 return (!list && browser.find.is_none())
                     || !browser.search.read(cx).focus_handle().is_focused(window);
             }
@@ -790,13 +820,39 @@ impl ShelluneView {
         true
     }
 
-    pub(super) fn session_logs_overlay(
+    /// Renders the non-blocking Session Logs workspace (`Destination::Logs`) inside the
+    /// workspace inset sheet without blocking other tabs or sidebar navigation (R2).
+    pub(super) fn session_logs_workspace_page(
         &self,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let browser = self.log_browser.as_ref()?;
+    ) -> Div {
         let metrics = self.metrics();
+        let Some(browser) = self.log_browser.as_ref() else {
+            let strings = copy::session_logs_for(self.workspace.locale());
+            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+            let empty = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .size_full()
+                .bg(theme::swatch(palette::SURFACE))
+                .p(metrics.space(spacing::BASE))
+                .debug_selector(|| "logs.browser".to_owned())
+                .child(components::empty_state(
+                    Icon::Clock,
+                    wb.nav_logs_label,
+                    Some(SharedString::from(strings.empty)),
+                    None,
+                    metrics,
+                ));
+            return super::workspace_inset_sheet(
+                empty,
+                true,
+                Some("logs.workspace.sheet"),
+                metrics,
+            );
+        };
         let ux = copy::ux_for(self.workspace.locale());
         let strings = copy::session_logs_for(self.workspace.locale());
         let (header, subtitle) = self.modal_header(
@@ -813,9 +869,9 @@ impl ShelluneView {
             .flex_none()
             .w_full()
             .min_w_0()
-            .px(metrics.scale(spacing::BASE))
-            .pb(metrics.scale(spacing::SNUG))
-            .gap(metrics.scale(spacing::TIGHT));
+            .px(metrics.space(spacing::BASE))
+            .pb(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT));
         let muted = theme::swatch(palette::TEXT_SECONDARY);
         let caption = || {
             div()
@@ -946,8 +1002,8 @@ impl ShelluneView {
                             .w_full()
                             .min_w_0()
                             .gap(metrics.scale(spacing::TIGHT))
-                            .p(metrics.scale(spacing::TIGHT))
-                            .rounded(px(radius::MEDIUM))
+                            .p(metrics.space(spacing::TIGHT))
+                            .rounded(metrics.radius_medium())
                             .cursor_pointer()
                             .hover(|row| row.bg(theme::swatch(palette::SURFACE_HOVER)))
                             .when(index == browser.cursor, |row| {
@@ -1015,7 +1071,7 @@ impl ShelluneView {
                             })),
                     );
                 }
-                footer = footer.child(caption().mr_auto().child(format!(
+                footer = footer.child(caption().whitespace_nowrap().mr_auto().child(format!(
                     "{} · {}/{}",
                     strings.local,
                     first / PAGE_ROWS + 1,
@@ -1135,9 +1191,9 @@ impl ShelluneView {
                         div()
                             .w_full()
                             .min_w_0()
-                            .p(metrics.scale(spacing::TIGHT))
+                            .p(metrics.space(spacing::TIGHT))
                             .bg(theme::swatch(palette::CANVAS))
-                            .rounded(px(radius::MEDIUM))
+                            .rounded(metrics.radius_medium())
                             .text_size(metrics.label_size())
                             .font_family(terminal::monospace_family())
                             .whitespace_normal()
@@ -1204,9 +1260,9 @@ impl ShelluneView {
                     div()
                         .w_full()
                         .min_w_0()
-                        .p(metrics.scale(spacing::TIGHT))
+                        .p(metrics.space(spacing::TIGHT))
                         .bg(theme::swatch(palette::CANVAS))
-                        .rounded(px(radius::MEDIUM))
+                        .rounded(metrics.radius_medium())
                         .text_size(metrics.label_size())
                         .font_family(terminal::monospace_family())
                         .whitespace_normal()
@@ -1220,29 +1276,50 @@ impl ShelluneView {
                 }
             }
         }
-        Some(
-            self.modal_with(
-                window,
-                "logs.browser",
-                760.0,
-                components::ModalContent {
-                    header: div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .w_full()
-                        .min_w_0()
-                        .child(header)
-                        .children(self.log_notices(browser.opened_after_toast)),
-                    subtitle,
-                    body: body.into_any_element(),
-                    footer: Some(footer),
-                },
-                components::ModalBehaviour {
-                    scroll: Some(browser.scroll.clone()),
-                    ..Default::default()
-                },
-            ),
-        )
+        let scroll_body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("logs.browser.body")
+                    .debug_selector(|| "logs.browser.body".to_owned())
+                    .track_scroll(&browser.scroll)
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(subtitle)
+                    .child(body),
+            );
+        let surface = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(theme::swatch(palette::SURFACE))
+            .debug_selector(|| "logs.browser".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .child(header)
+                    .children(self.log_notices(browser.opened_after_toast)),
+            )
+            .child(scroll_body)
+            .child(footer.flex_none().w_full());
+        super::workspace_inset_sheet(surface, true, Some("logs.workspace.sheet"), metrics)
     }
 }

@@ -2216,7 +2216,7 @@ impl ShelluneView {
         self.close_editors_for_replacement(cx);
         self.remember_tool_focus_pending = true;
         if self.batch.show_active_run() {
-            cx.notify();
+            self.enter_batch_destination(cx);
         } else {
             self.open_batch_preview(cx);
         }
@@ -4351,12 +4351,12 @@ impl ShelluneView {
 }
 
 impl ShelluneView {
-    /// Whether the row draws the control that lists every tab (R11).
+    /// Whether the row draws the control that lists every tab (R2).
     ///
-    /// Always reachable whenever at least one tab is open so users can expand and
-    /// search truncated titles even before the strip overflows.
+    /// Shown only when more than one tab exists (or while the list is open) so a
+    /// single-tab top bar stays free of redundant controls.
     pub(super) fn tab_list_wanted(&self) -> bool {
-        self.tab_list_open || !self.workspace.layout().tabs().is_empty()
+        self.tab_list_open || self.workspace.layout().tabs().len() > 1
     }
 }
 
@@ -5273,13 +5273,7 @@ impl ShelluneView {
         }
         self.palette = None;
         self.tab_list_open = false;
-        if self.shows_terminal(self.workspace.destination()) {
-            self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::History, cx);
-            return;
-        }
-        self.command_history_modal = None;
-        self.ensure_command_history_state(cx);
-        cx.notify();
+        self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::History, cx);
     }
 
     /// Attaches a command history entry (or command block) to the AI assistant without
