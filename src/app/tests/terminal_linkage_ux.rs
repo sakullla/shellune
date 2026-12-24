@@ -60,13 +60,11 @@ fn use_default_preferences(cx: &mut VisualTestContext, view: &Entity<ShelluneVie
 }
 
 #[gpui::test]
-async fn the_linkage_preferences_are_written_back_as_read_after_an_unrelated_change(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("linkage-prefs");
+async fn linkage_preferences_terminal_settings_and_narrow_fit(cx: &mut TestAppContext) {
+    let dir = TempDir::new("linkage-prefs-and-settings");
     let (view, cx) = settings_view(cx, &dir);
 
-    // A file that never had them gets none of them back.
+    // 1) A file that never had linkage prefs writes none; existing ones survive unrelated saves.
     use_default_preferences(cx, &view);
     let fresh = cx.update(|_window, app| view.read(app).current_preferences_for_test());
     assert_eq!(fresh.shell_integration, None);
@@ -76,7 +74,6 @@ async fn the_linkage_preferences_are_written_back_as_read_after_an_unrelated_cha
     assert_eq!(fresh.external_editor, None);
     assert!(cx.update(|_window, app| view.read(app).ai_redact_context()));
 
-    // A file that had them keeps every value through a save of something else.
     let saved = linkage_preferences();
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -95,14 +92,8 @@ async fn the_linkage_preferences_are_written_back_as_read_after_an_unrelated_cha
     assert_eq!(on_disk.ai_redact_context, saved.ai_redact_context);
     assert_eq!(on_disk.tool_policy, saved.tool_policy);
     assert_eq!(on_disk.external_editor, saved.external_editor);
-}
 
-#[gpui::test]
-async fn the_terminal_page_switches_shell_integration_and_saves_the_editor_command(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("linkage-settings");
-    let (view, cx) = settings_view(cx, &dir);
+    // 2) Terminal settings page toggles shell integration and saves external editor command.
     use_default_preferences(cx, &view);
     click(cx, "settings.category.terminal");
     scroll_fully_into_view(cx, "settings.scroll", "settings.shell_integration");
@@ -120,22 +111,14 @@ async fn the_terminal_page_switches_shell_integration_and_saves_the_editor_comma
         Some("subl {path}:{line}")
     );
 
-    // Back on: the file says so, because the user chose it.
     scroll_fully_into_view(cx, "settings.scroll", "settings.shell_integration");
     click(cx, "settings.shell_integration");
     let on_disk = shellune_storage::PreferencesStore::at(dir.path()).load();
     assert_eq!(on_disk.shell_integration, Some(true));
-}
 
-#[gpui::test]
-async fn the_new_terminal_settings_fit_the_minimum_window_in_both_languages(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("linkage-settings-fit");
-    let (view, cx) = settings_view(cx, &dir);
+    // 3) Both rows fit 720x480 narrow window in English and Chinese.
     cx.simulate_resize(narrow_window());
     cx.run_until_parked();
-    click(cx, "settings.category.terminal");
     for locale in [Locale::English, Locale::Chinese] {
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -351,14 +334,17 @@ async fn a_local_shell_starts_with_the_integration_only_when_the_switch_is_on(
     }
 }
 
-/// Connects the first host of a dialog view through a scripted attempt whose shell
+/// Connects host `index` of a dialog view through a scripted attempt whose shell
 /// printed `prompt`, and returns its terminal.
-fn connect_scripted(
+fn connect_scripted_at(
     cx: &mut VisualTestContext,
     view: &Entity<ShelluneView>,
+    index: usize,
     prompt: &[u8],
 ) -> Entity<TerminalPane> {
-    click(cx, "hosts.connect.0");
+    go(cx, GoToHosts);
+    let selector: &'static str = Box::leak(format!("hosts.connect.{index}").into_boxed_str());
+    click(cx, selector);
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -382,170 +368,120 @@ fn sent_text(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>) -> String 
 }
 
 #[gpui::test]
-async fn an_ssh_host_with_remote_integration_types_the_bootstrap_at_its_first_prompt(
-    cx: &mut TestAppContext,
-) {
-    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
-    host.set_startup_command(Some("cd /srv"));
-    host.set_shell_integration(true);
-    let (view, cx, _dir) = dialog_view(cx, vec![host]);
-    let pane = connect_scripted(cx, &view, b"$ ");
+async fn ssh_remote_integration_bootstrap_safety_guards_and_host_form(cx: &mut TestAppContext) {
+    let host_off = stored_host("off-host", "10.0.0.4", 22, "deploy", None);
+    let off_id = host_off.id();
+    let mut host_on = stored_host("on-host", "10.0.0.5", 22, "deploy", None);
+    host_on.set_startup_command(Some("cd /srv"));
+    host_on.set_shell_integration(true);
+    let mut host_plain_on = stored_host("plain-on", "10.0.0.6", 22, "deploy", None);
+    host_plain_on.set_shell_integration(true);
 
-    // The startup command goes first; the bootstrap waits for the prompt to settle.
-    assert_eq!(sent_text(cx, &pane), "cd /srv\r");
+    let (view, cx, dir) = dialog_view(cx, vec![host_off, host_on, host_plain_on]);
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+
+    // 1) Host without remote integration is sent nothing and reports RemoteOff.
+    let pane_off = connect_scripted_at(cx, &view, 0, b"$ ");
+    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane_off.read(app).sent().is_empty()));
+    assert_eq!(
+        cx.update(|_window, app| pane_off.read(app).integration_status_for_test()),
+        IntegrationStatus::RemoteOff
+    );
+
+    // 2) Host with remote integration + startup command waits for quiet prompt, types once.
+    let pane_on = connect_scripted_at(cx, &view, 1, b"$ ");
+    assert_eq!(sent_text(cx, &pane_on), "cd /srv\r");
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET / 2);
     cx.run_until_parked();
-    assert_eq!(
-        sent_text(cx, &pane),
-        "cd /srv\r",
-        "nothing is typed before the output has been quiet long enough"
-    );
+    assert_eq!(sent_text(cx, &pane_on), "cd /srv\r");
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET);
     cx.run_until_parked();
-
-    let columns = cx.update(|_window, app| pane.read(app).grid().cols);
+    let columns = cx.update(|_window, app| pane_on.read(app).grid().cols);
     let expected = format!(
         "cd /srv\r\u{15}{}\r",
         shellune_terminal::ssh_bootstrap_command(2, columns)
     );
-    let sent = sent_text(cx, &pane);
+    let sent = sent_text(cx, &pane_on);
     assert_eq!(sent, expected);
-    assert!(
-        sent["cd /srv\r".len()..].starts_with("\u{15} "),
-        "Ctrl-U clears the line, then the line starts with a space"
-    );
+    assert!(sent["cd /srv\r".len()..].starts_with("\u{15} "));
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).integration_status_for_test()),
+        cx.update(|_window, app| pane_on.read(app).integration_status_for_test()),
         IntegrationStatus::Loaded
     );
-
-    // Typed once: later quiet prompts send nothing more.
     cx.update(|_window, app| {
-        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\r\n$ ", cx));
+        pane_on.update(app, |pane, cx| pane.feed_live_for_test(b"\r\n$ ", cx));
     });
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 3);
     cx.run_until_parked();
-    assert_eq!(sent_text(cx, &pane), expected);
-}
+    assert_eq!(sent_text(cx, &pane_on), expected);
 
-#[gpui::test]
-async fn an_ssh_host_without_remote_integration_is_sent_nothing(cx: &mut TestAppContext) {
-    let host = stored_host("web", "10.0.0.5", 22, "deploy", None);
-    let (view, cx, _dir) = dialog_view(cx, vec![host]);
-    let pane = connect_scripted(cx, &view, b"$ ");
-    cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
-    cx.run_until_parked();
-    assert!(
-        cx.update(|_window, app| pane.read(app).sent().is_empty()),
-        "no byte is written to a host with the switch off"
-    );
-    assert_eq!(
-        cx.update(|_window, app| pane.read(app).integration_status_for_test()),
-        IntegrationStatus::RemoteOff
-    );
-}
-
-#[gpui::test]
-async fn a_full_screen_program_at_the_start_cancels_the_bootstrap(cx: &mut TestAppContext) {
-    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
-    host.set_shell_integration(true);
-    let (view, cx, _dir) = dialog_view(cx, vec![host]);
-    let pane = connect_scripted(cx, &view, b"\x1b[?1049h menu");
+    // 3) Full-screen program at start cancels bootstrap permanently.
+    let pane_alt = connect_scripted_at(cx, &view, 2, b"\x1b[?1049h menu");
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 2);
     cx.run_until_parked();
-    // Leaving the program later does not bring the line back.
     cx.update(|_window, app| {
-        pane.update(app, |pane, cx| {
+        pane_alt.update(app, |pane, cx| {
             pane.feed_live_for_test(b"\x1b[?1049l$ ", cx)
         });
     });
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 2);
     cx.run_until_parked();
-    assert!(cx.update(|_window, app| pane.read(app).sent().is_empty()));
-}
+    assert!(cx.update(|_window, app| pane_alt.read(app).sent().is_empty()));
 
-#[gpui::test]
-async fn a_password_prompt_at_the_start_is_never_typed_into(cx: &mut TestAppContext) {
-    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
-    host.set_shell_integration(true);
-    let (view, cx, _dir) = dialog_view(cx, vec![host]);
-    let pane = connect_scripted(cx, &view, b"[sudo] password for deploy: ");
+    // 4) Password / interactive prompts are never typed into.
+    let pane_pwd = connect_scripted_at(cx, &view, 2, b"[sudo] password for deploy: ");
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
     cx.run_until_parked();
-    assert!(
-        cx.update(|_window, app| pane.read(app).sent().is_empty()),
-        "nothing is typed at a password prompt"
-    );
+    assert!(cx.update(|_window, app| pane_pwd.read(app).sent().is_empty()));
     for banner in [
         &b"\r\nPassword: "[..],
         b"\r\nPress Enter to continue",
         b"\r\nOpt> ",
     ] {
         cx.update(|_window, app| {
-            pane.update(app, |pane, cx| pane.feed_live_for_test(banner, cx));
+            pane_pwd.update(app, |pane, cx| pane.feed_live_for_test(banner, cx));
         });
         cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 2);
         cx.run_until_parked();
-        assert!(
-            cx.update(|_window, app| pane.read(app).sent().is_empty()),
-            "nothing is typed at {banner:?}"
-        );
+        assert!(cx.update(|_window, app| pane_pwd.read(app).sent().is_empty()));
     }
-}
 
-#[gpui::test]
-async fn a_key_typed_before_the_first_prompt_settles_cancels_the_bootstrap(
-    cx: &mut TestAppContext,
-) {
-    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
-    host.set_shell_integration(true);
-    let (view, cx, _dir) = dialog_view(cx, vec![host]);
-    let pane = connect_scripted(cx, &view, b"$ ");
+    // 5) Typing a key before the first prompt settles cancels bootstrap -> RemoteSkipped.
+    let pane_key = connect_scripted_at(cx, &view, 2, b"$ ");
     cx.update(|window, app| {
-        let handle = pane.read(app).focus_handle().clone();
+        let handle = pane_key.read(app).focus_handle().clone();
         window.focus(&handle);
     });
     cx.simulate_keystrokes("l");
     cx.run_until_parked();
-    assert_eq!(sent_text(cx, &pane), "l", "the key reached the server");
+    assert_eq!(sent_text(cx, &pane_key), "l");
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
     cx.run_until_parked();
-    // A later quiet prompt does not bring the line back either.
     cx.update(|_window, app| {
-        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\r\n$ ", cx));
+        pane_key.update(app, |pane, cx| pane.feed_live_for_test(b"\r\n$ ", cx));
     });
     cx.executor().advance_clock(REMOTE_BOOTSTRAP_QUIET * 4);
     cx.run_until_parked();
+    assert_eq!(sent_text(cx, &pane_key), "l");
     assert_eq!(
-        sent_text(cx, &pane),
-        "l",
-        "nothing but the user's key was sent"
-    );
-    assert_eq!(
-        cx.update(|_window, app| pane.read(app).integration_status_for_test()),
+        cx.update(|_window, app| pane_key.read(app).integration_status_for_test()),
         IntegrationStatus::RemoteSkipped
     );
-}
 
-#[gpui::test]
-async fn the_host_form_saves_the_remote_integration_switch(cx: &mut TestAppContext) {
-    let host = stored_host("web", "10.0.0.5", 22, "deploy", None);
-    let id = host.id();
-    let (_view, cx, dir) = dialog_view(cx, vec![host]);
-    cx.simulate_resize(tall_window());
-    cx.run_until_parked();
+    // 6) Host form saves the remote integration switch.
+    go(cx, GoToHosts);
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
     click(cx, "hosts.advanced");
     scroll_into_view(cx, "hosts.editor.body", "hosts.editor.shell_integration.on");
-    assert!(
-        cx.debug_bounds("hosts.editor.shell_integration").is_some(),
-        "the advanced section offers the switch"
-    );
+    assert!(cx.debug_bounds("hosts.editor.shell_integration").is_some());
     click(cx, "hosts.editor.shell_integration.on");
     click(cx, "hosts.save");
     let book = HostStore::at(dir.path()).load().expect("the file loads");
-    assert!(book.host(id).expect("the record").shell_integration());
+    assert!(book.host(off_id).expect("the record").shell_integration());
 }
 
 #[gpui::test]
@@ -840,9 +776,13 @@ fn open_block_editor(
     cx.update(|_, app| {
         pane.update(app, |pane, cx| {
             pane.set_presentation(TerminalMode::Integrated, cx);
-            let mut bytes = block_bytes("ls previous", "not found", "133;D;1");
-            bytes.extend(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
-            pane.feed_for_test(&bytes, cx);
+            if pane.command_blocks().is_empty() {
+                let mut bytes = block_bytes("ls previous", "not found", "133;D;1");
+                bytes.extend(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+                pane.feed_for_test(&bytes, cx);
+            } else {
+                pane.feed_for_test(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07", cx);
+            }
             let block = pane.command_blocks()[0].id;
             pane.open_block_details_for_test(block, cx);
         })
@@ -855,35 +795,141 @@ fn open_block_editor(
 }
 
 #[gpui::test]
-fn block_draft_cancel_insert_and_run_are_distinct(cx: &mut TestAppContext) {
-    for (action, appended) in [
-        ("block.draft.cancel", ""),
-        ("block.draft.insert", "ls new-dir"),
-        ("block.draft.run", "ls new-dir\r"),
-    ] {
+fn block_draft_editor_actions_confirmation_guards_and_isolation(cx: &mut TestAppContext) {
+    // 1) Cancel / Insert / Run (including narrow Chinese Comfortable fit), prompt recheck,
+    //    reviewed-text confirmation binding, and copy-only after switch/disconnect.
+    {
         let (view, vcx) = remote_view(cx);
-        if action == "block.draft.insert" {
+        let id = live_remote(vcx, &view);
+
+        // Narrow Chinese Comfortable layout + Cancel / Run distinctness.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.set_capture_locale(Locale::Chinese, cx);
+                v.set_zoom_for_test(Zoom::Comfortable, cx);
+            })
+        });
+        vcx.run_until_parked();
+        for (idx, (action, appended)) in [
+            ("block.draft.cancel", ""),
+            ("block.draft.run", "ls new-dir\r"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pane = open_block_editor(&view, id, vcx);
+            let before = sent_bytes(&pane, vcx);
+            if idx == 0 {
+                vcx.simulate_resize(narrow_window());
+                vcx.run_until_parked();
+                redraw(vcx);
+                for key in [
+                    "block.draft.cancel",
+                    "block.draft.insert",
+                    "block.draft.run",
+                    "block.draft.copy",
+                ] {
+                    assert_fits_inside(bounds_of(vcx, key), narrow_window(), key);
+                }
+            }
             vcx.update(|_, app| {
                 view.update(app, |v, cx| {
-                    v.set_capture_locale(Locale::Chinese, cx);
-                    v.set_zoom_for_test(Zoom::Comfortable, cx);
+                    assert_eq!(v.block_draft_for_test(cx).as_deref(), Some("ls previous"));
+                    v.edit_block_draft_for_test("ls new-dir", cx);
                 })
             });
             vcx.run_until_parked();
+            assert_eq!(sent_bytes(&pane, vcx), before);
+            click(vcx, action);
+            assert_eq!(
+                sent_bytes(&pane, vcx),
+                [before.as_slice(), appended.as_bytes()].concat()
+            );
+            assert!(
+                vcx.update(|_, app| view.read(app).block_draft_for_test(app))
+                    .is_none()
+            );
+            if idx == 0 {
+                vcx.update(|_, app| {
+                    view.update(app, |v, cx| {
+                        v.set_capture_locale(Locale::English, cx);
+                        v.set_zoom_for_test(Zoom::Regular, cx);
+                    })
+                });
+                vcx.simulate_resize(design_window());
+                vcx.run_until_parked();
+                redraw(vcx);
+            }
         }
+
+        // Multiline confirmation is bound to reviewed text; editing requires fresh confirmation.
+        {
+            let pane = open_block_editor(&view, id, vcx);
+            let before = sent_bytes(&pane, vcx);
+            vcx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    v.edit_block_draft_for_test("echo a\necho b", cx)
+                })
+            });
+            vcx.run_until_parked();
+            click(vcx, "block.draft.run");
+            assert_eq!(before, sent_bytes(&pane, vcx));
+            vcx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    v.edit_block_draft_for_test("echo c\necho d\n", cx)
+                })
+            });
+            vcx.run_until_parked();
+            click(vcx, "block.draft.run");
+            assert_eq!(before, sent_bytes(&pane, vcx));
+            click(vcx, "block.draft.confirm");
+            assert_eq!(
+                sent_bytes(&pane, vcx),
+                [before.as_slice(), b"echo c\recho d\r"].concat()
+            );
+        }
+
+        // Copy-only after switching tabs or disconnecting.
+        for disconnect in [false, true] {
+            show_remote_terminal(vcx, &view, id);
+            let pane = open_block_editor(&view, id, vcx);
+            let before = sent_bytes(&pane, vcx);
+            vcx.update(|window, app| {
+                view.update(app, |v, cx| {
+                    assert!(v.draft_ready_for_test(cx));
+                    if disconnect {
+                        v.simulate_remote_drop_for_test(
+                            id,
+                            shellune_core::SessionFailure::AuthenticationFailed,
+                            cx,
+                        );
+                    } else {
+                        v.attach_local_session_for_test(b"", Some(window), cx);
+                    }
+                    assert!(!v.draft_ready_for_test(cx));
+                    v.edit_block_draft_for_test("echo keep", cx);
+                })
+            });
+            vcx.run_until_parked();
+            click(vcx, "block.draft.copy");
+            assert_eq!(
+                vcx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                Some("echo keep")
+            );
+            assert_eq!(sent_bytes(&pane, vcx), before);
+            vcx.simulate_keystrokes("escape");
+            vcx.run_until_parked();
+        }
+    }
+    close_test_windows(cx);
+
+    // 2) Draft editor Insert action (no CR), prompt recheck, and two-window keyboard isolation.
+    let (source, pane, initial) = {
+        let (view, vcx) = remote_view(cx);
         let id = live_remote(vcx, &view);
         let pane = open_block_editor(&view, id, vcx);
         let before = sent_bytes(&pane, vcx);
-        vcx.simulate_resize(narrow_window());
-        vcx.run_until_parked();
-        for key in [
-            "block.draft.cancel",
-            "block.draft.insert",
-            "block.draft.run",
-            "block.draft.copy",
-        ] {
-            assert_fits_inside(bounds_of(vcx, key), narrow_window(), key);
-        }
         vcx.update(|_, app| {
             view.update(app, |v, cx| {
                 assert_eq!(v.block_draft_for_test(cx).as_deref(), Some("ls previous"));
@@ -892,109 +938,60 @@ fn block_draft_cancel_insert_and_run_are_distinct(cx: &mut TestAppContext) {
         });
         vcx.run_until_parked();
         assert_eq!(sent_bytes(&pane, vcx), before);
-        click(vcx, action);
+        click(vcx, "block.draft.insert");
         assert_eq!(
             sent_bytes(&pane, vcx),
-            [before.as_slice(), appended.as_bytes()].concat()
+            [before.as_slice(), b"ls new-dir"].concat()
         );
         assert!(
             vcx.update(|_, app| view.read(app).block_draft_for_test(app))
                 .is_none()
         );
-        close_test_windows(cx);
-    }
-}
-
-#[gpui::test]
-fn block_draft_rechecks_the_prompt_after_multiline_confirmation(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
-    let id = live_remote(cx, &view);
-    let pane = open_block_editor(&view, id, cx);
-    let before = sent_bytes(&pane, cx);
-    cx.update(|_, app| {
-        view.update(app, |v, cx| {
-            v.edit_block_draft_for_test("echo a\necho b", cx)
-        })
-    });
-    cx.run_until_parked();
-    click(cx, "block.draft.run");
-    assert_eq!(sent_bytes(&pane, cx), before);
-    assert!(cx.debug_bounds("block.draft.confirm").is_some());
-    cx.update(|_, app| pane.update(app, |p, cx| p.feed_for_test(b"other input", cx)));
-    cx.run_until_parked();
-    assert!(!cx.update(|_, app| view.read(app).draft_ready_for_test(app)));
-    click(cx, "block.draft.copy");
-    assert_eq!(sent_bytes(&pane, cx), before);
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert!(
-        cx.update(|_, app| view.read(app).block_draft_for_test(app))
-            .is_none()
-    );
-    assert_eq!(sent_bytes(&pane, cx), before);
-}
-
-#[gpui::test]
-fn block_draft_is_copy_only_after_switch_or_disconnect(cx: &mut TestAppContext) {
-    for disconnect in [false, true] {
-        let (view, vcx) = remote_view(cx);
-        let id = live_remote(vcx, &view);
         let pane = open_block_editor(&view, id, vcx);
-        let before = sent_bytes(&pane, vcx);
-        vcx.update(|window, app| {
-            view.update(app, |v, cx| {
-                assert!(v.draft_ready_for_test(cx));
-                if disconnect {
-                    v.simulate_remote_drop_for_test(
-                        id,
-                        shellune_core::SessionFailure::AuthenticationFailed,
-                        cx,
-                    );
-                } else {
-                    v.attach_local_session_for_test(b"", Some(window), cx);
-                }
-                assert!(!v.draft_ready_for_test(cx));
-                v.edit_block_draft_for_test("echo keep", cx);
+        let initial = sent_bytes(&pane, vcx);
+        (view, pane, initial)
+    };
+    let (other, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &other);
+    // Prompt recheck after multiline confirmation refuses send when prompt is dirty.
+    {
+        let target = open_block_editor(&other, id, vcx);
+        let before = sent_bytes(&target, vcx);
+        vcx.update(|_, app| {
+            other.update(app, |v, cx| {
+                v.edit_block_draft_for_test("echo a\necho b", cx)
             })
         });
         vcx.run_until_parked();
+        click(vcx, "block.draft.run");
+        assert_eq!(sent_bytes(&target, vcx), before);
+        assert!(vcx.debug_bounds("block.draft.confirm").is_some());
+        vcx.update(|_, app| target.update(app, |p, cx| p.feed_for_test(b"other input", cx)));
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, app| other.read(app).draft_ready_for_test(app)));
         click(vcx, "block.draft.copy");
-        assert_eq!(
-            vcx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
-                .as_deref(),
-            Some("echo keep")
+        assert_eq!(sent_bytes(&target, vcx), before);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, app| other.read(app).block_draft_for_test(app))
+                .is_none()
         );
-        assert_eq!(sent_bytes(&pane, vcx), before);
-        close_test_windows(cx);
     }
-}
-
-#[gpui::test]
-fn block_draft_confirmation_is_bound_to_the_reviewed_text(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
-    let id = live_remote(cx, &view);
-    let pane = open_block_editor(&view, id, cx);
-    let before = sent_bytes(&pane, cx);
-    cx.update(|_, app| {
-        view.update(app, |v, cx| {
-            v.edit_block_draft_for_test("echo a\necho b", cx)
-        })
-    });
-    cx.run_until_parked();
-    click(cx, "block.draft.run");
-    assert_eq!(before, sent_bytes(&pane, cx));
-    cx.update(|_, app| {
-        view.update(app, |v, cx| {
-            v.edit_block_draft_for_test("echo c\necho d\n", cx)
-        })
-    });
-    cx.run_until_parked();
-    click(cx, "block.draft.run");
-    assert_eq!(before, sent_bytes(&pane, cx));
-    click(cx, "block.draft.confirm");
+    focus_broadcast_pane(vcx, &other, id);
+    let target = vcx.update(|_, app| other.read(app).pane_for_test(id).unwrap().clone());
+    let before = sent_bytes(&target, vcx);
+    vcx.simulate_keystrokes("x enter escape");
+    vcx.run_until_parked();
+    assert_eq!(sent_bytes(&pane, vcx), initial);
     assert_eq!(
-        sent_bytes(&pane, cx),
-        [before.as_slice(), b"echo c\recho d\r"].concat()
+        vcx.update(|_, app| source.read(app).block_draft_for_test(app))
+            .as_deref(),
+        Some("ls previous")
+    );
+    assert_eq!(
+        sent_bytes(&target, vcx),
+        [before.as_slice(), b"x\r\x1b"].concat()
     );
 }
 
@@ -1044,32 +1041,4 @@ fn block_draft_bracketed_insert_stays_with_its_origin_in_a_broadcast(cx: &mut Te
     for (p, old) in panes.iter().zip(before.iter()).skip(1) {
         assert_eq!(&typed(cx, p), old);
     }
-}
-
-#[gpui::test]
-fn block_draft_does_not_intercept_another_windows_keys(cx: &mut TestAppContext) {
-    let (source, pane, initial) = {
-        let (view, cx) = remote_view(cx);
-        let id = live_remote(cx, &view);
-        let pane = open_block_editor(&view, id, cx);
-        let initial = sent_bytes(&pane, cx);
-        (view, pane, initial)
-    };
-    let (other, cx) = remote_view(cx);
-    let id = live_remote(cx, &other);
-    focus_broadcast_pane(cx, &other, id);
-    let target = cx.update(|_, app| other.read(app).pane_for_test(id).unwrap().clone());
-    let before = sent_bytes(&target, cx);
-    cx.simulate_keystrokes("x enter escape");
-    cx.run_until_parked();
-    assert_eq!(sent_bytes(&pane, cx), initial);
-    assert_eq!(
-        cx.update(|_, app| source.read(app).block_draft_for_test(app))
-            .as_deref(),
-        Some("ls previous")
-    );
-    assert_eq!(
-        sent_bytes(&target, cx),
-        [before.as_slice(), b"x\r\x1b"].concat()
-    );
 }

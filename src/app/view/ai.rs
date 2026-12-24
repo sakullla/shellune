@@ -18444,13 +18444,6 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn ai_provider_editor_dirty_for_test(&self, cx: &App) -> bool {
-        self.ai_provider_editor
-            .as_ref()
-            .is_some_and(|editor| editor.is_dirty(cx))
-    }
-
-    #[cfg(test)]
     pub(crate) fn ai_provider_leave_pending_for_test(&self) -> bool {
         self.ai_provider_leave.is_some()
     }
@@ -18489,52 +18482,10 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn ai_provider_key_focused_for_test(&self, window: &Window, cx: &App) -> bool {
-        self.ai_provider_editor
-            .as_ref()
-            .is_some_and(|editor| editor.api_key.read(cx).focus_handle().is_focused(window))
-    }
-
-    #[cfg(test)]
     pub(crate) fn ai_provider_editor_name_for_test(&self, cx: &App) -> Option<String> {
         self.ai_provider_editor
             .as_ref()
             .map(|editor| editor.name.read(cx).text().to_owned())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ai_provider_key_revealed_for_test(&self, cx: &App) -> bool {
-        self.ai_provider_editor
-            .as_ref()
-            .is_some_and(|editor| editor.api_key.read(cx).is_revealed())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn focus_ai_provider_key_for_test(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(field) = self
-            .ai_provider_editor
-            .as_ref()
-            .map(|editor| editor.api_key.clone())
-        {
-            let focus = field.read(cx).focus_handle().clone();
-            window.focus(&focus);
-            self.ai_provider_last_focus = Some(focus);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reveal_ai_provider_key_for_test(&mut self, cx: &mut Context<Self>) {
-        if let Some(field) = self
-            .ai_provider_editor
-            .as_ref()
-            .map(|editor| editor.api_key.clone())
-        {
-            field.update(cx, |field, cx| field.toggle_reveal(cx));
-        }
     }
 
     #[cfg(test)]
@@ -19248,17 +19199,6 @@ impl ShelluneView {
         (start_err.or(failure), retryable)
     }
 
-    /// The conversation the kept turn was asked in, for a test.
-    #[cfg(test)]
-    pub(crate) fn ai_last_request_conversation_for_test(&self) -> Option<String> {
-        let conv_id = self.ai_conversation_id();
-        self.ai_panel
-            .last_requests
-            .get(&conv_id)
-            .or_else(|| self.ai_panel.last_requests.values().next())
-            .map(|last| last.conversation_id.clone())
-    }
-
     /// What the panel on screen offers about the last turn: its banner text, whether
     /// it offers Retry and whether its composer offers Stop, for a test.
     #[cfg(test)]
@@ -19381,15 +19321,6 @@ impl ShelluneView {
         self.ai_mode_tooltip(self.ai_assistant_mode_for(&self.ai_conversation_id()))
     }
 
-    /// The tooltip of message `idx`'s header in the conversation on screen: when it
-    /// was sent, as a full local date and time, for a test.
-    #[cfg(test)]
-    pub(crate) fn ai_message_stamp_for_test(&self, idx: usize) -> Option<String> {
-        let conv_id = self.ai_conversation_id();
-        let msg = self.ai_history.get(&conv_id)?.messages.get(idx)?;
-        ai_message_stamp(msg, self.workspace.locale())
-    }
-
     /// Adds one message sent at `created_unix` to a conversation's local history, for
     /// a test.
     #[cfg(test)]
@@ -19407,12 +19338,6 @@ impl ShelluneView {
             AiHistoryMessage::new(role, content, created_unix),
         );
         cx.notify();
-    }
-
-    /// Whether the transcript's top fade is drawn, as the last frame decided, for a test.
-    #[cfg(test)]
-    pub(crate) fn ai_transcript_fade_for_test(&self) -> bool {
-        self.ai_transcript_fades_top()
     }
 
     /// The terminal a code block's Insert and Run name in their tooltips, for a test.
@@ -19459,14 +19384,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_active_provider_for_test(&self) -> Option<AiProviderId> {
         self.active_ai_provider().map(AiProviderConfig::id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ai_prompt_placeholder_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.ai_panel
-            .prompt
-            .as_ref()
-            .map(|area| area.read(cx).placeholder().to_owned())
     }
 
     #[cfg(test)]
@@ -19518,11 +19435,6 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn ai_can_jump_to_streaming_for_test(&self) -> bool {
-        self.ai_streaming_jump_target().is_some()
-    }
-
-    #[cfg(test)]
     pub(crate) fn ai_set_start_error_for_test(
         &mut self,
         conv_id: &str,
@@ -19540,15 +19452,6 @@ impl ShelluneView {
             .start_error_for(&conv_id)
             .map(str::to_owned)
             .or_else(|| self.ai_panel.start_errors.values().next().cloned())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ai_close_session_for_test(
-        &mut self,
-        id: shellune_core::SessionId,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_session(id, cx);
     }
 
     #[cfg(test)]

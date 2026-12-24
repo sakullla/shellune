@@ -7576,13 +7576,6 @@ impl TerminalPane {
         self.directory.take()
     }
 
-    /// The notices waiting to be collected, for the tests that check a tab mark.
-    #[cfg(test)]
-    #[must_use]
-    pub fn pending_attention_for_test(&self) -> TerminalAttention {
-        self.attention
-    }
-
     /// Drops protocol answers whose session has ended, together with their retry.
     ///
     /// Dropping the task cancels the wake-up rather than leaving a timer whose only
@@ -9798,21 +9791,6 @@ impl TerminalPane {
         !self.alternate_screen() && (self.search_open || self.core.shows_command_blocks())
     }
 
-    /// Whether shell integration stopped being trustworthy, for tests (R2).
-    #[cfg(test)]
-    #[must_use]
-    pub fn integration_failed_for_test(&self) -> bool {
-        self.core.integration_failed()
-    }
-
-    /// How many command blocks this terminal has recorded, for the tests that check a
-    /// switched-off reminder leaves the blocks alone (R7).
-    #[cfg(test)]
-    #[must_use]
-    pub fn command_block_count_for_test(&self) -> usize {
-        self.core.command_blocks().len()
-    }
-
     /// Opens, re-focuses or closes the find bar (R1).
     ///
     /// A full-screen program owns the screen and its own keys, so an alternate-screen
@@ -10432,13 +10410,6 @@ impl TerminalPane {
         if self.block_filter_menu_open && !drawn.filters {
             self.block_filter_menu_open = false;
         }
-    }
-
-    /// Whether the folded filters' list is open, for a test.
-    #[cfg(test)]
-    #[must_use]
-    pub fn block_filter_menu_open_for_test(&self) -> bool {
-        self.block_filter_menu_open
     }
 
     /// The menu cursor's row, for tests that walk a menu by key.
@@ -13059,22 +13030,6 @@ impl TerminalPane {
         self.unified_bar_hidden.set(hidden);
     }
 
-    /// How many of the session's controls, counted from the end of the list the window
-    /// handed in, the bar had no room for at its last layout (R3, R9).
-    ///
-    /// The window offers those in the session's menu, which always stays on the bar.
-    #[cfg(test)]
-    #[must_use]
-    pub fn bar_hidden_controls(&self) -> usize {
-        if self.workbench_bar_managed.get() {
-            self.unified_bar_hidden.get()
-        } else if self.bar_has_slot.get() {
-            self.bar_room.get().hidden
-        } else {
-            0
-        }
-    }
-
     /// Hands the pane the banner the window puts above its grid for the next draw:
     /// why the session ended, or that it is coming back (ADR-6), and the first of its
     /// controls, which Tab reaches from a terminal that no longer takes input.
@@ -14128,20 +14083,6 @@ impl TerminalPane {
         self.block_more_open
     }
 
-    /// Whether the block filters are folded into one drop-down, for a test.
-    #[cfg(test)]
-    #[must_use]
-    pub fn block_filters_folded_for_test(&self) -> bool {
-        self.block_filters_folded.get()
-    }
-
-    /// The current block filter, for a test.
-    #[cfg(test)]
-    #[must_use]
-    pub fn block_filter_for_test(&self) -> BlockFilter {
-        self.block_filter
-    }
-
     /// The words of the menu's reset row, for a test.
     #[cfg(test)]
     pub fn font_reset_label_for_test(&self) -> String {
@@ -14188,16 +14129,6 @@ impl TerminalPane {
             }
         }
         labels
-    }
-
-    /// The right-click menu's open submenu row and whether its keys are in it, for a
-    /// test.
-    #[cfg(test)]
-    pub fn context_submenu_for_test(&self) -> (Option<usize>, bool) {
-        (
-            self.menu_submenu.open_row(),
-            self.menu_submenu.keyboard_inside(),
-        )
     }
 
     /// Opens the bar's "more" menu the way the keyboard shortcut does, for a test
@@ -15026,13 +14957,6 @@ impl TerminalPane {
         } else {
             strings.terminal_search_unavailable.to_owned()
         }
-    }
-
-    /// The search button's tooltip text, for tests that read what a person reads.
-    #[cfg(test)]
-    #[must_use]
-    pub fn search_button_tip_for_test(&self) -> String {
-        self.search_button_tip(self.locale.strings())
     }
 
     /// What the shell could not be given at startup, in the pane's language (R14, R15).
@@ -17072,17 +16996,6 @@ impl TerminalPane {
     #[must_use]
     pub fn cached_images_for_test(&self) -> usize {
         self.image_cache.borrow().len()
-    }
-
-    /// How many bytes of converted pixels the pane keeps, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn cached_image_bytes_for_test(&self) -> usize {
-        self.image_cache
-            .borrow()
-            .values()
-            .map(|image| image.render.as_bytes(0).map_or(0, <[u8]>::len))
-            .sum()
     }
 
     /// How many placed images the terminal keeps, Sixel and Kitty, and how many

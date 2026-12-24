@@ -1334,22 +1334,6 @@ impl ShelluneView {
         self.update.waiting.is_some()
     }
 
-    /// Puts a newer release on offer without asking any server, so a test can see what
-    /// the top row does with its notice.
-    #[cfg(test)]
-    pub fn offer_update_for_test(&mut self, cx: &mut Context<Self>) {
-        self.update.backend = None;
-        self.update.stage = UpdateStage::Available(capture_release());
-        cx.notify();
-    }
-
-    /// Whether the automatic check is on.
-    #[cfg(test)]
-    #[must_use]
-    pub fn update_auto_check_for_test(&self) -> bool {
-        self.update.auto_check
-    }
-
     /// Opens the update card with a fixed release on offer, for a capture: nothing is
     /// sent, and nothing can be downloaded.
     #[cfg(feature = "ui-capture")]

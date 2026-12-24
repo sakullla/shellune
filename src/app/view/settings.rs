@@ -3364,13 +3364,6 @@ impl ShelluneView {
         self.settings_preview_resolved_font().to_gpui_font()
     }
 
-    /// Whether the ligature switch has the keyboard, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn terminal_ligatures_focused_for_test(&self, window: &Window) -> bool {
-        self.terminal_ligatures_focus.is_focused(window)
-    }
-
     /// Keyboard Tab ring across the Typography font pickers and sibling Font Ligatures row (R9, R12).
     pub(super) fn terminal_typography_tab_stops(&self) -> Vec<TabStop> {
         vec![
@@ -7215,16 +7208,35 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
-        cx.simulate_resize(size(px(1120.), px(720.)));
+        // Start narrow first so `settings.nav` has never been rendered before asserting its absence.
+        cx.simulate_resize(size(px(720.), px(480.)));
         cx.update(|window, app| {
             view.update(app, |v, cx| {
                 v.workspace.set_locale(Locale::English);
+                v.workspace.set_zoom(Zoom::Comfortable);
                 v.select(Destination::Settings, window, cx);
             });
         });
         cx.run_until_parked();
 
-        // Wide sidebar shows all 10 single-level categories and zero 2-level sub-items.
+        assert!(cx.debug_bounds("settings.nav").is_none());
+        assert!(cx.debug_bounds("settings.picker.category").is_some());
+        assert!(cx.debug_bounds("settings.search.open").is_some());
+        assert!(
+            cx.debug_bounds("settings.picker.item").is_none(),
+            "narrow Settings must not double-stack an item picker row"
+        );
+
+        // Resize to wide: sidebar shows all 10 single-level categories and zero 2-level sub-items.
+        cx.simulate_resize(size(px(1120.), px(720.)));
+        cx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_zoom(Zoom::Regular);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
         assert!(cx.debug_bounds("settings.nav").is_some());
         assert!(cx.debug_bounds("settings.category.appearance").is_some());
         assert!(cx.debug_bounds("settings.category.terminal").is_some());
@@ -7252,28 +7264,6 @@ mod tests {
         // Decoupled sibling Font Ligatures row exists independently on the Terminal page.
         assert!(cx.debug_bounds("settings.page.font-ligatures").is_some());
         assert!(cx.debug_bounds("settings.terminal.ligatures").is_some());
-    }
-
-    #[gpui::test]
-    async fn r13_narrow_settings_collapses_to_single_row_category_bar(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
-        cx.simulate_resize(size(px(720.), px(480.)));
-        cx.update(|window, app| {
-            view.update(app, |v, cx| {
-                v.workspace.set_locale(Locale::English);
-                v.workspace.set_zoom(Zoom::Comfortable);
-                v.select(Destination::Settings, window, cx);
-            });
-        });
-        cx.run_until_parked();
-
-        assert!(cx.debug_bounds("settings.nav").is_none());
-        assert!(cx.debug_bounds("settings.picker.category").is_some());
-        assert!(cx.debug_bounds("settings.search.open").is_some());
-        assert!(
-            cx.debug_bounds("settings.picker.item").is_none(),
-            "narrow Settings must not double-stack an item picker row"
-        );
     }
 
     #[gpui::test]
@@ -7451,19 +7441,22 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn settings_keys_virtualizes_offscreen_rows_and_hydrates_on_scroll(
+    async fn settings_virtualization_hydrates_keys_terminal_and_font_picker(
         cx: &mut TestAppContext,
     ) {
         let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
         cx.simulate_resize(size(px(1120.), px(760.)));
+        let fonts: Vec<String> = (0..120).map(|i| format!("Test Font {i:03}")).collect();
         cx.update(|window, app| {
             view.update(app, |v, cx| {
                 v.set_settings_virtualize_for_test(true);
+                v.set_installed_fonts_for_test(fonts);
                 v.select(Destination::Settings, window, cx);
             });
         });
         cx.run_until_parked();
 
+        // 1) Keys category virtualizes off-screen shortcut rows and hydrates on scroll.
         click(cx, "settings.category.keys");
         cx.run_until_parked();
         assert!(cx.debug_bounds("settings.keys.search").is_some());
@@ -7489,10 +7482,10 @@ mod tests {
         );
 
         let center = cx.debug_bounds("settings.scroll").unwrap().center();
-        for _ in 0..35 {
+        for _ in 0..15 {
             cx.simulate_event(gpui::ScrollWheelEvent {
                 position: gpui::point(center.x, center.y),
-                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-140.0))),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-420.0))),
                 ..Default::default()
             });
             cx.run_until_parked();
@@ -7514,33 +7507,18 @@ mod tests {
             hydrated_bottom > 0 && hydrated_bottom < total_rows / 2,
             "scrolling down Keys must keep only the visible slice hydrated ({hydrated_bottom}/{total_rows})"
         );
-    }
 
-    #[gpui::test]
-    async fn settings_terminal_virtualizes_offscreen_blocks_and_hydrates_on_scroll(
-        cx: &mut TestAppContext,
-    ) {
-        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
-        cx.simulate_resize(size(px(1120.), px(760.)));
-        cx.update(|window, app| {
-            view.update(app, |v, cx| {
-                v.set_settings_virtualize_for_test(true);
-                v.select(Destination::Settings, window, cx);
-            });
-        });
-        cx.run_until_parked();
-
+        // 2) Terminal category virtualizes off-screen blocks and hydrates on scroll.
         click(cx, "settings.category.terminal");
         cx.run_until_parked();
         assert!(cx.debug_bounds("settings.terminal.preview").is_some());
         assert!(cx.debug_bounds("settings.scheme.0").is_some());
 
-        // Scroll down to the bottom of Terminal so the top Appearance/Scheme card collapses.
         let center = cx.debug_bounds("settings.scroll").unwrap().center();
-        for _ in 0..16 {
+        for _ in 0..10 {
             cx.simulate_event(gpui::ScrollWheelEvent {
                 position: gpui::point(center.x, center.y),
-                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-120.0))),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-360.0))),
                 ..Default::default()
             });
             cx.run_until_parked();
@@ -7568,11 +7546,10 @@ mod tests {
             "scrolled Terminal section should virtualize off-screen blocks ({hydrated_down}/4)"
         );
 
-        // Scroll back up so the Appearance/Scheme card re-hydrates and the bottom Behavior group collapses.
-        for _ in 0..16 {
+        for _ in 0..10 {
             cx.simulate_event(gpui::ScrollWheelEvent {
                 position: gpui::point(center.x, center.y),
-                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(120.0))),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(360.0))),
                 ..Default::default()
             });
             cx.run_until_parked();
@@ -7588,18 +7565,10 @@ mod tests {
                 .is_some(),
             "scrolling back up Terminal collapses the far-below Behavior group"
         );
-    }
 
-    #[gpui::test]
-    async fn settings_font_picker_virtualizes_large_installed_font_list(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
-        cx.simulate_resize(size(px(1120.), px(780.)));
-        let fonts: Vec<String> = (0..120).map(|i| format!("Test Font {i:03}")).collect();
-        cx.update(|window, app| {
+        // 3) Installed font picker virtualizes a large 120-font catalog.
+        cx.update(|_window, app| {
             view.update(app, |v, cx| {
-                v.set_settings_virtualize_for_test(true);
-                v.set_installed_fonts_for_test(fonts);
-                v.select(Destination::Settings, window, cx);
                 let font_idx = Category::Terminal
                     .items()
                     .iter()
@@ -7609,7 +7578,6 @@ mod tests {
             });
         });
         cx.run_until_parked();
-
         click(cx, "settings.terminal.font.trigger");
         assert!(cx.debug_bounds("settings.terminal.font.picker").is_some());
         let hydrated =

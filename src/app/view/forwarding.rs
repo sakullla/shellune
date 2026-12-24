@@ -1808,24 +1808,6 @@ impl ShelluneView {
         Some(format!("{status} {listen}"))
     }
 
-    /// The missing-host fault the row draws, when this rule has one.
-    #[cfg(test)]
-    pub fn forward_fault_for_test(&self, index: usize) -> Option<String> {
-        let id = self.forwards.rows().into_iter().nth(index)?.rule.id();
-        let ux = copy::ux();
-        self.forwards
-            .book()
-            .faults(|host| self.book.host(host).is_some())
-            .into_iter()
-            .find_map(|fault| match fault {
-                ForwardFault::MissingHost { rule, host, .. } if rule == id => Some(copy::fill(
-                    ux.fwd_missing_host,
-                    &[("rule", &id.to_string()), ("host", &host.to_string())],
-                )),
-                _ => None,
-            })
-    }
-
     /// Opens the editor on one rule, for a test.
     #[cfg(test)]
     pub fn edit_forward_for_test(&mut self, id: ForwardId, cx: &mut Context<Self>) {

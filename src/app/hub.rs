@@ -501,13 +501,6 @@ impl AppHub {
         }
     }
 
-    /// Whether the application is currently in its quit teardown phase.
-    #[cfg(test)]
-    #[must_use]
-    pub fn is_quitting(cx: &App) -> bool {
-        cx.try_global::<Self>().is_some_and(|hub| hub.quitting)
-    }
-
     /// Registers a window handle in the hub and returns its stable display number (`#1`, `#2`, ...).
     pub fn register_window(
         handle: WindowHandle<ShelluneView>,
@@ -842,20 +835,6 @@ impl AppHub {
             .max_by(|(id_a, prio_a), (id_b, prio_b)| {
                 prio_a.cmp(prio_b).then_with(|| id_b.cmp(id_a))
             })
-    }
-
-    /// Picks the highest-priority open sibling window in `transfers` that has a visible
-    /// transfer summary (`awaiting_overwrite > running > paused > failed`), breaking ties
-    /// deterministically by lowest [`WindowId`] (R5).
-    #[cfg(test)]
-    #[must_use]
-    pub fn select_transfer_target_window(
-        transfers: &SharedTransferSummaries,
-        own_id: Option<WindowId>,
-        open_ids: &[WindowId],
-    ) -> Option<WindowId> {
-        Self::select_transfer_target_window_with_priority(transfers, own_id, open_ids)
-            .map(|(id, _)| id)
     }
 
     /// Returns whether `id` is the designated background sync leader for `data_root`.

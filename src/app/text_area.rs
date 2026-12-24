@@ -253,13 +253,6 @@ impl TextArea {
         }
     }
 
-    /// Returns the placeholder text shown while empty.
-    #[cfg(test)]
-    #[must_use]
-    pub fn placeholder(&self) -> &str {
-        &self.placeholder
-    }
-
     /// Enables or disables automatic Markdown list/checklist continuation on Enter.
     pub fn set_smart_markdown_enter(&mut self, enabled: bool) {
         self.smart_markdown_enter = enabled;

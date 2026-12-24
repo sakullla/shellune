@@ -535,8 +535,10 @@ fn a_dropdown_opens_moves_picks_and_closes_from_the_keyboard() {
 }
 
 #[gpui::test]
-fn a_submenu_opens_on_hover_after_the_delay_beside_its_row(cx: &mut TestAppContext) {
+fn submenu_and_dropdown_pointer_hover_flip_and_keyboard_navigation(cx: &mut TestAppContext) {
     let (view, cx) = harness(cx);
+
+    // 1) Submenu opens after hover delay beside its row, crossing rows preserves it, plain row closes it.
     hover(cx, "harness.menu.1");
     assert_eq!(
         open_row(&view, cx),
@@ -549,61 +551,58 @@ fn a_submenu_opens_on_hover_after_the_delay_beside_its_row(cx: &mut TestAppConte
     let menu = bounds_of(cx, "harness.menu");
     let row = bounds_of(cx, "harness.menu.1");
     let sub = bounds_of(cx, "harness.sub.1");
-    assert!(
-        sub.left() >= menu.right() - px(1.0),
-        "the submenu opens to the right of its menu: {sub:?} vs {menu:?}"
-    );
-    assert!(
-        sub.left() - menu.right() <= px(4.0),
-        "and right beside it: {sub:?} vs {menu:?}"
-    );
-    assert!(
-        (sub.top() - row.top()).abs() <= px(6.0),
-        "its first row lines up with the parent row: {sub:?} vs {row:?}"
-    );
+    assert!(sub.left() >= menu.right() - px(1.0) && sub.left() - menu.right() <= px(4.0));
+    assert!((sub.top() - row.top()).abs() <= px(6.0));
     assert!(cx.debug_bounds("harness.menu.1.chevron").is_some());
-    // A press on a submenu row runs it and closes the menus.
+
+    hover(cx, "harness.menu.2");
+    hover(cx, "harness.menu.3");
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    move_to(cx, point(sub.left() + px(20.0), sub.top() + px(10.0)));
+    wait_hover_delay(cx);
+    assert_eq!(open_row(&view, cx), Some(1));
     click(cx, "harness.sub.1.item.1");
     assert_eq!(
         cx.update(|_window, app| view.read(app).activated.clone()),
         vec!["Rename".to_owned()]
     );
     assert_eq!(open_row(&view, cx), None);
-}
 
-#[gpui::test]
-fn crossing_other_rows_on_the_way_into_a_submenu_does_not_close_it(cx: &mut TestAppContext) {
-    let (view, cx) = harness(cx);
-    hover(cx, "harness.menu.1");
-    wait_hover_delay(cx);
-    assert_eq!(open_row(&view, cx), Some(1));
-    // The pointer cuts across the next row, which has a submenu of its own, and the
-    // plain row after it, then reaches the open submenu before the delay runs out.
-    hover(cx, "harness.menu.2");
-    hover(cx, "harness.menu.3");
-    cx.executor().advance_clock(Duration::from_millis(60));
-    cx.run_until_parked();
-    let sub = bounds_of(cx, "harness.sub.1");
-    move_to(cx, point(sub.left() + px(20.0), sub.top() + px(10.0)));
-    wait_hover_delay(cx);
-    assert_eq!(
-        open_row(&view, cx),
-        Some(1),
-        "the submenu the pointer was heading for stays open"
-    );
-    // Resting on a plain row closes it.
-    hover(cx, "harness.menu.3");
-    wait_hover_delay(cx);
-    assert_eq!(open_row(&view, cx), None);
-    // Resting on another submenu row opens that one instead.
     hover(cx, "harness.menu.2");
     wait_hover_delay(cx);
     assert_eq!(open_row(&view, cx), Some(2));
-}
+    hover(cx, "harness.menu.3");
+    wait_hover_delay(cx);
+    assert_eq!(open_row(&view, cx), None);
 
-#[gpui::test]
-fn a_submenu_flips_to_the_left_where_the_window_has_no_room(cx: &mut TestAppContext) {
-    let (view, cx) = harness(cx);
+    // 2) Keyboard opens, walks, leaves, and activates a submenu.
+    cx.update(|window, app| window.focus(&view.read(app).menu_focus));
+    cx.run_until_parked();
+    press_key(cx, "down");
+    assert!(cx.debug_bounds("harness.menu.1.selected").is_some());
+    press_key(cx, "right");
+    assert_eq!(open_row(&view, cx), Some(1));
+    assert!(cx.debug_bounds("harness.sub.1.item.0.selected").is_some());
+    press_key(cx, "down");
+    assert!(cx.debug_bounds("harness.sub.1.item.1.selected").is_some());
+    press_key(cx, "left");
+    assert_eq!(open_row(&view, cx), None);
+    assert_eq!(keyboard_row(&view, cx), (1, false));
+    press_key(cx, "right");
+    press_key(cx, "escape");
+    assert_eq!(open_row(&view, cx), None);
+    assert_eq!(keyboard_row(&view, cx), (1, false));
+    press_key(cx, "right");
+    press_key(cx, "down");
+    press_key(cx, "down");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).activated.last().cloned()),
+        Some("Move out".to_owned())
+    );
+
+    // 3) Submenu flips to the left where the window has no room.
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.menu_left = px(900.0 - 220.0);
@@ -615,77 +614,27 @@ fn a_submenu_flips_to_the_left_where_the_window_has_no_room(cx: &mut TestAppCont
     assert_eq!(open_row(&view, cx), Some(2));
     let menu = bounds_of(cx, "harness.menu");
     let sub = bounds_of(cx, "harness.sub.2");
-    assert!(
-        sub.right() <= menu.left() + px(1.0),
-        "the submenu ends at its menu's left edge: {sub:?} vs {menu:?}"
-    );
-    assert!(sub.left() >= px(0.0), "and stays in the window: {sub:?}");
-}
+    assert!(sub.right() <= menu.left() + px(1.0) && sub.left() >= px(0.0));
 
-#[gpui::test]
-fn the_keyboard_opens_walks_and_leaves_a_submenu(cx: &mut TestAppContext) {
-    let (view, cx) = harness(cx);
-    cx.update(|window, app| window.focus(&view.read(app).menu_focus));
-    cx.run_until_parked();
-    press_key(cx, "down");
-    assert!(cx.debug_bounds("harness.menu.1.selected").is_some());
-    press_key(cx, "right");
-    assert_eq!(
-        open_row(&view, cx),
-        Some(1),
-        "Right opens the row's submenu"
-    );
-    assert!(cx.debug_bounds("harness.sub.1.item.0.selected").is_some());
-    press_key(cx, "down");
-    assert!(cx.debug_bounds("harness.sub.1.item.1.selected").is_some());
-    press_key(cx, "left");
-    assert_eq!(open_row(&view, cx), None, "Left goes back");
-    assert_eq!(
-        keyboard_row(&view, cx),
-        (1, false),
-        "to the parent row, which has the keys again"
-    );
-    press_key(cx, "right");
-    press_key(cx, "escape");
-    assert_eq!(open_row(&view, cx), None, "Escape closes only the submenu");
-    assert_eq!(keyboard_row(&view, cx), (1, false));
-    press_key(cx, "right");
-    press_key(cx, "down");
-    press_key(cx, "down");
-    press_key(cx, "enter");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).activated.clone()),
-        vec!["Move out".to_owned()]
-    );
-}
-
-#[gpui::test]
-fn a_dropdown_picks_by_pointer_and_keyboard_and_closes_outside(cx: &mut TestAppContext) {
-    let (view, cx) = harness(cx);
+    // 4) Dropdown picks by pointer and keyboard and closes on Escape or outside click.
     click(cx, "harness.dropdown");
     let trigger = bounds_of(cx, "harness.dropdown");
     let list = bounds_of(cx, "harness.dropdown.list");
-    assert!(
-        list.top() >= trigger.bottom(),
-        "the list opens under its trigger"
-    );
+    assert!(list.top() >= trigger.bottom());
     click(cx, "harness.dropdown.option.1");
     assert_eq!(cx.update(|_window, app| view.read(app).chosen), Some(1));
     assert!(!list_open(&view, cx));
-    // The keyboard: Down opens on the value in force, Down moves, Enter takes.
     press_key(cx, "down");
     assert!(list_open(&view, cx));
     press_key(cx, "down");
     press_key(cx, "enter");
     assert_eq!(cx.update(|_window, app| view.read(app).chosen), Some(2));
     assert!(!list_open(&view, cx));
-    // Escape closes without a choice.
     press_key(cx, "enter");
     press_key(cx, "up");
     press_key(cx, "escape");
     assert!(!list_open(&view, cx));
     assert_eq!(cx.update(|_window, app| view.read(app).chosen), Some(2));
-    // A press anywhere else closes it too.
     click(cx, "harness.dropdown");
     assert!(list_open(&view, cx));
     cx.simulate_click(point(px(600.0), px(40.0)), Modifiers::default());
@@ -695,28 +644,18 @@ fn a_dropdown_picks_by_pointer_and_keyboard_and_closes_outside(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn a_readonly_block_selects_by_drag_copies_whole_and_scrolls_in_its_height(
-    cx: &mut TestAppContext,
-) {
+fn readonly_block_callout_settings_group_and_segmented_track_geometry(cx: &mut TestAppContext) {
     let (view, cx) = harness(cx);
+
+    // 1) Read-only block scrolls within its height, selects by drag, and copies whole via button.
     let block = bounds_of(cx, "harness.readonly");
     let scroll = bounds_of(cx, "harness.readonly.scroll");
     let text = bounds_of(cx, "harness.readonly.text");
-    assert!(
-        scroll.size.height <= px(64.0) + px(0.5),
-        "the block keeps its height: {scroll:?}"
-    );
-    assert!(
-        text.size.height > scroll.size.height,
-        "the text is taller and scrolls inside it: {text:?}"
-    );
+    assert!(scroll.size.height <= px(64.0) + px(0.5));
+    assert!(text.size.height > scroll.size.height);
     let copy_button = bounds_of(cx, "harness.readonly.copy");
     assert!(block.contains(&copy_button.center()));
-    assert!(
-        copy_button.left() >= text.right() - px(1.0),
-        "the copy button does not sit on the text"
-    );
-    // A drag along the first line selects part of it.
+    assert!(copy_button.left() >= text.right() - px(1.0));
     let from = point(text.left() + px(1.0), text.top() + px(4.0));
     let to = point(text.left() + px(60.0), text.top() + px(20.0));
     cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
@@ -727,21 +666,14 @@ fn a_readonly_block_selects_by_drag_copies_whole_and_scrolls_in_its_height(
         .update(|_window, app| view.read(app).surface.selection.selected_text())
         .expect("the drag selected text");
     assert!(!selected.is_empty() && READONLY_TEXT.starts_with(&selected));
-    assert!(
-        cx.update(|_window, app| view.read(app).surface.drawn.get()),
-        "the block says it was drawn"
-    );
-    // The button copies all of it.
+    assert!(cx.update(|_window, app| view.read(app).surface.drawn.get()));
     click(cx, "harness.readonly.copy");
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some(READONLY_TEXT.to_owned())
     );
-}
 
-#[gpui::test]
-fn a_callout_draws_its_bar_icon_words_and_actions_in_one_row(cx: &mut TestAppContext) {
-    let (_view, cx) = harness(cx);
+    // 2) Callout bar, icon, title, body, and action alignment.
     for selector in ["harness.callout", "harness.callout_line"] {
         let leak = |part: &str| -> &'static str {
             Box::leak(format!("{selector}.{part}").into_boxed_str())
@@ -751,76 +683,44 @@ fn a_callout_draws_its_bar_icon_words_and_actions_in_one_row(cx: &mut TestAppCon
         let icon = bounds_of(cx, leak("icon"));
         let title = bounds_of(cx, leak("title"));
         let action = bounds_of(cx, leak("action"));
-        assert!(
-            (bar.size.width - px(components::CALLOUT_BAR_WIDTH)).abs() < px(0.5),
-            "{selector}: the bar is 3px"
-        );
+        assert!((bar.size.width - px(components::CALLOUT_BAR_WIDTH)).abs() < px(0.5));
         assert!(bar.left() > frame.left() && bar.right() < icon.left());
         assert!(bar.top() > frame.top() && bar.bottom() < frame.bottom());
-        assert!(icon.right() <= title.left(), "{selector}: icon, then words");
-        assert!(
-            action.left() >= title.right(),
-            "{selector}: the action is at the far end"
-        );
-        assert!(action.right() <= frame.right());
+        assert!(icon.right() <= title.left());
+        assert!(action.left() >= title.right() && action.right() <= frame.right());
     }
-    // Without a body the callout is one line high.
     let line = bounds_of(cx, "harness.callout_line");
     let title = bounds_of(cx, "harness.callout_line.title");
     assert!(cx.debug_bounds("harness.callout_line.body").is_none());
     assert!(line.size.height < title.size.height * 3.0);
-    let body = bounds_of(cx, "harness.callout.body");
-    let title = bounds_of(cx, "harness.callout.title");
-    assert!(body.top() >= title.bottom(), "the body is under the title");
-}
+    assert!(
+        bounds_of(cx, "harness.callout.body").top()
+            >= bounds_of(cx, "harness.callout.title").bottom()
+    );
 
-#[gpui::test]
-fn a_settings_group_divides_its_rows_without_a_card_inside_a_card(cx: &mut TestAppContext) {
-    let (_view, cx) = harness(cx);
+    // 3) Settings group divides flush rows without nested cards.
     let section = bounds_of(cx, "harness.section");
     let heading = bounds_of(cx, "harness.section.heading");
     let group = bounds_of(cx, "harness.group");
     let first = bounds_of(cx, "harness.group.row.0");
     let second = bounds_of(cx, "harness.group.row.1");
-    assert!(
-        heading.bottom() <= group.top(),
-        "the heading is over the group"
-    );
+    assert!(heading.bottom() <= group.top());
     assert!(section.contains(&group.center()));
-    assert!(
-        (second.top() - first.bottom()).abs() < px(0.5),
-        "the rows are flush, divided by a hairline, not spaced cards"
-    );
+    assert!((second.top() - first.bottom()).abs() < px(0.5));
     for row in [first, second] {
         assert!(row.left() >= group.left() && row.right() <= group.right());
-        assert!(
-            (row.size.width - group.size.width).abs() <= px(2.0),
-            "a row spans its group: {row:?} vs {group:?}"
-        );
+        assert!((row.size.width - group.size.width).abs() <= px(2.0));
     }
-}
 
-#[gpui::test]
-fn a_scrolling_segmented_track_keeps_its_options_on_one_line(cx: &mut TestAppContext) {
-    let (_view, cx) = harness(cx);
+    // 4) Scrolling segmented track keeps all options on one line.
     let track = bounds_of(cx, "harness.segments");
-    assert!(
-        track.size.width <= px(160.0) + px(0.5),
-        "the track keeps to its column: {track:?}"
-    );
-    let first = bounds_of(cx, "harness.segment.0");
+    assert!(track.size.width <= px(160.0) + px(0.5));
+    let first_seg = bounds_of(cx, "harness.segment.0");
     for index in 1..6 {
         let selector: &'static str = Box::leak(format!("harness.segment.{index}").into_boxed_str());
-        let segment = bounds_of(cx, selector);
-        assert!(
-            (segment.top() - first.top()).abs() < px(0.5),
-            "segment {index} wrapped onto another line"
-        );
+        assert!((bounds_of(cx, selector).top() - first_seg.top()).abs() < px(0.5));
     }
-    assert!(
-        bounds_of(cx, "harness.segment.5").right() > track.right(),
-        "the options that do not fit wait to be scrolled to"
-    );
+    assert!(bounds_of(cx, "harness.segment.5").right() > track.right());
 }
 
 /// The window's copy chord on this platform.

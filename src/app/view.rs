@@ -150,18 +150,11 @@ mod workbench;
 // The steps a desktop pane reports, for the tests that check the tab, the session
 // bar and the pane all say the same thing (R19).
 #[cfg(test)]
-pub use desktop::{DesktopNotice, DesktopPhase, DesktopStage};
+pub use desktop::{DesktopPhase, DesktopStage};
 #[cfg(test)]
 pub use shell::Tool;
 #[cfg(test)]
-pub(crate) use shell::{
-    PickerItem, picker_child_index, picker_resolve_highlight, picker_step_highlight,
-};
-#[cfg(test)]
-pub use startup::{
-    BRAND_ENTRANCE, BRAND_MARK, PAGE_ENTRANCE, PAGE_STAGGER, PAGE_TRAVEL, SPLASH_EXIT,
-    SYSTEM_MOTION_WAIT, StartupStage, folder_url,
-};
+pub use startup::{BRAND_ENTRANCE, PAGE_ENTRANCE, PAGE_STAGGER, SPLASH_EXIT, StartupStage};
 pub use titlebar::{custom_titlebar, traffic_light_position};
 #[cfg(test)]
 pub(crate) use toasts::ToastAction;
@@ -2810,20 +2803,6 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub fn connection_interval_focus_for_test(&self, cx: &gpui::App) -> FocusHandle {
-        self.connection_fields
-            .interval
-            .read(cx)
-            .focus_handle()
-            .clone()
-    }
-
-    #[cfg(test)]
-    pub fn terminal_font_focus_for_test(&self, _cx: &gpui::App) -> FocusHandle {
-        self.terminal_font_picker.primary_trigger_focus.clone()
-    }
-
-    #[cfg(test)]
     pub fn set_installed_fonts_for_test(&mut self, fonts: Vec<String>) {
         self.installed_fonts = std::sync::Arc::new(terminal::normalize_installed_fonts(&fonts));
         self.installed_fonts_override = true;
@@ -2848,16 +2827,6 @@ impl ShelluneView {
     #[must_use]
     pub fn terminal_padding_for_test(&self) -> terminal::TerminalPadding {
         self.terminal_padding
-    }
-
-    #[cfg(test)]
-    pub fn sync_url_focus_for_test(&self, cx: &gpui::App) -> FocusHandle {
-        self.settings_sync_url_focus(cx)
-    }
-
-    #[cfg(test)]
-    pub fn mcp_port_focus_for_test(&self, cx: &gpui::App) -> FocusHandle {
-        self.mcp.port_field.read(cx).focus_handle().clone()
     }
 
     /// Puts a display-only serial session on screen (R21).
@@ -5914,16 +5883,6 @@ impl ShelluneView {
         key_row_controls(bound, default)
     }
 
-    /// Which control of the row under the keyboard has the keyboard's cursor.
-    #[cfg(test)]
-    #[must_use]
-    pub fn key_row_control(&self, cx: &gpui::App) -> Option<KeyRowControl> {
-        let controls = self.selected_key_row_controls(cx);
-        controls
-            .get(self.keys_control.min(controls.len().saturating_sub(1)))
-            .copied()
-    }
-
     /// Moves the keyboard's cursor along the controls of the row it is on.
     fn step_key_control(&mut self, delta: isize, cx: &mut Context<Self>) {
         let count = self.selected_key_row_controls(cx).len();
@@ -7221,12 +7180,6 @@ impl ShelluneView {
         self.hosts_rows_drawn.get()
     }
 
-    /// The host list's scroll, so a test can bring a row into view.
-    #[cfg(test)]
-    pub fn hosts_scroll(&self) -> &UniformListScrollHandle {
-        &self.hosts_scroll
-    }
-
     /// The widest slice of group rows one frame asked the virtualized sidebar group list to build (R10).
     #[cfg(test)]
     #[allow(dead_code)]
@@ -7289,29 +7242,10 @@ impl ShelluneView {
         &self.snippet_panel
     }
 
-    /// Whether the host form's group dropdown is on screen.
-    #[cfg(test)]
-    pub fn group_picker_open(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.group_picker_shown(window, cx)
-    }
-
     /// The import panel and what the last read of a configuration file showed.
     #[cfg(test)]
     pub fn import_state(&self) -> &ImportPanel {
         &self.import
-    }
-
-    /// The placeholders of the import panel's path and search fields, while it is open.
-    #[cfg(test)]
-    pub fn import_placeholders(&self, cx: &gpui::App) -> Option<(String, String)> {
-        let path = self.import_path.as_ref()?.read(cx).placeholder().to_owned();
-        let search = self
-            .import_search
-            .as_ref()?
-            .read(cx)
-            .placeholder()
-            .to_owned();
-        Some((path, search))
     }
 
     /// The terminal on screen, if the selected session has one.
@@ -7342,13 +7276,6 @@ impl ShelluneView {
     #[must_use]
     pub fn pane_of(&self, id: SessionId) -> Option<&Entity<TerminalPane>> {
         self.pane_for(id)
-    }
-
-    /// The desktop pane that asked for the whole window, for the tests (R18).
-    #[cfg(test)]
-    #[must_use]
-    pub fn desktop_fullscreen(&self) -> Option<SessionId> {
-        self.desktop_fullscreen
     }
 
     /// Whether cross-session focus mode is currently active (R1).
@@ -7420,12 +7347,6 @@ impl ShelluneView {
             self.window_buttons_hidden = hide;
             window.set_window_buttons_hidden(hide);
         }
-    }
-
-    /// Whether the system's window buttons are currently hidden by focus mode.
-    #[cfg(test)]
-    pub(super) fn window_buttons_hidden(&self) -> bool {
-        self.window_buttons_hidden
     }
 
     /// Automatically leaves focus mode if the user navigates away from a session page
@@ -7594,12 +7515,6 @@ impl ShelluneView {
     pub fn tab_strip_ends_for_test(&self) -> (bool, bool) {
         let ends = StripEnds::of(&self.tab_scroll, strip_button_room(self.metrics()));
         (ends.before, ends.after)
-    }
-
-    /// Whether the strip holds more tabs than it shows, from its last layout (R2).
-    #[cfg(test)]
-    pub fn tab_strip_overflows_for_test(&self) -> bool {
-        strip_overflows(&self.tab_scroll)
     }
 
     /// Whether the top row draws the control that lists every tab (R2), read from the
@@ -9256,13 +9171,6 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.reconnect_serial_in_place(session, Some(device), None, cx);
-    }
-
-    /// Whether the inline connection form is currently shown (for tests).
-    #[cfg(test)]
-    #[must_use]
-    pub fn showing_connection_form_for_test(&self) -> bool {
-        self.showing_connection_form
     }
 
     /// Returns the newest active remote edit path shown by `files_remote_edit_bar` (for tests).
@@ -11485,37 +11393,6 @@ impl ShelluneView {
         self.keymap.label(action)
     }
 
-    /// Number of in-flight remote-edit download requests owned by this window, for tests.
-    #[cfg(test)]
-    pub fn pending_remote_edit_count_for_test(&self) -> usize {
-        self.pending_remote_edits.len()
-    }
-
-    /// Number of in-flight remote-edit upload-back requests owned by this window, for tests.
-    #[cfg(test)]
-    pub fn pending_remote_upload_count_for_test(&self) -> usize {
-        self.pending_remote_uploads.len()
-    }
-
-    /// Inspects one active remote edit session as `(is_external_mode, uploading, has_error)`, for tests.
-    #[cfg(test)]
-    pub fn remote_edit_state_for_test(
-        &self,
-        session: SessionId,
-        remote_path: &str,
-    ) -> Option<(bool, bool, bool)> {
-        self.active_remote_edits
-            .iter()
-            .find(|e| e.session == session && e.remote_path == remote_path)
-            .map(|e| {
-                (
-                    e.mode == RemoteEditMode::External,
-                    e.uploading,
-                    e.last_error.is_some(),
-                )
-            })
-    }
-
     /// Triggers upload-back for an active remote edit session, for tests.
     #[cfg(test)]
     pub fn files_upload_remote_edit_for_test(
@@ -11647,19 +11524,6 @@ impl ShelluneView {
             Some(FilesDialog::Download { remote, .. }) => Some(remote.clone()),
             _ => None,
         }
-    }
-
-    /// Enqueues an extended file op response directly into `FileViews::pending_ops` before
-    /// `detach_tab`, for testing migration of already-queued responses (R5).
-    #[cfg(test)]
-    pub fn queue_pending_file_op_for_test(
-        &mut self,
-        session: SessionId,
-        source: FileSource,
-        response: shellune_ssh::FileOpResponse,
-    ) {
-        self.files
-            .push_pending_ops(session, vec![(source, response)]);
     }
 
     /// Answers a window close request: hide on macOS, close for real elsewhere (R13).
@@ -12473,16 +12337,6 @@ impl ShelluneView {
         self.desktop_starts
     }
 
-    /// How many desktop surfaces the window is holding, for the test that one
-    /// connection paints one picture and not two.
-    #[cfg(test)]
-    pub fn desktop_pane_count_for_test(&self) -> usize {
-        self.panes
-            .iter()
-            .filter(|open| open.content.desktop().is_some())
-            .count()
-    }
-
     /// Whether the password field of the open connection form is masked, for the
     /// tests that check a desktop password is not shown as it is typed.
     #[cfg(test)]
@@ -12490,32 +12344,6 @@ impl ShelluneView {
         self.protocol_fields
             .as_ref()
             .map(|fields| fields.secret.read(cx).is_masked())
-    }
-
-    /// Whether the password field of the open connection form is showing its text,
-    /// for the test that presses its eye.
-    #[cfg(test)]
-    pub fn connection_secret_revealed_for_test(&self, cx: &gpui::App) -> Option<bool> {
-        self.protocol_fields
-            .as_ref()
-            .map(|fields| fields.secret.read(cx).is_revealed())
-    }
-
-    /// The line the password field of the open connection form draws, for the test
-    /// that presses its eye.
-    #[cfg(test)]
-    pub fn connection_secret_drawn_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.protocol_fields
-            .as_ref()
-            .map(|fields| fields.secret.read(cx).drawn_text_for_test())
-    }
-
-    /// Whether the secret field of the open SSH host form is showing its text.
-    #[cfg(test)]
-    pub fn host_secret_revealed_for_test(&self, cx: &gpui::App) -> Option<bool> {
-        self.host_fields
-            .as_ref()
-            .map(|fields| fields.secret.read(cx).is_revealed())
     }
 
     /// The remembered password the vault (or a change waiting for it) holds for a
@@ -12552,18 +12380,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn shell_menu_open(&self) -> bool {
         self.shell_menu_open
-    }
-
-    /// Whether the free-text shell path field is on screen.
-    #[cfg(test)]
-    pub fn custom_shell_open(&self) -> bool {
-        self.custom_shell_open
-    }
-
-    /// What the free-text shell path field holds.
-    #[cfg(test)]
-    pub fn shell_path_text(&self, cx: &gpui::App) -> String {
-        self.shell_path.read(cx).text().to_owned()
     }
 
     /// The current workspace state.
@@ -14786,12 +14602,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn close_import_for_test(&mut self, cx: &mut Context<Self>) {
         self.close_import(cx);
-    }
-
-    /// Opens the empty host form the way the palette's "new host" does, for a test.
-    #[cfg(test)]
-    pub fn open_create_host_for_test(&mut self, cx: &mut Context<Self>) {
-        self.open_create_host(cx);
     }
 
     /// Puts the host form away without asking about what was typed, for a test.
@@ -17380,13 +17190,6 @@ impl ShelluneView {
         Some((target, detail))
     }
 
-    /// Whether this window has told a target that some proxies of its chain are not
-    /// used, for the tests.
-    #[cfg(test)]
-    pub(crate) fn proxy_ignored_told_for_test(&self, target: HostId) -> bool {
-        self.proxy_ignored_told.contains(&target)
-    }
-
     /// Toggles the remote monitor master switch, for integration tests.
     #[cfg(test)]
     pub(crate) fn set_monitor_enabled_for_test(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -18117,14 +17920,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn quick_user_text(&self, cx: &gpui::App) -> String {
         self.quick_user.read(cx).text().to_owned()
-    }
-
-    /// The last save-as-host result: failed, reason, next step.
-    #[cfg(test)]
-    pub(crate) fn quick_save_report(&self) -> Option<(bool, String, String)> {
-        self.quick_save_notice
-            .as_ref()
-            .map(|notice| (notice.failed, notice.reason.clone(), notice.next.clone()))
     }
 
     /// How many connection attempts still have a transport.
@@ -25796,11 +25591,6 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn side_panel_saved_width_for_test(&self) -> Option<f32> {
-        self.side_panel_width
-    }
-
-    #[cfg(test)]
     pub(crate) fn copied_feedback_for_test(&self) -> Option<String> {
         self.active_copied_feedback().map(|s| s.to_string())
     }
@@ -25811,24 +25601,6 @@ impl ShelluneView {
             .prompt
             .as_ref()
             .is_some_and(|prompt| prompt.read(cx).focus_handle().is_focused(window))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notes_title_focused_for_test(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.notes_panel
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.title.read(cx).focus_handle().is_focused(window))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ai_modal_open_for_test(&self) -> bool {
-        self.tool == Some(shell::Tool::Ai)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notes_modal_open_for_test(&self) -> bool {
-        self.tool == Some(shell::Tool::Notes)
     }
 
     #[cfg(test)]
@@ -33922,18 +33694,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Puts the keyboard on the X11 failure notice, for a test.
-    #[cfg(test)]
-    pub fn focus_x11_notice_for_test(&self, window: &mut Window) {
-        window.focus(&self.x11_notice_focus);
-    }
-
-    /// Puts the keyboard on the transfer strip, for a test.
-    #[cfg(test)]
-    pub fn focus_transfer_strip_for_test(&self, window: &mut Window) {
-        window.focus(&self.files_transfer_focus);
-    }
-
     /// Attaches a scripted transfer channel to one session, for a test.
     ///
     /// The window creates the real one when a connection becomes live; a test that
@@ -34037,35 +33797,6 @@ impl ShelluneView {
             .collect()
     }
 
-    /// How many names a column shows out of how many it holds, for a test (R14).
-    #[cfg(test)]
-    pub fn files_counts_for_test(
-        &self,
-        id: SessionId,
-        source: FileSource,
-    ) -> Option<(usize, usize)> {
-        self.files.counts(id, source)
-    }
-
-    /// Sets the text of one column's filter, for a test that would otherwise type.
-    ///
-    /// The state is the same one the field's own observer writes when a keystroke lands
-    /// in it: the observer only has to carry what the field holds, and a test that set
-    /// the value through the field would be updating the window from inside its own
-    /// update (R14).
-    #[cfg(test)]
-    pub fn files_filter_set_for_test(
-        &mut self,
-        id: SessionId,
-        source: FileSource,
-        text: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if self.files.set_filter(id, source, text) {
-            cx.notify();
-        }
-    }
-
     /// The filter one column holds, for a test.
     #[cfg(test)]
     pub fn files_filter_of_for_test(&self, id: SessionId, source: FileSource) -> Option<String> {
@@ -34076,12 +33807,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn files_marked_for_test(&self, id: SessionId, source: FileSource) -> Vec<String> {
         self.files.marked(id, source)
-    }
-
-    /// Ends the type-ahead word as a pause would, for a test that cannot wait (R14).
-    #[cfg(test)]
-    pub fn files_type_ahead_pause_for_test(&mut self) {
-        self.files_type_ahead = None;
     }
 
     /// The row the keyboard is on in one file column, for a test (R14).
@@ -34100,23 +33825,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn files_open_for_test(&self, id: SessionId) -> bool {
         self.files.is_open(id)
-    }
-
-    /// What the transfer strip says about the folders a batch left out, for a test.
-    ///
-    /// The line is the one the strip draws: a batch that starts nothing still has a
-    /// reason to state, so a test can read it before any task exists.
-    #[cfg(test)]
-    pub fn transfer_skipped_folders_for_test(&self, id: SessionId) -> Option<String> {
-        self.transfer_skipped_folders
-            .as_ref()
-            .filter(|(session, _)| *session == id)
-            .map(|(_, count)| {
-                copy::fill(
-                    self.strings().files_batch_folders_skipped,
-                    &[("count", &count.to_string())],
-                )
-            })
     }
 
     /// Opens the shortcut capture layer, a dialog over everything else, for a test.
@@ -34183,15 +33891,6 @@ impl ShelluneView {
             .is_some_and(FilesDialog::recursive)
     }
 
-    /// Why the open transfer question refused the path, for a test.
-    #[cfg(test)]
-    pub fn files_question_path_problem(&self) -> Option<PathProblem> {
-        self.files_dialog
-            .as_ref()
-            .and_then(FilesDialog::path_problem)
-            .copied()
-    }
-
     /// Sends the open question, for a test that cannot press the confirm button.
     #[cfg(test)]
     pub(crate) fn submit_files_change_for_test(&mut self, cx: &mut Context<Self>) {
@@ -34216,14 +33915,6 @@ impl ShelluneView {
         self.transfers
             .get(id)
             .map(|task| self.transfer_detail(task))
-    }
-
-    /// The line the transfer center draws for one task.
-    #[cfg(test)]
-    pub fn transfer_center_text_for_test(&self, id: shellune_core::TransferId) -> Option<String> {
-        self.transfers
-            .get(id)
-            .map(|task| self.transfer_center_text(task))
     }
 
     /// Whether closing the application is waiting on the user.
@@ -34290,12 +33981,6 @@ impl ShelluneView {
         self.files.browser(id)
     }
 
-    /// Puts the keyboard in the remote file column, for a test that walks its stops.
-    #[cfg(test)]
-    pub fn focus_remote_files_for_test(&self, window: &mut Window) {
-        window.focus(&self.files_remote_focus);
-    }
-
     /// Whether the file view of one session follows its terminal, for a test.
     #[cfg(test)]
     #[must_use]
@@ -34310,18 +33995,6 @@ impl ShelluneView {
         self.files.follow_note(id)
     }
 
-    /// The local file view of one session, as the window holds it.
-    #[cfg(test)]
-    pub fn files_local_browser(&self, id: SessionId) -> Option<&shellune_core::FileBrowser> {
-        self.files.browser_in(id, FileSource::Local)
-    }
-
-    /// Which source a narrow window is showing.
-    #[cfg(test)]
-    pub fn files_shown(&self, id: SessionId) -> Option<FileSource> {
-        self.files.shown(id)
-    }
-
     /// Replaces the local channel, for a test that scripts this computer.
     #[cfg(test)]
     pub(crate) fn attach_local_files_for_test(
@@ -34332,62 +34005,6 @@ impl ShelluneView {
     ) {
         self.files.attach_local_for_test(id, channel);
         cx.notify();
-    }
-
-    /// Presses one unmodified key on a file column, or a modified key when `modified` is set.
-    ///
-    /// The column's own handler is what runs, so the test does not add a window binding.
-    #[cfg(test)]
-    pub fn files_key_for_test(
-        &mut self,
-        id: SessionId,
-        source: FileSource,
-        key: &str,
-        modified: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let mut keystroke = gpui::Keystroke {
-            key: key.to_owned(),
-            ..gpui::Keystroke::default()
-        };
-        if modified {
-            keystroke.modifiers.control = true;
-        }
-        self.files_key(
-            id,
-            source,
-            &KeyDownEvent {
-                keystroke,
-                is_held: false,
-            },
-            window,
-            cx,
-        )
-    }
-
-    /// Drops a file onto one column, using the same request as the row button.
-    #[cfg(test)]
-    pub fn files_drop_for_test(
-        &mut self,
-        id: SessionId,
-        onto: FileSource,
-        from: FileSource,
-        directory: &str,
-        name: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = self.files_accept_drop(
-            id,
-            onto,
-            &FileDrag {
-                session: id,
-                source: from,
-                names: vec![name.to_owned()],
-                directory: directory.to_owned(),
-            },
-            cx,
-        );
     }
 
     #[cfg(test)]
@@ -34421,11 +34038,6 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.files_upload_paths(id, paths, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn files_area_width_for_test(&self) -> f32 {
-        f32::from(self.files_area_width())
     }
 
     #[cfg(test)]
@@ -34486,25 +34098,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn files_question_text(&self) -> Option<&str> {
         self.files_dialog.as_ref().and_then(FilesDialog::text)
-    }
-
-    /// Whether the last input was the pointer, for a test that says it was not.
-    ///
-    /// A test of the keyboard's own path asserts this stayed false: the shell records every
-    /// pointer press here, so a flow that never set it never touched the mouse.
-    #[cfg(test)]
-    pub fn pointer_input_for_test(&self) -> bool {
-        self.pointer_input
-    }
-
-    /// Whether the terminal of the session in front holds the keyboard, for a test.
-    ///
-    /// Closing the file view has to give the keys back to something: a view that left the
-    /// window with no control focused would answer no shortcut at all (R4).
-    #[cfg(test)]
-    pub fn terminal_has_the_keyboard(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.active_pane()
-            .is_some_and(|pane| pane.read(cx).focus_handle().is_focused(window))
     }
 
     /// Why a session ended, and what the user can do about it (R12, R17).
@@ -35350,12 +34943,6 @@ impl ShelluneView {
             .get(index)
             .is_some_and(|tab| Some(tab.id()) == self.workspace.layout().active_tab_id())
             && self.workspace.destination() == Destination::LocalShells
-    }
-
-    /// The label of the tab of session `id`, for a test.
-    #[cfg(test)]
-    pub fn tab_title_for_test(&self, id: SessionId) -> String {
-        self.tab_label(id).0
     }
 
     /// The label of one tab and where it comes from: the user's own name, else the
@@ -36345,15 +35932,6 @@ impl ShelluneView {
             ));
         }
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn protocol_draft_credential_id_for_test(
-        &self,
-    ) -> Option<shellune_core::CredentialId> {
-        self.hosts
-            .protocol_draft()
-            .and_then(|draft| draft.credential_id())
     }
 
     /// The save result, on the session bar that holds the save button.

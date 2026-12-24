@@ -507,26 +507,6 @@ impl ShelluneView {
         Self::launching_with(cx, workspace, store, trust, super::default_secrets())
     }
 
-    /// [`Self::launching_for_test`] on a system whose reduce-motion answer comes from a
-    /// helper program, the way Linux answers: `answer` is that program (R3).
-    #[cfg(test)]
-    pub fn launching_with_system_answer_for_test(
-        cx: &mut Context<Self>,
-        workspace: Workspace,
-        store: HostStore,
-        answer: Task<bool>,
-    ) -> Self {
-        let trust = TrustStore::at(store.root().to_path_buf());
-        Self::launching_with_answer(
-            cx,
-            workspace,
-            store,
-            trust,
-            super::default_secrets(),
-            Some(answer),
-        )
-    }
-
     fn launching_with(
         cx: &mut Context<Self>,
         workspace: Workspace,
@@ -610,12 +590,6 @@ impl ShelluneView {
         self.page_entering
     }
 
-    /// Whether the start is still waiting for the system's reduce-motion answer.
-    #[cfg(test)]
-    pub fn system_motion_pending(&self) -> bool {
-        self.system_motion_pending
-    }
-
     /// The stages that ended so far, in order.
     #[cfg(test)]
     pub fn startup_reports(&self) -> Vec<StageReport> {
@@ -628,22 +602,10 @@ impl ShelluneView {
         self.startup_run.target()
     }
 
-    /// The share of its size the logo zooms from, for the motion the window draws with.
-    #[cfg(test)]
-    pub fn brand_zoom_from(&self) -> f32 {
-        Choreography::for_motion(self.effective_motion()).brand_zoom_from
-    }
-
     /// The stage that stopped the start, while it waits for the user.
     #[cfg(test)]
     pub fn startup_stop(&self) -> Option<StartupStage> {
         self.startup_run.stop().map(|(stage, _)| stage)
-    }
-
-    /// The scroll handle of the startup failure body, for tests.
-    #[cfg(test)]
-    pub fn startup_scroll(&self) -> &ScrollHandle {
-        &self.startup_scroll
     }
 
     /// Times the brand's entrance and ends the start once both it and the stages are

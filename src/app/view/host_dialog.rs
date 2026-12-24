@@ -533,21 +533,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Whether the "Add jump host" button holds the keyboard, for the tests.
-    #[cfg(test)]
-    pub(crate) fn jump_add_focused_for_test(&self, window: &Window) -> bool {
-        self.jump_add_focus.is_focused(window)
-    }
-
-    /// The hop the chosen hops point at while they hold the keyboard, for the tests;
-    /// `None` while the list does not hold it.
-    #[cfg(test)]
-    pub(crate) fn jump_list_pointer_for_test(&self, window: &Window) -> Option<usize> {
-        self.jump_list_focus
-            .is_focused(window)
-            .then(|| self.jump_cursor.unwrap_or(0))
-    }
-
     /// The hops of `target`'s chain in the order they are travelled, numbered, with
     /// their reordering as small arrows - a first hop cannot go up, nor a last one
     /// down - and a button that takes the hop out.
@@ -889,12 +874,6 @@ impl ShelluneView {
         } else {
             ux.host_jump_none_left
         })
-    }
-
-    /// The note of the open jump picker when it offers nothing, for the tests.
-    #[cfg(test)]
-    pub(crate) fn jump_picker_note_for_test(&self, cx: &App) -> Option<&'static str> {
-        self.jump_picker_note(cx)
     }
 
     /// The open jump picker: its search field over the candidates it narrows.

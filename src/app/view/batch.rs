@@ -4162,21 +4162,6 @@ impl ShelluneView {
     }
 }
 
-/// The sentence under the library that counts the tasks the list did not draw.
-///
-/// It is the library's own sentence - `batch_library_more` - and never the one a batch
-/// preview uses for its hosts: what is counted under this list are saved tasks, and a
-/// sentence about "还有 N 台" would count machines. It is a function rather than an
-/// expression inside the drawing code so that a test can hold the drawn row to that
-/// sentence instead of only to the wording of the constant.
-#[cfg(test)]
-pub(crate) fn library_more_line(ux: &UxStrings, hidden: usize) -> SharedString {
-    SharedString::from(copy::fill(
-        ux.batch_library_more,
-        &[("count", &hidden.to_string())],
-    ))
-}
-
 /// A clock offset from the run's start, which is what a timeline reads as.
 fn offset_text(start: u64, at: u64) -> String {
     format!("+{}s", at.saturating_sub(start))
@@ -4548,21 +4533,6 @@ impl ShelluneView {
         &self.batch
     }
 
-    /// Empties the selection, so a test can show what a frozen preview keeps.
-    #[cfg(test)]
-    pub fn capture_batch_clear_selection(&mut self, cx: &mut Context<Self>) {
-        self.hosts.clear_selection();
-        cx.notify();
-    }
-
-    /// Narrows the list to a group, as the tree does (R18).
-    #[cfg(test)]
-    pub fn capture_batch_filter(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.hosts
-            .set_group_filter(shellune_core::GroupPath::parse(path).ok());
-        cx.notify();
-    }
-
     /// Opens the preview for what the selection and the scope mean right now.
     pub fn capture_batch_preview(&mut self, cx: &mut Context<Self>) {
         self.open_batch_preview(cx);
@@ -4656,22 +4626,6 @@ impl ShelluneView {
         self.open_batch_history(cx);
     }
 
-    /// Sets the batch library search text, for a test.
-    #[cfg(test)]
-    pub fn set_batch_library_search_for_test(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.batch_library_search
-            .update(cx, |field, cx| field.set_text(query, cx));
-        cx.notify();
-    }
-
-    /// Sets the batch history search text, for a test.
-    #[cfg(test)]
-    pub fn set_batch_history_search_for_test(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.batch_history_search
-            .update(cx, |field, cx| field.set_text(query, cx));
-        cx.notify();
-    }
-
     /// Sets the batch run host search text, for a test.
     #[cfg(test)]
     pub fn set_batch_run_search_for_test(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -4684,25 +4638,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn batch_output_expanded_for_test(&self) -> bool {
         self.batch_output_expanded
-    }
-
-    /// Number of batch library tasks matching the current search query, for a test.
-    #[cfg(test)]
-    pub fn batch_library_visible_count_for_test(&self, cx: &gpui::App) -> usize {
-        let query = self.batch_library_search.read(cx).text().to_owned();
-        self.batch.library_filtered(&query).len()
-    }
-
-    /// Current placeholder text of the 5 persistent forwarding/batch fields, for locale switch tests.
-    #[cfg(test)]
-    pub fn t5_field_placeholders_for_test(&self, cx: &gpui::App) -> [String; 5] {
-        [
-            self.forward_label.read(cx).placeholder().to_owned(),
-            self.forward_search.read(cx).placeholder().to_owned(),
-            self.batch_library_search.read(cx).placeholder().to_owned(),
-            self.batch_history_search.read(cx).placeholder().to_owned(),
-            self.batch_run_search.read(cx).placeholder().to_owned(),
-        ]
     }
 
     /// Opens the detail of one stored run, by its place in the list the filter keeps.
@@ -4719,29 +4654,6 @@ impl ShelluneView {
             }
             None => false,
         }
-    }
-
-    /// Saves the definition in the editor without running it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the model's refusal or the reason the file could not be written.
-    #[cfg(test)]
-    pub fn capture_batch_save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let outcome = self.batch.save_draft(cx);
-        cx.notify();
-        outcome.map(|_| ())
-    }
-
-    /// Chooses one host of the run page, as its list does.
-    #[cfg(test)]
-    pub fn capture_batch_select_host(
-        &mut self,
-        host: shellune_core::HostId,
-        cx: &mut Context<Self>,
-    ) {
-        self.batch.select_host(host);
-        cx.notify();
     }
 
     /// Leaves the run page with the run still going.

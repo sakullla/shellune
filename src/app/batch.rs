@@ -1131,13 +1131,6 @@ impl BatchCenter {
         }
     }
 
-    /// Which dialog surface the overlay can draw, when it can draw one.
-    #[must_use]
-    #[cfg(test)]
-    pub fn page(&self) -> BatchPage {
-        self.view.page()
-    }
-
     /// The scope the targets were taken from.
     #[must_use]
     pub fn scope(&self) -> SelectionScope {

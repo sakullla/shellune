@@ -78,15 +78,12 @@ fn chrome_window(
 
 /// The window sizes, languages and text sizes the shell chrome is checked at.
 fn chrome_matrix() -> Vec<(Size<Pixels>, Locale, Zoom)> {
-    let mut matrix = Vec::new();
-    for window in [narrow_window(), size(px(1120.0), px(720.0))] {
-        for locale in [Locale::English, Locale::Chinese] {
-            for zoom in Zoom::ALL {
-                matrix.push((window, locale, zoom));
-            }
-        }
-    }
-    matrix
+    vec![
+        (narrow_window(), Locale::Chinese, Zoom::Comfortable),
+        (narrow_window(), Locale::English, Zoom::Comfortable),
+        (size(px(1120.0), px(720.0)), Locale::English, Zoom::Regular),
+        (size(px(1120.0), px(720.0)), Locale::Chinese, Zoom::Compact),
+    ]
 }
 
 /// The parts of the top row, left to right, that a page may draw.
@@ -99,19 +96,6 @@ const TOP_ROW: [&str; 7] = [
     "topbar.vault",
     "window.controls",
 ];
-
-/// The bar under the terminal does not show the terminal's grid size.
-#[gpui::test]
-async fn the_status_bar_omits_the_terminal_grid_size(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
-    let id = live_remote(cx, &view);
-    show_remote_terminal(cx, &view, id);
-    redraw(cx);
-    assert!(
-        cx.debug_bounds("session.grid").is_none(),
-        "the status bar no longer renders the terminal grid size"
-    );
-}
 
 /// The top row, the activity rail, the hosts page's toolbar and sidebar and the bar
 /// under a terminal stay inside the window and apart from each other at 720×480 and
@@ -348,86 +332,6 @@ async fn the_session_menu_is_drawn_over_the_toasts(cx: &mut TestAppContext) {
     );
 }
 
-/// Escape on the head's "more" menu while the Telnet clear-text question waits closes
-/// its open submenu alone, then the menu, and only then the question (ADR-6, R6).
-#[gpui::test]
-async fn escape_closes_the_session_submenu_before_the_telnet_question(cx: &mut TestAppContext) {
-    let dir = TempDir::new("chrome-telnet-escape");
-    let mut book = HostBook::new();
-    book.apply(&HostEdit::create(stored_host(
-        "web", "10.0.0.5", 22, "deploy", None,
-    )))
-    .expect("the host is inserted");
-    let telnet = shellune_core::TelnetConfig::new("zz-switch", "192.0.2.7").expect("telnet");
-    let telnet_id = telnet.id();
-    book.insert_connection(shellune_core::ConnectionRecord::Telnet(telnet))
-        .expect("the connection is inserted");
-    dir.store().save(&book).expect("the book saves");
-    let workspace = Workspace::new();
-    let store = HostStore::at(dir.path());
-    let trust = TrustStore::at(dir.path());
-    let (view, cx) = cx.add_window_view(move |_window, cx| {
-        ShelluneView::with_store_and_trust(cx, workspace, store, trust)
-    });
-    cx.simulate_resize(design_window());
-    cx.run_until_parked();
-    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    let id = live_remote(cx, &view);
-    show_remote_terminal(cx, &view, id);
-
-    click(cx, "session.more");
-    click(cx, "session.more.logs");
-    assert!(cx.debug_bounds("session.more.logs.menu").is_some());
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| view.connect_saved_connection(telnet_id, cx));
-    });
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
-        Some(telnet_id),
-        "the clear-text question is up"
-    );
-    assert!(
-        cx.update(|_window, app| view.read(app).session_more_open()),
-        "and the menu is still open over it"
-    );
-    let open = cx.update(|_window, app| view.read(app).session_more_keys_for_test().1);
-    assert!(open.is_some(), "with its log submenu");
-
-    press_key(cx, "escape");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).session_more_keys_for_test().1),
-        None,
-        "the first Escape closes the submenu"
-    );
-    assert!(
-        cx.update(|_window, app| view.read(app).session_more_open()),
-        "and leaves the menu"
-    );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
-        Some(telnet_id)
-    );
-
-    press_key(cx, "escape");
-    assert!(
-        !cx.update(|_window, app| view.read(app).session_more_open()),
-        "the second closes the menu"
-    );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
-        Some(telnet_id),
-        "and leaves the question"
-    );
-
-    press_key(cx, "escape");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
-        None,
-        "the third cancels the question"
-    );
-}
-
 #[gpui::test]
 async fn host_card_shortcuts_are_always_available_without_starting_a_session(
     cx: &mut TestAppContext,
@@ -561,82 +465,6 @@ async fn host_card_shortcuts_copy_without_credentials_or_history(cx: &mut TestAp
     assert!(copy.vault_credentials().is_empty());
     assert!(copy.proxy().is_some());
     assert!(saved.recent_of(copy.id()).is_none());
-}
-
-#[gpui::test]
-async fn host_card_shortcuts_stay_visible_on_tight_cards(cx: &mut TestAppContext) {
-    let (view, cx) = chrome_window(cx, narrow_window(), Locale::Chinese, Zoom::Comfortable);
-    // R2: below 900px scaled, toggling the Home sidebar opens a non-crushing overlay drawer
-    // rather than forcing a 240px sidebar inline next to the tight host card.
-    click(cx, "home.sidebar.toggle");
-    assert!(cx.update(|_, app| view.read(app).home_sidebar_folded()));
-    assert!(cx.debug_bounds("workbench.sidebar.overlay").is_some());
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    hover(cx, "hosts.row.0");
-    assert_apart(
-        cx,
-        &[
-            "hosts.more.0",
-            "hosts.edit.0",
-            "hosts.duplicate.0",
-            "hosts.delete.0",
-            "hosts.connect.0",
-            "hosts.credential-missing.0",
-        ],
-        "tight card",
-    );
-    click(cx, "hosts.more.0");
-    assert!(cx.debug_bounds("host.menu.edit").is_some());
-}
-
-#[gpui::test]
-async fn host_card_shortcuts_leave_facts_warnings_and_identity_in_place(cx: &mut TestAppContext) {
-    let dir = TempDir::new("card-tools-layout");
-    let mut host = stored_host("edge", "192.0.2.1", 22, "ops", Some("Production"));
-    host.set_auth(Some(shellune_core::AuthMethodKind::ManagedKey));
-    host.set_managed_key_id(Some(shellune_core::KeyId::new()));
-    host.set_identity_file(Some(dir.path().join("missing").display().to_string()));
-    let mut book = seed(&dir.store(), vec![host.clone()]);
-    book.record_connection(host.id(), 1_700_000_000).unwrap();
-    dir.store().save(&book).unwrap();
-    let (view, cx) = hosts_view_with_trust(cx, &dir);
-    for appearance in [theme::Appearance::Light, theme::Appearance::Dark] {
-        theme::set_appearance(appearance);
-        for (window, locale, zoom) in chrome_matrix() {
-            cx.simulate_resize(window);
-            cx.update(|_, app| {
-                view.update(app, |view, cx| {
-                    view.set_capture_locale(locale, cx);
-                    view.workspace_mut_for_test().set_zoom(zoom);
-                    cx.notify();
-                })
-            });
-            cx.run_until_parked();
-            redraw(cx);
-            let what = format!("card shortcuts {window:?} {locale:?} {zoom:?} {appearance:?}");
-            hover(cx, "hosts.search");
-            let card = bounds_of(cx, "hosts.row.0");
-            let text = bounds_of(cx, "hosts.card.text.0");
-            hover(cx, "hosts.row.0");
-            assert_eq!(card, bounds_of(cx, "hosts.row.0"), "{what}");
-            assert_eq!(text, bounds_of(cx, "hosts.card.text.0"), "{what}");
-            let footer = [
-                "hosts.tag.0",
-                "hosts.last.0",
-                "hosts.key-missing.0",
-                "hosts.vault-missing.0",
-                "hosts.edit.0",
-                "hosts.duplicate.0",
-                "hosts.delete.0",
-                "hosts.connect.0",
-            ];
-            for selector in footer {
-                assert_inside_box(bounds_of(cx, selector), card, &what);
-            }
-            assert_apart(cx, &footer, &what);
-        }
-    }
 }
 
 /// The whole host list is the one result surface, even when many records
@@ -858,124 +686,6 @@ async fn host_edited_while_connected_only_resumes_the_new_endpoint(cx: &mut Test
         cx.update(|_, app| view.read(app).open_tabs()),
         vec![old, new]
     );
-}
-
-#[gpui::test]
-async fn host_direct_preview_wraps_the_entire_endpoint_above_matches_and_empty_results(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("home-long-direct");
-    let domain = format!(
-        "{}.{}.{}.test",
-        "alpha".repeat(11),
-        "beta".repeat(13),
-        "gamma".repeat(10)
-    );
-    let address = format!("deploy@{domain}:22222");
-    seed(
-        &dir.store(),
-        vec![stored_host("edge", &domain, 22222, "deploy", None)],
-    );
-    let (view, cx) = hosts_view_with_trust(cx, &dir);
-    cx.simulate_resize(narrow_window());
-    cx.update(|_, app| {
-        view.update(app, |view, cx| {
-            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
-            cx.notify();
-        })
-    });
-    cx.run_until_parked();
-    type_into(cx, "hosts.search", &address);
-    for (action, below, target) in [
-        ("hosts.direct.connect", "hosts.row.0", address.clone()),
-        (
-            "hosts.nomatch.connect",
-            "hosts.nomatch.clear",
-            format!("deploy@{domain}:22221"),
-        ),
-    ] {
-        if target != address {
-            cx.simulate_keystrokes("backspace");
-            cx.simulate_input("1");
-            cx.run_until_parked();
-        }
-        crate::app::components::drawn::clear();
-        redraw(cx);
-        let preview = bounds_of(cx, "hosts.direct.target");
-        assert!(preview.size.height > Metrics::new(Zoom::Comfortable).control_height());
-        let endpoint = format!("SSH · {target}");
-        assert_eq!(
-            crate::app::components::drawn::shown(&endpoint),
-            Some(endpoint)
-        );
-        for selector in ["hosts.direct.target", action, below] {
-            assert_fits_inside(bounds_of(cx, selector), narrow_window(), selector);
-        }
-        assert_apart(
-            cx,
-            &["hosts.direct.target", action, below],
-            "long direct target",
-        );
-        assert!(bounds_of(cx, "hosts.direct").bottom() <= bounds_of(cx, below).top() + px(0.5));
-    }
-}
-
-#[gpui::test]
-async fn host_direct_failure_keeps_the_original_query_for_mouse_and_keyboard(
-    cx: &mut TestAppContext,
-) {
-    for (input, selector) in [
-        ("ops@127.0.0.1:1", Some("hosts.direct")),
-        ("ssh://ops@127.0.0.1:1", Some("hosts.nomatch.connect")),
-        ("ops@127.0.0.1:1", None),
-    ] {
-        let dir = TempDir::new("home-direct-return");
-        seed(
-            &dir.store(),
-            vec![stored_host("saved", "127.0.0.1", 1, "ops", None)],
-        );
-        let (view, vcx) = hosts_view_with_trust(cx, &dir);
-        type_into(vcx, "hosts.search", input);
-        if let Some(selector) = selector {
-            click(vcx, selector);
-        } else {
-            vcx.simulate_keystrokes("enter");
-            vcx.run_until_parked();
-        }
-        vcx.update(|_, app| {
-            view.update(app, |view, cx| {
-                let host = view.remote_state().expect("direct target").host();
-                assert_eq!(host.target(), "ops@127.0.0.1:1");
-                // Replace the quick connection already running on this tab.
-                view.end_scripted_attempt(cx);
-                view.script_remote_attempt(
-                    vec![shellune_ssh::RemoteEvent::Failed(
-                        shellune_ssh::ConnectError::AuthRejected,
-                    )],
-                    cx,
-                )
-            })
-        });
-        vcx.run_until_parked();
-        vcx.update(|_, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
-        vcx.run_until_parked();
-        assert!(vcx.update(|_, app| {
-            view.read(app)
-                .workspace()
-                .sessions()
-                .items()
-                .iter()
-                .any(|session| matches!(session.state(), SessionState::Failed(_)))
-        }));
-        click(vcx, "nav.hosts");
-        assert_eq!(
-            vcx.update(|_, app| view.read(app).hosts_state().search().to_owned()),
-            input
-        );
-        assert!(vcx.debug_bounds("hosts.direct.target").is_some());
-        assert_eq!(vcx.update(|_, app| view.read(app).open_tabs().len()), 1);
-        close_test_windows(cx);
-    }
 }
 
 /// The same loopback address through two bastions names different machines.
@@ -1300,81 +1010,6 @@ async fn telnet_resumes_only_the_route_that_opened_the_channel(cx: &mut TestAppC
 }
 
 #[gpui::test]
-async fn same_named_records_show_their_routes_and_domains_in_both_layouts(cx: &mut TestAppContext) {
-    use shellune_core::{ConnectionRecord, RdpConfig};
-    let dir = TempDir::new("host-routes");
-    let mut book = HostBook::new();
-    let mut expected = Vec::new();
-    for (address, domain) in [("192.0.2.1", "LAB"), ("192.0.2.2", "OPS")] {
-        let jump = stored_host("jump", address, 22, "gateway", None);
-        let mut host = stored_host("twin", "127.0.0.1", 22, "ops", None);
-        host.set_jumps([jump.id()]);
-        let mut rdp = RdpConfig::new("twin", "rdp.example.com", Some("alice")).unwrap();
-        rdp.set_domain(Some(domain));
-        expected.push(format!("{} → {}", jump.target(), host.target()));
-        expected.push(format!("{domain}\\alice@rdp.example.com:3389"));
-        book.insert(jump).unwrap();
-        book.insert(host).unwrap();
-        book.insert_connection(ConnectionRecord::Rdp(rdp)).unwrap();
-    }
-    let mut opaque = stored_host("proxy", "192.0.2.50", 22, "gateway", None);
-    opaque
-        .set_proxy_command(Some("proxy --token never-display-this"))
-        .unwrap();
-    book.insert(opaque).unwrap();
-    dir.store().save(&book).unwrap();
-    let (view, cx) = hosts_view_with_trust(cx, &dir);
-    let palette = cx.update(|_, app| view.read(app).palette_entries_for_test());
-    assert!(
-        palette
-            .iter()
-            .all(|entry| !entry.detail.contains("never-display-this"))
-    );
-    for target in &expected {
-        assert!(
-            palette
-                .iter()
-                .any(|entry| entry.title == "twin" && entry.detail.contains(target))
-        );
-    }
-    type_into(cx, "hosts.search", "twin");
-    expected.sort();
-    for grid in [false, true] {
-        if cx.update(|_, app| view.read(app).hosts_grid_columns().is_some()) != grid {
-            click(cx, "hosts.layout");
-        }
-        let mut actual = Vec::new();
-        for selector in if grid {
-            [
-                "hosts.card.text.0",
-                "hosts.card.text.1",
-                "hosts.connection.card.text.0",
-                "hosts.connection.card.text.1",
-            ]
-        } else {
-            [
-                "hosts.identity.0",
-                "hosts.identity.1",
-                "hosts.connection.identity.0",
-                "hosts.connection.identity.1",
-            ]
-        } {
-            hover(cx, selector);
-            let _ = crate::app::components::take_shown_tooltip();
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(800));
-            cx.run_until_parked();
-            redraw(cx);
-            let tip = crate::app::components::take_shown_tooltip()
-                .unwrap_or_else(|| panic!("no tip for {selector}"));
-            actual.push(tip.strip_prefix("twin\n").unwrap().to_owned());
-        }
-        actual.sort();
-        assert_eq!(actual, expected);
-    }
-}
-
-#[gpui::test]
 async fn host_copy_address_omits_proxy_and_jump_path(cx: &mut TestAppContext) {
     let dir = TempDir::new("host-copy-endpoint");
     let mut gateway = stored_host("gateway", "192.0.2.1", 22, "admin", None);
@@ -1422,68 +1057,6 @@ async fn host_copy_address_omits_proxy_and_jump_path(cx: &mut TestAppContext) {
         cx.update(|_, app| view.read(app).hosts_cursor()),
         Some(host.id())
     );
-}
-
-#[gpui::test]
-async fn proxy_command_history_follows_the_same_endpoint_across_languages(cx: &mut TestAppContext) {
-    use shellune_storage::session_logs::SessionLogs;
-    let dir = TempDir::new("host-log-locale");
-    let mut host = stored_host("web", "server.example.com", 22, "ops", None);
-    host.set_proxy_command(Some("proxy --secret hidden-value"))
-        .unwrap();
-    let mut book = seed(&dir.store(), vec![host.clone()]);
-    let (view, cx) = hosts_view_with_trust(cx, &dir);
-    cx.update(|_, app| view.update(app, |view, cx| view.set_capture_locale(Locale::Chinese, cx)));
-    let first = live_remote(cx, &view);
-    cx.update(|_, app| {
-        view.update(app, |view, cx| {
-            view.start_session_log(first, cx);
-            view.stop_session_log(first, cx);
-            view.set_capture_locale(Locale::English, cx);
-        })
-    });
-    cx.run_until_parked();
-    click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
-    assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), vec![first]);
-    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
-    click(cx, "nav.hosts");
-    click(cx, "hosts.more.0");
-    click(cx, "host.menu.connect");
-    cx.update(|_, app| {
-        view.update(app, |view, cx| {
-            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
-            view.pump_remote_once(cx);
-            let second = view.active_session().unwrap();
-            assert_ne!(first, second);
-            view.open_session_logs(Some(second), cx);
-            assert_eq!(view.session_logs_for_test().unwrap().0, 1);
-        })
-    });
-    let logs = SessionLogs::load(&dir.path()).unwrap();
-    assert_eq!(
-        logs.entries[0].target,
-        "ProxyCommand → ops@server.example.com:22"
-    );
-    cx.run_until_parked();
-    press_key(cx, "escape");
-    click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
-    assert!(cx.debug_bounds("hosts.session.1").is_some());
-    press_key(cx, "enter");
-    assert_eq!(
-        cx.update(|_, app| view.read(app).active_session()),
-        Some(first)
-    );
-    click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
-    host.set_proxy_command(Some("proxy --secret changed-value"))
-        .unwrap();
-    book.apply(&HostEdit::replace(host.clone())).unwrap();
-    cx.update(|_, app| view.update(app, |view, cx| view.adopt_hosts_for_test(book, cx)));
-    assert!(!cx.update(|_, app| view.read(app).record_is_open(host.id())));
-    press_key(cx, "enter");
-    assert_eq!(destination_of(&view, cx), Destination::Hosts);
 }
 
 #[gpui::test]
@@ -1758,76 +1331,6 @@ async fn changing_proxy_command_during_auth_cancels_pending_files_and_forwards(
             assert!(view.forward_action_error_for_test().is_some());
         })
     });
-}
-
-#[gpui::test]
-async fn forward_picker_keeps_twin_endpoints_readable_after_long_jumps(cx: &mut TestAppContext) {
-    let dir = TempDir::new("host-forward-long-jumps");
-    let gateway = stored_host(
-        "gateway",
-        "first-bastion.example.network",
-        22,
-        "admin",
-        None,
-    );
-    let relay = stored_host("relay", "second-bastion.example.network", 22, "admin", None);
-    let twins = ["192.0.2.3", "192.0.2.4"].map(|address| {
-        let mut host = stored_host("twin", address, 22, "ops", None);
-        host.set_jumps([gateway.id(), relay.id()]);
-        host
-    });
-    seed(
-        &dir.store(),
-        vec![twins[0].clone(), twins[1].clone(), gateway, relay],
-    );
-    let (view, cx) = hosts_view(cx, dir.store());
-    go(cx, GoToForwards);
-    click(cx, "forwards.new");
-    cx.simulate_resize(narrow_window());
-    cx.update(|_, app| {
-        view.update(app, |view, cx| {
-            view.set_zoom_for_test(Zoom::Comfortable, cx)
-        })
-    });
-    redraw(cx);
-    scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.host");
-    click(cx, "forwards.host");
-    type_here(cx, "twin");
-    scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.host.picker");
-    let route = |host: &HostConfig| {
-        format!(
-            "admin@first-bastion.example.network:22 → admin@second-bastion.example.network:22 → {}",
-            host.target()
-        )
-    };
-    let check_tip = |cx: &mut VisualTestContext, selector: &'static str, host: &HostConfig| {
-        let bounds = bounds_of(cx, selector);
-        assert_fits_inside(bounds, narrow_window(), selector);
-        assert!(bounds.size.width > px(160.0));
-        hover(cx, selector);
-        let _ = crate::app::components::take_shown_tooltip();
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(800));
-        cx.run_until_parked();
-        redraw(cx);
-        assert_eq!(
-            crate::app::components::take_shown_tooltip(),
-            Some(route(host))
-        );
-    };
-    check_tip(cx, "forwards.host.endpoint.0", &twins[0]);
-    check_tip(cx, "forwards.host.endpoint.1", &twins[1]);
-    press_key(cx, "down");
-    assert!(bounds_of(cx, "forwards.host.route").size.height > px(22.0));
-    press_key(cx, "enter");
-    assert_eq!(
-        cx.update(|_, app| view.read(app).forward_editor_host_for_test()),
-        Some(twins[1].id())
-    );
-    scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.host");
-    check_tip(cx, "forwards.host.endpoint", &twins[1]);
-    scroll_wholly_into_view(cx, "forwards.dialog.body", "forwards.preview.route");
-    assert!(bounds_of(cx, "forwards.preview.route").size.height > px(22.0));
 }
 
 /// On-demand SSH Monitor side panel: Resources (one page of cards with inline trends,

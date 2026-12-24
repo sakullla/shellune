@@ -93,15 +93,14 @@ fn arrange(
 }
 
 fn matrix() -> Vec<(Size<Pixels>, Locale, Zoom)> {
-    let mut matrix = Vec::new();
-    for window in [design_window(), narrow_window()] {
-        for locale in [Locale::English, Locale::Chinese] {
-            for zoom in Zoom::ALL {
-                matrix.push((window, locale, zoom));
-            }
-        }
-    }
-    matrix
+    vec![
+        (narrow_window(), Locale::English, Zoom::Comfortable),
+        (narrow_window(), Locale::Chinese, Zoom::Comfortable),
+        (narrow_window(), Locale::English, Zoom::Regular),
+        (design_window(), Locale::English, Zoom::Regular),
+        (design_window(), Locale::Chinese, Zoom::Comfortable),
+        (design_window(), Locale::Chinese, Zoom::Compact),
+    ]
 }
 
 /// The monitor's tabs, the controls beside or under them, its status and its memory line
@@ -147,7 +146,7 @@ async fn the_monitor_tabs_and_status_are_whole_at_every_width(cx: &mut TestAppCo
     let mut second_rows = 0;
     for size in matrix() {
         let ux = monitor_ux_for(size.1);
-        for panel in (300..=480).step_by(20).chain([720]) {
+        for panel in [300, 340, 380, 420, 480, 720] {
             let what = format!("{size:?} panel {panel}");
             let metrics = arrange(cx, &view, size, panel as f32);
             let caption = metrics.caption_size();

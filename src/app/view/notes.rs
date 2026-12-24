@@ -10348,13 +10348,6 @@ impl ShelluneView {
         Ok(id)
     }
 
-    /// The note the detail pane draws, resolved the way the page resolves it.
-    #[cfg(test)]
-    pub(crate) fn drawn_note_for_test(&self) -> Option<NoteId> {
-        let visible = self.filtered_notes();
-        self.active_note_in(&visible).map(Note::id)
-    }
-
     /// Types `text` into the notes search field, as a person would.
     #[cfg(test)]
     pub(crate) fn notes_search_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -10388,14 +10381,6 @@ impl ShelluneView {
         self.notes
             .get(id)
             .is_some_and(|note| self.note_is_dangling(note))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notes_search_placeholder_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.notes_panel
-            .search
-            .as_ref()
-            .map(|field| field.read(cx).placeholder().to_owned())
     }
 
     #[cfg(test)]
@@ -10556,12 +10541,6 @@ impl ShelluneView {
         }
     }
 
-    /// The reader title's text as last drawn, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_detail_title_layout_for_test(&self) -> Option<gpui::TextLayout> {
-        self.notes_panel.detail_title_layout.borrow().clone()
-    }
-
     /// Gives the keyboard to the editor's title field, for a test.
     #[cfg(test)]
     pub(crate) fn focus_notes_editor_title_for_test(
@@ -10572,32 +10551,6 @@ impl ShelluneView {
         if let Some(editor) = self.notes_panel.editor.as_ref() {
             window.focus(editor.title.read(cx).focus_handle());
         }
-    }
-
-    /// Opens the editor's scope picker as a press on its trigger does, for a test.
-    #[cfg(test)]
-    pub(crate) fn open_notes_editor_scope_picker_for_test(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let strings = copy::notes_for(self.workspace.locale());
-        let count = self
-            .notes_scope_choices("notes.editor.scope", strings.scope_global, None)
-            .0
-            .len();
-        self.toggle_picker(PickerKind::NotesEditorScope, count, window, cx);
-    }
-
-    /// The editor's field rows as laid out before scrolling, the region they scroll
-    /// in, and its offset, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_fields_for_test(&self) -> Option<NotesEditorFieldsForTest> {
-        let scroll = &self.notes_panel.editor.as_ref()?.fields_scroll;
-        let rows = (0..2)
-            .filter_map(|row| scroll.bounds_for_item(row))
-            .collect();
-        Some((scroll.bounds(), rows, scroll.offset()))
     }
 
     /// The open note editor's current `(title, tags, body)`, for a test.
@@ -10641,15 +10594,6 @@ impl ShelluneView {
                 .tags
                 .update(cx, |field, cx| field.set_text(text.to_owned(), cx));
         }
-    }
-
-    /// Reads the editor's current uncommitted tag input text, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_tags_input_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.notes_panel
-            .editor
-            .as_ref()
-            .map(|editor| editor.tags.read(cx).text().to_owned())
     }
 
     /// Focuses the editor's tag input field, for a test.
@@ -10875,14 +10819,6 @@ enum EditorTemplateAction {
     SaveDraftAsTemplate,
     Manage,
 }
-
-/// The editor's field-scroll region, its rows before scrolling, and its offset.
-#[cfg(test)]
-pub(crate) type NotesEditorFieldsForTest = (
-    gpui::Bounds<Pixels>,
-    Vec<gpui::Bounds<Pixels>>,
-    gpui::Point<Pixels>,
-);
 
 /// What a row of the side panel's group, host, and tag drop-down narrows the notes to.
 #[derive(Clone, Debug, PartialEq, Eq)]

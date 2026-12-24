@@ -690,17 +690,6 @@ impl ShelluneView {
         self.workspace.selected_shell().cloned()
     }
 
-    /// The shell entry a split or a reconnect of a live local session starts, for
-    /// the tests.
-    #[cfg(test)]
-    pub fn shell_of_session_for_test(&self, id: SessionId) -> Option<LocalShell> {
-        let program = match self.workspace.session(id)?.kind() {
-            SessionKind::Local { shell } => shell.clone(),
-            _ => return None,
-        };
-        self.shell_of_session(id, program)
-    }
-
     /// The shell entry a waiting local pane with `program`, in a tab saved as
     /// `name`, starts, for the tests.
     #[cfg(test)]
@@ -2786,12 +2775,6 @@ impl ShelluneView {
             .unwrap_or_else(|| self.strings().pane_pending.to_owned())
     }
 
-    /// The title the waiting tab at `index` shows, for the tests.
-    #[cfg(test)]
-    pub fn pending_tab_title_for_test(&self, index: usize) -> String {
-        self.pending_tab_title(index)
-    }
-
     /// The count a split tab carries beside its title, and the room it takes there (R2).
     ///
     /// The title names the pane the keys are in; the count says how many panes the tab
@@ -3104,35 +3087,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    pub fn active_split_ids_for_test(&self) -> Vec<u64> {
-        self.workspace
-            .layout()
-            .active_tab()
-            .map(|tab| all_split_ids(tab.root()))
-            .unwrap_or_default()
-    }
-
-    pub fn focus_split_divider_for_test(
-        &mut self,
-        split: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.split_focused_divider = Some(split);
-        let handle = self.divider_focus_handle(split, cx);
-        window.focus(&handle);
-        cx.notify();
-    }
-
-    pub fn pane_header_identity_for_test(&self, pane: PaneId) -> Option<String> {
-        let leaf = self
-            .workspace
-            .layout()
-            .leaves()
-            .into_iter()
-            .find(|leaf| leaf.id() == pane)?;
-        Some(self.leaf_identity(leaf).0)
-    }
     pub fn split_active_for_test(
         &mut self,
         axis: SplitAxis,

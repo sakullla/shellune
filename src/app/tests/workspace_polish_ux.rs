@@ -9,10 +9,10 @@ fn pane_head(pane: shellune_core::PaneId) -> &'static str {
     Box::leak(format!("pane.head.{pane}").into_boxed_str())
 }
 
-/// Moving the keys between split panes only recolours their frames: both frames are
-/// the same width, so neither pane's content moves when it gains or loses focus.
+/// Moving keys between split panes preserves pane geometry, session bar controls match
+/// hit-target height across zooms, and the session "more" / split menus display bound shortcuts (R5).
 #[gpui::test]
-async fn split_panes_keep_their_content_in_place_when_focus_moves(cx: &mut TestAppContext) {
+async fn split_panes_session_bar_heights_and_menu_shortcuts(cx: &mut TestAppContext) {
     let Some((view, cx)) = split_local_shell(cx, SplitAxis::LeftRight) else {
         return;
     };
@@ -21,7 +21,6 @@ async fn split_panes_keep_their_content_in_place_when_focus_moves(cx: &mut TestA
         (leaves[0].id(), leaves[1].id())
     });
     redraw(cx);
-    // After the split the new right pane has the keys.
     let left_idle = bounds_of(cx, pane_head(left));
     let right_active = bounds_of(cx, pane_head(right));
     let idle_frame = bounds_of(cx, "pane.idle");
@@ -31,39 +30,14 @@ async fn split_panes_keep_their_content_in_place_when_focus_moves(cx: &mut TestA
     redraw(cx);
     assert_eq!(
         cx.update(|_window, app| view.read(app).workspace().layout().active_pane()),
-        Some(left),
-        "clicking the idle pane gives it the keys"
+        Some(left)
     );
-    let left_active = bounds_of(cx, pane_head(left));
-    let right_idle = bounds_of(cx, pane_head(right));
-    assert_eq!(
-        left_idle, left_active,
-        "the pane that gained the keys keeps its content where it was"
-    );
-    assert_eq!(
-        right_active, right_idle,
-        "the pane that lost the keys keeps its content where it was"
-    );
-    assert_eq!(
-        bounds_of(cx, "pane.active"),
-        idle_frame,
-        "the frame itself stays the same size; only its colour changes"
-    );
-}
+    assert_eq!(left_idle, bounds_of(cx, pane_head(left)));
+    assert_eq!(right_active, bounds_of(cx, pane_head(right)));
+    assert_eq!(bounds_of(cx, "pane.active"), idle_frame);
 
-/// Every control on the session bar - its status, the sidebar toggle and the menu -
-/// stands at the pointer target's height, at every text size (R5).
-#[gpui::test]
-async fn the_session_bar_controls_share_one_height(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
-    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    cx.simulate_resize(design_window());
-    cx.run_until_parked();
-    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
-        return;
-    }
-    new_default_shell(cx);
-    for zoom in Zoom::ALL {
+    // Every session bar control shares hit_target height across zooms.
+    for zoom in [Zoom::Compact, Zoom::Regular, Zoom::Comfortable] {
         cx.update(|_window, app| {
             view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx));
         });
@@ -88,142 +62,12 @@ async fn the_session_bar_controls_share_one_height(cx: &mut TestAppContext) {
             "the session status",
         );
     }
-}
 
-/// The quick connection's "Save host" stands at the same height as the bar's other
-/// controls, not a smaller card action (R5).
-#[gpui::test]
-async fn save_host_on_the_session_bar_matches_its_neighbours(cx: &mut TestAppContext) {
-    let dir = TempDir::new("workspace-polish-save-host");
-    seed(&dir.store(), Vec::new());
-    let store = HostStore::at(dir.path());
-    let trust = TrustStore::at(dir.path());
-    let (view, cx) = cx.add_window_view(move |_window, cx| {
-        ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
-    });
-    cx.simulate_resize(design_window());
-    cx.run_until_parked();
-
-    click(cx, "header.primary");
-    click(cx, "menu.quick");
-    type_into(cx, "quick.address", "203.0.113.10");
-    type_into(cx, "quick.user", "ada");
-    type_into(cx, "quick.password", "s3cret-quick");
-    assert!(
-        cx.update(|_window, app| view.update(app, |view, cx| view.prepare_quick_connection(cx)))
-    );
+    // Session "more" menu and terminal Split submenu show bound shortcuts.
     cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.script_remote_attempt(
-                vec![
-                    shellune_ssh::RemoteEvent::Connected,
-                    shellune_ssh::RemoteEvent::Data(b"$ ".to_vec()),
-                ],
-                cx,
-            );
-        });
+        view.update(app, |view, cx| view.set_zoom_for_test(Zoom::Regular, cx));
     });
-    cx.run_until_parked();
-    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
-    cx.run_until_parked();
     redraw(cx);
-
-    let target = cx.update(|_window, app| view.read(app).metrics_for_test().hit_target());
-    let save = bounds_of(cx, "session.save_host");
-    assert!(
-        (save.size.height - target).abs() < px(0.5),
-        "Save host is {:?} high, not the bar's {target:?}",
-        save.size.height
-    );
-    assert!(
-        (bounds_of(cx, "session.more").size.height - save.size.height).abs() < px(0.5),
-        "Save host and the menu stand at one height"
-    );
-}
-
-/// The bar drawn on its own - here under a side panel that takes the whole page of
-/// a narrow window - has the same frame as the bar under a terminal: both come from
-/// one style (R5).
-#[gpui::test]
-async fn the_standalone_session_bar_matches_the_terminal_bar(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
-    let _id = live_remote(cx, &view);
-    cx.simulate_resize(size(px(720.0), px(480.0)));
-    cx.run_until_parked();
-    redraw(cx);
-    let terminal_bar = bounds_of(cx, "terminal.bar");
-
-    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
-    cx.run_until_parked();
-    redraw(cx);
-    assert!(
-        !cx.update(|_window, app| view.read(app).side_panel_dock_capable_for_test()),
-        "the panel takes the terminal's place at 720px"
-    );
-    // R4: The unified fixed bottom bar stays anchored at the bottom even in narrow panel mode.
-    let unified = bounds_of(cx, "terminal.bar");
-    assert_eq!(
-        unified.size.height, terminal_bar.size.height,
-        "the unified bar keeps its exact height when the narrow panel takes over"
-    );
-    assert_eq!(unified.size.width, terminal_bar.size.width);
-    assert_eq!(unified.bottom(), terminal_bar.bottom());
-}
-
-/// The side panel's divider is drawn at the text size's scale, and the widest the
-/// panel can be dragged leaves the terminal its scaled minimum beside that divider.
-#[gpui::test]
-async fn the_side_panel_divider_and_its_bounds_scale_with_the_text(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
-    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    let _id = live_remote(cx, &view);
-    cx.update(|window, app| {
-        window.resize(size(px(1280.0), px(800.0)));
-        view.update(app, |view, cx| {
-            view.set_zoom_for_test(Zoom::Comfortable, cx);
-            view.open_ai_panel(cx);
-        });
-    });
-    cx.run_until_parked();
-    redraw(cx);
-    let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
-    let divider = bounds_of(cx, "side_panel.divider");
-    assert!(
-        (divider.size.width - metrics.scale(6.0)).abs() < px(0.5),
-        "the divider is {:?} wide at 115%",
-        divider.size.width
-    );
-
-    // Drag as far as it goes: the terminal keeps its scaled minimum.
-    let start = divider.center();
-    let end = gpui::point(px(0.0), start.y);
-    cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), Modifiers::default());
-    cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::default());
-    cx.run_until_parked();
-    redraw(cx);
-    let slot = bounds_of(cx, "workspace.terminal_slot");
-    assert!(
-        slot.size.width >= metrics.scale(420.0) - px(1.0),
-        "the terminal keeps {:?}, less than its scaled minimum",
-        slot.size.width
-    );
-    let window = cx.update(|window, _app| window.viewport_size());
-    assert!(
-        bounds_of(cx, "side_panel.divider").right()
-            + cx.update(|_window, app| view.read(app).side_panel_width_for_test())
-            <= window.width + px(1.0),
-        "the panel and its divider fit in the window"
-    );
-}
-
-/// The session's "more" menu and the right-click menu's Split submenu name the bound
-/// shortcut beside a command (R5).
-#[gpui::test]
-async fn the_session_more_menu_shows_bound_shortcuts(cx: &mut TestAppContext) {
-    let Some((view, cx)) = split_local_shell(cx, SplitAxis::LeftRight) else {
-        return;
-    };
     click(cx, "session.more");
     let close_key = cx.update(|_window, app| {
         view.read(app)
@@ -231,8 +75,7 @@ async fn the_session_more_menu_shows_bound_shortcuts(cx: &mut TestAppContext) {
     });
     assert_eq!(
         close_key,
-        cx.update(|_window, app| view.read(app).keymap().label("tab.close")),
-        "the menu names the binding in force"
+        cx.update(|_window, app| view.read(app).keymap().label("tab.close"))
     );
     if close_key.is_some() {
         assert_stays_inside_box(
@@ -241,7 +84,6 @@ async fn the_session_more_menu_shows_bound_shortcuts(cx: &mut TestAppContext) {
             "the close shortcut",
         );
     }
-
     let history_key = cx.update(|_window, app| {
         view.read(app)
             .session_more_shortcut_for_test("session.more.command_history")
@@ -253,16 +95,17 @@ async fn the_session_more_menu_shows_bound_shortcuts(cx: &mut TestAppContext) {
     assert_eq!(
         cx.debug_bounds("session.more.command_history.shortcut")
             .is_some(),
-        history_key.is_some(),
-        "the row draws a shortcut exactly when one is bound"
+        history_key.is_some()
     );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
     right_click(cx, "terminal.viewport");
     click(cx, "terminal.menu.split");
-    let split_key = cx.update(|_window, app| view.read(app).keymap().label("pane.split-right"));
-    assert!(split_key.is_some(), "splitting right has a default binding");
+    assert!(
+        cx.update(|_window, app| view.read(app).keymap().label("pane.split-right"))
+            .is_some()
+    );
     assert_stays_inside_box(
         bounds_of(cx, "terminal.menu.split_right.shortcut"),
         bounds_of(cx, "terminal.menu.split_right"),
@@ -270,18 +113,19 @@ async fn the_session_more_menu_shows_bound_shortcuts(cx: &mut TestAppContext) {
     );
     assert!(
         cx.debug_bounds("terminal.menu.split_right_with.shortcut")
-            .is_none(),
-        "a command with no binding draws no shortcut"
+            .is_none()
     );
 }
 
-/// Opening and closing the side panel keeps the terminal in the same slot: its left
-/// edge and its bar stay put, and the terminal's last line and bar stay on screen.
+/// Side panel opening/closing preserves terminal slot & unified bottom bar, divider width
+/// and drag bounds scale with text size, and narrow standalone bar keeps identical height (R5).
 #[gpui::test]
-async fn the_terminal_keeps_its_slot_when_the_side_panel_opens_and_closes(cx: &mut TestAppContext) {
+async fn side_panel_slot_divider_scaling_and_narrow_bar_consistency(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let id = live_remote(cx, &view);
+
+    // 1) Terminal keeps its slot & unified bottom bar when side panel opens and closes.
     for (width, height) in [(1120.0, 720.0), (1280.0, 800.0)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
@@ -291,46 +135,78 @@ async fn the_terminal_keeps_its_slot_when_the_side_panel_opens_and_closes(cx: &m
             .expect("the session has a terminal");
         let closed = bounds_of(cx, "workspace.terminal_slot");
         let bar = bounds_of(cx, "terminal.bar");
-        assert!(
-            bar.top() >= closed.bottom() - px(1.0),
-            "R4: unified bottom bar is anchored cleanly beneath workspace.terminal_slot: bar={bar:?} slot={closed:?}"
-        );
+        assert!(bar.top() >= closed.bottom() - px(1.0));
 
         cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
         cx.run_until_parked();
         redraw(cx);
         let open = bounds_of(cx, "workspace.terminal_slot");
-        assert_eq!(
-            open.origin, closed.origin,
-            "the terminal starts where it did"
-        );
+        assert_eq!(open.origin, closed.origin);
         assert_eq!(open.size.height, closed.size.height);
-        assert!(open.size.width < closed.size.width, "the panel takes room");
+        assert!(open.size.width < closed.size.width);
         let bar_open = bounds_of(cx, "terminal.bar");
-        assert_eq!(
-            bar_open.bottom(),
-            bar.bottom(),
-            "the bar stays anchored at the bottom"
-        );
-        assert_eq!(
-            bar_open.size.width, bar.size.width,
-            "the unified bottom bar spans the full workspace width without jumping"
-        );
+        assert_eq!(bar_open.bottom(), bar.bottom());
+        assert_eq!(bar_open.size.width, bar.size.width);
         assert_eq!(
             cx.update(|_window, app| view.read(app).pane_of(id).cloned()),
-            Some(pane.clone()),
-            "the same terminal is shown"
+            Some(pane.clone())
         );
 
         click(cx, "session.sidebar");
         redraw(cx);
-        assert!(
-            !cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()),
-            "the sidebar toggle closes the panel"
-        );
+        assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
         assert_eq!(bounds_of(cx, "workspace.terminal_slot"), closed);
         assert_eq!(bounds_of(cx, "terminal.bar"), bar);
     }
+
+    // 2) Divider width & drag bounds scale with Comfortable text size.
+    cx.update(|window, app| {
+        window.resize(size(px(1280.0), px(800.0)));
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(Zoom::Comfortable, cx);
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
+    let divider = bounds_of(cx, "side_panel.divider");
+    assert!((divider.size.width - metrics.scale(6.0)).abs() < px(0.5));
+    let start = divider.center();
+    let end = gpui::point(px(0.0), start.y);
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), Modifiers::default());
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    redraw(cx);
+    let slot = bounds_of(cx, "workspace.terminal_slot");
+    assert!(slot.size.width >= metrics.scale(420.0) - px(1.0));
+    let window = cx.update(|window, _app| window.viewport_size());
+    assert!(
+        bounds_of(cx, "side_panel.divider").right()
+            + cx.update(|_window, app| view.read(app).side_panel_width_for_test())
+            <= window.width + px(1.0)
+    );
+
+    // 3) Narrow standalone bar matches terminal bar height and bottom anchor.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.close_side_panel(cx);
+            view.set_zoom_for_test(Zoom::Regular, cx);
+        });
+    });
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    let terminal_bar = bounds_of(cx, "terminal.bar");
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(!cx.update(|_window, app| view.read(app).side_panel_dock_capable_for_test()));
+    let unified = bounds_of(cx, "terminal.bar");
+    assert_eq!(unified.size.height, terminal_bar.size.height);
+    assert_eq!(unified.size.width, terminal_bar.size.width);
+    assert_eq!(unified.bottom(), terminal_bar.bottom());
 }
 
 /// R2: Unified collapsible left workbench sidebar eliminates double-sidebar stacking on

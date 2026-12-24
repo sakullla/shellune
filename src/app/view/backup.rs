@@ -2790,19 +2790,6 @@ impl ShelluneView {
         self.export_refusal(dialog, cx)
     }
 
-    /// Whether the import dialog's passphrase field has the keyboard, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn backup_field_focused_for_test(&self, window: &Window, cx: &App) -> bool {
-        let Some(BackupDialog::Import(dialog)) = self.backup.as_ref() else {
-            return false;
-        };
-        let ImportStage::Locked { field, .. } = &dialog.stage else {
-            return false;
-        };
-        field.read(cx).focus_handle().is_focused(window)
-    }
-
     /// The credential store this window keeps passwords in, for the tests.
     #[cfg(test)]
     #[must_use]

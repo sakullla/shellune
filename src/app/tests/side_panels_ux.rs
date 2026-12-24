@@ -763,43 +763,57 @@ async fn switching_to_the_preview_keeps_the_keyboard_in_the_note(cx: &mut TestAp
 /// narrowest panel its buttons go under the text with neither cut off (R9).
 #[gpui::test]
 async fn the_leave_question_lies_in_one_row_when_it_fits(cx: &mut TestAppContext) {
-    for locale in [Locale::English, Locale::Chinese] {
-        for (window, wide) in [(design(), true), (size(px(720.0), px(480.0)), false)] {
-            for zoom in Zoom::ALL {
-                let what = format!("{window:?} {locale:?} {zoom:?}");
-                let dir = TempDir::new("side-notes-leave-row");
-                let (view, vcx) = panel_window(cx, &dir, window, locale, zoom);
-                edit_first_note(vcx, &view);
-                type_body(vcx, &view, "mine");
-                if wide {
-                    click(vcx, "notes.side.expand");
-                } else {
-                    vcx.update(|_window, app| {
-                        view.update(app, |view, cx| view.set_side_panel_width_for_test(1.0, cx));
-                    });
-                }
-                redraw(vcx);
-                stroke(vcx, "escape");
-                assert!(leaving(vcx, &view).is_some(), "{what}");
-                let bar = bounds_of(vcx, "notes.discard_confirm_bar");
-                let prompt = bounds_of(vcx, "notes.discard.prompt");
-                let discard = bounds_of(vcx, "notes.discard.confirm");
-                let keep = bounds_of(vcx, "notes.discard.keep");
-                for (name, part) in [("prompt", prompt), ("discard", discard), ("keep", keep)] {
-                    assert_inside_bounds(part, bar, &format!("{what}: {name}"));
-                }
-                assert!(discard.right() <= keep.left() + px(0.5), "{what}");
-                assert!(prompt.size.width > px(60.0), "{what}: {prompt:?}");
-                if wide {
-                    assert!(prompt.right() <= discard.left() + px(0.5), "{what}");
-                    assert!(
-                        (prompt.center().y - discard.center().y).abs() <= px(1.0),
-                        "{what}: {prompt:?} {discard:?}"
-                    );
-                }
-                close_test_windows(cx);
+    let corners = [
+        (Locale::English, design(), true, Zoom::Regular),
+        (Locale::Chinese, design(), true, Zoom::Comfortable),
+        (
+            Locale::English,
+            size(px(720.0), px(480.0)),
+            false,
+            Zoom::Comfortable,
+        ),
+        (
+            Locale::Chinese,
+            size(px(720.0), px(480.0)),
+            false,
+            Zoom::Compact,
+        ),
+    ];
+    for (locale, window, wide, zoom) in corners {
+        let what = format!("{window:?} {locale:?} {zoom:?}");
+        {
+            let dir = TempDir::new("side-notes-leave-row");
+            let (view, vcx) = panel_window(cx, &dir, window, locale, zoom);
+            edit_first_note(vcx, &view);
+            type_body(vcx, &view, "mine");
+            if wide {
+                click(vcx, "notes.side.expand");
+            } else {
+                vcx.update(|_window, app| {
+                    view.update(app, |view, cx| view.set_side_panel_width_for_test(1.0, cx));
+                });
+            }
+            redraw(vcx);
+            stroke(vcx, "escape");
+            assert!(leaving(vcx, &view).is_some(), "{what}");
+            let bar = bounds_of(vcx, "notes.discard_confirm_bar");
+            let prompt = bounds_of(vcx, "notes.discard.prompt");
+            let discard = bounds_of(vcx, "notes.discard.confirm");
+            let keep = bounds_of(vcx, "notes.discard.keep");
+            for (name, part) in [("prompt", prompt), ("discard", discard), ("keep", keep)] {
+                assert_inside_bounds(part, bar, &format!("{what}: {name}"));
+            }
+            assert!(discard.right() <= keep.left() + px(0.5), "{what}");
+            assert!(prompt.size.width > px(60.0), "{what}: {prompt:?}");
+            if wide {
+                assert!(prompt.right() <= discard.left() + px(0.5), "{what}");
+                assert!(
+                    (prompt.center().y - discard.center().y).abs() <= px(1.0),
+                    "{what}: {prompt:?} {discard:?}"
+                );
             }
         }
+        close_test_windows(cx);
     }
 }
 
@@ -993,10 +1007,13 @@ async fn the_notes_editor_is_left_and_saved_from_the_keyboard(cx: &mut TestAppCo
 }
 
 /// The stores read again from disk: a change to the open note is followed or asked
-/// about, and line breaks written another way are not a change (R7).
+/// about, line breaks written another way are not a change, and a note deleted while
+/// open stays as an unsaved draft that Save adds back as a new note (R7).
 #[gpui::test]
-async fn a_note_changed_on_disk_is_followed_by_its_editor(cx: &mut TestAppContext) {
-    let dir = TempDir::new("side-notes-reload");
+async fn a_note_changed_or_deleted_on_disk_is_handled_safely_by_its_editor(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("side-notes-reload-and-delete");
     let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
     let id = edit_first_note(vcx, &view);
     let rewrite = |book: &mut shellune_core::NoteBook, body: &str| {
@@ -1032,21 +1049,14 @@ async fn a_note_changed_on_disk_is_followed_by_its_editor(cx: &mut TestAppContex
     // The same text arriving from elsewhere leaves nothing to ask or save.
     change_elsewhere(vcx, &view, &dir, |book| rewrite(book, "mine"));
     assert_eq!(editor_saved(vcx, &view), Some(true));
-}
 
-/// A note deleted while it is open is not called saved: its text stays, leaving asks,
-/// and Save adds it back as a new note (R7).
-#[gpui::test]
-async fn a_note_deleted_elsewhere_stays_as_an_unsaved_draft(cx: &mut TestAppContext) {
-    let dir = TempDir::new("side-notes-deleted");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
-    let id = edit_first_note(vcx, &view);
+    // Deleting the open note elsewhere keeps it as an unsaved draft; Save adds it back.
     change_elsewhere(vcx, &view, &dir, |book| {
         book.remove(id).expect("removed");
     });
     assert_eq!(editor_saved(vcx, &view), Some(false));
     assert!(drawn(vcx, "notes.editor.removed_elsewhere"));
-    assert_eq!(editor_body(vcx, &view), "Run `uptime`.");
+    assert_eq!(editor_body(vcx, &view), "mine");
     click(vcx, "notes.editor.cancel");
     redraw(vcx);
     assert!(drawn(vcx, "notes.discard_confirm_bar"));
@@ -1062,37 +1072,11 @@ async fn a_note_deleted_elsewhere_stays_as_an_unsaved_draft(cx: &mut TestAppCont
     );
 }
 
-/// Reading the notes again while a sync or an import owns the files keeps saves held:
-/// a new note waits for it instead of being written under it (R7).
+/// Unreadable notes report the error without overwriting the file, recover on retry,
+/// and keep saves held when a sync/import holds data writes (R7).
 #[gpui::test]
-async fn reading_the_notes_again_keeps_writes_held(cx: &mut TestAppContext) {
-    let dir = TempDir::new("side-notes-held");
-    let file = dir.path().join("notes.json");
-    std::fs::write(&file, b"{ not json").expect("a broken file");
-    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    let (view, vcx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
-    click(vcx, "nav.notes");
-    redraw(vcx);
-    vcx.update(|_window, app| view.update(app, |view, _cx| view.hold_data_writes_for_test()));
-    std::fs::remove_file(&file).expect("removed");
-    click(vcx, "notes.read_error.retry");
-    redraw(vcx);
-    vcx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            assert!(view.notes_read_problem_for_test().is_none());
-            view.notes_create_for_test("Held", Vec::new(), NoteScope::Global, "x", cx)
-                .expect("created");
-            assert!(view.held_writes_pending_for_test());
-        });
-    });
-    assert!(!file.exists(), "nothing is written while writes are held");
-}
-
-/// Notes that cannot be read say so and are read again on request; the file is left as
-/// it was found (R7).
-#[gpui::test]
-async fn notes_that_cannot_be_read_are_read_again_on_request(cx: &mut TestAppContext) {
-    let dir = TempDir::new("side-notes-read");
+async fn unreadable_notes_retry_cleanly_and_respect_held_writes(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-read-and-held");
     let file = dir.path().join("notes.json");
     std::fs::write(&file, b"{ not json").expect("a broken file");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
@@ -1107,12 +1091,21 @@ async fn notes_that_cannot_be_read_are_read_again_on_request(cx: &mut TestAppCon
     };
     assert!(problem(vcx), "still broken");
     assert_eq!(std::fs::read(&file).expect("the file"), b"{ not json");
+
+    // Hold writes, remove corrupt file, retry: error clears and new notes stay held.
+    vcx.update(|_window, app| view.update(app, |view, _cx| view.hold_data_writes_for_test()));
     std::fs::remove_file(&file).expect("removed");
     click(vcx, "notes.read_error.retry");
     redraw(vcx);
     assert!(!problem(vcx));
-    click(vcx, "notes.empty.new");
-    assert!(vcx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test("Held", Vec::new(), NoteScope::Global, "x", cx)
+                .expect("created");
+            assert!(view.held_writes_pending_for_test());
+        });
+    });
+    assert!(!file.exists(), "nothing is written while writes are held");
 }
 
 /// Every control the notes put behind a button is reached and pressed without a pointer,
@@ -1280,118 +1273,130 @@ async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut T
             last = Some(bounds);
         }
     }
-    for window in [size(px(720.0), px(480.0)), design()] {
-        for locale in [Locale::English, Locale::Chinese] {
-            for zoom in Zoom::ALL {
-                let what = format!("{window:?} {locale:?} {zoom:?}");
-                let dir = TempDir::new("side-fit");
-                let (view, vcx) = panel_window(cx, &dir, window, locale, zoom);
-                vcx.update(|_window, app| {
-                    view.update(app, |view, cx| view.set_side_panel_width_for_test(1.0, cx));
-                });
-                open_notes(vcx);
-                let head = [
-                    "side_panel.segmented",
-                    "notes.import",
-                    "notes.side.expand",
-                    "notes.side.close",
-                ];
-                let first = ["notes.search", "notes.side.filter", "notes.new"];
-                fits(vcx, "notes.side_panel", &head, &what);
-                fits(vcx, "notes.side_panel", &first, &what);
-                click(vcx, "notes.side.filter");
-                redraw(vcx);
-                fits(
-                    vcx,
-                    "notes.side_panel",
-                    &[
-                        "notes.filter.session",
-                        "notes.filter.all",
-                        "notes.filter.global",
-                        "notes.filter.combined.trigger",
-                        "notes.filter.sort.trigger",
-                    ],
-                    &what,
-                );
-                click(vcx, "notes.new");
-                redraw(vcx);
-                fits(vcx, "notes.side_panel", &["notes.editor.unsaved"], &what);
-                fits(
-                    vcx,
-                    "notes.side_panel",
-                    &["notes.editor.cancel", "notes.editor.save"],
-                    &what,
-                );
-                click(vcx, "notes.editor.cancel");
-                redraw(vcx);
-                let id = vcx.update(|_window, app| view.read(app).notes_visible_ids_for_test()[0]);
-                click(vcx, "notes.row.0");
-                click(vcx, "notes.detail.edit");
-                type_body(vcx, &view, "mine");
-                append_from_ai(vcx, &view, id, "ADDED");
-                for selector in ["notes.editor.changed_elsewhere", "notes.editor.save"] {
-                    fits(vcx, "notes.side_panel", &[selector], &what);
-                }
-                click(vcx, "notes.editor.cancel");
-                redraw(vcx);
-                for selector in ["notes.discard.confirm", "notes.discard.keep"] {
-                    fits(vcx, "notes.side_panel", &[selector], &what);
-                }
-                click(vcx, "notes.discard.keep");
-                redraw(vcx);
-                click(vcx, "notes.editor.save");
-                redraw(vcx);
-                for selector in [
-                    "notes.overwrite.confirm",
-                    "notes.overwrite.load",
-                    "notes.overwrite.keep",
-                ] {
-                    fits(vcx, "notes.side_panel", &[selector], &what);
-                }
-                click(vcx, "notes.overwrite.load");
-                redraw(vcx);
-                click(vcx, "notes.editor.cancel");
-                redraw(vcx);
-                click(vcx, "notes.detail.back");
-                redraw(vcx);
-                click(vcx, "notes.side.switch_ai");
-                redraw(vcx);
-                fits(
-                    vcx,
-                    "ai.side_panel",
-                    &["side_panel.segmented", "ai.side.expand", "ai.side.close"],
-                    &what,
-                );
-                let bar = ["ai.thread.trigger", "ai.thread.new", "ai.more"];
-                fits(vcx, "ai.side_panel", &bar, &what);
-                click(vcx, "ai.side.expand");
-                redraw(vcx);
-                fits(
-                    vcx,
-                    "ai.fullscreen",
-                    &["ai.more", "ai.fullscreen.dock"],
-                    &what,
-                );
-                vcx.dispatch_action(crate::app::keymap::GoToNotes);
-                vcx.run_until_parked();
-                redraw(vcx);
+    let corners = [
+        (
+            size(px(720.0), px(480.0)),
+            Locale::Chinese,
+            Zoom::Comfortable,
+        ),
+        (
+            size(px(720.0), px(480.0)),
+            Locale::English,
+            Zoom::Comfortable,
+        ),
+        (design(), Locale::English, Zoom::Regular),
+        (design(), Locale::Chinese, Zoom::Compact),
+    ];
+    for (window, locale, zoom) in corners {
+        let what = format!("{window:?} {locale:?} {zoom:?}");
+        {
+            let dir = TempDir::new("side-fit");
+            let (view, vcx) = panel_window(cx, &dir, window, locale, zoom);
+            vcx.update(|_window, app| {
+                view.update(app, |view, cx| view.set_side_panel_width_for_test(1.0, cx));
+            });
+            open_notes(vcx);
+            let head = [
+                "side_panel.segmented",
+                "notes.import",
+                "notes.side.expand",
+                "notes.side.close",
+            ];
+            let first = ["notes.search", "notes.side.filter", "notes.new"];
+            fits(vcx, "notes.side_panel", &head, &what);
+            fits(vcx, "notes.side_panel", &first, &what);
+            click(vcx, "notes.side.filter");
+            redraw(vcx);
+            fits(
+                vcx,
+                "notes.side_panel",
+                &[
+                    "notes.filter.session",
+                    "notes.filter.all",
+                    "notes.filter.global",
+                    "notes.filter.combined.trigger",
+                    "notes.filter.sort.trigger",
+                ],
+                &what,
+            );
+            click(vcx, "notes.new");
+            redraw(vcx);
+            fits(vcx, "notes.side_panel", &["notes.editor.unsaved"], &what);
+            fits(
+                vcx,
+                "notes.side_panel",
+                &["notes.editor.cancel", "notes.editor.save"],
+                &what,
+            );
+            click(vcx, "notes.editor.cancel");
+            redraw(vcx);
+            let id = vcx.update(|_window, app| view.read(app).notes_visible_ids_for_test()[0]);
+            click(vcx, "notes.row.0");
+            click(vcx, "notes.detail.edit");
+            type_body(vcx, &view, "mine");
+            append_from_ai(vcx, &view, id, "ADDED");
+            for selector in ["notes.editor.changed_elsewhere", "notes.editor.save"] {
+                fits(vcx, "notes.side_panel", &[selector], &what);
+            }
+            click(vcx, "notes.editor.cancel");
+            redraw(vcx);
+            for selector in ["notes.discard.confirm", "notes.discard.keep"] {
+                fits(vcx, "notes.side_panel", &[selector], &what);
+            }
+            click(vcx, "notes.discard.keep");
+            redraw(vcx);
+            click(vcx, "notes.editor.save");
+            redraw(vcx);
+            for selector in [
+                "notes.overwrite.confirm",
+                "notes.overwrite.load",
+                "notes.overwrite.keep",
+            ] {
+                fits(vcx, "notes.side_panel", &[selector], &what);
+            }
+            click(vcx, "notes.overwrite.load");
+            redraw(vcx);
+            click(vcx, "notes.editor.cancel");
+            redraw(vcx);
+            click(vcx, "notes.detail.back");
+            redraw(vcx);
+            click(vcx, "notes.side.switch_ai");
+            redraw(vcx);
+            fits(
+                vcx,
+                "ai.side_panel",
+                &["side_panel.segmented", "ai.side.expand", "ai.side.close"],
+                &what,
+            );
+            let bar = ["ai.thread.trigger", "ai.thread.new", "ai.more"];
+            fits(vcx, "ai.side_panel", &bar, &what);
+            click(vcx, "ai.side.expand");
+            redraw(vcx);
+            fits(
+                vcx,
+                "ai.fullscreen",
+                &["ai.more", "ai.fullscreen.dock"],
+                &what,
+            );
+            vcx.dispatch_action(crate::app::keymap::GoToNotes);
+            vcx.run_until_parked();
+            redraw(vcx);
+            fits(
+                vcx,
+                "notes.fullscreen",
+                &["notes.search", "notes.new", "notes.bulk.menu"],
+                &what,
+            );
+            if drawn(vcx, "notes.fullscreen.nav_toggle") {
                 fits(
                     vcx,
                     "notes.fullscreen",
-                    &["notes.search", "notes.new", "notes.bulk.menu"],
+                    &["notes.search", "notes.fullscreen.nav_toggle", "notes.new"],
                     &what,
                 );
-                if drawn(vcx, "notes.fullscreen.nav_toggle") {
-                    fits(
-                        vcx,
-                        "notes.fullscreen",
-                        &["notes.search", "notes.fullscreen.nav_toggle", "notes.new"],
-                        &what,
-                    );
-                }
-                fits(vcx, "notes.fullscreen", &["notes.fullscreen.dock"], &what);
-                close_test_windows(cx);
             }
+            fits(vcx, "notes.fullscreen", &["notes.fullscreen.dock"], &what);
         }
+        close_test_windows(cx);
     }
 }

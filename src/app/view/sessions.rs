@@ -1263,23 +1263,6 @@ impl ShelluneView {
         }
     }
 
-    /// Count visible lines, including the three font controls as one row.
-    #[cfg(test)]
-    pub fn session_more_row_count_for_test(&self, cx: &gpui::App) -> Option<usize> {
-        let (id, _) = self.session_more?;
-        let rows = self.session_more_rows(id, cx);
-        let lines = rows
-            .iter()
-            .filter(|row| match row {
-                MoreRow::Divider => false,
-                // The three font steps are one line.
-                MoreRow::Font(step, _) => *step == FontStep::Decrease,
-                MoreRow::Action(_) | MoreRow::Submenu(_) => true,
-            })
-            .count();
-        Some(lines)
-    }
-
     /// The row index of a submenu in the open session menu.
     #[cfg(test)]
     pub fn session_more_row_of_for_test(&self, cx: &gpui::App, name: &str) -> Option<usize> {

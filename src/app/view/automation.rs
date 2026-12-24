@@ -2021,40 +2021,4 @@ impl ShelluneView {
     ) {
         self.adopt_written_hosts(next, "", false, cx);
     }
-
-    /// The login script of the open host form, for the tests.
-    #[cfg(test)]
-    pub(crate) fn host_draft_login_script_for_test(&self) -> Vec<LoginStep> {
-        self.scope_steps(Scope::Host)
-    }
-
-    /// The reason the open step or trigger form shows, for the tests.
-    #[cfg(test)]
-    pub(crate) fn automation_form_error_for_test(&self) -> Option<String> {
-        let ui = &self.automation_ui;
-        ui.step
-            .as_ref()
-            .and_then(|editor| editor.error.clone())
-            .or_else(|| ui.trigger.as_ref().and_then(|editor| editor.error.clone()))
-            .map(|(_, text)| text)
-    }
-
-    /// Whether the open form's choices hold the keyboard, for the tests.
-    #[cfg(test)]
-    pub(crate) fn automation_options_focused_for_test(&self, window: &Window) -> bool {
-        self.automation_ui.options_focus.is_focused(window)
-    }
-
-    /// Which list of a dialog's login script and triggers holds the keyboard -
-    /// `login-script` or `triggers` - for the tests.
-    #[cfg(test)]
-    pub(crate) fn focused_automation_stop_for_test(&self, window: &Window) -> Option<&'static str> {
-        if self.automation_ui.script_focus.is_focused(window) {
-            Some("login-script")
-        } else if self.automation_ui.triggers_focus.is_focused(window) {
-            Some("triggers")
-        } else {
-            None
-        }
-    }
 }

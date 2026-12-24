@@ -10090,16 +10090,6 @@ impl ShelluneView {
             .find(|stop| self.mcp_focus_handle(*stop, cx).is_focused(window))
     }
 
-    /// Makes the next copies read back `readback` instead of what the clipboard holds
-    /// (`None` restores the real read-back).
-    #[cfg(test)]
-    pub(crate) fn mcp_force_clipboard_readback_for_test(
-        &mut self,
-        readback: Option<Option<String>>,
-    ) {
-        self.mcp.clipboard_readback = readback;
-    }
-
     /// Whether the advanced port and token section is drawn unfolded.
     #[cfg(test)]
     pub(crate) fn mcp_advanced_shown_for_test(&self, cx: &gpui::App) -> bool {
@@ -10132,12 +10122,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn mcp_toasts_shown_for_test(&self) -> u64 {
         self.next_toast
-    }
-
-    /// Whether the clipboard read-back `read_back` counts as holding `expected`.
-    #[cfg(test)]
-    pub(crate) fn mcp_clipboard_holds_for_test(expected: &str, read_back: Option<&str>) -> bool {
-        clipboard_holds(expected, read_back)
     }
 
     /// Seconds the banner's countdown shows for the front approval, and whether it warns.
@@ -10203,19 +10187,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn mcp_token_revealed_for_test(&self) -> bool {
         self.mcp.token_revealed
-    }
-
-    /// Whether the ambient topbar MCP status popover is open.
-    #[cfg(test)]
-    pub(crate) fn mcp_status_popover_open_for_test(&self) -> bool {
-        self.mcp.status_popover_open
-    }
-
-    /// Whether the displayed approval is minimized.
-    #[cfg(test)]
-    pub(crate) fn mcp_review_minimized_for_test(&self) -> bool {
-        self.mcp.approval_minimized.is_some()
-            && self.mcp.approval_minimized == self.mcp.displayed_approval_id()
     }
 
     #[cfg(test)]

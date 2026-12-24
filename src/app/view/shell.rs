@@ -1628,16 +1628,6 @@ impl ShelluneView {
         }))
     }
 
-    /// How the top row draws its notices, for a test: "words", "icon" or "folded".
-    #[cfg(test)]
-    pub fn topbar_notice_form_for_test(&self) -> &'static str {
-        match self.topbar_notice_form() {
-            NoticeForm::Words => "words",
-            NoticeForm::Icon => "icon",
-            NoticeForm::Folded => "folded",
-        }
-    }
-
     /// Whether the top row draws its compact form, for a test.
     #[cfg(test)]
     pub fn header_compact_for_test(&self) -> bool {
@@ -4099,16 +4089,6 @@ impl ShelluneView {
         }
     }
 
-    /// The filter row of the manager that holds the keyboard, for the tests.
-    #[cfg(test)]
-    pub(crate) fn focused_snippet_filter_for_test(&self, window: &Window) -> Option<&'static str> {
-        self.focused_snippet_filter(window)
-            .map(|filter| match filter {
-                SnippetFilter::Tag => "tags",
-                SnippetFilter::Folder => "folders",
-            })
-    }
-
     /// The editor of one command: its name, its body and what to do with a refused draft.
     fn snippet_editor_form(&self, editor: &SnippetEditor, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
@@ -5547,15 +5527,6 @@ impl ShelluneView {
             picked: Vec::new(),
         });
         cx.notify();
-    }
-
-    /// What the probe's picker has picked, in order, for a test.
-    #[cfg(test)]
-    pub(crate) fn picker_probe_picks_for_test(&self) -> Vec<usize> {
-        self.picker_probe
-            .as_ref()
-            .map(|probe| probe.picked.clone())
-            .unwrap_or_default()
     }
 
     /// Whether any picker is open, for a test.

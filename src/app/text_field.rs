@@ -1038,14 +1038,6 @@ impl TextField {
         .detach();
     }
 
-    /// The line as drawn - bullets while hidden - for the test that pressing the eye
-    /// changes what is on screen and not only a flag.
-    #[cfg(test)]
-    #[must_use]
-    pub fn drawn_text_for_test(&self) -> String {
-        self.display_text()
-    }
-
     /// Whether the text is shown while a masked field's eye is pressed, for the tests
     /// that check the eye really changes what is drawn.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1059,21 +1051,6 @@ impl TextField {
     #[must_use]
     pub fn is_masked(&self) -> bool {
         self.masked
-    }
-
-    /// Whether the field draws a box and a leading icon of its own, for the tests that
-    /// check a search box framed by its caller is drawn once (R8).
-    #[cfg(test)]
-    #[must_use]
-    pub fn draws_own_frame_for_test(&self) -> (bool, bool) {
-        (!self.bare, self.leading.is_some() && !self.bare)
-    }
-
-    /// The words shown while the field is empty.
-    #[cfg(test)]
-    #[must_use]
-    pub fn placeholder(&self) -> &str {
-        &self.placeholder
     }
 
     /// The current text.

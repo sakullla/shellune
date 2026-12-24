@@ -1267,27 +1267,6 @@ impl ShelluneView {
             .position(|field| field.read(cx).focus_handle().is_focused(window))
     }
 
-    /// Whether the fill-in form's batch button holds the keyboard.
-    pub fn snippet_fill_batch_focused_for_test(&self, window: &Window) -> bool {
-        self.snippet_fill
-            .as_ref()
-            .is_some_and(|fill| fill.batch_focus.is_focused(window))
-    }
-
-    /// Whether the fill-in form offers to open a batch task.
-    pub fn snippet_fill_offers_batch_for_test(&self) -> bool {
-        self.snippet_fill
-            .as_ref()
-            .is_some_and(SnippetFill::offers_batch)
-    }
-
-    /// Whether the fill-in form's send button is offered as available.
-    pub fn snippet_fill_complete_for_test(&self, cx: &gpui::App) -> bool {
-        self.snippet_fill
-            .as_ref()
-            .is_some_and(|fill| fill.first_missing(cx).is_none())
-    }
-
     /// The variable the fill-in form says is missing, if it says so.
     pub fn snippet_fill_missing_for_test(&self) -> Option<usize> {
         self.snippet_fill.as_ref().and_then(|fill| fill.missing)
@@ -1301,13 +1280,6 @@ impl ShelluneView {
     /// Whether the chooser is open.
     pub fn snippet_picker_open_for_test(&self) -> bool {
         self.snippet_picker.is_some()
-    }
-
-    /// The chooser's search field.
-    pub fn snippet_picker_search_for_test(&self) -> Option<Entity<TextField>> {
-        self.snippet_picker
-            .as_ref()
-            .map(|picker| picker.search.clone())
     }
 
     /// The names the chooser lists for what is typed.

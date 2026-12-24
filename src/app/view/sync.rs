@@ -3452,19 +3452,6 @@ impl ShelluneView {
         )
     }
 
-    /// Marks the last sync as failed, against a server that is saved but never asked,
-    /// so a test can see what the top row does with the marker.
-    #[cfg(test)]
-    pub fn fail_sync_for_test(&mut self, cx: &mut Context<Self>) {
-        self.sync.network = false;
-        self.sync.config = Some(SyncConfig {
-            url: "https://dav.example.invalid/shellune".to_owned(),
-            ..SyncConfig::default()
-        });
-        self.sync.failure = Some("offline".to_owned());
-        cx.notify();
-    }
-
     /// Whether the conflict question is on screen.
     #[cfg(test)]
     #[must_use]
@@ -3750,49 +3737,11 @@ impl ShelluneView {
         }
     }
 
-    /// Whether the open conflict question offers a side to keep, for tests (R7).
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_conflict_answerable_for_test(&self) -> bool {
-        self.sync_conflict_answerable()
-    }
-
     /// Whether sync is paused at data a newer build wrote, for tests (R7).
     #[cfg(test)]
     #[must_use]
     pub fn sync_paused_for_test(&self) -> bool {
         self.sync.paused.is_some()
-    }
-
-    /// Whether this window's periodic background WebDAV poll loop is running, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_polling_for_test(&self) -> bool {
-        self.sync.polling
-    }
-
-    /// Current WebDAV sync failure string, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_failure_for_test(&self) -> Option<String> {
-        self.sync.failure.clone()
-    }
-
-    /// Publishes current sync state into `AppHub`, for tests simulating a leader status update.
-    #[cfg(test)]
-    pub fn publish_hub_sync_state_for_test(&self, cx: &mut Context<Self>) {
-        self.publish_hub_sync_state(cx);
-    }
-
-    /// Adopts a `PullReport` through the real `adopt_pulled_data` path, for tests.
-    #[cfg(test)]
-    pub fn adopt_pulled_data_for_test(
-        &mut self,
-        report: &PullReport,
-        preferences: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.adopt_pulled_data(report, preferences, "Synced", cx);
     }
 
     /// Opens the sync category, for a capture. The capture window is offline: the page

@@ -122,15 +122,6 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn transfer_list_focused_for_test(
-        &self,
-        scope: Option<SessionId>,
-        window: &Window,
-    ) -> bool {
-        self.transfer_list_focus(scope).is_focused(window)
-    }
-
-    #[cfg(test)]
     pub(crate) fn transfers_center_scroll_for_test(&self) -> gpui::ScrollHandle {
         self.transfer_inspection.center_scroll.clone()
     }

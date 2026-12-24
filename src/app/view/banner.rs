@@ -1009,21 +1009,6 @@ impl ShelluneView {
         self.banner_shown(id, cx)
     }
 
-    /// Which of the banner's controls holds the keyboard - 0 the next step, 1 the
-    /// details, 2 the copy, 3 the close - for a test.
-    #[cfg(test)]
-    pub fn banner_focus_for_test(&self, window: &Window) -> Option<usize> {
-        self.banner_focus
-            .iter()
-            .position(|handle| handle.is_focused(window))
-    }
-
-    /// Stops the reconnect of session `id`, the way its banner's Cancel does, for a test.
-    #[cfg(test)]
-    pub fn cancel_reconnect_for_test(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        self.cancel_reconnect(id, cx);
-    }
-
     /// Whether the last screen of session `id` is kept for a reconnect, for a test.
     #[cfg(test)]
     pub fn keeps_reconnect_screen_for_test(&self, id: SessionId) -> bool {

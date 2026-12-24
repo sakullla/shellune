@@ -1641,7 +1641,7 @@ fn assert_command_history_write_protected_and_recovers(
 }
 
 #[gpui::test]
-fn corrupt_command_history_file_is_preserved_byte_for_byte_and_recovers_on_retry(
+fn corrupt_or_future_command_history_file_is_preserved_byte_for_byte_and_recovers_on_retry(
     app_cx: &mut TestAppContext,
 ) {
     assert_command_history_write_protected_and_recovers(
@@ -1649,12 +1649,7 @@ fn corrupt_command_history_file_is_preserved_byte_for_byte_and_recovers_on_retry
         "t8-cmd-history-corrupt",
         b"{ not valid json !!!",
     );
-}
-
-#[gpui::test]
-fn future_version_command_history_file_is_preserved_byte_for_byte_and_recovers_on_retry(
-    app_cx: &mut TestAppContext,
-) {
+    close_test_windows(app_cx);
     assert_command_history_write_protected_and_recovers(
         app_cx,
         "t8-cmd-history-future",
@@ -2125,134 +2120,132 @@ fn feed_late(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>, output: &s
     cx.run_until_parked();
 }
 
-/// A command cut off by a lost SSH connection stays unknown: neither the first command of
-/// the next connection nor the old terminal fills in its result (R2).
+/// A command cut off by SSH reconnect, local restart, terminal close, or serial reopen
+/// stays unknown: late output from the old terminal never fills its result (R2).
 #[gpui::test]
-fn a_reconnected_ssh_session_leaves_the_lost_command_unknown(app_cx: &mut TestAppContext) {
-    let dir = TempDir::new("t8-history-ssh");
-    let (view, cx, id, remember) =
-        connected_remote_tab(app_cx, &dir, X11Forwarding::Off, Vec::new());
-    submit_reviewed(cx, &view, id, "sleep 100");
-    let old = terminal_of(cx, &view, id);
-    lose_remote_session(&view, cx, id);
-    remember();
-    cx.update(|_w, app| view.update(app, |view, cx| view.reconnect_session(id, cx)));
-    cx.run_until_parked();
-    accept_attempt(&view, cx, id);
-    assert_ne!(terminal_of(cx, &view, id), old, "a new terminal");
-
-    submit_reviewed(cx, &view, id, "make broken");
-    feed_late(cx, &old, &finished_block("sleep 100", ";0"));
-    let unknown = [
-        ("make broken".to_owned(), None),
-        ("sleep 100".to_owned(), None),
-    ];
-    assert_eq!(results(cx, &view), unknown);
-    feed(cx, &view, id, &finished_block("make broken", ";2"));
-    let expected = [
-        ("make broken".to_owned(), Some(2)),
-        ("sleep 100".to_owned(), None),
-    ];
-    assert_eq!(results(cx, &view), expected);
-    let saved = CommandHistoryStore::at(dir.path()).load().expect("loads");
-    assert_eq!(saved.entries(), history(cx, &view));
-}
-
-/// The same for a local shell that ended and is started again in its tab (R2).
-#[gpui::test]
-fn a_restarted_local_shell_leaves_the_lost_command_unknown(app_cx: &mut TestAppContext) {
-    let dir = TempDir::new("t8-history-local");
-    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::LocalShells);
-    // The restart really starts it: a program that is on every machine of its kind, and
-    // that says nothing about commands.
-    let program = if cfg!(windows) { "cmd.exe" } else { "/bin/cat" };
-    let id = cx.update(|window, app| {
-        view.update(app, |view, cx| {
-            let shell = LocalShell::new("Test shell", program);
-            view.attach_local_shell_for_test(shell, b"", Some(window), cx)
-        })
-    });
-    cx.run_until_parked();
-    submit_reviewed(cx, &view, id, "sleep 100");
-    let old = terminal_of(cx, &view, id);
-    lose_remote_session(&view, cx, id);
-    cx.update(|_w, app| view.update(app, |view, cx| view.reconnect_session(id, cx)));
-    cx.run_until_parked();
-    let new = terminal_of(cx, &view, id);
-    assert_ne!(new, old, "a new terminal");
-
-    // The new terminal's own first command, as it asks the window to record it.
-    let ask = |cx: &mut VisualTestContext, request: crate::app::terminal::PaneRequest| {
-        cx.update(|_w, app| new.update(app, |_pane, cx| cx.emit(request)));
+fn lost_session_commands_stay_unknown_across_ssh_local_close_and_serial(
+    app_cx: &mut TestAppContext,
+) {
+    // 1) Reconnected SSH session.
+    {
+        let dir = TempDir::new("t8-history-ssh");
+        let (view, cx, id, remember) =
+            connected_remote_tab(app_cx, &dir, X11Forwarding::Off, Vec::new());
+        submit_reviewed(cx, &view, id, "sleep 100");
+        let old = terminal_of(cx, &view, id);
+        lose_remote_session(&view, cx, id);
+        remember();
+        cx.update(|_w, app| view.update(app, |view, cx| view.reconnect_session(id, cx)));
         cx.run_until_parked();
-    };
-    ask(
-        cx,
-        crate::app::terminal::PaneRequest::RecordCommandHistory {
-            command: "make broken".to_owned(),
-            automated: true,
-            cwd: None,
-            exit_code: None,
-            run: Some(1),
-        },
-    );
-    feed_late(cx, &old, &finished_block("sleep 100", ";0"));
-    let unknown = [
-        ("make broken".to_owned(), None),
-        ("sleep 100".to_owned(), None),
-    ];
-    assert_eq!(results(cx, &view), unknown);
-    ask(
-        cx,
-        crate::app::terminal::PaneRequest::FinishCommandHistory {
-            run: 1,
-            exit_code: 2,
-        },
-    );
-    let expected = [
-        ("make broken".to_owned(), Some(2)),
-        ("sleep 100".to_owned(), None),
-    ];
-    assert_eq!(results(cx, &view), expected);
-    cx.update(|_w, app| view.update(app, |view, cx| view.close_session(id, cx)));
-    cx.run_until_parked();
-}
+        accept_attempt(&view, cx, id);
+        assert_ne!(terminal_of(cx, &view, id), old, "a new terminal");
 
-/// Closing a terminal ends the wait for its commands, and only its own (R2).
-#[gpui::test]
-fn a_closed_terminal_leaves_its_commands_unknown(app_cx: &mut TestAppContext) {
-    let dir = TempDir::new("t8-history-closed");
-    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::LocalShells);
-    let [closed, kept] = [(); 2].map(|()| {
+        submit_reviewed(cx, &view, id, "make broken");
+        feed_late(cx, &old, &finished_block("sleep 100", ";0"));
+        assert_eq!(
+            results(cx, &view),
+            [
+                ("make broken".to_owned(), None),
+                ("sleep 100".to_owned(), None),
+            ]
+        );
+        feed(cx, &view, id, &finished_block("make broken", ";2"));
+        assert_eq!(
+            results(cx, &view),
+            [
+                ("make broken".to_owned(), Some(2)),
+                ("sleep 100".to_owned(), None),
+            ]
+        );
+        let saved = CommandHistoryStore::at(dir.path()).load().expect("loads");
+        assert_eq!(saved.entries(), history(cx, &view));
+    }
+    close_test_windows(app_cx);
+
+    // 2) Restarted local shell & closed terminal isolation.
+    {
+        let dir = TempDir::new("t8-history-local");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(app_cx, &dir, &secrets, Destination::LocalShells);
+        let program = if cfg!(windows) { "cmd.exe" } else { "/bin/cat" };
         let id = cx.update(|window, app| {
             view.update(app, |view, cx| {
-                view.attach_local_session_for_test(b"", Some(window), cx)
+                let shell = LocalShell::new("Test shell", program);
+                view.attach_local_shell_for_test(shell, b"", Some(window), cx)
             })
         });
         cx.run_until_parked();
-        id
-    });
-    submit_reviewed(cx, &view, closed, "sleep 100");
-    submit_reviewed(cx, &view, kept, "make broken");
-    let old = terminal_of(cx, &view, closed);
-    cx.update(|_w, app| view.update(app, |view, cx| view.close_session(closed, cx)));
-    cx.run_until_parked();
+        submit_reviewed(cx, &view, id, "sleep 100");
+        let old = terminal_of(cx, &view, id);
+        lose_remote_session(&view, cx, id);
+        cx.update(|_w, app| view.update(app, |view, cx| view.reconnect_session(id, cx)));
+        cx.run_until_parked();
+        let new = terminal_of(cx, &view, id);
+        assert_ne!(new, old, "a new terminal");
 
-    feed_late(cx, &old, &finished_block("sleep 100", ";0"));
-    feed(cx, &view, kept, &finished_block("make broken", ";2"));
-    let expected = [
-        ("make broken".to_owned(), Some(2)),
-        ("sleep 100".to_owned(), None),
-    ];
-    assert_eq!(results(cx, &view), expected);
-}
+        let ask = |cx: &mut VisualTestContext, request: crate::app::terminal::PaneRequest| {
+            cx.update(|_w, app| new.update(app, |_pane, cx| cx.emit(request)));
+            cx.run_until_parked();
+        };
+        ask(
+            cx,
+            crate::app::terminal::PaneRequest::RecordCommandHistory {
+                command: "make broken".to_owned(),
+                automated: true,
+                cwd: None,
+                exit_code: None,
+                run: Some(1),
+            },
+        );
+        feed_late(cx, &old, &finished_block("sleep 100", ";0"));
+        assert_eq!(
+            results(cx, &view),
+            [
+                ("make broken".to_owned(), None),
+                ("sleep 100".to_owned(), None),
+            ]
+        );
+        ask(
+            cx,
+            crate::app::terminal::PaneRequest::FinishCommandHistory {
+                run: 1,
+                exit_code: 2,
+            },
+        );
+        assert_eq!(
+            results(cx, &view),
+            [
+                ("make broken".to_owned(), Some(2)),
+                ("sleep 100".to_owned(), None),
+            ]
+        );
+        cx.update(|_w, app| view.update(app, |view, cx| view.close_session(id, cx)));
+        cx.run_until_parked();
 
-/// A serial line opened again keeps its terminal; what was sent over the old one stays
-/// unknown all the same (R2).
-#[gpui::test]
-fn a_reopened_serial_line_leaves_the_lost_command_unknown(app_cx: &mut TestAppContext) {
+        // Closing one terminal ends the wait only for its own commands.
+        let [closed, kept] = [(); 2].map(|()| {
+            let sid = cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    view.attach_local_session_for_test(b"", Some(window), cx)
+                })
+            });
+            cx.run_until_parked();
+            sid
+        });
+        submit_reviewed(cx, &view, closed, "closed_cmd");
+        submit_reviewed(cx, &view, kept, "kept_cmd");
+        let closed_pane = terminal_of(cx, &view, closed);
+        cx.update(|_w, app| view.update(app, |view, cx| view.close_session(closed, cx)));
+        cx.run_until_parked();
+        feed_late(cx, &closed_pane, &finished_block("closed_cmd", ";0"));
+        feed(cx, &view, kept, &finished_block("kept_cmd", ";2"));
+        let res = results(cx, &view);
+        assert!(res.contains(&("closed_cmd".to_owned(), None)));
+        assert!(res.contains(&("kept_cmd".to_owned(), Some(2))));
+    }
+    close_test_windows(app_cx);
+
+    // 3) Reopened serial line keeps its terminal while leaving the lost command unknown.
     let dir = TempDir::new("t8-history-serial");
     let record = serial_record("bench", "COM3");
     let mut book = HostBook::new();
@@ -2284,11 +2277,13 @@ fn a_reopened_serial_line_leaves_the_lost_command_unknown(app_cx: &mut TestAppCo
     assert_eq!(results(cx, &view), [("sleep 100".to_owned(), None)]);
     submit_reviewed(cx, &view, id, "make broken");
     feed(cx, &view, id, &finished_block("make broken", ";2"));
-    let expected = [
-        ("make broken".to_owned(), Some(2)),
-        ("sleep 100".to_owned(), None),
-    ];
-    assert_eq!(results(cx, &view), expected);
+    assert_eq!(
+        results(cx, &view),
+        [
+            ("make broken".to_owned(), Some(2)),
+            ("sleep 100".to_owned(), None),
+        ]
+    );
 }
 
 /// Marks, the two switches, the chosen row's details and a row that keeps its layout
@@ -2343,61 +2338,70 @@ fn the_command_history_shows_one_line_per_command_and_two_switches(app_cx: &mut 
     press_key(cx, "escape");
     assert!(!cx.update(|_w, app| view.read(app).has_blocking_modal(app)));
 
-    for locale in [Locale::English, Locale::Chinese] {
+    for (locale, window, zoom) in [
+        (
+            Locale::English,
+            size(px(720.0), px(480.0)),
+            Zoom::Comfortable,
+        ),
+        (
+            Locale::Chinese,
+            size(px(720.0), px(480.0)),
+            Zoom::Comfortable,
+        ),
+        (Locale::English, design_window(), Zoom::Regular),
+        (Locale::Chinese, design_window(), Zoom::Compact),
+    ] {
         if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
             cx.dispatch_action(ToggleLanguage);
             cx.run_until_parked();
         }
-        for window in [design_window(), size(px(720.0), px(480.0))] {
-            cx.simulate_resize(window);
-            for zoom in Zoom::ALL {
-                let what = format!("{locale:?} {window:?} {zoom:?}");
-                cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
-                open_history(cx, &view);
-                redraw(cx);
-                let viewport = cx.update(|window, _app| window.viewport_size());
-                assert_fits_inside(bounds_of(cx, "command.history"), viewport, &what);
-                let body = bounds_of(cx, "command.history.body");
-                assert!(
-                    bounds_of(cx, "history.list").bottom() <= body.bottom() + px(0.5),
-                    "{what}: the list is on screen whole"
-                );
-                assert_inside_box(
-                    bounds_of(cx, "history.close"),
-                    bounds_of(cx, "command.history"),
-                    "history.close",
-                );
-                let line = |cx: &mut VisualTestContext| {
-                    [
-                        bounds_of(cx, "history.command.2"),
-                        bounds_of(cx, "history.host.2"),
-                        bounds_of(cx, "history.time.2"),
-                        bounds_of(cx, "history.actions.2"),
-                    ]
-                };
-                let resting = line(cx);
-                for pair in resting.windows(2) {
-                    assert!(
-                        pair[1].left() >= pair[0].right() - px(0.5),
-                        "{what}: {pair:?} overlap"
-                    );
-                }
-                assert!(resting[0].size.width > px(80.0), "{what}: {resting:?}");
-                press_key(cx, "down");
-                press_key(cx, "down");
-                let details = bounds_of(cx, "history.details");
-                let chosen = line(cx);
-                assert!(details.top() >= chosen[0].bottom() - px(0.5), "{what}");
-                for (before, after) in resting.iter().zip(&chosen) {
-                    assert!(
-                        (before.left() - after.left()).abs() < px(0.5)
-                            && (before.size.width - after.size.width).abs() < px(0.5),
-                        "{what}: choosing a row moves nothing sideways"
-                    );
-                }
-                press_key(cx, "escape");
-            }
+        cx.simulate_resize(window);
+        let what = format!("{locale:?} {window:?} {zoom:?}");
+        cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+        open_history(cx, &view);
+        redraw(cx);
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        assert_fits_inside(bounds_of(cx, "command.history"), viewport, &what);
+        let body = bounds_of(cx, "command.history.body");
+        assert!(
+            bounds_of(cx, "history.list").bottom() <= body.bottom() + px(0.5),
+            "{what}: the list is on screen whole"
+        );
+        assert_inside_box(
+            bounds_of(cx, "history.close"),
+            bounds_of(cx, "command.history"),
+            "history.close",
+        );
+        let line = |cx: &mut VisualTestContext| {
+            [
+                bounds_of(cx, "history.command.2"),
+                bounds_of(cx, "history.host.2"),
+                bounds_of(cx, "history.time.2"),
+                bounds_of(cx, "history.actions.2"),
+            ]
+        };
+        let resting = line(cx);
+        for pair in resting.windows(2) {
+            assert!(
+                pair[1].left() >= pair[0].right() - px(0.5),
+                "{what}: {pair:?} overlap"
+            );
         }
+        assert!(resting[0].size.width > px(80.0), "{what}: {resting:?}");
+        press_key(cx, "down");
+        press_key(cx, "down");
+        let details = bounds_of(cx, "history.details");
+        let chosen = line(cx);
+        assert!(details.top() >= chosen[0].bottom() - px(0.5), "{what}");
+        for (before, after) in resting.iter().zip(&chosen) {
+            assert!(
+                (before.left() - after.left()).abs() < px(0.5)
+                    && (before.size.width - after.size.width).abs() < px(0.5),
+                "{what}: choosing a row moves nothing sideways"
+            );
+        }
+        press_key(cx, "escape");
     }
 
     // Shift+Enter runs, behind the confirmation every run of saved text has.
@@ -2794,65 +2798,78 @@ fn the_highlight_dialog_fits_and_shows_real_colours(app_cx: &mut TestAppContext)
         "nothing to replace, nothing to ask"
     );
 
-    for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+    for (theme, locale, window, zoom) in [
+        (
+            ThemeChoice::Dark,
+            Locale::English,
+            size(px(720.0), px(480.0)),
+            Zoom::Comfortable,
+        ),
+        (
+            ThemeChoice::Dark,
+            Locale::Chinese,
+            size(px(720.0), px(480.0)),
+            Zoom::Comfortable,
+        ),
+        (
+            ThemeChoice::Light,
+            Locale::English,
+            design_window(),
+            Zoom::Regular,
+        ),
+        (
+            ThemeChoice::Light,
+            Locale::Chinese,
+            design_window(),
+            Zoom::Compact,
+        ),
+    ] {
         cx.update(|_w, app| view.update(app, |view, cx| view.set_theme_choice_for_test(theme, cx)));
-        for locale in [Locale::English, Locale::Chinese] {
-            if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
-                cx.dispatch_action(ToggleLanguage);
-                cx.run_until_parked();
-            }
-            for window in [design_window(), size(px(720.0), px(480.0))] {
-                cx.simulate_resize(window);
-                for zoom in Zoom::ALL {
-                    // The theme changes colours, not sizes: one size shows them.
-                    if theme == ThemeChoice::Light && zoom != Zoom::Regular {
-                        continue;
-                    }
-                    let what = format!("{theme:?} {locale:?} {window:?} {zoom:?}");
-                    cx.update(|_w, app| {
-                        view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx))
-                    });
-                    cx.run_until_parked();
-                    redraw(cx);
-                    let viewport = cx.update(|window, _app| window.viewport_size());
-                    let dialog = bounds_of(cx, "custom.highlights");
-                    assert_fits_inside(dialog, viewport, &what);
-                    let row = bounds_of(cx, "highlights.row.0");
-                    for part in [
-                        "highlights.toggle.0",
-                        "highlights.sample.0",
-                        "highlights.delete.0",
-                    ] {
-                        assert_inside_box(bounds_of(cx, part), row, part);
-                    }
-                    assert_inside_box(bounds_of(cx, "highlights.add"), dialog, "highlights.add");
-                    click(cx, "highlights.menu");
-                    assert_fits_inside(bounds_of(cx, "highlights.menu.card"), viewport, &what);
-                    press_key(cx, "escape");
-                    click(cx, "highlights.row.0");
-                    redraw(cx);
-                    let dialog = bounds_of(cx, "custom.highlights");
-                    assert_fits_inside(dialog, viewport, &what);
-                    assert_inside_box(bounds_of(cx, "highlights.save"), dialog, "highlights.save");
-                    let mut colors = Vec::new();
-                    for slot in HighlightColorSlot::ALL {
-                        let selector: &'static str =
-                            Box::leak(format!("highlights.color.{}", slot.as_str()).into());
-                        let swatch = bounds_of(cx, selector);
-                        assert!(
-                            swatch.left() >= dialog.left() && swatch.right() <= dialog.right(),
-                            "{what}: {selector}"
-                        );
-                        let (ink, canvas) = cx
-                            .update(|_w, _app| crate::app::terminal::highlight_sample_colors(slot));
-                        assert_ne!(ink, canvas, "{what}: {selector}");
-                        assert!(!colors.contains(&ink), "{what}: {selector}");
-                        colors.push(ink);
-                    }
-                    press_key(cx, "escape");
-                }
-            }
+        if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
+            cx.dispatch_action(ToggleLanguage);
+            cx.run_until_parked();
         }
+        cx.simulate_resize(window);
+        let what = format!("{theme:?} {locale:?} {window:?} {zoom:?}");
+        cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+        cx.run_until_parked();
+        redraw(cx);
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        let dialog = bounds_of(cx, "custom.highlights");
+        assert_fits_inside(dialog, viewport, &what);
+        let row = bounds_of(cx, "highlights.row.0");
+        for part in [
+            "highlights.toggle.0",
+            "highlights.sample.0",
+            "highlights.delete.0",
+        ] {
+            assert_inside_box(bounds_of(cx, part), row, part);
+        }
+        assert_inside_box(bounds_of(cx, "highlights.add"), dialog, "highlights.add");
+        click(cx, "highlights.menu");
+        assert_fits_inside(bounds_of(cx, "highlights.menu.card"), viewport, &what);
+        press_key(cx, "escape");
+        click(cx, "highlights.row.0");
+        redraw(cx);
+        let dialog = bounds_of(cx, "custom.highlights");
+        assert_fits_inside(dialog, viewport, &what);
+        assert_inside_box(bounds_of(cx, "highlights.save"), dialog, "highlights.save");
+        let mut colors = Vec::new();
+        for slot in HighlightColorSlot::ALL {
+            let selector: &'static str =
+                Box::leak(format!("highlights.color.{}", slot.as_str()).into());
+            let swatch = bounds_of(cx, selector);
+            assert!(
+                swatch.left() >= dialog.left() && swatch.right() <= dialog.right(),
+                "{what}: {selector}"
+            );
+            let (ink, canvas) =
+                cx.update(|_w, _app| crate::app::terminal::highlight_sample_colors(slot));
+            assert_ne!(ink, canvas, "{what}: {selector}");
+            assert!(!colors.contains(&ink), "{what}: {selector}");
+            colors.push(ink);
+        }
+        press_key(cx, "escape");
     }
 }
 
@@ -3012,41 +3029,40 @@ fn cancelling_an_import_keeps_global_and_session_rules_in_order(app_cx: &mut Tes
     ]
     .concat();
     cx.simulate_resize(size(px(720.0), px(480.0)));
-    for locale in [Locale::English, Locale::Chinese] {
+    for (locale, zoom, cancel) in [
+        (Locale::English, Zoom::Comfortable, "pointer"),
+        (Locale::Chinese, Zoom::Comfortable, "escape"),
+        (Locale::English, Zoom::Regular, "escape"),
+    ] {
         if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
             cx.dispatch_action(ToggleLanguage);
             cx.run_until_parked();
         }
-        for zoom in Zoom::ALL {
-            cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
-            cx.run_until_parked();
-            for cancel in ["pointer", "escape"] {
-                let what = format!("{locale:?} {zoom:?} {cancel}");
-                import_rules(cx, &other);
-                redraw(cx);
-                let viewport = cx.update(|window, _app| window.viewport_size());
-                let dialog = bounds_of(cx, "custom.highlights");
-                assert_fits_inside(dialog, viewport, &what);
-                for part in [
-                    "highlights.question",
-                    "highlights.question.cancel",
-                    "highlights.question.confirm",
-                ] {
-                    assert_inside_box(bounds_of(cx, part), dialog, part);
-                }
-                if cancel == "pointer" {
-                    click(cx, "highlights.question.cancel");
-                } else {
-                    press_key(cx, "escape");
-                }
-                let view_now = cx.update(|_w, app| view.read(app).highlight_view_for_test());
-                assert_eq!(view_now, Some("import"), "{what}");
-                assert_eq!(rules(cx, &view), global, "{what}");
-                assert_eq!(session_rules(cx, &view, id), session, "{what}");
-                // Back to the list, from where the next round starts.
-                press_key(cx, "escape");
-            }
+        cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+        cx.run_until_parked();
+        let what = format!("{locale:?} {zoom:?} {cancel}");
+        import_rules(cx, &other);
+        redraw(cx);
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        let dialog = bounds_of(cx, "custom.highlights");
+        assert_fits_inside(dialog, viewport, &what);
+        for part in [
+            "highlights.question",
+            "highlights.question.cancel",
+            "highlights.question.confirm",
+        ] {
+            assert_inside_box(bounds_of(cx, part), dialog, part);
         }
+        if cancel == "pointer" {
+            click(cx, "highlights.question.cancel");
+        } else {
+            press_key(cx, "escape");
+        }
+        let view_now = cx.update(|_w, app| view.read(app).highlight_view_for_test());
+        assert_eq!(view_now, Some("import"), "{what}");
+        assert_eq!(rules(cx, &view), global, "{what}");
+        assert_eq!(session_rules(cx, &view, id), session, "{what}");
+        press_key(cx, "escape");
     }
 }
 

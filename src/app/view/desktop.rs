@@ -1309,21 +1309,6 @@ impl DesktopPane {
             .filter(|reason| !reason.trim().is_empty())
     }
 
-    /// Whether the controls over the picture are drawn, for the tests that check they
-    /// stay out of the way until the pointer is over the pane.
-    #[cfg(test)]
-    #[must_use]
-    pub fn controls_revealed_for_test(&self) -> bool {
-        self.controls_hovered
-    }
-
-    /// How many starts this pane was asked for, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn starts(&self) -> usize {
-        self.starts
-    }
-
     /// What the last [`Self::start`] was handed to sign in with, for the tests.
     #[cfg(test)]
     #[must_use]
@@ -1637,13 +1622,6 @@ impl DesktopPane {
             (None, true, shellune_core::ProtocolKind::Vnc) => CursorStyle::Crosshair,
             _ => CursorStyle::Arrow,
         }
-    }
-
-    /// What the surface asks the window to show, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn surface_cursor_for_test(&self) -> CursorStyle {
-        self.presented_cursor
     }
 
     /// Cancels an in-flight connection attempt.
@@ -2047,14 +2025,6 @@ impl DesktopPane {
         self.noticed.push(kind);
         let text = notice_text(notice, self.locale.strings());
         self.notices.push((kind, text));
-    }
-
-    /// The notices on screen, for a test or a capture.
-    #[cfg(any(test, feature = "ui-capture"))]
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub fn notices(&self) -> Vec<DesktopNotice> {
-        self.notices.iter().map(|(kind, _)| *kind).collect()
     }
 
     /// Puts the notices away and returns keyboard focus to the desktop surface (R5).

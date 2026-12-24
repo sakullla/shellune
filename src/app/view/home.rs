@@ -3551,15 +3551,6 @@ impl ShelluneView {
             && self.home_book_fits_with_room(list)
     }
 
-    /// Whether the page offers the other ways to start under the book, for a test.
-    #[cfg(test)]
-    pub fn home_more_ways_offered_for_test(&self) -> bool {
-        let list = self
-            .hosts
-            .list(&self.book, &self.groups, &|id| self.record_is_open(id));
-        self.home_more_ways_applies(&list)
-    }
-
     /// Whether every record of the book is in view with a line to spare under it.
     ///
     /// The other ways to start are an offer for a page that is mostly room; in a short

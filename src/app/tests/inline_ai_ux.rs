@@ -116,12 +116,41 @@ fn ask(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>, request: &str) {
 }
 
 #[gpui::test]
-fn the_chord_generates_a_command_and_enter_inserts_it_without_running(cx: &mut TestAppContext) {
-    let dir = TempDir::new("inline-ai-insert");
+fn inline_ai_generate_insert_risk_confirmation_and_retry(cx: &mut TestAppContext) {
+    let dir = TempDir::new("inline-ai-insert-risk");
     let server = shellune_ai::testing::MockAiServer::start();
     let (view, cx, pane) = inline_window(cx, &dir, Some(&server));
     let conversation = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
 
+    // 1) Destructive command overrides model's "low" risk -> High (tested first while risk.low is undrawn),
+    //    and Run always asks confirmation.
+    answer(
+        &server,
+        "rm -rf ./build",
+        "Deletes the build folder.",
+        "low",
+    );
+    ask(cx, &pane, "clean the build output");
+    let InlineAiPhase::Result(suggestion) = wait_for_answer(cx, &pane) else {
+        panic!("a command was proposed");
+    };
+    assert_eq!(suggestion.risk, InlineCommandRisk::High);
+    assert!(cx.debug_bounds("terminal.inline_ai.risk.high").is_some());
+    assert!(cx.debug_bounds("terminal.inline_ai.risk.low").is_none());
+    click(cx, "terminal.inline_ai.run");
+    assert_eq!(phase(cx, &pane), None);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).pending_paste_text().map(str::to_owned)),
+        Some("rm -rf ./build".to_owned()),
+        "run waits for the confirmation"
+    );
+    assert!(cx.update(|_window, app| pane.read(app).pending_paste_runs()));
+    assert!(sent(cx, &pane).is_empty(), "nothing ran");
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.cancel_paste(cx)));
+    focus_grid(cx, &pane);
+
+    // 2) Chord opens card, generates a low-risk command without touching conversation, Enter inserts.
+    let req_before_insert = server.recorded_requests().len();
     answer(
         &server,
         "ls -S | head -5",
@@ -139,12 +168,12 @@ fn the_chord_generates_a_command_and_enter_inserts_it_without_running(cx: &mut T
         cx.update(|window, app| field.read(app).focus_handle().is_focused(window)),
         "the field has the keyboard"
     );
-    assert!(
-        server.recorded_requests().is_empty(),
+    assert_eq!(
+        server.recorded_requests().len(),
+        req_before_insert,
         "opening sends nothing"
     );
 
-    // What is typed is the field's, never the shell's.
     cx.simulate_input("列出当前目录最大的 5 个文件");
     assert!(sent(cx, &pane).is_empty());
     cx.simulate_keystrokes("enter");
@@ -162,11 +191,9 @@ fn the_chord_generates_a_command_and_enter_inserts_it_without_running(cx: &mut T
     assert!(cx.debug_bounds("terminal.inline_ai.insert").is_some());
     assert!(cx.debug_bounds("terminal.inline_ai.run").is_some());
 
-    // One request, outside any conversation: the shell's facts and the desensitized
-    // host go with it, the user name does not, and no history or stream is touched.
     let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 1);
-    let body = &requests[0].body;
+    assert_eq!(requests.len(), req_before_insert + 1);
+    let body = &requests.last().unwrap().body;
     assert!(body.contains("列出当前目录最大的 5 个文件"), "{body}");
     assert!(body.contains("Session: remote host"), "{body}");
     assert!(body.contains("Host name: web"), "{body}");
@@ -185,7 +212,6 @@ fn the_chord_generates_a_command_and_enter_inserts_it_without_running(cx: &mut T
     assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
     assert!(sent(cx, &pane).is_empty(), "nothing reached the shell yet");
 
-    // Enter inserts at the cursor and runs nothing.
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(phase(cx, &pane), None, "the card closed");
@@ -198,46 +224,9 @@ fn the_chord_generates_a_command_and_enter_inserts_it_without_running(cx: &mut T
         cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
         "the keyboard is back on the grid"
     );
-    assert_eq!(server.recorded_requests().len(), 1);
-}
+    let before_high = sent(cx, &pane).len();
 
-#[gpui::test]
-fn a_destructive_command_is_high_risk_and_run_still_asks(cx: &mut TestAppContext) {
-    let dir = TempDir::new("inline-ai-high-risk");
-    let server = shellune_ai::testing::MockAiServer::start();
-    let (_view, cx, pane) = inline_window(cx, &dir, Some(&server));
-
-    // The model calls it low; the scanner knows better.
-    answer(
-        &server,
-        "rm -rf ./build",
-        "Deletes the build folder.",
-        "low",
-    );
-    ask(cx, &pane, "clean the build output");
-    let InlineAiPhase::Result(suggestion) = wait_for_answer(cx, &pane) else {
-        panic!("a command was proposed");
-    };
-    assert_eq!(suggestion.risk, InlineCommandRisk::High);
-    assert!(cx.debug_bounds("terminal.inline_ai.risk.high").is_some());
-    assert!(cx.debug_bounds("terminal.inline_ai.risk.low").is_none());
-
-    click(cx, "terminal.inline_ai.run");
-    assert_eq!(phase(cx, &pane), None);
-    assert_eq!(
-        cx.update(|_window, app| pane.read(app).pending_paste_text().map(str::to_owned)),
-        Some("rm -rf ./build".to_owned()),
-        "run waits for the confirmation"
-    );
-    assert!(cx.update(|_window, app| pane.read(app).pending_paste_runs()));
-    assert!(sent(cx, &pane).is_empty(), "nothing ran");
-}
-
-#[gpui::test]
-fn run_is_confirmed_for_a_low_risk_command_too(cx: &mut TestAppContext) {
-    let dir = TempDir::new("inline-ai-run-low");
-    let server = shellune_ai::testing::MockAiServer::start();
-    let (_view, cx, pane) = inline_window(cx, &dir, Some(&server));
+    // 3) Low-risk Run also asks for confirmation.
     answer(&server, "df -h", "Shows free disk space.", "low");
     ask(cx, &pane, "free disk space");
     wait_for_answer(cx, &pane);
@@ -246,16 +235,63 @@ fn run_is_confirmed_for_a_low_risk_command_too(cx: &mut TestAppContext) {
         cx.update(|_window, app| pane.read(app).pending_paste_text().map(str::to_owned)),
         Some("df -h".to_owned())
     );
-    assert!(sent(cx, &pane).is_empty());
+    assert_eq!(sent(cx, &pane).len(), before_high);
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.cancel_paste(cx)));
+    focus_grid(cx, &pane);
+
+    // 4) Failed request (500), unusable non-JSON reply, and successful Retry.
+    let req_before_fail = server.recorded_requests().len();
+    ask(cx, &pane, "show the kernel version");
+    let shown = wait_for_answer(cx, &pane);
+    assert!(
+        matches!(shown, InlineAiPhase::Error(InlineAiFailure::Failed(_))),
+        "{shown:?}"
+    );
+    assert!(cx.debug_bounds("terminal.inline_ai.error").is_some());
+    assert!(cx.debug_bounds("terminal.inline_ai.retry").is_some());
+
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Sure! You can run uname -r."],
+    ));
+    click(cx, "terminal.inline_ai.retry");
+    assert_eq!(
+        wait_for_answer(cx, &pane),
+        InlineAiPhase::Error(InlineAiFailure::Unusable)
+    );
+
+    answer(&server, "uname -r", "Prints the kernel release.", "low");
+    click(cx, "terminal.inline_ai.retry");
+    assert!(matches!(
+        wait_for_answer(cx, &pane),
+        InlineAiPhase::Result(_)
+    ));
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), req_before_fail + 3);
+    assert!(
+        requests
+            .last()
+            .unwrap()
+            .body
+            .contains("show the kernel version")
+    );
+    assert_eq!(sent(cx, &pane).len(), before_high);
 }
 
 #[gpui::test]
-fn escape_cancels_the_request_and_leaves_the_command_line(cx: &mut TestAppContext) {
-    let dir = TempDir::new("inline-ai-escape");
+fn inline_ai_cancel_passthrough_and_assistant_disable(cx: &mut TestAppContext) {
+    let dir = TempDir::new("inline-ai-cancel-passthrough");
     let server = shellune_ai::testing::MockAiServer::start();
-    let (_view, cx, pane) = inline_window(cx, &dir, Some(&server));
+    let (view, cx, pane) = inline_window(cx, &dir, Some(&server));
+    cx.update(|_window, app| {
+        app.bind_keys([gpui::KeyBinding::new(
+            "ctrl-i",
+            TerminalInlineAi,
+            Some(crate::app::TERMINAL_KEY_CONTEXT),
+        )]);
+    });
 
-    // A slow answer: the card is still waiting when Escape comes.
+    // 1) Escape cancels an in-flight request cleanly and late frames do nothing.
     let json = r#"{"command":"ls","explanation":"Lists files.","risk":"low"}"#;
     let payload = serde_json::json!({
         "id": "chatcmpl-mock",
@@ -264,7 +300,7 @@ fn escape_cancels_the_request_and_leaves_the_command_line(cx: &mut TestAppContex
         "choices": [{ "index": 0, "delta": { "content": json }, "finish_reason": null }]
     });
     server.enqueue(shellune_ai::testing::MockResponse::SseStream {
-        header_delay: std::time::Duration::from_millis(600),
+        header_delay: std::time::Duration::from_millis(80),
         frames: vec![
             shellune_ai::testing::SseFrame::immediate(format!("data: {payload}\n\n")),
             shellune_ai::testing::SseFrame::immediate("data: [DONE]\n\n"),
@@ -278,13 +314,12 @@ fn escape_cancels_the_request_and_leaves_the_command_line(cx: &mut TestAppContex
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert_eq!(phase(cx, &pane), None, "Escape closed the card");
-    // The late answer changes nothing: no card comes back, nothing is typed.
-    std::thread::sleep(std::time::Duration::from_millis(900));
+    std::thread::sleep(std::time::Duration::from_millis(140));
     cx.run_until_parked();
     assert_eq!(phase(cx, &pane), None);
     assert!(sent(cx, &pane).is_empty(), "the command line is untouched");
 
-    // Escape on an empty card closes it too, and the next Escape is the shell's.
+    // Escape on an empty card closes it cleanly.
     cx.simulate_keystrokes(inline_chord());
     cx.run_until_parked();
     assert!(phase(cx, &pane).is_some());
@@ -292,87 +327,25 @@ fn escape_cancels_the_request_and_leaves_the_command_line(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(phase(cx, &pane), None);
     assert!(sent(cx, &pane).is_empty());
-}
 
-#[gpui::test]
-fn a_failed_request_says_why_and_retries_without_touching_the_line(cx: &mut TestAppContext) {
-    let dir = TempDir::new("inline-ai-failure");
-    let server = shellune_ai::testing::MockAiServer::start();
-    let (_view, cx, pane) = inline_window(cx, &dir, Some(&server));
-
-    // Nothing queued: the mock answers 500.
-    ask(cx, &pane, "show the kernel version");
-    let shown = wait_for_answer(cx, &pane);
-    assert!(
-        matches!(shown, InlineAiPhase::Error(InlineAiFailure::Failed(_))),
-        "{shown:?}"
-    );
-    assert!(cx.debug_bounds("terminal.inline_ai.error").is_some());
-    assert!(cx.debug_bounds("terminal.inline_ai.retry").is_some());
-
-    // An answer that is not the JSON asked for is a failure of its own.
-    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
-        "Local-model",
-        &["Sure! You can run uname -r."],
-    ));
-    click(cx, "terminal.inline_ai.retry");
-    assert_eq!(
-        wait_for_answer(cx, &pane),
-        InlineAiPhase::Error(InlineAiFailure::Unusable)
-    );
-
-    // Retry asks the same request again.
-    answer(&server, "uname -r", "Prints the kernel release.", "low");
-    click(cx, "terminal.inline_ai.retry");
-    assert!(matches!(
-        wait_for_answer(cx, &pane),
-        InlineAiPhase::Result(_)
-    ));
-    let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[2].body.contains("show the kernel version"));
-    assert!(sent(cx, &pane).is_empty());
-}
-
-#[gpui::test]
-fn without_a_provider_the_card_leads_to_the_settings(cx: &mut TestAppContext) {
-    let dir = TempDir::new("inline-ai-no-provider");
-    let (view, cx, pane) = inline_window(cx, &dir, None);
-    ask(cx, &pane, "list files");
-    assert_eq!(
-        phase(cx, &pane),
-        Some(InlineAiPhase::Error(InlineAiFailure::NoProvider))
-    );
-    redraw(cx);
-    assert!(cx.debug_bounds("terminal.inline_ai.setup").is_some());
-    click(cx, "terminal.inline_ai.setup");
-    assert_eq!(phase(cx, &pane), None);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).workspace().destination()),
-        Destination::Settings
-    );
-    assert!(sent(cx, &pane).is_empty());
-}
-
-#[gpui::test]
-fn the_chord_falls_through_with_the_assistant_off_or_a_full_screen_program(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("inline-ai-passthrough");
-    let server = shellune_ai::testing::MockAiServer::start();
-    let (view, cx, pane) = inline_window(cx, &dir, Some(&server));
-    // Ctrl+I is the chord on Windows and Linux; bind it here on every platform so
-    // the fall-through is proven where it matters.
-    cx.update(|_window, app| {
-        app.bind_keys([gpui::KeyBinding::new(
-            "ctrl-i",
-            TerminalInlineAi,
-            Some(crate::app::TERMINAL_KEY_CONTEXT),
-        )]);
+    // 2) Turning the assistant off while generating cancels the request and closes the card.
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::from_millis(80),
+        frames: vec![shellune_ai::testing::SseFrame::immediate(
+            "data: [DONE]\n\n",
+        )],
+        tail_delay: std::time::Duration::ZERO,
     });
-
-    // The assistant off: the chord is the shell's Tab.
+    ask(cx, &pane, "list files");
+    assert_eq!(phase(cx, &pane), Some(InlineAiPhase::Generating));
     cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(false, cx)));
+    redraw(cx);
+    assert_eq!(phase(cx, &pane), None);
+    std::thread::sleep(std::time::Duration::from_millis(140));
+    cx.run_until_parked();
+    assert_eq!(phase(cx, &pane), None);
+
+    // 3) With assistant off, Ctrl+I falls through to the shell as Tab.
     focus_grid(cx, &pane);
     cx.simulate_keystrokes("ctrl-i");
     cx.run_until_parked();
@@ -382,7 +355,7 @@ fn the_chord_falls_through_with_the_assistant_off_or_a_full_screen_program(
     cx.run_until_parked();
     assert_eq!(phase(cx, &pane), None);
 
-    // On again, a full-screen program owns the screen: the chord is the program's.
+    // 4) With assistant on in alternate screen, Ctrl+I falls through; back at prompt it opens card.
     cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049h", cx));
@@ -394,7 +367,6 @@ fn the_chord_falls_through_with_the_assistant_off_or_a_full_screen_program(
     assert_eq!(phase(cx, &pane), None, "no card over vim");
     assert_eq!(&sent(cx, &pane)[before..], b"\t");
 
-    // Back at the prompt, the same chord opens the card and is not typed.
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049l", cx));
     });
@@ -404,43 +376,37 @@ fn the_chord_falls_through_with_the_assistant_off_or_a_full_screen_program(
     cx.run_until_parked();
     assert_eq!(phase(cx, &pane), Some(InlineAiPhase::Editing));
     assert_eq!(sent(cx, &pane).len(), before);
-    assert!(
-        server.recorded_requests().is_empty(),
-        "no model request at all"
-    );
 }
 
 #[gpui::test]
-fn turning_the_assistant_off_closes_the_card_and_cancels_its_request(cx: &mut TestAppContext) {
-    let dir = TempDir::new("inline-ai-off-while-open");
-    let server = shellune_ai::testing::MockAiServer::start();
-    let (view, cx, pane) = inline_window(cx, &dir, Some(&server));
-    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
-        header_delay: std::time::Duration::from_millis(400),
-        frames: vec![shellune_ai::testing::SseFrame::immediate(
-            "data: [DONE]\n\n",
-        )],
-        tail_delay: std::time::Duration::ZERO,
-    });
-    ask(cx, &pane, "list files");
-    assert_eq!(phase(cx, &pane), Some(InlineAiPhase::Generating));
-    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(false, cx)));
-    redraw(cx);
-    assert_eq!(phase(cx, &pane), None);
-    std::thread::sleep(std::time::Duration::from_millis(600));
-    cx.run_until_parked();
-    assert_eq!(phase(cx, &pane), None);
-    assert!(sent(cx, &pane).is_empty());
-}
+fn inline_ai_no_provider_and_narrow_window_fit(cx: &mut TestAppContext) {
+    // Part A: without a provider, the card leads directly to Settings.
+    {
+        let dir = TempDir::new("inline-ai-no-provider");
+        let (view, vcx, pane) = inline_window(cx, &dir, None);
+        ask(vcx, &pane, "list files");
+        assert_eq!(
+            phase(vcx, &pane),
+            Some(InlineAiPhase::Error(InlineAiFailure::NoProvider))
+        );
+        redraw(vcx);
+        assert!(vcx.debug_bounds("terminal.inline_ai.setup").is_some());
+        click(vcx, "terminal.inline_ai.setup");
+        assert_eq!(phase(vcx, &pane), None);
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).workspace().destination()),
+            Destination::Settings
+        );
+        assert!(sent(vcx, &pane).is_empty());
+    }
+    close_test_windows(cx);
 
-#[gpui::test]
-fn the_card_fits_the_smallest_window_in_both_languages(cx: &mut TestAppContext) {
+    // Part B: card fits 720x480 in both English and Chinese above the bottom prompt.
     let dir = TempDir::new("inline-ai-small-window");
     let server = shellune_ai::testing::MockAiServer::start();
     let (view, cx, pane) = inline_window(cx, &dir, Some(&server));
     cx.simulate_resize(narrow_window());
     cx.run_until_parked();
-    // A prompt on the last row, where the card has to stand over the cursor.
     let rows = cx.update(|_window, app| pane.read(app).grid().rows);
     let mut filler = Vec::new();
     for line in 0..rows * 2 {

@@ -1407,40 +1407,6 @@ impl ShelluneView {
 
 #[cfg(test)]
 impl ShelluneView {
-    /// Which stop of the import dialog holds the keyboard - `source`, `path`,
-    /// `template`, `search`, `rows` or `actions` - for the tests.
-    pub fn focused_import_stop_for_test(
-        &self,
-        window: &Window,
-        cx: &gpui::App,
-    ) -> Option<&'static str> {
-        let field = |field: &Option<gpui::Entity<TextField>>| {
-            field
-                .as_ref()
-                .is_some_and(|field| field.read(cx).focus_handle().is_focused(window))
-        };
-        if self.import_controls.source.is_focused(window) {
-            Some("source")
-        } else if field(&self.import_path) {
-            Some("path")
-        } else if self.import_controls.template.is_focused(window) {
-            Some("template")
-        } else if field(&self.import_search) {
-            Some("search")
-        } else if self.import_controls.rows.is_focused(window) {
-            Some("rows")
-        } else if self.import_controls.actions.is_focused(window) {
-            Some("actions")
-        } else {
-            None
-        }
-    }
-
-    /// Makes the next import commit fail with `fault` instead of writing, for the tests.
-    pub fn fail_next_import_commit_for_test(&mut self, fault: TransactionError) {
-        self.import_controls.commit_fault = Some(fault);
-    }
-
     /// Opens the import dialog on a client's source and a path, the way choosing the
     /// source and typing the path does.
     pub fn open_client_import_for_test(

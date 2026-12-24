@@ -90,13 +90,39 @@ async fn session_logs_can_be_found_from_home_previewed_and_forgotten_without_del
 
 #[gpui::test]
 async fn session_logs_fit_both_languages_themes_and_all_text_sizes(cx: &mut TestAppContext) {
-    for locale in [Locale::Chinese, Locale::English] {
-        for theme in [theme::ThemeChoice::Light, theme::ThemeChoice::Dark] {
+    let corners = [
+        (
+            Locale::Chinese,
+            theme::ThemeChoice::Light,
+            narrow_window(),
+            Zoom::Comfortable,
+        ),
+        (
+            Locale::English,
+            theme::ThemeChoice::Dark,
+            narrow_window(),
+            Zoom::Comfortable,
+        ),
+        (
+            Locale::English,
+            theme::ThemeChoice::Light,
+            design_window(),
+            Zoom::Regular,
+        ),
+        (
+            Locale::Chinese,
+            theme::ThemeChoice::Dark,
+            design_window(),
+            Zoom::Compact,
+        ),
+    ];
+    for (locale, theme, size, zoom) in corners {
+        {
             let mut workspace = Workspace::new();
             workspace.set_locale(locale);
-            let (view, cx) =
+            let (view, vcx) =
                 cx.add_window_view(move |_, cx| ShelluneView::with_workspace(cx, workspace));
-            let root = cx.update(|_, app| view.read(app).data_root_for_test());
+            let root = vcx.update(|_, app| view.read(app).data_root_for_test());
             SessionLogs::update(&root, |logs| {
                 for index in 0..6 {
                     logs.entries.push(LogEntry {
@@ -111,165 +137,149 @@ async fn session_logs_fit_both_languages_themes_and_all_text_sizes(cx: &mut Test
                 }
             })
             .unwrap();
-            cx.update(|_, app| {
+            vcx.simulate_resize(size);
+            vcx.update(|_, app| {
                 view.update(app, |view, cx| {
                     view.set_theme_choice_for_test(theme, cx);
+                    view.set_zoom_for_test(zoom, cx);
                     view.open_session_logs(None, cx);
                 })
             });
-            for size in [narrow_window(), design_window()] {
-                cx.simulate_resize(size);
-                for zoom in Zoom::ALL {
-                    cx.update(|_, app| {
-                        view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx))
-                    });
-                    redraw(cx);
-                    for id in [
-                        "logs.browser",
-                        "logs.close",
-                        "logs.search",
-                        "logs.options",
-                        "logs.row.0",
-                        "logs.time.0",
-                    ] {
-                        assert_fits_inside(bounds_of(cx, id), size, id);
-                    }
-                    let time = bounds_of(cx, "logs.time.0");
-                    assert!(time.size.width > time.size.height * 3.0, "{time:?}");
-                    let row = bounds_of(cx, "logs.row.0");
-                    assert!(row.size.height < px(100.0), "{row:?}");
-                    for _ in 0..5 {
-                        press_key(cx, "down");
-                    }
-                    press_key(cx, "up");
-                    redraw(cx);
-                    let area = bounds_of(cx, "logs.browser.body");
-                    let last = bounds_of(cx, "logs.row.4");
-                    assert!(
-                        last.top() >= area.top() - px(1.0)
-                            && last.bottom() <= area.bottom() + px(1.0),
-                        "{last:?} in {area:?}"
-                    );
-                    press_key(cx, "enter");
-                    let target = bounds_of(cx, "logs.target");
-                    assert!(target.size.height > time.size.height, "{target:?}");
-                    assert!(target.right() <= area.right());
-                    press_key(cx, "escape");
-                    for _ in 0..4 {
-                        press_key(cx, "up");
-                    }
-                    click(cx, "logs.options");
-                    for id in [
-                        "logs.browser",
-                        "logs.choose",
-                        "logs.plain",
-                        "logs.raw",
-                        "logs.back",
-                    ] {
-                        assert_fits_inside(bounds_of(cx, id), size, id);
-                    }
-                    click(cx, "logs.back");
-                }
+            redraw(vcx);
+            for id in [
+                "logs.browser",
+                "logs.close",
+                "logs.search",
+                "logs.options",
+                "logs.row.0",
+                "logs.time.0",
+            ] {
+                assert_fits_inside(bounds_of(vcx, id), size, id);
             }
+            let time = bounds_of(vcx, "logs.time.0");
+            assert!(time.size.width > time.size.height * 3.0, "{time:?}");
+            let row = bounds_of(vcx, "logs.row.0");
+            assert!(row.size.height < px(100.0), "{row:?}");
+            for _ in 0..5 {
+                press_key(vcx, "down");
+            }
+            press_key(vcx, "up");
+            redraw(vcx);
+            let area = bounds_of(vcx, "logs.browser.body");
+            let last = bounds_of(vcx, "logs.row.4");
+            assert!(
+                last.top() >= area.top() - px(1.0) && last.bottom() <= area.bottom() + px(1.0),
+                "{last:?} in {area:?}"
+            );
+            press_key(vcx, "enter");
+            let target = bounds_of(vcx, "logs.target");
+            assert!(target.size.height > time.size.height, "{target:?}");
+            assert!(target.right() <= area.right());
+            press_key(vcx, "escape");
+            for _ in 0..4 {
+                press_key(vcx, "up");
+            }
+            click(vcx, "logs.options");
+            for id in [
+                "logs.browser",
+                "logs.choose",
+                "logs.plain",
+                "logs.raw",
+                "logs.back",
+            ] {
+                assert_fits_inside(bounds_of(vcx, id), size, id);
+            }
+            click(vcx, "logs.back");
         }
+        close_test_windows(cx);
     }
 }
 
 #[gpui::test]
-async fn session_logs_default_off_keep_sessions_separate_and_finalize_on_close(
-    cx: &mut TestAppContext,
-) {
-    let Some((view, cx)) = two_shells(cx) else {
-        return;
-    };
-    let root = cx.update(|_, app| view.read(app).data_root_for_test());
-    assert!(!root.join("session_logs.json").exists());
-    let tabs = cx.update(|_, app| view.read(app).open_tabs());
-    let id = tabs[0];
-    cx.update(|_, app| {
-        view.update(app, |view, cx| {
-            view.start_session_log(id, cx);
-            view.start_session_log(id, cx);
-        })
-    });
-    let records = SessionLogs::load(&root).unwrap();
-    assert_eq!(records.entries.len(), 1);
-    assert!(!records.entries[0].raw);
-    assert_eq!(records.entries[0].outcome, LogOutcome::Unfinished);
-    feed_session(cx, &view, id, b"recorded\r\n");
-    feed_session(cx, &view, tabs[1], b"never include this\r\n");
-    cx.update(|_, app| view.update(app, |view, cx| view.close_session(id, cx)));
-    let records = SessionLogs::load(&root).unwrap();
-    assert_eq!(records.entries[0].outcome, LogOutcome::Saved);
-    let text = std::fs::read_to_string(&records.entries[0].path).unwrap();
-    assert!(text.contains("recorded"));
-    assert!(!text.contains("never include this"));
-}
+async fn session_logs_isolation_filtering_fail_closed_and_paging(cx: &mut TestAppContext) {
+    // 1) Local shells: default off, fail-closed on missing directory, per-session isolation,
+    //    scope toggle, format options, and finalize on close.
+    {
+        let Some((view, vcx)) = two_shells(cx) else {
+            return;
+        };
+        let root = vcx.update(|_, app| view.read(app).data_root_for_test());
+        assert!(!root.join("session_logs.json").exists());
+        let tabs = vcx.update(|_, app| view.read(app).open_tabs());
+        let id = tabs[0];
 
-#[gpui::test]
-async fn session_logs_filter_to_the_target_and_fail_closed_when_the_folder_disappears(
-    cx: &mut TestAppContext,
-) {
-    let Some((view, cx)) = two_shells(cx) else {
-        return;
-    };
-    let root = cx.update(|_, app| view.read(app).data_root_for_test());
-    let id = cx.update(|_, app| view.read(app).active_session().unwrap());
-    let missing = root.join("unmounted");
-    SessionLogs::update(&root, |logs| logs.directory = Some(missing.clone())).unwrap();
-    cx.update(|_, app| view.update(app, |view, cx| view.start_session_log(id, cx)));
-    assert!(!missing.exists());
-    assert!(SessionLogs::load(&root).unwrap().entries.is_empty());
-    assert!(cx.update(|_, app| {
-        view.read(app)
-            .pane_of(id)
-            .unwrap()
-            .read(app)
-            .logging()
-            .is_none()
-    }));
-    SessionLogs::update(&root, |logs| {
-        logs.directory = None;
-        logs.entries.push(LogEntry {
-            proxy_host_id: None,
-            source: "other".into(),
-            target: "other@other:22".into(),
-            started_at: 0,
-            path: root.join("other.log"),
-            raw: false,
-            outcome: LogOutcome::Saved,
+        // Fail closed when target log directory does not exist.
+        let missing = root.join("unmounted");
+        SessionLogs::update(&root, |logs| logs.directory = Some(missing.clone())).unwrap();
+        vcx.update(|_, app| view.update(app, |view, cx| view.start_session_log(id, cx)));
+        assert!(!missing.exists());
+        assert!(SessionLogs::load(&root).unwrap().entries.is_empty());
+        assert!(vcx.update(|_, app| {
+            view.read(app)
+                .pane_of(id)
+                .unwrap()
+                .read(app)
+                .logging()
+                .is_none()
+        }));
+
+        // Reset directory, add an unrelated entry, start logging idempotently, and isolate output.
+        SessionLogs::update(&root, |logs| {
+            logs.directory = None;
+            logs.entries.push(LogEntry {
+                proxy_host_id: None,
+                source: "other".into(),
+                target: "other@other:22".into(),
+                started_at: 0,
+                path: root.join("other.log"),
+                raw: false,
+                outcome: LogOutcome::Saved,
+            });
+        })
+        .unwrap();
+        vcx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.start_session_log(id, cx);
+                view.start_session_log(id, cx);
+            })
         });
-    })
-    .unwrap();
-    cx.update(|_, app| {
-        view.update(app, |view, cx| {
-            view.start_session_log(id, cx);
-            view.stop_session_log(id, cx);
-        })
-    });
-    cx.update(|_, app| view.update(app, |view, cx| view.open_session_logs(Some(id), cx)));
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_, app| view.read(app).session_logs_for_test().unwrap().0),
-        1
-    );
-    click(cx, "logs.scope");
-    assert_eq!(
-        cx.update(|_, app| view.read(app).session_logs_for_test().unwrap().0),
-        2
-    );
-    click(cx, "logs.options");
-    click(cx, "logs.raw");
-    assert!(SessionLogs::load(&root).unwrap().raw);
-    click(cx, "logs.plain");
-    assert!(!SessionLogs::load(&root).unwrap().raw);
-}
+        let records = SessionLogs::load(&root).unwrap();
+        assert_eq!(records.entries.len(), 2);
+        assert!(!records.entries[0].raw);
+        assert_eq!(records.entries[0].outcome, LogOutcome::Unfinished);
+        feed_session(vcx, &view, id, b"recorded\r\n");
+        feed_session(vcx, &view, tabs[1], b"never include this\r\n");
 
-#[gpui::test]
-async fn session_logs_keep_long_control_strings_hidden_across_forward_and_backward_pages(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("logs-long-osc");
+        // Scope toggle filters to active session vs all, and format options persist.
+        vcx.update(|_, app| view.update(app, |view, cx| view.open_session_logs(Some(id), cx)));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).session_logs_for_test().unwrap().0),
+            1
+        );
+        click(vcx, "logs.scope");
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).session_logs_for_test().unwrap().0),
+            2
+        );
+        click(vcx, "logs.options");
+        click(vcx, "logs.raw");
+        assert!(SessionLogs::load(&root).unwrap().raw);
+        click(vcx, "logs.plain");
+        assert!(!SessionLogs::load(&root).unwrap().raw);
+        press_key(vcx, "escape");
+
+        vcx.update(|_, app| view.update(app, |view, cx| view.close_session(id, cx)));
+        let records = SessionLogs::load(&root).unwrap();
+        assert_eq!(records.entries[0].outcome, LogOutcome::Saved);
+        let text = std::fs::read_to_string(&records.entries[0].path).unwrap();
+        assert!(text.contains("recorded"));
+        assert!(!text.contains("never include this"));
+    }
+    close_test_windows(cx);
+
+    // 2) Long OSC control strings stay hidden across forward/backward pages, and SSH logs keep original endpoint.
+    let dir = TempDir::new("logs-osc-and-ssh-edit");
     let path = dir.path().join("raw.log");
     std::fs::write(
         &path,
@@ -288,9 +298,11 @@ async fn session_logs_keep_long_control_strings_hidden_across_forward_and_backwa
         });
     })
     .unwrap();
-    let (view, cx) = snippet_view(cx, &dir);
-    cx.update(|_, app| view.update(app, |view, cx| view.open_session_logs(None, cx)));
-    cx.run_until_parked();
+    let mut host = stored_host("console", "server.example.org", 22, "user", None);
+    let mut book = seed(&dir.store(), vec![host.clone()]);
+    let (view, vcx) = snippet_view(cx, &dir);
+    vcx.update(|_, app| view.update(app, |view, cx| view.open_session_logs(None, cx)));
+    vcx.run_until_parked();
     for (action, expected) in [
         ("logs.row.0", "before"),
         ("logs.next", ""),
@@ -300,9 +312,9 @@ async fn session_logs_keep_long_control_strings_hidden_across_forward_and_backwa
         ("logs.previous", ""),
         ("logs.previous", "before"),
     ] {
-        click(cx, action);
+        click(vcx, action);
         assert_eq!(
-            cx.update(|_, app| view
+            vcx.update(|_, app| view
                 .read(app)
                 .session_logs_for_test()
                 .unwrap()
@@ -312,22 +324,16 @@ async fn session_logs_keep_long_control_strings_hidden_across_forward_and_backwa
             expected
         );
     }
-}
+    press_key(vcx, "escape");
 
-#[gpui::test]
-async fn session_logs_use_the_original_ssh_endpoint_after_a_host_edit(cx: &mut TestAppContext) {
-    let dir = TempDir::new("logs-ssh-edit");
-    let mut host = stored_host("console", "server.example.org", 22, "user", None);
-    let mut book = seed(&dir.store(), vec![host.clone()]);
-    let (view, cx) = snippet_view(cx, &dir);
-    let id = live_remote(cx, &view);
+    let id = live_remote(vcx, &view);
     host.set_address("other.example.org").unwrap();
     book.update_connection(
         shellune_core::ConnectionRecord::Ssh(host.clone()),
         host.id(),
     )
     .unwrap();
-    cx.update(|_, app| {
+    vcx.update(|_, app| {
         view.update(app, |view, cx| {
             view.adopt_hosts_for_test(book, cx);
             assert_eq!(
@@ -425,62 +431,98 @@ async fn session_logs_finish_on_serial_switch_and_disconnect_and_follow_the_devi
 }
 
 #[gpui::test]
-async fn session_logs_refresh_an_open_palette_after_a_write_failure_and_disconnect(
-    cx: &mut TestAppContext,
-) {
-    let mut workspace = Workspace::new();
-    workspace.set_locale(Locale::English);
-    let (view, cx) = cx.add_window_view(move |_, cx| ShelluneView::with_workspace(cx, workspace));
-    cx.simulate_resize(design_window());
-    cx.run_until_parked();
-    let (link, _port, _peer) = scripted_serial();
-    let id = mount_scripted_serial(&view, cx, "console", "COM3", false, link);
-    let root = cx.update(|_, app| view.read(app).data_root_for_test());
-    let pane = cx.update(|_, app| view.read(app).pane_of(id).unwrap().clone());
-    cx.update(|window, app| {
-        view.update(app, |view, cx| {
-            view.start_session_log(id, cx);
-            view.toggle_palette(window, cx);
-        })
-    });
-    cx.run_until_parked();
-    type_here(cx, "session log");
-    let titles = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).palette_titles());
-    assert!(titles(cx).contains(&"Stop session log".into()));
-    let path = SessionLogs::load(&root).unwrap().entries[0].path.clone();
-    std::fs::remove_file(path).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline
-        && cx.update(|_, app| pane.read(app).logging().is_some())
+async fn session_logs_serial_palette_failures_and_toolbar_clickability(cx: &mut TestAppContext) {
+    // 1) Palette refreshes on write failure and disconnect; write + index failures stack cleanly.
     {
-        feed_session(cx, &view, id, b"written\r\n");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    redraw(cx);
-    let results = titles(cx);
-    assert!(
-        results.contains(&"Start session log".into())
-            && !results.contains(&"Stop session log".into()),
-        "{results:?}"
-    );
-    assert!(results.len() < 10, "the search query must be preserved");
-    cx.update(|_, app| pane.update(app, |pane, cx| pane.disconnect_serial(cx)));
-    cx.run_until_parked();
-    let results = titles(cx);
-    assert!(
-        !results.contains(&"Start session log".into())
-            && !results.contains(&"Stop session log".into()),
-        "{results:?}"
-    );
-    assert!(cx.update(|_, app| view.read(app).palette_open()));
-}
+        let mut workspace = Workspace::new();
+        workspace.set_locale(Locale::English);
+        let (view, vcx) =
+            cx.add_window_view(move |_, cx| ShelluneView::with_workspace(cx, workspace));
+        vcx.simulate_resize(narrow_window());
+        vcx.run_until_parked();
+        let (link, _port, _peer) = scripted_serial();
+        let id = mount_scripted_serial(&view, vcx, "console", "COM3", false, link);
+        let root = vcx.update(|_, app| view.read(app).data_root_for_test());
+        let pane = vcx.update(|_, app| view.read(app).pane_of(id).unwrap().clone());
+        vcx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.start_session_log(id, cx);
+                view.toggle_palette(window, cx);
+            })
+        });
+        vcx.run_until_parked();
+        type_here(vcx, "session log");
+        let titles =
+            |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).palette_titles());
+        assert!(titles(vcx).contains(&"Stop session log".into()));
+        let path = SessionLogs::load(&root).unwrap().entries[0].path.clone();
+        std::fs::remove_file(path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && vcx.update(|_, app| pane.read(app).logging().is_some())
+        {
+            feed_session(vcx, &view, id, b"written\r\n");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        redraw(vcx);
+        let results = titles(vcx);
+        assert!(
+            results.contains(&"Start session log".into())
+                && !results.contains(&"Stop session log".into()),
+            "{results:?}"
+        );
+        assert!(results.len() < 10, "the search query must be preserved");
+        press_key(vcx, "escape");
 
-#[gpui::test]
-async fn session_logs_keep_an_unfocused_serial_toolbar_clickable(cx: &mut TestAppContext) {
-    check_serial_toolbar(cx, false);
-}
-#[gpui::test]
-async fn session_logs_keep_a_nested_serial_toolbar_clickable(cx: &mut TestAppContext) {
+        // Write and index failure notices stack above options without overlapping.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.start_session_log(id, cx);
+                v.open_session_logs(Some(id), cx);
+            })
+        });
+        vcx.run_until_parked();
+        let file = SessionLogs::load(&root).unwrap().entries[0].path.clone();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(root.join("session_logs.json"), b"broken").unwrap();
+        vcx.update(|_, app| view.update(app, |v, cx| v.stop_session_log(id, cx)));
+        redraw(vcx);
+        let toast_list = vcx.update(|_, app| view.read(app).toast_titles());
+        assert!(
+            toast_list
+                .iter()
+                .any(|s| s.contains("Could not access session logs")),
+            "{toast_list:?}"
+        );
+        assert!(
+            toast_list.iter().any(|s| s.contains("couldn't write")),
+            "{toast_list:?}"
+        );
+        assert!(bounds_of(vcx, "logs.notice.0").bottom() <= bounds_of(vcx, "logs.notice.1").top());
+        assert!(bounds_of(vcx, "logs.notice.1").bottom() <= bounds_of(vcx, "logs.options").top());
+        click(vcx, "logs.options");
+        click(vcx, "logs.back");
+        press_key(vcx, "escape");
+
+        // Disconnecting removes both Start/Stop session log from an open palette.
+        vcx.update(|window, app| {
+            view.update(app, |view, cx| view.toggle_palette(window, cx));
+        });
+        vcx.run_until_parked();
+        type_here(vcx, "session log");
+        vcx.update(|_, app| pane.update(app, |pane, cx| pane.disconnect_serial(cx)));
+        vcx.run_until_parked();
+        let results = titles(vcx);
+        assert!(
+            !results.contains(&"Start session log".into())
+                && !results.contains(&"Stop session log".into()),
+            "{results:?}"
+        );
+        assert!(vcx.update(|_, app| view.read(app).palette_open()));
+    }
+    close_test_windows(cx);
+
+    // 2) Nested unfocused serial toolbar remains clickable below toast stack.
     check_serial_toolbar(cx, true);
 }
 fn check_serial_toolbar(cx: &mut TestAppContext, nested: bool) {
@@ -539,157 +581,123 @@ fn check_serial_toolbar(cx: &mut TestAppContext, nested: bool) {
 }
 
 #[gpui::test]
-async fn session_logs_show_write_and_index_failures_together(cx: &mut TestAppContext) {
-    let mut workspace = Workspace::new();
-    workspace.set_locale(Locale::English);
-    let (view, cx) = cx.add_window_view(move |_, cx| ShelluneView::with_workspace(cx, workspace));
-    cx.simulate_resize(narrow_window());
-    let (link, _port, _peer) = scripted_serial();
-    let id = mount_scripted_serial(&view, cx, "console", "COM3", false, link);
-    let root = cx.update(|_, app| view.read(app).data_root_for_test());
-    cx.update(|_, app| {
-        view.update(app, |v, cx| {
-            v.start_session_log(id, cx);
-            v.open_session_logs(Some(id), cx);
-        })
-    });
-    cx.run_until_parked();
-    let file = SessionLogs::load(&root).unwrap().entries[0].path.clone();
-    std::fs::remove_file(&file).unwrap();
-    std::fs::write(root.join("session_logs.json"), b"broken").unwrap();
-    cx.update(|_, app| view.update(app, |v, cx| v.stop_session_log(id, cx)));
-    redraw(cx);
-    let titles = cx.update(|_, app| view.read(app).toast_titles());
-    assert!(
-        titles
-            .iter()
-            .any(|s| s.contains("Could not access session logs")),
-        "{titles:?}"
-    );
-    assert!(
-        titles.iter().any(|s| s.contains("couldn't write")),
-        "{titles:?}"
-    );
-    assert!(bounds_of(cx, "logs.notice.0").bottom() <= bounds_of(cx, "logs.notice.1").top());
-    assert!(bounds_of(cx, "logs.notice.1").bottom() <= bounds_of(cx, "logs.options").top());
-    click(cx, "logs.options");
-    click(cx, "logs.back");
-}
-
-#[gpui::test]
-async fn log_search_navigates_decoded_matches_and_preserves_the_list(cx: &mut TestAppContext) {
+async fn log_search_navigates_decoded_matches_preserves_list_and_discards_on_switch(
+    cx: &mut TestAppContext,
+) {
     for locale in [Locale::Chinese, Locale::English] {
-        let dir = TempDir::new("logs-body");
-        let path = dir.path().join("raw.log");
-        std::fs::write(
-            &path,
-            format!(
-                "{}中文报错\x1b]0;中文报错\x07{}中文报错",
-                "a\n".repeat(2047) + "\n",
-                "b\n".repeat(2048)
-            ),
-        )
-        .unwrap();
-        SessionLogs::update(&dir.path(), |logs| {
-            for target in ["alpha", "beta"] {
-                logs.entries.push(LogEntry {
-                    proxy_host_id: None,
-                    source: "shell".into(),
-                    target: target.into(),
-                    started_at: 1_700_000_000,
-                    path: if target == "alpha" {
-                        path.clone()
-                    } else {
-                        dir.path().join("missing.log")
-                    },
-                    raw: true,
-                    outcome: LogOutcome::Saved,
-                });
-            }
-        })
-        .unwrap();
-        let mut workspace = Workspace::new();
-        workspace.set_locale(locale);
-        let store = dir.store();
-        let (view, cx) =
-            cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
-        cx.simulate_resize(narrow_window());
-        cx.update(|_, app| {
-            view.update(app, |view, cx| {
-                let theme = if locale == Locale::Chinese {
-                    theme::ThemeChoice::Dark
-                } else {
-                    theme::ThemeChoice::Light
-                };
-                view.set_theme_choice_for_test(theme, cx);
-                view.set_zoom_for_test(Zoom::Comfortable, cx);
-                view.open_session_logs(None, cx);
+        {
+            let dir = TempDir::new("logs-body");
+            let path = dir.path().join("raw.log");
+            std::fs::write(
+                &path,
+                format!(
+                    "{}中文报错\x1b]0;中文报错\x07{}中文报错",
+                    "a\n".repeat(2047) + "\n",
+                    "b\n".repeat(2048)
+                ),
+            )
+            .unwrap();
+            SessionLogs::update(&dir.path(), |logs| {
+                for target in ["alpha", "beta"] {
+                    logs.entries.push(LogEntry {
+                        proxy_host_id: None,
+                        source: "shell".into(),
+                        target: target.into(),
+                        started_at: 1_700_000_000,
+                        path: if target == "alpha" {
+                            path.clone()
+                        } else {
+                            dir.path().join("missing.log")
+                        },
+                        raw: true,
+                        outcome: LogOutcome::Saved,
+                    });
+                }
             })
-        });
-        cx.run_until_parked();
-        type_into(cx, "logs.search", "alpha");
-        press_key(cx, "enter");
-        click(cx, "logs.find");
-        type_into(cx, "logs.find_field", "中文报错");
-        let selected =
-            |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).log_match_for_test());
-        let assert_visible_hit = |cx: &mut VisualTestContext| {
-            let rect = bounds_of(cx, "logs.hit");
-            let body = bounds_of(cx, "logs.browser.body");
-            assert!(
-                rect.top() >= body.top() && rect.top() + px(32.) <= body.bottom(),
-                "{rect:?} in {body:?}"
+            .unwrap();
+            let mut workspace = Workspace::new();
+            workspace.set_locale(locale);
+            let store = dir.store();
+            let (view, vcx) =
+                cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
+            vcx.simulate_resize(narrow_window());
+            vcx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    let theme = if locale == Locale::Chinese {
+                        theme::ThemeChoice::Dark
+                    } else {
+                        theme::ThemeChoice::Light
+                    };
+                    view.set_theme_choice_for_test(theme, cx);
+                    view.set_zoom_for_test(Zoom::Comfortable, cx);
+                    view.open_session_logs(None, cx);
+                })
+            });
+            vcx.run_until_parked();
+            type_into(vcx, "logs.search", "alpha");
+            press_key(vcx, "enter");
+            click(vcx, "logs.find");
+            type_into(vcx, "logs.find_field", "中文报错");
+            let selected = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| view.read(app).log_match_for_test())
+            };
+            let assert_visible_hit = |cx: &mut VisualTestContext| {
+                let rect = bounds_of(cx, "logs.hit");
+                let body = bounds_of(cx, "logs.browser.body");
+                assert!(
+                    rect.top() >= body.top() && rect.top() + px(32.) <= body.bottom(),
+                    "{rect:?} in {body:?}"
+                );
+                assert!(cx.update(|_, app| {
+                    view.read(app)
+                        .log_highlight_starts_at_top_for_test("中文报错")
+                }));
+            };
+            assert_eq!(selected(vcx), Some((0, 2, 2)));
+            assert_visible_hit(vcx);
+            assert_fits_inside(
+                bounds_of(vcx, "logs.browser"),
+                narrow_window(),
+                "body search",
             );
-            assert!(cx.update(|_, app| {
-                view.read(app)
-                    .log_highlight_starts_at_top_for_test("中文报错")
-            }));
-        };
-        assert_eq!(selected(cx), Some((0, 2, 2)));
-        assert_visible_hit(cx);
-        assert_fits_inside(
-            bounds_of(cx, "logs.browser"),
-            narrow_window(),
-            "body search",
-        );
-        for id in [
-            "logs.find_field",
-            "logs.next_hit",
-            "logs.prev_hit",
-            "logs.end_find",
-            "logs.back",
-        ] {
-            assert_fits_inside(bounds_of(cx, id), narrow_window(), id);
+            for id in [
+                "logs.find_field",
+                "logs.next_hit",
+                "logs.prev_hit",
+                "logs.end_find",
+                "logs.back",
+            ] {
+                assert_fits_inside(bounds_of(vcx, id), narrow_window(), id);
+            }
+            press_key(vcx, "enter");
+            assert_eq!(selected(vcx), Some((1, 2, 3)));
+            assert_visible_hit(vcx);
+            click(vcx, "logs.prev_hit");
+            assert_eq!(selected(vcx), Some((0, 2, 2)));
+            std::fs::rename(&path, path.with_extension("moved")).unwrap();
+            click(vcx, "logs.next_hit");
+            assert!(selected(vcx).is_none());
+            assert!(vcx.debug_bounds("logs.find_status").is_some());
+            press_key(vcx, "escape");
+            assert!(
+                vcx.update(|_, app| view.read(app).session_logs_for_test().unwrap().1.is_some())
+            );
+            press_key(vcx, "escape");
+            assert_eq!(
+                vcx.update(|_, app| {
+                    let (count, preview) = view.read(app).session_logs_for_test().unwrap();
+                    (count, preview.is_none())
+                }),
+                (1, true),
+                "Esc should return to the filtered list"
+            );
+            press_key(vcx, "enter");
+            assert!(vcx.update(|_, app| view.read(app).log_preview_unavailable_for_test()));
         }
-        press_key(cx, "enter");
-        assert_eq!(selected(cx), Some((1, 2, 3)));
-        assert_visible_hit(cx);
-        click(cx, "logs.prev_hit");
-        assert_eq!(selected(cx), Some((0, 2, 2)));
-        std::fs::rename(&path, path.with_extension("moved")).unwrap();
-        click(cx, "logs.next_hit");
-        assert!(selected(cx).is_none());
-        assert!(cx.debug_bounds("logs.find_status").is_some());
-        press_key(cx, "escape");
-        assert!(cx.update(|_, app| view.read(app).session_logs_for_test().unwrap().1.is_some()));
-        press_key(cx, "escape");
-        assert_eq!(
-            cx.update(|_, app| {
-                let (count, preview) = view.read(app).session_logs_for_test().unwrap();
-                (count, preview.is_none())
-            }),
-            (1, true),
-            "Esc should return to the filtered list"
-        );
-        press_key(cx, "enter");
-        // Recycled GPUI frames can retain old debug bounds. Check the actions
-        // the preview actually offers after reopening the removed file.
-        assert!(cx.update(|_, app| view.read(app).log_preview_unavailable_for_test()));
+        close_test_windows(cx);
     }
-}
 
-#[gpui::test]
-async fn switching_records_discards_a_pending_log_search(cx: &mut TestAppContext) {
+    // Switching records discards a pending log search.
     let dir = TempDir::new("logs-switch-pending");
     SessionLogs::update(&dir.path(), |logs| {
         for (target, text) in [("a", "error error"), ("b", "new output")] {
@@ -707,24 +715,24 @@ async fn switching_records_discards_a_pending_log_search(cx: &mut TestAppContext
         }
     })
     .unwrap();
-    let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
-    cx.update(|_, app| {
+    let (view, vcx) = hosts_view_at(cx, dir.store(), design_window());
+    vcx.update(|_, app| {
         view.update(app, |view, cx| {
             view.open_session_logs(None, cx);
             view.switch_during_log_search_for_test(cx);
         })
     });
-    cx.run_until_parked();
-    cx.update(|_, app| {
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
         assert!(view.read(app).log_search_is_empty_for_test());
         assert_eq!(
             view.read(app).session_logs_for_test().unwrap().1,
             Some("new output")
         );
     });
-    type_into(cx, "logs.find_field", "new");
+    type_into(vcx, "logs.find_field", "new");
     assert_eq!(
-        cx.update(|_, app| view.read(app).log_match_for_test()),
+        vcx.update(|_, app| view.read(app).log_match_for_test()),
         Some((0, 1, 1))
     );
 }

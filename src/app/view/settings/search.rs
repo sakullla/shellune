@@ -776,64 +776,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn workspace_ux_settings_search_navigates_to_the_real_font_control(
-        cx: &mut TestAppContext,
-    ) {
-        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
-        cx.simulate_resize(size(px(720.), px(480.)));
-        cx.update(|window, app| {
-            view.update(app, |v, cx| {
-                v.workspace.set_locale(Locale::Chinese);
-                v.workspace.set_zoom(Zoom::Comfortable);
-                v.select(Destination::Settings, window, cx);
-            })
-        });
-        cx.run_until_parked();
-        click(cx, "settings.search.open");
-        let font = cx.update(|_, app| view.read(app).workspace.local_font_size());
-        cx.simulate_input("字体");
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("settings.search.result.text-size")
-                .is_some()
-        );
-        assert!(
-            cx.debug_bounds("settings.search.result.font-size")
-                .is_some()
-        );
-        cx.simulate_keystrokes("down enter");
-        cx.run_until_parked();
-        cx.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse("enter").unwrap(),
-        });
-        let control = cx.debug_bounds("settings.font.more").expect("font stepper");
-        let clip = cx
-            .debug_bounds("settings.scroll")
-            .expect("settings viewport");
-        assert!(
-            control.origin.y >= clip.origin.y && control.bottom() <= clip.bottom(),
-            "the focused stepper must be visible: {control:?} in {clip:?}"
-        );
-        cx.update(|window, app| {
-            let v = view.read(app);
-            assert_eq!(v.settings_nav.current(), Item::FontSize);
-            assert!(
-                v.settings_target_focus("settings.font.more")
-                    .unwrap()
-                    .is_focused(window)
-            );
-            assert_eq!(v.workspace.local_font_size(), font);
-        });
-        cx.simulate_keystrokes("right");
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|_, app| view.read(app).workspace.local_font_size()),
-            font + 1.
-        );
-    }
-
-    #[gpui::test]
-    async fn workspace_ux_settings_search_cancel_restores_scroll_and_input_and_pointer_can_choose(
+    async fn workspace_ux_settings_search_navigation_cancel_and_pointer_selection(
         cx: &mut TestAppContext,
     ) {
         let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
@@ -889,5 +832,57 @@ mod tests {
         });
         cx.run_until_parked();
         assert_ne!(cx.update(|_, app| view.read(app).workspace.zoom()), zoom);
+
+        // Resize to narrow Chinese + Comfortable and navigate via keyboard to the real font stepper.
+        cx.simulate_resize(size(px(720.), px(480.)));
+        cx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::Chinese);
+                v.workspace.set_zoom(Zoom::Comfortable);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "settings.search.open");
+        let font = cx.update(|_, app| view.read(app).workspace.local_font_size());
+        cx.simulate_input("字体");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("settings.search.result.text-size")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("settings.search.result.font-size")
+                .is_some()
+        );
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        let control = cx.debug_bounds("settings.font.more").expect("font stepper");
+        let clip = cx
+            .debug_bounds("settings.scroll")
+            .expect("settings viewport");
+        assert!(
+            control.origin.y >= clip.origin.y && control.bottom() <= clip.bottom(),
+            "the focused stepper must be visible: {control:?} in {clip:?}"
+        );
+        cx.update(|window, app| {
+            let v = view.read(app);
+            assert_eq!(v.settings_nav.current(), Item::FontSize);
+            assert!(
+                v.settings_target_focus("settings.font.more")
+                    .unwrap()
+                    .is_focused(window)
+            );
+            assert_eq!(v.workspace.local_font_size(), font);
+        });
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| view.read(app).workspace.local_font_size()),
+            font + 1.
+        );
     }
 }

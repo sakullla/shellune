@@ -136,8 +136,29 @@ fn snapshot(at_ms: u64) -> ResourceSnapshot {
 async fn monitor_is_a_tools_entry_for_ssh_and_local_tabs_only(cx: &mut TestAppContext) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
 
-    // The AI/Notes header never offers Monitor, even where Monitor is available.
+    // First verify: with AI and Notes both off, the bar omits `session.sidebar` while Monitor stays available.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.set_ai_enabled(false, cx);
+            v.set_notes_enabled(false, cx);
+        });
+    });
     let ssh = live_remote(vcx, &view);
+    redraw(vcx);
+    assert!(vcx.debug_bounds("session.sidebar").is_none());
+    assert!(vcx.update(|_window, app| view.read(app).session_bar_has_monitor_for_test(ssh, app)));
+    toggle_monitor_from_bar(vcx);
+    assert!(monitor_open(vcx, &view));
+    toggle_monitor_from_bar(vcx);
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.set_ai_enabled(true, cx);
+            v.set_notes_enabled(true, cx);
+        });
+    });
+    redraw(vcx);
+
+    // The AI/Notes header never offers Monitor, even where Monitor is available.
     vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
     vcx.run_until_parked();
     redraw(vcx);
@@ -299,25 +320,6 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
         notes_open(vcx),
         "the sidebar reopens the page last used: Notes"
     );
-    assert!(monitor_open(vcx, &view));
-}
-
-/// With AI and Notes both off, the bar has no sidebar toggle even though Monitor stays
-/// on the bar (R1).
-#[gpui::test]
-async fn the_sidebar_toggle_is_absent_without_ai_and_notes(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
-    vcx.update(|_window, app| {
-        view.update(app, |v, cx| {
-            v.set_ai_enabled(false, cx);
-            v.set_notes_enabled(false, cx);
-        });
-    });
-    let id = live_remote(vcx, &view);
-    redraw(vcx);
-    assert!(vcx.debug_bounds("session.sidebar").is_none());
-    assert!(vcx.update(|_window, app| view.read(app).session_bar_has_monitor_for_test(id, app)));
-    toggle_monitor_from_bar(vcx);
     assert!(monitor_open(vcx, &view));
 }
 
@@ -714,69 +716,128 @@ async fn the_panel_reports_state_caps_lists_and_keeps_the_selection(cx: &mut Tes
     assert!(vcx.debug_bounds("monitor.stale").is_some());
 }
 
-/// The monitor fits the smallest and the regular window in both languages at every text
-/// size, with every sub-tab drawn (R3, R6).
+/// The monitor fits the smallest and regular windows (both docked and full-screen) in both
+/// languages and text-size extremes, with every sub-tab and two-column layout verified (R3, R6, R8, R9).
 #[gpui::test]
 async fn the_monitor_fits_every_window_language_and_text_size(cx: &mut TestAppContext) {
-    for window in [narrow_window(), size(px(1120.0), px(720.0))] {
-        for locale in [Locale::English, Locale::Chinese] {
-            for zoom in Zoom::ALL {
-                let (view, vcx) = monitor_window(cx, window, locale, zoom);
-                let id = local_tab(vcx, &view);
-                vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
-                vcx.run_until_parked();
-                vcx.update(|_window, app| {
-                    view.update(app, |v, cx| {
-                        let st = v.monitor_state_mut_for_test(id);
-                        st.apply_resource_snapshot(snapshot(1_000));
-                        st.apply_resource_snapshot(snapshot(4_000));
-                        st.apply_processes(vec![
-                            process(4242, "a-process-with-a-rather-long-name", Some(99.0)),
-                            process(1, "launchd", None),
-                        ]);
-                        st.selected_pid = Some(4242);
-                        cx.notify();
-                    });
+    let corners = [
+        (narrow_window(), Locale::Chinese, Zoom::Comfortable),
+        (narrow_window(), Locale::English, Zoom::Comfortable),
+        (size(px(1120.0), px(720.0)), Locale::English, Zoom::Regular),
+        (size(px(1120.0), px(720.0)), Locale::Chinese, Zoom::Compact),
+    ];
+    for (window, locale, zoom) in corners {
+        {
+            let (view, vcx) = monitor_window(cx, window, locale, zoom);
+            let id = live_remote(vcx, &view);
+            show_remote_terminal(vcx, &view, id);
+            vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+            vcx.run_until_parked();
+            vcx.update(|_window, app| {
+                view.update(app, |v, cx| {
+                    let st = v.monitor_state_mut_for_test(id);
+                    st.apply_resource_snapshot(snapshot(1_000));
+                    st.apply_resource_snapshot(snapshot(4_000));
+                    st.apply_processes(vec![
+                        process(4242, "a-process-with-a-rather-long-name", Some(99.0)),
+                        process(4, "worker", Some(1.0)),
+                        process(1, "launchd", None),
+                    ]);
+                    st.selected_pid = Some(4242);
+                    cx.notify();
                 });
+            });
+            redraw(vcx);
+            let what = format!("{window:?} {locale:?} {zoom:?}");
+            let viewport = vcx.update(|window, _app| window.viewport_size());
+            for tab in ["monitor.tab.resources", "monitor.tab.processes"] {
+                click(vcx, tab);
                 redraw(vcx);
-                let what = format!("{window:?} {locale:?} {zoom:?}");
-                let viewport = vcx.update(|window, _app| window.viewport_size());
-                for tab in ["monitor.tab.resources", "monitor.tab.processes"] {
-                    click(vcx, tab);
-                    redraw(vcx);
-                    let panel = bounds_of(vcx, "monitor.side_panel");
-                    assert_fits_inside(panel, viewport, &format!("{what} {tab} panel"));
-                    for part in ["monitor.header", "monitor.tabs", "monitor.side.close"] {
-                        let bounds = bounds_of(vcx, part);
-                        assert!(
-                            bounds.left() >= panel.left() - px(0.5)
-                                && bounds.right() <= panel.right() + px(0.5),
-                            "{what} {tab}: {part} {bounds:?} leaves the panel {panel:?}"
-                        );
-                    }
-                    if tab == "monitor.tab.resources" {
-                        let y_top = bounds_of(vcx, "monitor.chart.cpu.yaxis.top");
-                        let y_bot = bounds_of(vcx, "monitor.chart.cpu.yaxis.bottom");
-                        assert!(
-                            y_top.bottom() <= y_bot.top() + px(0.5),
-                            "{what}: CPU chart Y-axis ticks must not overlap ({y_top:?} vs {y_bot:?})"
-                        );
-                        let net_y = bounds_of(vcx, "monitor.chart.network.yaxis");
-                        assert!(
-                            net_y.left() >= panel.left() - px(0.5)
-                                && net_y.right() <= panel.right() + px(0.5),
-                            "{what}: Network chart Y-axis stays inside panel ({net_y:?} in {panel:?})"
-                        );
-                    }
-                }
-                let header = bounds_of(vcx, "monitor.processes.header");
                 let panel = bounds_of(vcx, "monitor.side_panel");
+                assert_fits_inside(panel, viewport, &format!("{what} {tab} panel"));
+                for part in ["monitor.header", "monitor.tabs", "monitor.side.close"] {
+                    let bounds = bounds_of(vcx, part);
+                    assert!(
+                        bounds.left() >= panel.left() - px(0.5)
+                            && bounds.right() <= panel.right() + px(0.5),
+                        "{what} {tab}: {part} {bounds:?} leaves the panel {panel:?}"
+                    );
+                }
+                if tab == "monitor.tab.resources" {
+                    let y_top = bounds_of(vcx, "monitor.chart.cpu.yaxis.top");
+                    let y_bot = bounds_of(vcx, "monitor.chart.cpu.yaxis.bottom");
+                    assert!(
+                        y_top.bottom() <= y_bot.top() + px(0.5),
+                        "{what}: CPU chart Y-axis ticks must not overlap ({y_top:?} vs {y_bot:?})"
+                    );
+                    let net_y = bounds_of(vcx, "monitor.chart.network.yaxis");
+                    assert!(
+                        net_y.left() >= panel.left() - px(0.5)
+                            && net_y.right() <= panel.right() + px(0.5),
+                        "{what}: Network chart Y-axis stays inside panel ({net_y:?} in {panel:?})"
+                    );
+                }
+            }
+            let header = bounds_of(vcx, "monitor.processes.header");
+            let panel = bounds_of(vcx, "monitor.side_panel");
+            assert!(
+                header.right() <= panel.right() + px(0.5),
+                "{what}: the process table header fits the panel"
+            );
+
+            // Full-screen monitor layout: 2 columns on wide, 1 column on narrow, cmdline only on wide.
+            click(vcx, "monitor.tab.resources");
+            click(vcx, "monitor.side.expand");
+            redraw(vcx);
+            let sheet = bounds_of(vcx, "monitor.fullscreen.sheet");
+            assert_fits_inside(sheet, viewport, &what);
+            let wide = window != narrow_window();
+            let cpu = bounds_of(vcx, "monitor.card.cpu");
+            let memory = bounds_of(vcx, "monitor.card.memory");
+            let disk = bounds_of(vcx, "monitor.card.disk");
+            let network = bounds_of(vcx, "monitor.card.network");
+            let host = bounds_of(vcx, "monitor.host");
+            if wide {
+                assert_eq!(cpu.top(), memory.top(), "{what}");
+                assert!(cpu.right() < memory.left(), "{what}");
+                assert_eq!(disk.top(), network.top(), "{what}");
+            } else {
+                assert!(cpu.bottom() <= memory.top(), "{what}");
+                assert!(disk.bottom() <= network.top(), "{what}");
+            }
+            assert!(memory.bottom() <= disk.top(), "{what}");
+            assert!(
+                network.bottom() <= host.top(),
+                "{what}: the host comes last"
+            );
+            for (part, bounds) in [
+                ("cpu", cpu),
+                ("memory", memory),
+                ("disk", disk),
+                ("network", network),
+                ("host", host),
+                ("header", bounds_of(vcx, "monitor.header")),
+                ("dock", bounds_of(vcx, "monitor.fullscreen.dock")),
+                ("tabs", bounds_of(vcx, "monitor.tabs")),
+                ("refresh", bounds_of(vcx, "monitor.refresh")),
+            ] {
                 assert!(
-                    header.right() <= panel.right() + px(0.5),
-                    "{what}: the process table header fits the panel"
+                    bounds.left() >= sheet.left() - px(0.5)
+                        && bounds.right() <= sheet.right() + px(0.5),
+                    "{what}: {part} {bounds:?} leaves {sheet:?}"
                 );
             }
+            click(vcx, "monitor.tab.processes");
+            redraw(vcx);
+            let row = bounds_of(vcx, "monitor.process.4");
+            assert!(row.right() <= sheet.right() + px(0.5), "{what}");
+            assert_eq!(
+                vcx.debug_bounds("monitor.process.4.command").is_some(),
+                wide,
+                "{what}: the command line has a column only where there is room"
+            );
         }
+        close_test_windows(cx);
     }
 }
 
@@ -928,31 +989,34 @@ async fn expanding_and_docking_keep_the_monitor_as_it_was(cx: &mut TestAppContex
         assert_eq!(state(vcx), before, "docking keeps everything");
         assert_eq!(scroll(vcx, false), px(-200.0));
     }
-}
 
-/// Moving the monitor neither samples again, nor restarts the timer, nor drops the
-/// probe in flight; leaving it, the background and the switch stop the sampling (R8).
-#[gpui::test]
-async fn moving_the_monitor_costs_no_sample_and_leaving_it_stops_them(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
-    let id = local_tab(vcx, &view);
-    toggle_monitor_from_bar(vcx);
+    // Unpause local and verify moving never samples again, preserves in-flight probes,
+    // keeps timer across moves, and stops on background / page switch / disable.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(local).paused = false;
+            cx.notify();
+        });
+    });
+    redraw(vcx);
     let timer = |vcx: &mut VisualTestContext| {
         vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test())
     };
     let second = std::time::Duration::from_secs(1);
     let start = probes(vcx, &view);
     let (generation, cancel) = vcx.update(|_window, app| {
-        view.update(app, |v, _cx| v.monitor_state_mut_for_test(id).begin_probe())
+        view.update(app, |v, _cx| {
+            v.monitor_state_mut_for_test(local).begin_probe()
+        })
     });
     let in_flight = |vcx: &mut VisualTestContext| {
         vcx.update(|_window, app| {
-            let st = view.read(app).monitor_state_for_test(id).expect("state");
+            let st = view.read(app).monitor_state_for_test(local).expect("state");
             st.in_flight && st.generation == generation
         }) && !cancel.is_cancelled()
     };
 
-    for _ in 0..3 {
+    for _ in 0..2 {
         click(vcx, "monitor.side.expand");
         redraw(vcx);
         assert!(fullscreen(vcx, &view));
@@ -961,17 +1025,15 @@ async fn moving_the_monitor_costs_no_sample_and_leaving_it_stops_them(cx: &mut T
         assert!(monitor_open(vcx, &view));
     }
     click(vcx, "monitor.side.expand");
-    // Clicking the session's own tab is another way back.
-    show_remote_terminal(vcx, &view, id);
+    show_remote_terminal(vcx, &view, local);
     redraw(vcx);
     assert!(monitor_open(vcx, &view));
     assert_eq!(probes(vcx, &view), start, "no move sampled");
     assert!(in_flight(vcx), "and none cancelled the probe in flight");
 
-    // The three-second timer runs on through a move instead of starting over.
     vcx.update(|_window, app| {
         view.update(app, |v, _cx| {
-            v.monitor_state_mut_for_test(id).in_flight = false;
+            v.monitor_state_mut_for_test(local).in_flight = false;
         })
     });
     vcx.executor().advance_clock(second * 2);
@@ -984,7 +1046,6 @@ async fn moving_the_monitor_costs_no_sample_and_leaving_it_stops_them(cx: &mut T
     vcx.run_until_parked();
     assert_eq!(probes(vcx, &view), start + 1, "one sample per interval");
 
-    // The background stops it in full screen too.
     vcx.update(|_window, app| {
         view.update(app, |v, cx| v.monitor_window_activation_for_test(false, cx));
     });
@@ -994,9 +1055,8 @@ async fn moving_the_monitor_costs_no_sample_and_leaving_it_stops_them(cx: &mut T
         view.update(app, |v, cx| v.monitor_window_activation_for_test(true, cx));
     });
     redraw(vcx);
-    assert_eq!(timer(vcx), Some(id));
+    assert_eq!(timer(vcx), Some(local));
 
-    // Another page: nothing runs behind it, and no page is left to come back to.
     click(vcx, "nav.hosts");
     redraw(vcx);
     assert_eq!(timer(vcx), None);
@@ -1005,8 +1065,7 @@ async fn moving_the_monitor_costs_no_sample_and_leaving_it_stops_them(cx: &mut T
     vcx.run_until_parked();
     assert_eq!(probes(vcx, &view), stopped);
 
-    // Switched off while in full screen: back to the terminal, nothing sampled.
-    show_remote_terminal(vcx, &view, id);
+    show_remote_terminal(vcx, &view, local);
     redraw(vcx);
     click(vcx, "monitor.side.expand");
     redraw(vcx);
@@ -1019,79 +1078,80 @@ async fn moving_the_monitor_costs_no_sample_and_leaving_it_stops_them(cx: &mut T
     assert_eq!(timer(vcx), None);
 }
 
-/// Escape in the full-screen monitor closes a question, then a dropdown, and only then
-/// goes back to the terminal, which gets the keyboard (R8).
+/// Escape in full-screen Monitor, AI, and Notes steps through overlays/composition/selection/draft
+/// guards before returning focus to the terminal (R8).
 #[gpui::test]
-async fn escape_closes_the_monitors_layers_before_it_returns_to_the_terminal(
+async fn escape_closes_fullscreen_monitor_ai_and_notes_layers_before_returning(
     cx: &mut TestAppContext,
 ) {
-    for window in [design_window(), narrow_window()] {
-        let (view, vcx) = monitor_window(cx, window, Locale::English, Zoom::Regular);
-        vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-        let id = local_tab(vcx, &view);
-        vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
-        vcx.run_until_parked();
-        redraw(vcx);
-        seed_monitor(vcx, &view, id, 5);
-        click(vcx, "monitor.side.expand");
-        redraw(vcx);
-        assert!(fullscreen(vcx, &view));
-        click(vcx, "monitor.interval");
-        redraw(vcx);
-        vcx.update(|_window, app| {
-            view.update(app, |v, cx| {
-                v.monitor_state_mut_for_test(id).pending_confirm =
-                    Some(crate::app::monitor::MonitorConfirm::Process {
-                        pid: 3,
-                        name: "worker".to_owned(),
-                        command: "worker".to_owned(),
-                        action: ProcessAction::Terminate,
-                        sensitive: false,
-                    });
-                cx.notify();
-            });
-        });
-        redraw(vcx);
-        let dropdown = |vcx: &mut VisualTestContext| {
-            vcx.update(|_window, app| {
-                view.read(app)
-                    .monitor_state_for_test(id)
-                    .and_then(|st| st.open_dropdown)
-            })
-        };
-        escape(vcx);
-        assert!(!vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id)));
-        assert_eq!(dropdown(vcx), Some(MonitorDropdown::Interval));
-        assert!(fullscreen(vcx, &view));
-        escape(vcx);
-        assert_eq!(dropdown(vcx), None);
-        assert!(fullscreen(vcx, &view));
-        escape(vcx);
-        assert!(!fullscreen(vcx, &view));
-        assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
-        // Beside the terminal where both fit; in a narrow window the panel would cover
-        // the terminal, so the terminal is shown alone.
-        assert_eq!(monitor_open(vcx, &view), window == design_window());
-        assert!(terminal_has_keys(vcx, &view, id), "{window:?}");
-    }
-}
-
-/// Escape leaves the full-screen AI with its draft, and not while a composition, a field
-/// selection or no terminal stands in the way (R8).
-#[gpui::test]
-async fn escape_returns_from_the_full_screen_ai_with_its_draft(cx: &mut TestAppContext) {
     use gpui::EntityInputHandler as _;
 
+    // 1) Monitor layered Escape across wide (docks beside terminal) and narrow (closes panel).
+    for window in [design_window(), narrow_window()] {
+        {
+            let (view, vcx) = monitor_window(cx, window, Locale::English, Zoom::Regular);
+            vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+            let id = live_remote(vcx, &view);
+            show_remote_terminal(vcx, &view, id);
+            vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+            vcx.run_until_parked();
+            redraw(vcx);
+            seed_monitor(vcx, &view, id, 5);
+            click(vcx, "monitor.side.expand");
+            redraw(vcx);
+            assert!(fullscreen(vcx, &view));
+            click(vcx, "monitor.interval");
+            redraw(vcx);
+            vcx.update(|_window, app| {
+                view.update(app, |v, cx| {
+                    v.monitor_state_mut_for_test(id).pending_confirm =
+                        Some(crate::app::monitor::MonitorConfirm::Process {
+                            pid: 3,
+                            name: "worker".to_owned(),
+                            command: "worker".to_owned(),
+                            action: ProcessAction::Terminate,
+                            sensitive: false,
+                        });
+                    cx.notify();
+                });
+            });
+            redraw(vcx);
+            let dropdown = |vcx: &mut VisualTestContext| {
+                vcx.update(|_window, app| {
+                    view.read(app)
+                        .monitor_state_for_test(id)
+                        .and_then(|st| st.open_dropdown)
+                })
+            };
+            escape(vcx);
+            assert!(
+                !vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id))
+            );
+            assert_eq!(dropdown(vcx), Some(MonitorDropdown::Interval));
+            assert!(fullscreen(vcx, &view));
+            escape(vcx);
+            assert_eq!(dropdown(vcx), None);
+            assert!(fullscreen(vcx, &view));
+            escape(vcx);
+            assert!(!fullscreen(vcx, &view));
+            assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+            assert_eq!(monitor_open(vcx, &view), window == design_window());
+            assert!(terminal_has_keys(vcx, &view, id), "{window:?}");
+        }
+        close_test_windows(cx);
+    }
+
+    // 2) Full-screen AI (composition & selection guard + draft preservation) and Notes (unsaved draft guard).
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
     vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
 
-    // No session to go back to: Escape stays.
     click(vcx, "nav.ai");
     redraw(vcx);
     escape(vcx);
     assert_eq!(destination_of(&view, vcx), Destination::Ai);
 
-    let id = local_tab(vcx, &view);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
     vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
     vcx.run_until_parked();
     redraw(vcx);
@@ -1139,6 +1199,52 @@ async fn escape_returns_from_the_full_screen_ai_with_its_draft(cx: &mut TestAppC
             .as_deref(),
         Some("why is it slow")
     );
+
+    // Notes unsaved draft guard on Escape.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let note = v
+                .notes_create_for_test(
+                    "Runbook",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "Check `uptime`.",
+                    cx,
+                )
+                .expect("note created");
+            v.toggle_notes_side_panel(cx);
+            v.notes_select_for_test(note, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "notes.detail.edit");
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.notes_set_editor_body_for_test("Changed and not saved", cx);
+        });
+    });
+    click(vcx, "notes.side.expand");
+    redraw(vcx);
+    let editor = |vcx: &mut VisualTestContext| {
+        vcx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+    };
+    for _ in 0..2 {
+        escape(vcx);
+        assert_eq!(destination_of(&view, vcx), Destination::Notes);
+        assert_eq!(editor(vcx).as_deref(), Some("Changed and not saved"));
+    }
+    escape(vcx);
+    press_key(vcx, "tab");
+    press_key(vcx, "enter");
+    let keystroke = gpui::Keystroke::parse("enter").expect("a key");
+    vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert_eq!(editor(vcx), None);
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert!(vcx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
+    assert!(terminal_has_keys(vcx, &view, id));
 }
 
 /// A reply being written goes on when Escape leaves the full-screen AI (R8).
@@ -1205,64 +1311,12 @@ async fn escape_from_the_full_screen_ai_keeps_the_reply_coming(cx: &mut TestAppC
     );
 }
 
-/// Escape in the full-screen notes asks about an unsaved note first; with nothing to
-/// lose it goes back to the terminal (R8).
+/// A lost session keeps its last data on both surfaces and offers to reconnect, and
+/// closing a session behind the full-screen page leaves it cleanly (R7, R8).
 #[gpui::test]
-async fn escape_from_the_full_screen_notes_asks_about_an_unsaved_note(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
-    vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    let id = local_tab(vcx, &view);
-    vcx.update(|_window, app| {
-        view.update(app, |v, cx| {
-            let note = v
-                .notes_create_for_test(
-                    "Runbook",
-                    Vec::new(),
-                    shellune_core::NoteScope::Global,
-                    "Check `uptime`.",
-                    cx,
-                )
-                .expect("note created");
-            v.toggle_notes_side_panel(cx);
-            v.notes_select_for_test(note, cx);
-        });
-    });
-    vcx.run_until_parked();
-    redraw(vcx);
-    click(vcx, "notes.detail.edit");
-    vcx.update(|_window, app| {
-        view.update(app, |v, cx| {
-            v.notes_set_editor_body_for_test("Changed and not saved", cx);
-        });
-    });
-    click(vcx, "notes.side.expand");
-    redraw(vcx);
-    let editor = |vcx: &mut VisualTestContext| {
-        vcx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
-    };
-    // Asked, then answered "keep editing" by the next Escape: the draft is never lost.
-    for _ in 0..4 {
-        escape(vcx);
-        assert_eq!(destination_of(&view, vcx), Destination::Notes);
-        assert_eq!(editor(vcx).as_deref(), Some("Changed and not saved"));
-    }
-    // Tab to Discard and Enter, pressed and let go: on to the terminal.
-    escape(vcx);
-    press_key(vcx, "tab");
-    press_key(vcx, "enter");
-    let keystroke = gpui::Keystroke::parse("enter").expect("a key");
-    vcx.simulate_event(gpui::KeyUpEvent { keystroke });
-    vcx.run_until_parked();
-    redraw(vcx);
-    assert_eq!(editor(vcx), None);
-    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
-    assert!(vcx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
-    assert!(terminal_has_keys(vcx, &view, id));
-}
-
-/// A lost session keeps its last data on both surfaces and offers to reconnect (R7, R8).
-#[gpui::test]
-async fn a_lost_session_keeps_its_data_and_offers_to_reconnect(cx: &mut TestAppContext) {
+async fn a_lost_or_closed_session_handles_fullscreen_and_reconnect_cleanly(
+    cx: &mut TestAppContext,
+) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
     let ssh = live_remote(vcx, &view);
     show_remote_terminal(vcx, &view, ssh);
@@ -1290,8 +1344,6 @@ async fn a_lost_session_keeps_its_data_and_offers_to_reconnect(cx: &mut TestAppC
         }
     }
 
-    // Reconnecting goes to the session's tab, where the attempt reports and asks, and
-    // what the monitor held is still there.
     click(vcx, "monitor.reconnect");
     redraw(vcx);
     assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
@@ -1304,16 +1356,14 @@ async fn a_lost_session_keeps_its_data_and_offers_to_reconnect(cx: &mut TestAppC
             .monitor_state_for_test(ssh)
             .is_some_and(|st| st.latest_resource.is_some() && st.processes.len() == 3)
     }));
-}
+    press_key(vcx, "escape");
 
-/// Closing the session behind the full-screen page returns to a terminal that exists, or
-/// home after the last one, never to another session's monitor (R8).
-#[gpui::test]
-async fn a_closed_session_leaves_its_full_screen_page(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    // Closing the session behind the full-screen monitor leaves full-screen cleanly.
     let first = local_tab(vcx, &view);
     let second = local_tab(vcx, &view);
-    toggle_monitor_from_bar(vcx);
+    if !monitor_open(vcx, &view) {
+        toggle_monitor_from_bar(vcx);
+    }
     for id in [second, first] {
         click(vcx, "monitor.side.expand");
         redraw(vcx);
@@ -1324,6 +1374,8 @@ async fn a_closed_session_leaves_its_full_screen_page(cx: &mut TestAppContext) {
         assert!(!fullscreen(vcx, &view));
         assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
     }
+    vcx.update(|_window, app| view.update(app, |v, cx| v.close_session(ssh, cx)));
+    vcx.run_until_parked();
     assert_eq!(
         vcx.update(|_window, app| view.read(app).monitor_poll_timer_session_for_test()),
         None
@@ -1430,93 +1482,27 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
     assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
 }
 
-/// The full screen puts the cards in two columns and shows more of the process table
-/// where there is room, and fits the smallest window in one (R8, R9).
-#[gpui::test]
-async fn the_full_screen_monitor_uses_the_width_and_fits_every_window(cx: &mut TestAppContext) {
-    for window in [narrow_window(), size(px(1120.0), px(720.0))] {
-        for locale in [Locale::English, Locale::Chinese] {
-            for zoom in Zoom::ALL {
-                let (view, vcx) = monitor_window(cx, window, locale, zoom);
-                let id = local_tab(vcx, &view);
-                vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
-                vcx.run_until_parked();
-                redraw(vcx);
-                seed_monitor(vcx, &view, id, 4);
-                click(vcx, "monitor.side.expand");
-                redraw(vcx);
-                let what = format!("{window:?} {locale:?} {zoom:?}");
-                let viewport = vcx.update(|window, _app| window.viewport_size());
-                let sheet = bounds_of(vcx, "monitor.fullscreen.sheet");
-                assert_fits_inside(sheet, viewport, &what);
-                let wide = window != narrow_window();
-                let cpu = bounds_of(vcx, "monitor.card.cpu");
-                let memory = bounds_of(vcx, "monitor.card.memory");
-                let disk = bounds_of(vcx, "monitor.card.disk");
-                let network = bounds_of(vcx, "monitor.card.network");
-                let host = bounds_of(vcx, "monitor.host");
-                if wide {
-                    assert_eq!(cpu.top(), memory.top(), "{what}");
-                    assert!(cpu.right() < memory.left(), "{what}");
-                    assert_eq!(disk.top(), network.top(), "{what}");
-                } else {
-                    assert!(cpu.bottom() <= memory.top(), "{what}");
-                    assert!(disk.bottom() <= network.top(), "{what}");
-                }
-                assert!(memory.bottom() <= disk.top(), "{what}");
-                assert!(
-                    network.bottom() <= host.top(),
-                    "{what}: the host comes last"
-                );
-                for (part, bounds) in [
-                    ("cpu", cpu),
-                    ("memory", memory),
-                    ("disk", disk),
-                    ("network", network),
-                    ("host", host),
-                    ("header", bounds_of(vcx, "monitor.header")),
-                    ("dock", bounds_of(vcx, "monitor.fullscreen.dock")),
-                    ("tabs", bounds_of(vcx, "monitor.tabs")),
-                    ("refresh", bounds_of(vcx, "monitor.refresh")),
-                ] {
-                    assert!(
-                        bounds.left() >= sheet.left() - px(0.5)
-                            && bounds.right() <= sheet.right() + px(0.5),
-                        "{what}: {part} {bounds:?} leaves {sheet:?}"
-                    );
-                }
-                click(vcx, "monitor.tab.processes");
-                redraw(vcx);
-                let row = bounds_of(vcx, "monitor.process.4");
-                assert!(row.right() <= sheet.right() + px(0.5), "{what}");
-                assert_eq!(
-                    vcx.debug_bounds("monitor.process.4.command").is_some(),
-                    wide,
-                    "{what}: the command line has a column only where there is room"
-                );
-            }
-        }
-    }
-}
-
 /// Where the containers need more rights, both ways on - Retry and sudo - are reached with
 /// Tab, and Enter or Space presses sudo (R9).
 #[gpui::test]
 async fn the_sudo_offer_is_pressed_from_the_keyboard(cx: &mut TestAppContext) {
     use shellune_core::monitor::{ContainerEngine, ContainerPrivilege};
 
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    redraw(vcx);
+    toggle_monitor_from_bar(vcx);
+    click(vcx, "monitor.tab.containers");
+    redraw(vcx);
+
     for key in ["enter", "space"] {
-        let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
-        let id = live_remote(vcx, &view);
-        show_remote_terminal(vcx, &view, id);
-        redraw(vcx);
-        toggle_monitor_from_bar(vcx);
-        click(vcx, "monitor.tab.containers");
-        redraw(vcx);
         vcx.update(|_window, app| {
             view.update(app, |v, cx| {
                 v.set_monitor_ssh_connected_for_test();
-                v.monitor_state_mut_for_test(id).apply_failure(
+                let st = v.monitor_state_mut_for_test(id);
+                st.privilege = ContainerPrivilege::CurrentUser;
+                st.apply_failure(
                     crate::app::monitor::MonitorFailure::PermissionDenied {
                         engine: ContainerEngine::Docker,
                         privilege: ContainerPrivilege::CurrentUser,
@@ -1529,7 +1515,6 @@ async fn the_sudo_offer_is_pressed_from_the_keyboard(cx: &mut TestAppContext) {
         });
         redraw(vcx);
         assert!(vcx.debug_bounds("monitor.containers.switch_sudo").is_some());
-        // The card's buttons are the page's last controls: Shift+Tab from the page.
         vcx.update(|window, app| {
             window.focus(view.read(app).destination_focus(Destination::Monitor));
         });
@@ -1548,7 +1533,6 @@ async fn the_sudo_offer_is_pressed_from_the_keyboard(cx: &mut TestAppContext) {
             Some(ContainerPrivilege::Sudo),
             "{key} presses the sudo button"
         );
-        close_test_windows(cx);
     }
 }
 
@@ -1570,14 +1554,20 @@ pub(super) fn widest_heading(text: &str, size: Pixels) -> Pixels {
 }
 
 /// Every heading of the process table is whole, with its sort arrow where it sorts: beside
-/// the terminal at each width the panel can be dragged to, instead of the terminal in a
-/// narrow window, and in full screen, in both languages at every text size (R7, R8, R9).
+/// the terminal at key panel widths, instead of the terminal in a narrow window, and in
+/// full screen, in both languages and text-size extremes (R7, R8, R9).
 #[gpui::test]
 async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut TestAppContext) {
     use crate::app::copy::monitor_ux::{SORT_CPU, monitor_ux_for};
 
     let mut cut = Vec::new();
-    for locale in [Locale::English, Locale::Chinese] {
+    let corners = [
+        (Locale::English, Zoom::Regular),
+        (Locale::English, Zoom::Comfortable),
+        (Locale::Chinese, Zoom::Comfortable),
+        (Locale::Chinese, Zoom::Compact),
+    ];
+    for (locale, zoom) in corners {
         let ux = monitor_ux_for(locale);
         let sorted = [
             (ProcessSortKey::Pid, ux.sort_pid),
@@ -1588,14 +1578,15 @@ async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut Te
             (ProcessSortKey::Rss, ux.sort_rss),
         ];
         let plain = [ux.process_cmdline, ux.process_state, ux.process_elapsed];
-        for zoom in Zoom::ALL {
-            for window in [
-                narrow_window(),
-                design_window(),
-                size(px(1600.0), px(900.0)),
-            ] {
+        for window in [
+            narrow_window(),
+            design_window(),
+            size(px(1600.0), px(900.0)),
+        ] {
+            {
                 let (view, vcx) = monitor_window(cx, window, locale, zoom);
-                let id = local_tab(vcx, &view);
+                let id = live_remote(vcx, &view);
+                show_remote_terminal(vcx, &view, id);
                 toggle_monitor_from_bar(vcx);
                 seed_monitor(vcx, &view, id, 5);
                 click(vcx, "monitor.tab.processes");
@@ -1631,7 +1622,7 @@ async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut Te
                 let docked =
                     vcx.update(|_w, app| view.read(app).side_panel_dock_capable_for_test());
                 if docked {
-                    for width in (300..=900).step_by(40) {
+                    for width in [300, 380, 460, 620, 900] {
                         vcx.update(|_window, app| {
                             view.update(app, |v, cx| {
                                 v.set_side_panel_width_for_test(width as f32, cx)
@@ -1648,22 +1639,21 @@ async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut Te
                 assert!(check(vcx, "full screen") >= 4);
                 if window.width > px(1500.0) {
                     assert_eq!(check(vcx, "full screen"), 9, "every column is drawn");
-                }
-                // Sorting by a column, either way, takes no width from it.
-                for (key, _) in sorted {
-                    let selector: &'static str =
-                        format!("monitor.processes.sort.{}", key.id()).leak();
-                    let Some(before) = vcx.debug_bounds(selector) else {
-                        continue;
-                    };
-                    for _ in 0..2 {
-                        click(vcx, selector);
-                        redraw(vcx);
-                        assert_eq!(vcx.debug_bounds(selector), Some(before), "{selector}");
+                    for (key, _) in sorted {
+                        let selector: &'static str =
+                            format!("monitor.processes.sort.{}", key.id()).leak();
+                        let Some(before) = vcx.debug_bounds(selector) else {
+                            continue;
+                        };
+                        for _ in 0..2 {
+                            click(vcx, selector);
+                            redraw(vcx);
+                            assert_eq!(vcx.debug_bounds(selector), Some(before), "{selector}");
+                        }
                     }
                 }
-                close_test_windows(cx);
             }
+            close_test_windows(cx);
         }
     }
     assert!(

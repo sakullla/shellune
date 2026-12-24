@@ -1482,15 +1482,6 @@ impl ShelluneView {
             .collect()
     }
 
-    /// The detail line the palette lists for one entry, for localization tests.
-    #[cfg(test)]
-    pub fn palette_detail(&self, title: &str) -> Option<String> {
-        self.palette_entries()
-            .into_iter()
-            .find(|entry| entry.title == title)
-            .map(|entry| entry.detail)
-    }
-
     /// Moves the highlight and keeps it in view.
     fn palette_step(&mut self, delta: isize, cx: &mut Context<Self>) {
         let results = self.palette_results();
@@ -1526,13 +1517,6 @@ impl ShelluneView {
             self.palette_scroll.scroll_to_item(position);
         }
         cx.notify();
-    }
-
-    /// Runs the highlighted entry. When `shift` is held on a snippet row, runs it
-    /// immediately instead of only inserting its body (R11).
-    #[cfg(test)]
-    pub fn palette_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette_confirm_with_modifiers(false, window, cx);
     }
 
     /// Runs the highlighted entry, honoring `Shift+Enter` for immediate snippet execution.
@@ -3351,25 +3335,6 @@ impl ShelluneView {
         theme::accent_swatch_face(chosen == Some(accent), state)
     }
 
-    /// The row and colour the pointer is on, for the tests that check both rows answer
-    /// it.
-    #[cfg(test)]
-    pub fn accent_hover_for_test(&self) -> Option<(AccentRow, TabAccent)> {
-        self.accent_hover
-    }
-
-    /// The face the swatch of `accent` in `row` is drawn with now, for the tests that
-    /// check the drawing follows the pointer.
-    #[cfg(test)]
-    pub fn accent_face_for_test(
-        &self,
-        row: AccentRow,
-        tab: TabId,
-        accent: TabAccent,
-    ) -> theme::SwatchFace {
-        self.accent_face(row, accent, self.workspace.tab_accent(tab))
-    }
-
     /// Drops the tab layers whose tab is gone.
     ///
     /// Closing a session can happen while its menu or its name dialog is open (the
@@ -3540,13 +3505,6 @@ impl ShelluneView {
         dialog.shortened.then_some(TabRenameLimit::Saved)
     }
 
-    /// Which line the name dialog shows about the length limit, for the tests that
-    /// check the cut is never silent.
-    #[cfg(test)]
-    pub fn tab_rename_limit_for_test(&self, cx: &App) -> Option<TabRenameLimit> {
-        self.tab_rename_limit(cx)
-    }
-
     /// Returns one tab to its automatic title, keeping its colour and its panes.
     fn restore_tab_title(&mut self, tab: TabId, cx: &mut Context<Self>) {
         if self.workspace.rename_tab(tab, None) {
@@ -3560,13 +3518,6 @@ impl ShelluneView {
     #[must_use]
     pub fn tab_list_open(&self) -> bool {
         self.tab_list_open
-    }
-
-    /// The row the all-tabs list has the keyboard on, for the tests that walk it.
-    #[cfg(test)]
-    #[must_use]
-    pub fn tab_list_selected(&self) -> usize {
-        self.tab_list_selected
     }
 
     /// Whether the tab-name dialog is open.

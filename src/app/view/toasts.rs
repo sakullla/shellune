@@ -472,12 +472,6 @@ impl ShelluneView {
         self.toasts.iter().map(|toast| toast.action).collect()
     }
 
-    /// Whether the pointer is recorded as hovering over the toast stack, for a test.
-    #[cfg(test)]
-    pub fn toasts_hovered(&self) -> bool {
-        self.is_toasts_hovered()
-    }
-
     /// Detail body of the most recently shown toast, for security tests asserting
     /// no secret was echoed into corner notifications.
     #[cfg(test)]

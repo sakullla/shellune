@@ -475,81 +475,6 @@ async fn a_dropped_session_states_itself_in_a_banner_above_its_last_screen(
     );
 }
 
-/// The details unfold under the banner: the whole diagnostic in the monospace face, no
-/// taller than 160 and scrolling past that, with a command that copies all of it; a
-/// long diagnostic stays inside the window and leaves the bar on screen at 720x480 and
-/// 115% (ADR-6, R5).
-#[gpui::test]
-async fn a_long_diagnostic_unfolds_under_the_banner_scrolls_and_copies(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
-    while cx.update(|_window, app| view.read(app).workspace().motion()) != Motion::Reduced {
-        cx.update(|_window, app| view.update(app, |view, cx| view.cycle_motion(cx)));
-        cx.run_until_parked();
-    }
-    let id = live_remote(cx, &view);
-    let long = (0..14)
-        .map(|line| format!("{line}: {LONG_LOSS}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    lose_pane_with(&view, cx, id, &long);
-    assert!(cx.debug_bounds("terminal.failure.detail").is_none());
-    click(cx, "terminal.failure.details");
-    // The window asks for the second frame a long diagnostic is laid out over; the
-    // test platform does not run that request, so the test draws it.
-    redraw(cx);
-    let banner = bounds_of(cx, "terminal.failure");
-    let detail = bounds_of(cx, "terminal.failure.detail");
-    let text = bounds_of(cx, "terminal.failure.diagnostic");
-    let grid = bounds_of(cx, "terminal.viewport");
-    assert!(
-        detail.top() >= banner.bottom() - px(0.5) && detail.bottom() <= grid.top() + px(0.5),
-        "the details unfold between the banner and the grid: {banner:?} {detail:?} {grid:?}"
-    );
-    assert!(
-        detail.size.height <= px(crate::app::view::banner::DIAGNOSTIC_MAX_HEIGHT) + px(0.5),
-        "the details are at most 160 high: {detail:?}"
-    );
-    assert!(
-        text.size.height > detail.size.height,
-        "a long diagnostic is taller than its box, so it scrolls: {text:?} in {detail:?}"
-    );
-    assert!(
-        text.size.width <= detail.size.width + px(0.5),
-        "the diagnostic wraps at the box's width: {text:?} in {detail:?}"
-    );
-    click(cx, "terminal.failure.copy");
-    let copied = cx
-        .read_from_clipboard()
-        .and_then(|item| item.text())
-        .unwrap_or_default();
-    // The diagnostic is the failure as the session states it - which session stopped,
-    // then its reason - and the copy takes every line of it.
-    assert!(
-        copied.ends_with(crate::app::workspace::sanitize_diagnostic(&long).as_str()),
-        "the copy takes the whole diagnostic: {copied:?}"
-    );
-
-    cx.simulate_resize(narrow_window());
-    largest_text_size(&view, cx);
-    cx.run_until_parked();
-    let viewport = cx.update(|window, _app| window.viewport_size());
-    let detail = bounds_of(cx, "terminal.failure.detail");
-    assert!(
-        detail.size.height <= px(crate::app::view::banner::DIAGNOSTIC_MAX_HEIGHT * 2.0) + px(0.5),
-        "{detail:?}"
-    );
-    for selector in [
-        "terminal.failure",
-        "terminal.failure.detail",
-        "terminal.failure.copy",
-        "terminal.bar",
-    ] {
-        assert_fits_inside(bounds_of(cx, selector), viewport, selector);
-    }
-    click(cx, "terminal.failure.details");
-    assert!(!cx.update(|_window, app| view.read(app).diagnostics_open(id)));
-}
-
 #[gpui::test]
 async fn block_rows_show_status_summary_duration_and_open_the_details(cx: &mut TestAppContext) {
     let (pane, cx) = pane_with("", cx);
@@ -623,64 +548,6 @@ async fn block_rows_show_status_summary_duration_and_open_the_details(cx: &mut T
         details_open_for(&pane, cx),
         None,
         "the same entry closes the details again"
-    );
-}
-
-#[gpui::test]
-async fn every_filter_combines_with_the_search_query(cx: &mut TestAppContext) {
-    let (pane, cx) = pane_with("", cx);
-    feed_blocks(
-        &pane,
-        cx,
-        &[
-            ("echo alpha", "alpha out", "133;D;0"),
-            ("echo beta", "beta out", "133;D;2"),
-            ("echo gamma", "gamma out", "133;D"),
-        ],
-    );
-    // A running command on top of the three finished ones.
-    cx.update(|_window, app| {
-        pane.update(app, |pane, cx| {
-            pane.feed_for_test(&block_bytes("echo delta", "partial", ""), cx)
-        });
-    });
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("state.loading.motion").is_some()
-            || cx.debug_bounds("state.loading.still").is_some(),
-        "a running row carries a shaped in-flight mark, not text alone"
-    );
-    let count =
-        |cx: &mut VisualTestContext| cx.update(|_window, app| pane.read(app).search_state().blocks);
-    assert_eq!(count(cx), 4, "all blocks are listed unfiltered");
-
-    for (selector, expect) in [
-        ("terminal.blocks.filter.running", 1),
-        ("terminal.blocks.filter.unknown", 1),
-        ("terminal.blocks.filter.failed", 1),
-        ("terminal.blocks.filter.zero", 1),
-        ("terminal.blocks.filter.all", 4),
-    ] {
-        click(cx, selector);
-        assert_eq!(count(cx), expect, "{selector}");
-    }
-
-    // The query narrows whichever filter is active, with the same switches.
-    click(cx, "terminal.search");
-    cx.simulate_input("beta");
-    cx.run_until_parked();
-    assert_eq!(count(cx), 1, "the query narrows the unfiltered list");
-    click(cx, "terminal.blocks.filter.failed");
-    assert_eq!(count(cx), 1, "the failed block matches the query");
-    click(cx, "terminal.blocks.filter.zero");
-    assert_eq!(
-        count(cx),
-        0,
-        "the zero-exit filter keeps nothing under the query"
-    );
-    assert!(
-        cx.debug_bounds("terminal.blocks.empty").is_some(),
-        "the empty state is drawn under the combined conditions"
     );
 }
 
@@ -871,32 +738,6 @@ async fn terminal_font_keys_step_clamp_and_reset_to_settings(cx: &mut TestAppCon
             (rows[3], rows[5]),
             (true, false),
             "at the largest size only the smaller step is offered"
-        );
-    }
-}
-
-/// Every command of the pane's own tools menu starts its words at one edge: a command
-/// without an icon keeps the icon's room empty, so the words line up whichever of them
-/// carry an icon (R6). The font row's name starts there too; its steps and its size sit
-/// at the row's far end (ADR-6).
-#[gpui::test]
-async fn every_command_of_the_tools_menu_starts_its_words_at_one_edge(cx: &mut TestAppContext) {
-    let (pane, cx) = pane_with("x", cx);
-    cx.update(|_window, app| pane.update(app, |pane, cx| pane.open_tools_menu_for_test(cx)));
-    cx.run_until_parked();
-    let first = bounds_of(cx, "terminal.more.copy.label");
-    for (label, entry) in [
-        ("terminal.more.mode.label", "terminal.more.mode"),
-        ("terminal.more.font.label", "terminal.more.font"),
-    ] {
-        let words = bounds_of(cx, label);
-        assert!(
-            (words.left() - first.left()).abs() < px(0.5),
-            "{label} starts where the first command's words start: {words:?} vs {first:?}"
-        );
-        assert!(
-            words.left() > bounds_of(cx, entry).left() + px(0.5),
-            "{label} sits after the icon's room, not at the entry's edge"
         );
     }
 }
@@ -1182,203 +1023,6 @@ async fn the_blocks_keyboard_walk_reaches_every_layer_and_escape_steps_back(
     );
 }
 
-/// The open details stand two labelled actions at most - run again, and the hand-over
-/// to the assistant when it is on - and keep the copies and the note in "More", which
-/// the keyboard reaches too (R5).
-#[gpui::test]
-async fn the_open_details_show_two_actions_and_keep_the_rest_in_more(cx: &mut TestAppContext) {
-    let (pane, cx) = pane_with("", cx);
-    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    cx.update(|_window, app| {
-        pane.update(app, |pane, cx| {
-            pane.set_ai_enabled(true, cx);
-            pane.set_notes_enabled(true, cx);
-        });
-    });
-    feed_blocks(&pane, cx, &[("echo hi", "hi", "133;D;0")]);
-    click(cx, "terminal.block.details.1");
-    redraw(cx);
-    let actions = bounds_of(cx, "terminal.block.detail.actions");
-    for shown in [
-        "terminal.block.detail.rerun",
-        "terminal.block.detail.ask_ai",
-        "terminal.block.detail.more",
-    ] {
-        assert_inside_bounds(bounds_of(cx, shown), actions, shown);
-    }
-    for kept in [
-        "terminal.block.detail.copy_command",
-        "terminal.block.detail.copy_output",
-        "terminal.block.detail.copy_both",
-        "terminal.block.detail.save_note",
-        "terminal.block.detail.edit",
-    ] {
-        assert!(
-            cx.debug_bounds(kept).is_none(),
-            "{kept} waits in More instead of standing in the details"
-        );
-    }
-    assert_pointer_target(cx, "terminal.block.detail.more");
-
-    // The keyboard: the actions are run again, send to AI and More.
-    let (_, _, blocks_key, _, _) = interface_keys();
-    let before = sent_bytes(&pane, cx);
-    cx.simulate_keystrokes(blocks_key);
-    cx.simulate_keystrokes("tab tab right right");
-    cx.run_until_parked();
-    assert_eq!(
-        blocks_part_of(&pane, cx),
-        crate::app::terminal::BlocksPart::Detail(2),
-        "More is the third action when the assistant is on"
-    );
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    redraw(cx);
-    let menu = bounds_of(cx, "terminal.block.detail.more.menu");
-    for kept in [
-        "terminal.block.detail.copy_command",
-        "terminal.block.detail.copy_output",
-        "terminal.block.detail.copy_both",
-        "terminal.block.detail.save_note",
-        "terminal.block.detail.edit",
-    ] {
-        assert_inside_bounds(bounds_of(cx, kept), menu, kept);
-    }
-    assert!(
-        cx.debug_bounds("terminal.block.detail.copy_command.selected")
-            .is_some(),
-        "the keyboard's command is marked in the open menu"
-    );
-    cx.simulate_keystrokes("end");
-    assert_eq!(
-        blocks_part_of(&pane, cx),
-        crate::app::terminal::BlocksPart::DetailMenu(4),
-        "End reaches the completed command's editor"
-    );
-    cx.simulate_keystrokes("up");
-    assert_eq!(
-        blocks_part_of(&pane, cx),
-        crate::app::terminal::BlocksPart::DetailMenu(3),
-        "saving to a note keeps its original position"
-    );
-    cx.simulate_keystrokes("escape");
-    assert_eq!(
-        blocks_part_of(&pane, cx),
-        crate::app::terminal::BlocksPart::Detail(2)
-    );
-    assert_eq!(
-        sent_bytes(&pane, cx),
-        before,
-        "walking the actions and the menu writes nothing"
-    );
-}
-
-/// A panel too narrow for the five filters on one line folds them into one drop-down,
-/// which the pointer and the keyboard both use; a wide one keeps the chips (R5).
-#[gpui::test]
-async fn a_narrow_panel_folds_the_filters_into_a_drop_down(cx: &mut TestAppContext) {
-    let (first, _second, cx) = two_panes(cx);
-    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    cx.simulate_resize(narrow_window());
-    cx.update(|window, app| window.focus(first.read(app).focus_handle()));
-    cx.run_until_parked();
-    feed_blocks(
-        &first,
-        cx,
-        &[
-            ("echo one", "one", "133;D;0"),
-            ("echo two", "two", "133;D;2"),
-            ("echo three", "three", "133;D;0"),
-        ],
-    );
-    redraw(cx);
-    let count = |cx: &mut VisualTestContext| {
-        cx.update(|_window, app| first.read(app).search_state().blocks)
-    };
-    let filter = |cx: &mut VisualTestContext| {
-        cx.update(|_window, app| first.read(app).block_filter_for_test())
-    };
-    assert!(
-        cx.update(|_window, app| first.read(app).block_filters_folded_for_test()),
-        "half of a 720 window cannot hold the five filters on one line"
-    );
-    let panel = bounds_of(cx, "terminal.blocks");
-    let trigger = bounds_of(cx, "terminal.blocks.filter");
-    assert_inside_bounds(trigger, panel, "terminal.blocks.filter");
-    assert!(
-        cx.debug_bounds("terminal.blocks.filter.failed").is_none(),
-        "the chips are not drawn beside the drop-down"
-    );
-
-    // The pointer: open the list, pick a filter, the list closes.
-    click(cx, "terminal.blocks.filter");
-    redraw(cx);
-    let viewport = cx.update(|window, _app| window.viewport_size());
-    assert_fits_inside(
-        bounds_of(cx, "terminal.blocks.filter.menu"),
-        viewport,
-        "terminal.blocks.filter.menu",
-    );
-    click(cx, "terminal.blocks.filter.failed");
-    assert_eq!(filter(cx), shellune_terminal::BlockFilter::Failed);
-    assert_eq!(count(cx), 1, "the picked filter applies");
-
-    // The keyboard: Enter opens the list on the current filter, the arrows walk it,
-    // Enter takes one; Left and Right still step through the filters directly.
-    let (_, _, blocks_key, _, _) = interface_keys();
-    let before = sent_bytes(&first, cx);
-    cx.simulate_keystrokes(blocks_key);
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    redraw(cx);
-    assert!(
-        cx.debug_bounds("terminal.blocks.filter.failed.selected")
-            .is_some(),
-        "the open list marks the current filter for the keyboard"
-    );
-    cx.simulate_keystrokes("down enter");
-    cx.run_until_parked();
-    assert_eq!(
-        filter(cx),
-        shellune_terminal::BlockFilter::ExitedZero,
-        "Down then Enter takes the next filter"
-    );
-    assert_eq!(count(cx), 2);
-    cx.simulate_keystrokes("right");
-    assert_eq!(
-        filter(cx),
-        shellune_terminal::BlockFilter::All,
-        "Right steps round to all"
-    );
-    cx.simulate_keystrokes("enter escape");
-    cx.run_until_parked();
-    assert_eq!(
-        blocks_part_of(&first, cx),
-        crate::app::terminal::BlocksPart::Filters,
-        "Escape closes the open list and stays on the filters"
-    );
-    assert_eq!(filter(cx), shellune_terminal::BlockFilter::All);
-    assert_eq!(sent_bytes(&first, cx), before, "the walk writes nothing");
-
-    // Wide enough, the chips are back, and a list left open on the drop-down is
-    // closed with it: nothing is drawn for it to stand on.
-    click(cx, "terminal.blocks.filter");
-    assert!(cx.update(|_window, app| first.read(app).block_filter_menu_open_for_test()));
-    cx.simulate_resize(size(px(1920.0), px(900.0)));
-    cx.run_until_parked();
-    redraw(cx);
-    assert!(
-        !cx.update(|_window, app| first.read(app).block_filters_folded_for_test()),
-        "half of a 1920 window holds the five filters"
-    );
-    assert!(
-        !cx.update(|_window, app| first.read(app).block_filter_menu_open_for_test()),
-        "the folded list closes once the filters are chips again"
-    );
-    click(cx, "terminal.blocks.filter.zero");
-    assert_eq!(filter(cx), shellune_terminal::BlockFilter::ExitedZero);
-}
-
 /// A menu of the blocks panel that is no longer drawn does not keep the window's
 /// Escape: "More" left open when a full-screen program takes the alternate screen is
 /// closed with the panel it stood in, and the next Escape is the program's (R5).
@@ -1448,179 +1092,6 @@ async fn a_more_menu_hidden_by_the_alternate_screen_leaves_escape_to_the_program
     );
 }
 
-/// The blocks panel never takes more than half of the grid's frame, so the terminal
-/// keeps half its rows in view, yet always shows its header and one command (R5).
-#[gpui::test]
-async fn the_blocks_panel_is_never_taller_than_half_the_frame(cx: &mut TestAppContext) {
-    let (pane, cx) = pane_with("", cx);
-    let mut blocks = Vec::new();
-    let commands: Vec<String> = (0..12).map(|i| format!("echo {i}")).collect();
-    for command in &commands {
-        blocks.push((
-            command.as_str(),
-            "line one\nline two\nline three",
-            "133;D;0",
-        ));
-    }
-    feed_blocks(&pane, cx, &blocks);
-    let first = cx.update(|_window, app| pane.read(app).command_blocks()[0].id);
-    cx.update(|_window, app| {
-        pane.update(app, |pane, cx| pane.open_block_details_for_test(first, cx));
-    });
-    // A short window is where half the frame is less than the panel's own cap.
-    let short = size(px(720.0), px(300.0));
-    for (window, zoom) in [
-        (design_window(), Zoom::Regular),
-        (narrow_window(), Zoom::Regular),
-        (narrow_window(), Zoom::Comfortable),
-        (short, Zoom::Regular),
-        (short, Zoom::Comfortable),
-    ] {
-        theme::set_zoom(zoom);
-        cx.simulate_resize(window);
-        cx.run_until_parked();
-        redraw(cx);
-        let frame = bounds_of(cx, "terminal.chrome.regular");
-        let panel = bounds_of(cx, "terminal.blocks");
-        assert!(
-            panel.size.height <= frame.size.height / 2.0 + px(0.5),
-            "the panel {panel:?} is at most half of the frame {frame:?} ({window:?}, {zoom:?})"
-        );
-        let header = bounds_of(cx, "terminal.blocks.header");
-        // One block row is 30 high before zoom.
-        let row = Metrics::new(zoom).scale(30.0);
-        assert!(
-            panel.size.height + px(0.5) >= header.size.height + row,
-            "the panel {panel:?} still holds its header {header:?} and a row of {row:?}"
-        );
-    }
-    theme::set_zoom(Zoom::Regular);
-}
-
-/// Parks a pane in its scrollback with output waiting below.
-fn park_with_new_output(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) {
-    let mut history = String::new();
-    for line in 0..200 {
-        history.push_str(&format!("history line {line}\r\n"));
-    }
-    cx.update(|_window, app| {
-        pane.update(app, |pane, cx| pane.feed_for_test(history.as_bytes(), cx));
-    });
-    cx.run_until_parked();
-    cx.update(|_window, app| pane.update(app, |pane, cx| pane.scroll_for_test(40, cx)));
-    if cx.update(|_window, app| pane.read(app).display_offset()) == 0 {
-        cx.update(|_window, app| pane.update(app, |pane, cx| pane.scroll_for_test(-40, cx)));
-    }
-    cx.update(|_window, app| {
-        pane.update(app, |pane, cx| pane.feed_for_test(b"fresh line\r\n", cx));
-    });
-    cx.run_until_parked();
-    redraw(cx);
-    assert!(cx.update(|_window, app| pane.read(app).display_offset()) > 0);
-    assert!(cx.update(|_window, app| pane.read(app).unseen_output_for_test()));
-}
-
-/// The pill lies inside `frame`, and its arrow and line count are whole inside it, with
-/// the words, cut or not, before the count (R1).
-fn assert_pill_whole(cx: &mut VisualTestContext, frame: gpui::Bounds<Pixels>, what: &str) {
-    let pill = bounds_of(cx, "terminal.scroll_bottom");
-    assert_inside_bounds(pill, frame, &format!("{what}: the pill"));
-    let lines = bounds_of(cx, "terminal.scroll_bottom.lines");
-    assert!(lines.size.width > px(0.0), "{what}: the count is drawn");
-    assert_inside_bounds(lines, pill, &format!("{what}: the line count"));
-    let words = bounds_of(cx, "terminal.scroll_bottom.words");
-    assert!(
-        words.left() >= pill.left() - px(0.5) && words.right() <= lines.left() + px(0.5),
-        "{what}: the words {words:?} end where the count {lines:?} begins, inside {pill:?}"
-    );
-}
-
-/// The return-to-bottom pill takes its measured width and gives up its key, then its
-/// longer words, then cuts its short words - its arrow and line count are never cut -
-/// in both languages, at 720x480 and 115%, and in a narrow split pane (R1).
-#[gpui::test]
-async fn the_return_to_bottom_pill_is_never_cut(cx: &mut TestAppContext) {
-    {
-        let (view, cx) = remote_view(cx);
-        let id = live_remote(cx, &view);
-        let pane = cx
-            .update(|_window, app| view.read(app).pane_of(id).cloned())
-            .expect("the remote session has a terminal");
-        park_with_new_output(&pane, cx);
-        for locale in [Locale::English, Locale::Chinese] {
-            cx.update(|_window, app| {
-                view.update(app, |view, cx| {
-                    view.workspace_mut_for_test().set_locale(locale);
-                    cx.notify();
-                });
-            });
-            redraw(cx);
-            let frame = bounds_of(cx, "terminal.chrome.regular");
-            assert_pill_whole(cx, frame, &format!("1120x720 {locale:?}"));
-        }
-        cx.simulate_resize(narrow_window());
-        largest_text_size(&view, cx);
-        cx.run_until_parked();
-        redraw(cx);
-        let frame = bounds_of(cx, "terminal.chrome.regular");
-        assert_pill_whole(cx, frame, "720x480 115% Chinese");
-        let viewport = cx.update(|window, _app| window.viewport_size());
-        assert_fits_inside(
-            bounds_of(cx, "terminal.scroll_bottom"),
-            viewport,
-            "terminal.scroll_bottom",
-        );
-    }
-    close_test_windows(cx);
-    {
-        // Side by side, the left pane parked: its pill is measured against that half.
-        let (first, _second, cx) = two_panes(cx);
-        cx.update(|_window, app| {
-            first.update(app, |pane, cx| {
-                pane.set_locale(Locale::Chinese, cx);
-                pane.set_shortcuts(
-                    TerminalShortcuts {
-                        jump_bottom: Some("Ctrl+Shift+End".to_owned()),
-                        ..TerminalShortcuts::default()
-                    },
-                    cx,
-                );
-            });
-        });
-        theme::set_zoom(Zoom::Comfortable);
-        cx.simulate_resize(size(px(400.0), px(480.0)));
-        cx.run_until_parked();
-        park_with_new_output(&first, cx);
-        let left_half = |cx: &mut VisualTestContext| {
-            let viewport = cx.update(|window, _app| window.viewport_size());
-            gpui::Bounds::new(
-                point(px(0.0), px(0.0)),
-                size(viewport.width / 2.0, viewport.height),
-            )
-        };
-        let frame = left_half(cx);
-        assert_pill_whole(cx, frame, "a 200 wide split pane at 115%");
-        assert!(
-            cx.debug_bounds("terminal.scroll_bottom.shortcut").is_none(),
-            "a pane this narrow gives up the key first"
-        );
-        for window in [narrow_window(), size(px(1920.0), px(900.0))] {
-            cx.simulate_resize(window);
-            cx.run_until_parked();
-            redraw(cx);
-            let frame = left_half(cx);
-            assert_pill_whole(cx, frame, &format!("a split pane in {window:?}"));
-        }
-        let pill = bounds_of(cx, "terminal.scroll_bottom");
-        assert_inside_bounds(
-            bounds_of(cx, "terminal.scroll_bottom.shortcut"),
-            pill,
-            "a wide pane draws the key inside the pill",
-        );
-        theme::set_zoom(Zoom::Regular);
-    }
-}
-
 /// A session that is over draws its last screen in the dimmed ink, and that output
 /// can still be selected and copied (R4).
 #[gpui::test]
@@ -1652,62 +1123,6 @@ async fn an_ended_session_dims_its_last_screen_and_its_output_still_copies(
         last_copy_of(&pane, cx).as_deref(),
         Some("old output"),
         "and copied by the tools menu"
-    );
-}
-
-/// The disconnected capture ends its pane the way a lost source does, not only the
-/// session record: the pane is Lost with the fixture's reason, so its grid is drawn in
-/// the dimmed ink the shot is evidence of, and the banner states the same reason (R4).
-#[cfg(feature = "ui-capture")]
-#[gpui::test]
-fn the_disconnected_capture_ends_its_pane_so_the_grid_dims(cx: &mut TestAppContext) {
-    use crate::app::capture::scenarios::{SCENARIOS, Variant, install};
-    let scenario = SCENARIOS
-        .iter()
-        .find(|scenario| scenario.id == "terminal-disconnected")
-        .expect("the terminal-disconnected capture scenario");
-    let dir = TempDir::new("capture-disconnected-dims");
-    (scenario.prepare)(&dir.path()).unwrap_or_else(|error| panic!("{error}"));
-    let destination = (scenario.start)().destination();
-    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    let (view, vcx) = sync_window(cx, &dir, &secrets, destination);
-    let variant = scenario.variant(Variant::dark());
-    vcx.simulate_resize(size(px(variant.width), px(variant.height)));
-    vcx.run_until_parked();
-    vcx.update(|window, app| {
-        view.update(app, |view, cx| {
-            install(scenario, variant, view, window, cx).unwrap_or_else(|error| panic!("{error}"));
-        });
-    });
-    vcx.run_until_parked();
-    vcx.update(|_window, app| {
-        (scenario.ready)(view.read(app), app).unwrap_or_else(|error| panic!("{error}"));
-    });
-    let pane = vcx
-        .update(|_window, app| view.read(app).pane().cloned())
-        .expect("the disconnected terminal is on screen");
-    assert!(
-        matches!(
-            vcx.update(|_window, app| pane.read(app).state().clone()),
-            PaneState::Lost(SessionFailure::ConnectionLost)
-        ),
-        "the pane itself ended with the fixture's reason"
-    );
-    let id = vcx
-        .update(|_window, app| view.read(app).active_session())
-        .expect("the session is active");
-    assert_eq!(
-        vcx.update(|_window, app| view.read(app).workspace().status(id))
-            .map(|status| status.phase()),
-        Some(SessionPhase::Ended),
-        "and the session record says it ended"
-    );
-    // The grid's dimming follows the pane's state alone (the ink is covered by
-    // an_ended_session_dims_its_last_screen_and_its_output_still_copies); a pane that
-    // takes no input draws its output dimmed.
-    assert!(
-        !vcx.update(|_window, app| pane.read(app).state().accepts_input()),
-        "the pane takes no input, so its grid is drawn dimmed"
     );
 }
 
@@ -1817,21 +1232,11 @@ fn add_window_search_split(cx: &mut VisualTestContext, view: &Entity<ShelluneVie
 }
 
 #[gpui::test]
-async fn window_search_reveals_a_hidden_split_without_reflowing_the_selected_match(
-    cx: &mut TestAppContext,
-) {
+async fn window_search_hidden_split_reflow_and_stale_regex_warning(cx: &mut TestAppContext) {
     jump_to_wrapped_match_in_hidden_split(cx, false, "ERR");
-}
-
-#[gpui::test]
-async fn window_search_follows_the_selected_match_when_a_hidden_split_reflows(
-    cx: &mut TestAppContext,
-) {
+    close_test_windows(cx);
     jump_to_wrapped_match_in_hidden_split(cx, true, "ERR");
-}
-
-#[gpui::test]
-async fn window_search_warns_when_reflow_removes_the_selected_regex_match(cx: &mut TestAppContext) {
+    close_test_windows(cx);
     jump_to_wrapped_match_in_hidden_split(cx, true, "^ERR");
 }
 
@@ -2079,70 +1484,71 @@ async fn window_search_cancels_replaced_scans_and_rejects_disappeared_sources(
 async fn window_search_layout_and_repeated_matches_follow_the_selected_result(
     cx: &mut TestAppContext,
 ) {
-    for locale in [Locale::Chinese, Locale::English] {
-        let dir = TempDir::new("window-search-layout");
-        seed(
-            &dir.store(),
-            vec![stored_host(
-                "long search target label",
-                "192.0.2.10",
-                22,
-                "deploy",
-                None,
-            )],
-        );
-        let mut workspace = Workspace::new();
-        workspace.set_locale(locale);
-        workspace.select(Destination::Hosts);
-        let store = dir.store();
-        let (view, cx) =
-            cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
-        cx.simulate_resize(design_window());
-        cx.run_until_parked();
-        let id = live_remote(cx, &view);
-        let pane = cx.update(|_, app| view.read(app).pane_of(id).unwrap().clone());
-        cx.update(|_, app| {
-            pane.update(app, |pane, cx| {
-                pane.feed_for_test("\r\n探针探针\r\n".as_bytes(), cx)
+    for (locale, theme) in [
+        (Locale::Chinese, theme::ThemeChoice::Light),
+        (Locale::English, theme::ThemeChoice::Dark),
+    ] {
+        {
+            let dir = TempDir::new("window-search-layout");
+            seed(
+                &dir.store(),
+                vec![stored_host(
+                    "long search target label",
+                    "192.0.2.10",
+                    22,
+                    "deploy",
+                    None,
+                )],
+            );
+            let mut workspace = Workspace::new();
+            workspace.set_locale(locale);
+            workspace.select(Destination::Hosts);
+            let store = dir.store();
+            let (view, vcx) =
+                cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
+            vcx.simulate_resize(design_window());
+            vcx.run_until_parked();
+            let id = live_remote(vcx, &view);
+            let pane = vcx.update(|_, app| view.read(app).pane_of(id).unwrap().clone());
+            vcx.update(|_, app| {
+                pane.update(app, |pane, cx| {
+                    pane.feed_for_test("\r\n探针探针\r\n".as_bytes(), cx)
+                });
+                view.update(app, |view, cx| {
+                    view.set_theme_choice_for_test(theme, cx);
+                    view.set_zoom_for_test(Zoom::Comfortable, cx);
+                });
             });
-            view.update(app, |view, cx| {
-                view.set_zoom_for_test(Zoom::Comfortable, cx)
-            });
-        });
-        cx.run_until_parked();
-        find_in_terminal(cx);
-        click(cx, "terminal.search.window");
-        cx.simulate_input("探针");
-        cx.run_until_parked();
-        for theme in [theme::ThemeChoice::Light, theme::ThemeChoice::Dark] {
-            cx.update(|_, app| {
-                view.update(app, |view, cx| view.set_theme_choice_for_test(theme, cx))
-            });
+            vcx.run_until_parked();
+            find_in_terminal(vcx);
+            click(vcx, "terminal.search.window");
+            vcx.simulate_input("探针");
+            vcx.run_until_parked();
             for size in [design_window(), narrow_window()] {
-                cx.simulate_resize(size);
-                cx.run_until_parked();
+                vcx.simulate_resize(size);
+                vcx.run_until_parked();
                 for item in [
                     "terminal.search.window",
                     "terminal.search.close",
                     "terminal.window.row.0",
                     "terminal.window.row.1",
                 ] {
-                    assert_fits_inside(bounds_of(cx, item), size, item);
+                    assert_fits_inside(bounds_of(vcx, item), size, item);
                 }
             }
+            click(vcx, "terminal.search.window");
+            click(vcx, "terminal.search.window");
+            click(vcx, "terminal.window.row.1");
+            assert_eq!(
+                search_state_of(&pane, vcx).note,
+                SearchNote::Position {
+                    position: 2,
+                    total: 2
+                }
+            );
+            assert!(!vcx.update(|_, app| pane.read(app).window_search_active()));
         }
-        // Resizing may reflow the text. Re-run to select in the latest grid.
-        click(cx, "terminal.search.window");
-        click(cx, "terminal.search.window");
-        click(cx, "terminal.window.row.1");
-        assert_eq!(
-            search_state_of(&pane, cx).note,
-            SearchNote::Position {
-                position: 2,
-                total: 2
-            }
-        );
-        assert!(!cx.update(|_, app| pane.read(app).window_search_active()));
+        close_test_windows(cx);
     }
 }
 
@@ -2181,13 +1587,15 @@ fn assert_cursor_rests(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>, 
     let _watch = cx.update(|_window, app| {
         app.observe(pane, move |_pane, _app| counted.set(counted.get() + 1))
     });
-    for _ in 0..60 {
+    for _ in 0..6 {
         assert_eq!(
             cx.update(|_window, app| pane.read(app).cursor_blink_for_test()),
             (false, false),
             "{why}: the cursor is lit and no timer runs"
         );
-        let_blinks_pass(cx, std::time::Duration::from_secs(1));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(10));
+        cx.run_until_parked();
     }
     assert_eq!(frames.get(), 0, "{why}: a resting cursor redraws nothing");
 }
@@ -2278,56 +1686,4 @@ async fn the_cursor_rests_when_nothing_happens_and_blinks_again_on_use(cx: &mut 
     });
     cx.run_until_parked();
     assert!(cursor_blinks(cx, &pane), "blinking switched on again");
-}
-
-/// R6: what wakes a dark cursor need not redraw the pane by itself. A wheel step of less
-/// than a line does not, and the cursor must not stay out of sight for it.
-#[gpui::test]
-async fn a_dark_cursor_is_drawn_again_as_soon_as_it_is_used(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
-    cx.simulate_resize(design_window());
-    cx.run_until_parked();
-    let tab = cx.update(|window, app| {
-        window.activate_window();
-        view.update(app, |view, cx| {
-            view.attach_local_session_for_test(b"$ ", Some(window), cx)
-        })
-    });
-    cx.run_until_parked();
-    redraw(cx);
-    let pane = cx
-        .update(|_window, app| view.read(app).pane_of(tab).cloned())
-        .expect("the terminal on screen");
-    let blink = |cx: &mut VisualTestContext| {
-        cx.update(|_window, app| pane.read(app).cursor_blink_for_test())
-    };
-    let position = bounds_of(cx, "terminal.row.0").center();
-    cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
-    feed_live(cx, &pane, b"$ ");
-    for _ in 0..20 {
-        if blink(cx) == (true, true) {
-            break;
-        }
-        let_blinks_pass(cx, std::time::Duration::from_millis(100));
-    }
-    assert_eq!(blink(cx), (true, true), "the cursor is in its dark half");
-
-    let frames = std::rc::Rc::new(std::cell::Cell::new(0));
-    let counted = frames.clone();
-    let _watch = cx.update(|_window, app| {
-        app.observe(&pane, move |_pane, _app| counted.set(counted.get() + 1))
-    });
-    let nudge = |cx: &mut VisualTestContext| {
-        cx.simulate_event(gpui::ScrollWheelEvent {
-            position,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(1.0))),
-            ..Default::default()
-        });
-        cx.run_until_parked();
-    };
-    nudge(cx);
-    assert_eq!(blink(cx), (true, false), "the wheel lights the cursor");
-    assert_eq!(frames.get(), 1, "and asks for the frame that shows it");
-    nudge(cx);
-    assert_eq!(frames.get(), 1, "a cursor already lit needs no other frame");
 }

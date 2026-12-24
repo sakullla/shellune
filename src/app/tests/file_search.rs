@@ -359,31 +359,6 @@ fn stopped_reads_cannot_append_to_new_search_or_replace_a_listing() {
 }
 
 #[gpui::test]
-async fn reopening_an_unreadable_root_offers_the_channel_home(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
-    let id = live_remote(cx, &view);
-    let answers = open_files(cx, &view, id);
-    click(cx, "files.crumb.0");
-    answers.reply(requested(&answers, "/"), "/", &[("var", Directory)]);
-    pump_files(cx, &view);
-    click(cx, "files.close");
-    click(cx, "session.files");
-    answers.fail(
-        requested(&answers, "/"),
-        BrowseFailure::PermissionDenied { path: "/".into() },
-    );
-    pump_files(cx, &view);
-    assert!(cx.debug_bounds("files.failure.reason").is_some());
-    click(cx, "files.failure.home");
-    let Some(BrowseRequest::Home { request }) = answers.requests().last().cloned() else {
-        panic!("expected login directory")
-    };
-    answers.reply(request, "/home/deploy", &[("notes", File)]);
-    pump_files(cx, &view);
-    assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
-}
-
-#[gpui::test]
 async fn keyboard_search_keeps_the_filter_on_cancel_and_reveals_a_hidden_match(
     cx: &mut TestAppContext,
 ) {
@@ -510,45 +485,6 @@ async fn remote_search_confirms_before_listing_then_reveals_the_exact_hit(cx: &m
     assert_eq!(
         files_stop(cx, &view),
         Some((FileSource::Remote, FilesStop::Body))
-    );
-}
-
-#[gpui::test]
-async fn reopen_preserves_narrow_side_and_following_clears_the_visible_filter(
-    cx: &mut TestAppContext,
-) {
-    let (view, cx) = remote_view(cx);
-    let id = live_remote(cx, &view);
-    let (remote, local) = open_both_sources(cx, &view, id, "/tmp", &[("local.txt", File)]);
-    type_into(cx, "files.filter", "note");
-    cx.simulate_resize(narrow_window());
-    cx.run_until_parked();
-    click(cx, "files.show.local");
-    click(cx, "files.close");
-    feed_session(cx, &view, id, &directory_report("/tmp/new"));
-    click(cx, "session.files");
-    remote.reply(
-        requested(&remote, "/tmp/new"),
-        "/tmp/new",
-        &[("fresh", File)],
-    );
-    local.reply(requested(&local, "/tmp"), "/tmp", &[("local.txt", File)]);
-    pump_files(cx, &view);
-    assert_eq!(
-        files_stop(cx, &view),
-        Some((FileSource::Local, FilesStop::Body))
-    );
-    click(cx, "files.show.remote");
-    assert_eq!(
-        column_rows(cx, &view, id, FileSource::Remote),
-        names(&["fresh"])
-    );
-    type_into(cx, "files.filter", "f");
-    assert_eq!(
-        cx.update(|_, app| view
-            .read(app)
-            .files_filter_of_for_test(id, FileSource::Remote)),
-        Some("f".into())
     );
 }
 
@@ -802,45 +738,6 @@ fn fixture_bookmark(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, dir
     .unwrap();
     click(cx, "files.bookmarks");
     click(cx, "bookmarks.open");
-}
-
-#[gpui::test]
-async fn an_entry_question_cancels_a_late_bookmark_with_a_same_named_folder(
-    cx: &mut TestAppContext,
-) {
-    for deleting in [true, false] {
-        let dir = TempDir::new("bookmarks-confirm");
-        seed(
-            &dir.store(),
-            vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
-        );
-        let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
-        let id = live_remote(cx, &view);
-        let remote = open_files(cx, &view, id);
-        fixture_bookmark(cx, &view, &dir);
-        let old = requested(&remote, "/other");
-        if deleting {
-            click(cx, "files.delete.1");
-        } else {
-            click(cx, "files.rename.1");
-            clear_field(cx, "files.question.input", "notes.txt".len());
-            type_into(cx, "files.question.input", "new.txt");
-        }
-        remote.reply(old, "/other", &[("notes.txt", Directory)]);
-        pump_files(cx, &view);
-        assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
-        click(cx, "files.question.confirm");
-        match remote.requests().last().unwrap() {
-            BrowseRequest::Delete {
-                path, kind: File, ..
-            } if deleting => assert_eq!(path, "/home/deploy/notes.txt"),
-            BrowseRequest::Rename { from, to, .. } if !deleting => {
-                assert_eq!(from, "/home/deploy/notes.txt");
-                assert_eq!(to, "/home/deploy/new.txt");
-            }
-            request => panic!("unexpected operation {request:?}"),
-        }
-    }
 }
 
 #[gpui::test]

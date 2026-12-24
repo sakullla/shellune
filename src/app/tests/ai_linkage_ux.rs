@@ -68,108 +68,13 @@ fn reply(server: &shellune_ai::testing::MockAiServer) {
 }
 
 #[gpui::test]
-fn a_failed_command_offers_explain_and_sends_nothing_until_it_is_clicked(cx: &mut TestAppContext) {
-    let dir = TempDir::new("failure-hint-explain");
-    let server = shellune_ai::testing::MockAiServer::start();
-    let (view, cx, pane) = linkage_window(cx, &dir, Some(&server));
-
-    feed(
-        cx,
-        &pane,
-        &block_bytes(
-            "cat /etc/missing.conf",
-            "No such file or directory",
-            "133;D;1",
-        ),
-    );
-    assert_eq!(hint_code(cx, &pane), Some(1));
-    assert!(cx.debug_bounds("terminal.failure_hint").is_some());
-    assert!(
-        server.recorded_requests().is_empty(),
-        "the hint alone sends nothing"
-    );
-    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
-
-    reply(&server);
-    click(cx, "terminal.failure_hint.explain");
-    wait_for_ai_stream(cx, &view);
-    assert_eq!(server.recorded_requests().len(), 1);
-    let body = last_body(&server);
-    assert!(body.contains("cat /etc/missing.conf"), "{body}");
-    assert!(body.contains("No such file or directory"), "{body}");
-    assert!(body.contains("Exit code: 1"), "{body}");
-    assert!(
-        body.contains("Explain why the attached command failed"),
-        "{body}"
-    );
-    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
-    assert_eq!(hint_code(cx, &pane), None, "the hint goes once it was used");
-    assert!(
-        cx.update(|_window, app| pane.read(app).sent().is_empty()),
-        "nothing reached the shell"
-    );
-    // The composer was not used for the question.
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
-        0
-    );
-}
-
-#[gpui::test]
-fn the_hint_waits_for_a_real_failure_and_leaves_with_the_next_command(cx: &mut TestAppContext) {
+fn failure_hint_explain_lifecycle_gates_and_row_reservation(cx: &mut TestAppContext) {
     let dir = TempDir::new("failure-hint-lifecycle");
-    let (_view, cx, pane) = linkage_window(cx, &dir, None);
-
-    // Success, an interrupt and an unknown end raise nothing.
-    for end in ["133;D;0", "133;D;130", "133;D"] {
-        feed(cx, &pane, &block_bytes("sleep 1", "", end));
-        assert_eq!(hint_code(cx, &pane), None, "{end}");
-    }
-
-    // A failure does, and the next command starting takes it down.
-    feed(cx, &pane, &block_bytes("make", "error: no rule", "133;D;2"));
-    assert_eq!(hint_code(cx, &pane), Some(2));
-    feed(cx, &pane, &block_bytes("ls", "", ""));
-    assert_eq!(
-        hint_code(cx, &pane),
-        None,
-        "a running command ends the hint"
-    );
-    feed(cx, &pane, &osc_bytes("133;D;0"));
-    assert_eq!(hint_code(cx, &pane), None);
-
-    // Escape closes it once, without reaching the shell; the next Escape does.
-    feed(cx, &pane, &block_bytes("make", "error: no rule", "133;D;2"));
-    assert_eq!(hint_code(cx, &pane), Some(2));
-    cx.update(|window, app| {
-        let handle = pane.read(app).focus_handle().clone();
-        window.focus(&handle);
-    });
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert_eq!(hint_code(cx, &pane), None);
-    assert!(cx.update(|_window, app| pane.read(app).sent().is_empty()));
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_window, app| pane.read(app).sent().to_vec()),
-        b"\x1b".to_vec(),
-        "with the hint gone, Escape is the shell's"
-    );
-
-    // The close button closes it too.
-    feed(cx, &pane, &block_bytes("false", "", "133;D;1"));
-    assert_eq!(hint_code(cx, &pane), Some(1));
-    click(cx, "terminal.failure_hint.close");
-    assert_eq!(hint_code(cx, &pane), None);
-}
-
-#[gpui::test]
-fn the_hint_is_not_offered_with_the_assistant_or_the_hint_switched_off(cx: &mut TestAppContext) {
-    let dir = TempDir::new("failure-hint-gates");
     let server = shellune_ai::testing::MockAiServer::start();
     let (view, cx, pane) = linkage_window(cx, &dir, Some(&server));
+    let full_rows = cx.update(|_window, app| pane.read(app).grid().rows);
 
+    // 1) Switching failure hint or assistant off suppresses hints (tested before any hint is drawn).
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             let mut prefs = view.current_preferences_for_test();
@@ -195,78 +100,243 @@ fn the_hint_is_not_offered_with_the_assistant_or_the_hint_switched_off(cx: &mut 
     assert_eq!(hint_code(cx, &pane), None, "the assistant is off");
     assert!(cx.debug_bounds("terminal.failure_hint").is_none());
 
-    // Back on, the next failure is offered again.
     cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
     cx.run_until_parked();
-    feed(cx, &pane, &block_bytes("false", "", "133;D;1"));
-    assert_eq!(hint_code(cx, &pane), Some(1));
-    assert!(server.recorded_requests().is_empty());
-}
 
-#[gpui::test]
-fn fix_without_a_provider_leaves_the_question_with_the_setup_guidance(cx: &mut TestAppContext) {
-    let dir = TempDir::new("failure-hint-no-provider");
-    let (view, cx, pane) = linkage_window(cx, &dir, None);
-    feed(cx, &pane, &block_bytes("make", "error: no rule", "133;D;2"));
-    click(cx, "terminal.failure_hint.fix");
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).ai_start_error_for_test()),
-        Some(
-            crate::app::copy::ai_for(Locale::English)
-                .no_providers
-                .to_owned()
-        ),
-        "the panel says no provider is set up"
-    );
-    // The block and the question wait in the composer for a provider.
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
-        1
-    );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
-        Some(
-            terminal_linkage_for(Locale::English)
-                .failure_fix_prompt
-                .to_owned()
-        )
-    );
-}
+    // Success, interrupt (130), and unknown exit raise nothing.
+    for end in ["133;D;0", "133;D;130", "133;D"] {
+        feed(cx, &pane, &block_bytes("sleep 1", "", end));
+        assert_eq!(hint_code(cx, &pane), None, "{end}");
+    }
 
-#[gpui::test]
-fn the_details_of_a_failed_block_offer_explain_and_fix(cx: &mut TestAppContext) {
-    let dir = TempDir::new("failure-details");
-    let server = shellune_ai::testing::MockAiServer::start();
-    let (view, cx, pane) = linkage_window(cx, &dir, Some(&server));
-    feed(cx, &pane, &block_bytes("nginx -t", "syntax ok", "133;D;0"));
+    // 2) A real failure reserves rows below the grid so the prompt & last output stay visible,
+    //    and sends nothing until Explain is clicked.
+    let mut filler = Vec::new();
+    for line in 0..full_rows * 2 {
+        filler.extend(format!("filler line {line}\r\n").as_bytes());
+    }
+    feed(cx, &pane, &filler);
     feed(
         cx,
         &pane,
+        &block_bytes(
+            "cat /etc/missing.conf",
+            "No such file or directory",
+            "133;D;1",
+        ),
+    );
+    feed(cx, &pane, b"$ ");
+    redraw(cx);
+    assert_eq!(hint_code(cx, &pane), Some(1));
+    assert!(cx.debug_bounds("terminal.failure_hint").is_some());
+    assert!(
+        server.recorded_requests().is_empty(),
+        "the hint alone sends nothing"
+    );
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+
+    let rows = cx.update(|_window, app| pane.read(app).grid().rows);
+    assert!(rows < full_rows, "{rows} rows of {full_rows}");
+    let cell = cx.update(|_window, app| pane.read(app).cell_size());
+    let viewport = bounds_of(cx, "terminal.viewport");
+    let bar = bounds_of(cx, "terminal.failure_hint");
+    assert!(
+        bar.top() >= viewport.bottom() - px(0.5),
+        "the hint {bar:?} stands under the grid {viewport:?}"
+    );
+    let cursor = cx
+        .update(|_window, app| pane.read(app).cursor_row_for_test())
+        .expect("the prompt has a cursor");
+    assert!(cursor < rows, "the cursor row {cursor} is on the grid");
+    let cursor_bottom = viewport.top() + px((cursor + 1) as f32 * cell.height);
+    assert!(
+        cursor_bottom <= bar.top() + px(0.5),
+        "the prompt row ends at {cursor_bottom:?}, above the hint {bar:?}"
+    );
+    let shown = cx.update(|_window, app| pane.read(app).visible_text());
+    let output_row = shown
+        .iter()
+        .rposition(|line| line.contains("No such file or directory"))
+        .expect("the last output line is on screen");
+    assert!(output_row < cursor);
+    assert!(shown[cursor].starts_with('$'), "{shown:?}");
+
+    // Clicking Explain sends the failed command context to AI and restores grid rows.
+    reply(&server);
+    click(cx, "terminal.failure_hint.explain");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(server.recorded_requests().len(), 1);
+    let body = last_body(&server);
+    assert!(body.contains("cat /etc/missing.conf"), "{body}");
+    assert!(body.contains("No such file or directory"), "{body}");
+    assert!(body.contains("Exit code: 1"), "{body}");
+    assert!(
+        body.contains("Explain why the attached command failed"),
+        "{body}"
+    );
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert_eq!(hint_code(cx, &pane), None, "the hint goes once it was used");
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().is_empty()),
+        "nothing reached the shell"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        0
+    );
+    cx.update(|_window, app| view.update(app, |view, cx| view.close_side_panel(cx)));
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).grid().rows),
+        full_rows
+    );
+
+    // 3) Next running command, Escape (once for hint, second for shell), and close button clear hint.
+    feed(cx, &pane, &block_bytes("make", "error: no rule", "133;D;2"));
+    assert_eq!(hint_code(cx, &pane), Some(2));
+    feed(cx, &pane, &block_bytes("ls", "", ""));
+    assert_eq!(
+        hint_code(cx, &pane),
+        None,
+        "a running command ends the hint"
+    );
+    feed(cx, &pane, &osc_bytes("133;D;0"));
+    assert_eq!(hint_code(cx, &pane), None);
+
+    feed(cx, &pane, &block_bytes("make", "error: no rule", "133;D;2"));
+    assert_eq!(hint_code(cx, &pane), Some(2));
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(hint_code(cx, &pane), None);
+    assert!(cx.update(|_window, app| pane.read(app).sent().is_empty()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        b"\x1b".to_vec(),
+        "with the hint gone, Escape is the shell's"
+    );
+
+    feed(cx, &pane, &block_bytes("false", "", "133;D;1"));
+    assert_eq!(hint_code(cx, &pane), Some(1));
+    click(cx, "terminal.failure_hint.close");
+    assert_eq!(hint_code(cx, &pane), None);
+
+    // 4) Disabling the assistant clears a noted failure and never resurrects it on re-enable.
+    feed(cx, &pane, &block_bytes("false", "", "133;D;1"));
+    assert_eq!(hint_code(cx, &pane), Some(1));
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(false, cx)));
+    redraw(cx);
+    assert_eq!(hint_code(cx, &pane), None);
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
+    redraw(cx);
+    assert_eq!(
+        hint_code(cx, &pane),
+        None,
+        "no output came, nothing new failed"
+    );
+    feed(cx, &pane, &block_bytes("false", "", "133;D;1"));
+    assert_eq!(hint_code(cx, &pane), Some(1));
+    assert_eq!(server.recorded_requests().len(), 1);
+}
+
+#[gpui::test]
+fn failed_block_details_switch_and_no_provider_fix_guidance(cx: &mut TestAppContext) {
+    // Part A: without a provider, Fix opens setup guidance and keeps the block & prompt in composer.
+    {
+        let dir = TempDir::new("failure-hint-no-provider");
+        let (view, vcx, pane) = linkage_window(cx, &dir, None);
+        feed(
+            vcx,
+            &pane,
+            &block_bytes("make", "error: no rule", "133;D;2"),
+        );
+        click(vcx, "terminal.failure_hint.fix");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).ai_start_error_for_test()),
+            Some(
+                crate::app::copy::ai_for(Locale::English)
+                    .no_providers
+                    .to_owned()
+            ),
+            "the panel says no provider is set up"
+        );
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+            1
+        );
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+            Some(
+                terminal_linkage_for(Locale::English)
+                    .failure_fix_prompt
+                    .to_owned()
+            )
+        );
+    }
+    close_test_windows(cx);
+
+    // Part B: block details offer explain/fix only for failed blocks and respect ai_failure_hint switch.
+    let dir = TempDir::new("failure-details");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, vcx, pane) = linkage_window(cx, &dir, Some(&server));
+    feed(vcx, &pane, &block_bytes("nginx -t", "syntax ok", "133;D;0"));
+    feed(
+        vcx,
+        &pane,
         &block_bytes("nginx -s reload", "nginx: [error] open() failed", "133;D;1"),
     );
-    let blocks = cx.update(|_window, app| pane.read(app).command_blocks());
+    let blocks = vcx.update(|_window, app| pane.read(app).command_blocks());
     let (ok, failed) = (blocks[0].id, blocks[1].id);
 
-    cx.update(|_window, app| pane.update(app, |pane, cx| pane.open_block_details_for_test(ok, cx)));
-    redraw(cx);
-    assert!(cx.debug_bounds("terminal.block.detail.ask_ai").is_some());
+    vcx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.open_block_details_for_test(ok, cx))
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("terminal.block.detail.ask_ai").is_some());
     assert!(
-        cx.debug_bounds("terminal.block.detail.explain").is_none()
-            && cx.debug_bounds("terminal.block.detail.fix").is_none(),
+        vcx.debug_bounds("terminal.block.detail.explain").is_none()
+            && vcx.debug_bounds("terminal.block.detail.fix").is_none(),
         "a block that succeeded has nothing to fix"
     );
 
-    cx.update(|_window, app| {
-        pane.update(app, |pane, cx| pane.open_block_details_for_test(failed, cx))
+    // Disable failure hint: failed block details keep ask_ai but hide explain/fix.
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut prefs = view.current_preferences_for_test();
+            prefs.ai_failure_hint = Some(false);
+            view.use_saved_preferences_for_test(&prefs, cx);
+        });
+        pane.update(app, |pane, cx| pane.open_block_details_for_test(failed, cx));
     });
-    redraw(cx);
-    assert!(cx.debug_bounds("terminal.block.detail.explain").is_some());
-    assert!(cx.debug_bounds("terminal.block.detail.fix").is_some());
+    redraw(vcx);
+    assert!(vcx.debug_bounds("terminal.block.detail.ask_ai").is_some());
+    assert!(
+        vcx.debug_bounds("terminal.block.detail.explain").is_none()
+            && vcx.debug_bounds("terminal.block.detail.fix").is_none(),
+        "the failure entry is off, in the details too"
+    );
+
+    // Re-enable failure hint: open details offer explain/fix again and Fix sends to AI.
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut prefs = view.current_preferences_for_test();
+            prefs.ai_failure_hint = None;
+            view.use_saved_preferences_for_test(&prefs, cx);
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("terminal.block.detail.explain").is_some());
+    assert!(vcx.debug_bounds("terminal.block.detail.fix").is_some());
     assert!(server.recorded_requests().is_empty());
     reply(&server);
-    click(cx, "terminal.block.detail.fix");
-    wait_for_ai_stream(cx, &view);
+    click(vcx, "terminal.block.detail.fix");
+    wait_for_ai_stream(vcx, &view);
     let body = last_body(&server);
     assert!(body.contains("nginx -s reload"), "{body}");
     assert!(body.contains("Give the safest fix"), "{body}");
@@ -390,7 +460,7 @@ fn attached_terminal_text_is_redacted_unless_lifted_or_switched_off(cx: &mut Tes
 }
 
 #[gpui::test]
-async fn the_ai_settings_switch_the_failure_hint_and_redaction(cx: &mut TestAppContext) {
+async fn the_ai_settings_switch_hide_with_assistant_and_fit_narrow_window(cx: &mut TestAppContext) {
     let dir = TempDir::new("linkage-ai-settings");
     let (view, cx) = settings_view(cx, &dir);
     cx.update(|_window, app| {
@@ -399,7 +469,18 @@ async fn the_ai_settings_switch_the_failure_hint_and_redaction(cx: &mut TestAppC
         });
     });
     cx.run_until_parked();
+
+    // Disabling AI hides linkage settings.
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(false, cx)));
     click(cx, "settings.category.workspace");
+    redraw(cx);
+    assert!(cx.debug_bounds("settings.page.terminal-linkage").is_none());
+    assert!(cx.debug_bounds("settings.ai.failure_hint").is_none());
+    assert!(cx.debug_bounds("settings.ai.redact").is_none());
+
+    // Re-enabling AI exposes toggles and persists both switches.
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
+    redraw(cx);
     click(cx, "settings.ai.nav.terminal-linkage");
     redraw(cx);
     scroll_fully_into_view(cx, "settings.scroll", "settings.ai.failure_hint");
@@ -417,26 +498,19 @@ async fn the_ai_settings_switch_the_failure_hint_and_redaction(cx: &mut TestAppC
     let on_disk = shellune_storage::PreferencesStore::at(dir.path()).load();
     assert_eq!(on_disk.ai_redact_context, Some(false));
     assert_eq!(on_disk.ai_failure_hint, Some(false));
-}
 
-#[gpui::test]
-async fn the_linkage_settings_fit_the_minimum_window_in_both_languages(cx: &mut TestAppContext) {
+    // Narrow 720x480 layout fits in both English and Chinese.
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    let window = cx.update(|window, _app| window.viewport_size());
     for locale in [Locale::English, Locale::Chinese] {
-        let dir = TempDir::new("linkage-ai-settings-fit");
-        let (view, cx) = settings_view(cx, &dir);
-        cx.simulate_resize(narrow_window());
-        cx.run_until_parked();
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
                 view.workspace_mut_for_test().set_locale(locale);
                 cx.notify();
             });
         });
-        click(cx, "settings.category.workspace");
-        scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.nav.terminal-linkage");
-        click(cx, "settings.ai.nav.terminal-linkage");
         redraw(cx);
-        let window = cx.update(|window, _app| window.viewport_size());
         for row in ["settings.row.ai-failure-hint", "settings.row.ai-redact"] {
             scroll_fully_into_view(cx, "settings.scroll", row);
             let bounds = bounds_of(cx, row);
@@ -536,152 +610,4 @@ fn the_hint_and_the_preview_fit_the_minimum_window_in_both_languages_and_themes(
             assert_inside_box(bounds_of(cx, part), card, part);
         }
     }
-}
-
-#[gpui::test]
-fn the_failure_switch_also_takes_explain_and_fix_out_of_the_details(cx: &mut TestAppContext) {
-    let dir = TempDir::new("failure-details-switch");
-    let server = shellune_ai::testing::MockAiServer::start();
-    let (view, cx, pane) = linkage_window(cx, &dir, Some(&server));
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            let mut prefs = view.current_preferences_for_test();
-            prefs.ai_failure_hint = Some(false);
-            view.use_saved_preferences_for_test(&prefs, cx);
-        });
-    });
-    cx.run_until_parked();
-    feed(
-        cx,
-        &pane,
-        &block_bytes("nginx -s reload", "nginx: [error] open() failed", "133;D;1"),
-    );
-    let failed = cx.update(|_window, app| pane.read(app).command_blocks())[0].id;
-    cx.update(|_window, app| {
-        pane.update(app, |pane, cx| pane.open_block_details_for_test(failed, cx))
-    });
-    redraw(cx);
-    assert!(
-        cx.debug_bounds("terminal.block.detail.ask_ai").is_some(),
-        "asking about the block by hand stays"
-    );
-    assert!(
-        cx.debug_bounds("terminal.block.detail.explain").is_none()
-            && cx.debug_bounds("terminal.block.detail.fix").is_none(),
-        "the failure entry is off, in the details too"
-    );
-
-    // Switched back on, the open details offer them again.
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            let mut prefs = view.current_preferences_for_test();
-            prefs.ai_failure_hint = None;
-            view.use_saved_preferences_for_test(&prefs, cx);
-        });
-    });
-    redraw(cx);
-    assert!(cx.debug_bounds("terminal.block.detail.explain").is_some());
-    assert!(cx.debug_bounds("terminal.block.detail.fix").is_some());
-    assert!(server.recorded_requests().is_empty());
-}
-
-#[gpui::test]
-fn the_hint_gives_the_prompt_and_the_last_output_rows_back_to_the_terminal(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("failure-hint-reserve");
-    let (_view, cx, pane) = linkage_window(cx, &dir, None);
-    let full_rows = cx.update(|_window, app| pane.read(app).grid().rows);
-
-    // A screen full of output, then a failed command and a fresh prompt.
-    let mut filler = Vec::new();
-    for line in 0..full_rows * 2 {
-        filler.extend(format!("filler line {line}\r\n").as_bytes());
-    }
-    feed(cx, &pane, &filler);
-    feed(
-        cx,
-        &pane,
-        &block_bytes(
-            "ls /nonexistent",
-            "ls: /nonexistent: No such file",
-            "133;D;1",
-        ),
-    );
-    feed(cx, &pane, b"$ ");
-    redraw(cx);
-    assert_eq!(hint_code(cx, &pane), Some(1));
-
-    // The grid gave up rows for the hint rather than lying under it.
-    let rows = cx.update(|_window, app| pane.read(app).grid().rows);
-    assert!(rows < full_rows, "{rows} rows of {full_rows}");
-    let cell = cx.update(|_window, app| pane.read(app).cell_size());
-    let viewport = bounds_of(cx, "terminal.viewport");
-    let bar = bounds_of(cx, "terminal.failure_hint");
-    assert!(
-        bar.top() >= viewport.bottom() - px(0.5),
-        "the hint {bar:?} stands under the grid {viewport:?}"
-    );
-    let cursor = cx
-        .update(|_window, app| pane.read(app).cursor_row_for_test())
-        .expect("the prompt has a cursor");
-    assert!(cursor < rows, "the cursor row {cursor} is on the grid");
-    let cursor_bottom = viewport.top() + px((cursor + 1) as f32 * cell.height);
-    assert!(
-        cursor_bottom <= bar.top() + px(0.5),
-        "the prompt row ends at {cursor_bottom:?}, above the hint {bar:?}"
-    );
-    let shown = cx.update(|_window, app| pane.read(app).visible_text());
-    let output_row = shown
-        .iter()
-        .rposition(|line| line.contains("No such file"))
-        .expect("the last output line is on screen");
-    assert!(output_row < cursor);
-    assert!(shown[cursor].starts_with('$'), "{shown:?}");
-
-    // Closed, the rows come back.
-    click(cx, "terminal.failure_hint.close");
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| pane.read(app).grid().rows),
-        full_rows
-    );
-}
-
-#[gpui::test]
-fn a_failure_noted_before_the_assistant_went_off_is_not_offered_again(cx: &mut TestAppContext) {
-    let dir = TempDir::new("failure-hint-ai-cycle");
-    let (view, cx, pane) = linkage_window(cx, &dir, None);
-    feed(cx, &pane, &block_bytes("false", "", "133;D;1"));
-    assert_eq!(hint_code(cx, &pane), Some(1));
-
-    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(false, cx)));
-    redraw(cx);
-    assert_eq!(hint_code(cx, &pane), None);
-    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
-    redraw(cx);
-    assert_eq!(
-        hint_code(cx, &pane),
-        None,
-        "no output came, nothing new failed"
-    );
-}
-
-#[gpui::test]
-async fn the_linkage_settings_go_with_the_assistant(cx: &mut TestAppContext) {
-    let dir = TempDir::new("linkage-settings-ai-off");
-    let (view, cx) = settings_view(cx, &dir);
-    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(false, cx)));
-    click(cx, "settings.category.workspace");
-    redraw(cx);
-    assert!(cx.debug_bounds("settings.page.terminal-linkage").is_none());
-    assert!(cx.debug_bounds("settings.ai.failure_hint").is_none());
-    assert!(cx.debug_bounds("settings.ai.redact").is_none());
-
-    cx.update(|_window, app| view.update(app, |view, cx| view.set_ai_enabled(true, cx)));
-    redraw(cx);
-    click(cx, "settings.ai.nav.terminal-linkage");
-    redraw(cx);
-    scroll_fully_into_view(cx, "settings.scroll", "settings.page.terminal-linkage");
-    assert!(cx.debug_bounds("settings.ai.failure_hint").is_some());
 }
