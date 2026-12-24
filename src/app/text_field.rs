@@ -1201,6 +1201,27 @@ impl TextField {
         }
     }
 
+    /// Selects the entire field contents.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.edit(cx, LineModel::select_all);
+    }
+
+    /// Moves the caret by one word (`forward == true` moves right, `false` moves left).
+    pub fn move_word(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+        self.edit(cx, |model| {
+            if forward {
+                model.right(true, extend);
+            } else {
+                model.left(true, extend);
+            }
+        });
+    }
+
+    /// Deletes the active selection or the word preceding the caret.
+    pub fn delete_word_backward(&mut self, cx: &mut Context<Self>) {
+        self.edit(cx, |model| model.backspace(true));
+    }
+
     /// Copies the selection; a hidden password is never put on the clipboard.
     fn copy(&mut self, cx: &mut Context<Self>) {
         if self.hidden() {

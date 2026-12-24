@@ -4059,8 +4059,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work_dir);
         std::fs::create_dir_all(&work_dir).unwrap();
 
-        // 16 MiB deterministic payload so PROGRESS_INTERVAL fires mid-stream before completion.
-        let payload: Vec<u8> = (0..(16 * 1024 * 1024))
+        // Pace the in-process sftp-server pipe so PROGRESS_INTERVAL (80ms) fires reliably
+        // mid-stream before EOF even on fast Linux runners with opt-level=2 dependencies.
+        const PACE_BYTES: usize = 256 * 1024;
+        const PACE_DELAY: Duration = Duration::from_millis(12);
+
+        struct PacedIo<S> {
+            inner: S,
+            read_budget: usize,
+            write_budget: usize,
+            read_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+            write_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        }
+
+        impl<S> PacedIo<S> {
+            fn new(inner: S) -> Self {
+                Self {
+                    inner,
+                    read_budget: PACE_BYTES,
+                    write_budget: PACE_BYTES,
+                    read_sleep: None,
+                    write_sleep: None,
+                }
+            }
+        }
+
+        impl<S: AsyncRead + Unpin> AsyncRead for PacedIo<S> {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let this = self.get_mut();
+                if let Some(sleep) = this.read_sleep.as_mut() {
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return std::task::Poll::Pending;
+                    }
+                    this.read_sleep = None;
+                    this.read_budget = PACE_BYTES;
+                }
+                let before = buf.filled().len();
+                let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+                if let std::task::Poll::Ready(Ok(())) = &poll {
+                    let read = buf.filled().len().saturating_sub(before);
+                    if read > 0 {
+                        this.read_budget = this.read_budget.saturating_sub(read);
+                        if this.read_budget == 0 {
+                            this.read_sleep = Some(Box::pin(tokio::time::sleep(PACE_DELAY)));
+                        }
+                    }
+                }
+                poll
+            }
+        }
+
+        impl<S: AsyncWrite + Unpin> AsyncWrite for PacedIo<S> {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                let this = self.get_mut();
+                if let Some(sleep) = this.write_sleep.as_mut() {
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return std::task::Poll::Pending;
+                    }
+                    this.write_sleep = None;
+                    this.write_budget = PACE_BYTES;
+                }
+                let poll = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+                if let std::task::Poll::Ready(Ok(written)) = &poll
+                    && *written > 0
+                {
+                    this.write_budget = this.write_budget.saturating_sub(*written);
+                    if this.write_budget == 0 {
+                        this.write_sleep = Some(Box::pin(tokio::time::sleep(PACE_DELAY)));
+                    }
+                }
+                poll
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+            }
+        }
+
+        // 4 MiB deterministic payload (> 2 * ANCHOR_LEN) paced over PacedIo so both
+        // pauses reliably happen mid-stream before EOF.
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024))
             .map(|i| ((i * 29 + 11) % 251) as u8)
             .collect();
 
@@ -4074,7 +4170,7 @@ mod tests {
             let stdin = child.stdin.take().unwrap();
             let stdout = child.stdout.take().unwrap();
             let session = SftpSession::new_with_config(
-                tokio::io::join(stdout, stdin),
+                PacedIo::new(tokio::io::join(stdout, stdin)),
                 Config {
                     request_timeout_secs: REQUEST_TIMEOUT_SECS,
                     ..Config::default()

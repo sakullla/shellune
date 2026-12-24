@@ -6002,23 +6002,28 @@ impl TerminalPane {
     }
 
     fn search_field_delete_word_backward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui::EntityInputHandler as _;
+        self.search_field
+            .update(cx, |field, cx| field.delete_word_backward(cx));
+        let field = self.search_field.clone();
+        self.sync_from_search_field(&field, cx);
         self.sync_search_selection_from_field(window, cx);
-        let range_utf8 = if let Some(sel) = self.normalized_search_selection() {
-            sel
-        } else {
-            self.clamp_search_cursor();
-            if self.search_cursor == 0 {
-                return;
-            }
-            let prev = self.prev_search_word_boundary(self.search_cursor);
-            prev..self.search_cursor
-        };
-        let from_utf16 = utf8_to_utf16_offset(&self.search_query, range_utf8.start);
-        let to_utf16 = utf8_to_utf16_offset(&self.search_query, range_utf8.end);
-        self.search_field.update(cx, |field, cx| {
-            field.replace_text_in_range(Some(from_utf16..to_utf16), "", window, cx);
-        });
+    }
+
+    fn search_field_move_word(
+        &mut self,
+        forward: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_field
+            .update(cx, |field, cx| field.move_word(forward, extend, cx));
+        self.sync_search_selection_from_field(window, cx);
+    }
+
+    fn search_field_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_field
+            .update(cx, |field, cx| field.select_all(cx));
         self.sync_search_selection_from_field(window, cx);
     }
 
@@ -16270,11 +16275,11 @@ impl TerminalPane {
                         let ctrl_only = modifiers.control && !modifiers.alt && !modifiers.platform;
                         let mac = crate::app::nav::Platform::current()
                             == crate::app::nav::Platform::MacOs;
-                        let bar_alt = if mac {
-                            modifiers.control && modifiers.alt && !modifiers.platform
-                        } else {
-                            modifiers.alt && !modifiers.control && !modifiers.platform
-                        };
+                        let bar_alt =
+                            modifiers.alt && !modifiers.platform && (!modifiers.control || mac);
+                        let secondary_only = ((modifiers.control && !modifiers.platform)
+                            || (modifiers.platform && !modifiers.control))
+                            && !modifiers.alt;
                         let field_composing = this
                             .search_field
                             .update(cx, |field, cx| field.marked_text_range(window, cx))
@@ -16311,8 +16316,23 @@ impl TerminalPane {
                             cx.stop_propagation();
                             return;
                         }
-                        if key == "w" && ctrl_only && !modifiers.shift {
+                        if matches!(key, "backspace" | "w") && ctrl_only && !modifiers.shift {
                             this.search_field_delete_word_backward(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if matches!(key, "left" | "right") && ctrl_only {
+                            this.search_field_move_word(
+                                key == "right",
+                                modifiers.shift,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "a" && mac && ctrl_only && !modifiers.shift {
+                            this.search_field_select_all(window, cx);
                             cx.stop_propagation();
                             return;
                         }
@@ -16332,12 +16352,7 @@ impl TerminalPane {
                             return;
                         }
                         if key == "c"
-                            && (if mac {
-                                modifiers.platform
-                            } else {
-                                modifiers.control
-                            })
-                            && !modifiers.alt
+                            && secondary_only
                             && !modifiers.shift
                             && !this.search_field.read(cx).has_selection()
                         {

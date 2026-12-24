@@ -260,6 +260,10 @@ async fn terminal_overlays_fit_the_minimum_window_in_both_languages_and_themes_i
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            // Measure settled overlay geometry deterministically without mid-flight
+            // `Enter::Rise` entrance travel racing fast test CPUs.
+            view.workspace_mut_for_test()
+                .set_motion(theme::Motion::Reduced);
             cx.notify();
         });
     });
@@ -300,6 +304,7 @@ async fn terminal_overlays_fit_the_minimum_window_in_both_languages_and_themes_i
     assert_terminal_overlay_geometry(cx, true);
     cx.dispatch_action(ToggleFocusMode);
     cx.run_until_parked();
+    theme::set_motion(theme::Motion::Full);
     theme::set_appearance(theme::Appearance::Dark);
 }
 
