@@ -564,3 +564,74 @@ fn the_marks_of_rules_and_notes_are_whole(cx: &mut TestAppContext) {
     }
     cut.none();
 }
+
+/// T8 multi-density text-fit guard: across `1920x1080`, `1536x864`, `2560x1440`, and
+/// `720x480` in both EN/ZH and Dark/Light, the unified terminal bottom bar and Monitor
+/// tab controls remain inside the viewport without clipping or overlapping.
+#[gpui::test]
+async fn t8_multi_density_viewports_keep_terminal_and_monitor_text_whole(cx: &mut TestAppContext) {
+    use crate::app::theme::{ThemeChoice, UiDensity};
+
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, id);
+    click(cx, "session.monitor");
+    redraw(cx);
+
+    let viewports = [
+        (size(px(1920.0), px(1080.0)), Zoom::Regular),
+        (size(px(1536.0), px(864.0)), Zoom::Regular),
+        (size(px(2560.0), px(1440.0)), Zoom::Regular),
+        (size(px(720.0), px(480.0)), Zoom::Comfortable),
+    ];
+    let mut cut = Cut::default();
+    for (viewport, zoom) in viewports {
+        for (theme_choice, locale) in [
+            (ThemeChoice::Dark, Locale::English),
+            (ThemeChoice::Light, Locale::Chinese),
+        ] {
+            let what = format!("{viewport:?} {theme_choice:?} {locale:?}");
+            cx.simulate_resize(viewport);
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.set_theme_choice_for_test(theme_choice, cx);
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_ui_density_for_test(UiDensity::Auto, cx);
+                    view.set_zoom_for_test(zoom, cx);
+                });
+            });
+            cx.run_until_parked();
+            redraw(cx);
+            redraw(cx);
+
+            let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
+            let bar = bounds_of(cx, "terminal.bar");
+            assert_within_width(bar, viewport, &format!("{what}: terminal.bar"));
+            let left = bounds_of(cx, "terminal.bar.left");
+            let tools = bounds_of(cx, "terminal.bar.tools");
+            assert_inside_horizontally(left, bar, &format!("{what}: terminal.bar.left"));
+            assert_inside_horizontally(tools, bar, &format!("{what}: terminal.bar.tools"));
+            assert!(
+                left.right() <= tools.left() + px(1.0),
+                "{what}: bottom bar left status and right tools do not overlap ({left:?}, {tools:?})"
+            );
+
+            let ux = monitor_ux_for(locale);
+            let caption = metrics.caption_size();
+            let row = bounds_of(cx, "monitor.tab_row");
+            assert_within_width(row, viewport, &format!("{what}: monitor.tab_row"));
+            let pad = metrics.scale(spacing::TIGHT) * 2.0;
+            for (selector, label) in [
+                ("monitor.tab.resources", ux.tab_resources),
+                ("monitor.tab.processes", ux.tab_processes),
+                ("monitor.tab.containers", ux.tab_containers),
+            ] {
+                let tab = bounds_of(cx, selector);
+                assert_inside_horizontally(tab, row, &format!("{what}: {selector}"));
+                let drawn = caption * 0.6 * label.chars().count() as f32;
+                cut.room(drawn + pad, tab.size.width, &format!("{what}: {selector}"));
+            }
+        }
+    }
+    cut.none();
+}

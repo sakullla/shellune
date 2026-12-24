@@ -1018,6 +1018,7 @@ impl ShelluneView {
     /// one group. The list starts again from its top and the keyboard cursor is dropped,
     /// since the row it was on may not be in the new place.
     pub fn show_home_section(&mut self, section: HomeSection, cx: &mut Context<Self>) {
+        self.workbench_left.close_overlay();
         self.security_reset_reveal();
         self.hosts.set_section(&section);
         if let HomeSection::Group(path) = &section {

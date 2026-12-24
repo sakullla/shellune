@@ -18017,7 +18017,7 @@ async fn a_log_that_fails_to_write_stops_and_the_terminal_carries_on(cx: &mut Te
             .any(|title| title.contains("removed.log")),
         "the window says the log stopped and which file"
     );
-    feed_session(cx, &view, id, b"still here\r\n");
+    feed_session(cx, &view, id, b"\r\nstill here\r\n");
     assert!(
         cx.update(|_window, app| pane.read(app).visible_text())
             .iter()
@@ -67529,6 +67529,17 @@ async fn r12_serial_queue_refusal_unsent_close_timeout_and_exact_port_matching(
             std::time::Duration::from_millis(60),
         );
         let id = mount_scripted_serial(&view, cx, "console", "COM4", false, link);
+        // Ensure the background reader thread has actually entered its blocking `read()`
+        // (which ignores cancellation) before closing; under heavy parallel test load,
+        // closing before the first `read()` lets the reader exit cleanly before blocking.
+        let read_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while device.reads_started() == 0 && std::time::Instant::now() < read_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            device.reads_started() > 0,
+            "the serial reader thread entered its blocking read before close"
+        );
         cx.update(|_window, cx| {
             view.update(cx, |view, cx| view.close_session(id, cx));
         });

@@ -1154,3 +1154,508 @@ async fn t5_a2_find_bar_paste_ctrl_w_preserve_cursor_undo_and_pane_head_fits_but
         "undo cleanly reverses Ctrl+W in the find bar"
     );
 }
+
+/// T8 multi-density viewport layout verification (R1-R10): verifies `1920x1080`, `1536x864`,
+/// `2560x1440`, and `720x480` across EN/ZH and Dark/Light themes on Home, Settings, and
+/// Terminal + concurrent Right Dock + Bottom Drawer with zero overlap or overflow.
+#[gpui::test]
+async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_light(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::theme::{ThemeChoice, UiDensity};
+    use crate::app::workbench::{DockTool, RightDockLayout, WorkbenchLeftMode};
+
+    let dir = TempDir::new("t8-multi-density");
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("prod-api", "10.40.0.1", 22, "deploy", Some("Prod")),
+            stored_host("prod-db", "10.40.0.2", 22, "postgres", Some("Prod")),
+            stored_host("stage-web", "10.40.1.1", 22, "ops", Some("Staging")),
+        ],
+    );
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, cx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+    });
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+
+    // R1 check: switching density from Regular -> Compact at 100% text scale reduces chrome/row
+    // heights while keeping body_size() unchanged.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(Zoom::Regular, cx);
+            view.set_ui_density_for_test(UiDensity::Regular, cx);
+        });
+    });
+    redraw(cx);
+    let regular_metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ui_density_for_test(UiDensity::Compact, cx);
+        });
+    });
+    redraw(cx);
+    let compact_metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
+    assert_eq!(
+        compact_metrics.body_size(),
+        regular_metrics.body_size(),
+        "Compact density keeps body text size unchanged at 100% text scale"
+    );
+    assert!(
+        compact_metrics.header_height() < regular_metrics.header_height()
+            && compact_metrics.list_row_height() < regular_metrics.list_row_height(),
+        "Compact density tightens chrome and row heights compared to Regular"
+    );
+    assert!(
+        compact_metrics.hit_target() >= px(theme::HIT_TARGET),
+        "Compact density preserves minimum hit target floor"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ui_density_for_test(UiDensity::Auto, cx);
+        });
+    });
+    redraw(cx);
+
+    let viewports: [(Size<Pixels>, Zoom, &str); 4] = [
+        (size(px(1920.0), px(1080.0)), Zoom::Regular, "1920x1080"),
+        (size(px(1536.0), px(864.0)), Zoom::Regular, "1536x864"),
+        (size(px(2560.0), px(1440.0)), Zoom::Regular, "2560x1440"),
+        (size(px(720.0), px(480.0)), Zoom::Comfortable, "720x480"),
+    ];
+    let themes_locales = [
+        (ThemeChoice::Dark, Locale::English),
+        (ThemeChoice::Light, Locale::Chinese),
+    ];
+
+    // 1. Home & Settings across all 4 viewports x (Dark/EN, Light/ZH).
+    for (viewport, zoom, label) in viewports {
+        for (theme_choice, locale) in themes_locales {
+            let tag = format!("{label} {theme_choice:?} {locale:?}");
+            cx.simulate_resize(viewport);
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.set_theme_choice_for_test(theme_choice, cx);
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_zoom_for_test(zoom, cx);
+                    view.set_ui_density_for_test(UiDensity::Auto, cx);
+                });
+            });
+            go(cx, GoToHosts);
+            redraw(cx);
+            assert_within_width(bounds_of(cx, "topbar"), viewport, &format!("{tag} topbar"));
+            if viewport.width >= px(900.0) {
+                assert_eq!(
+                    cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+                    WorkbenchLeftMode::Expanded,
+                    "{tag}: Home expands unified sidebar on wide viewports"
+                );
+                let sidebar = bounds_of(cx, "home.sidebar");
+                assert!(
+                    sidebar.origin.x <= px(0.5),
+                    "{tag}: unified Home sidebar starts at x=0 with no stacked second rail ({sidebar:?})"
+                );
+                assert_within_width(sidebar, viewport, &format!("{tag} home.sidebar"));
+            } else {
+                assert_eq!(
+                    cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+                    WorkbenchLeftMode::Rail,
+                    "{tag}: narrow Home auto-collapses to Rail"
+                );
+                assert_within_width(
+                    bounds_of(cx, "home.sidebar.folded"),
+                    viewport,
+                    &format!("{tag} home.sidebar.folded"),
+                );
+            }
+
+            // Settings Appearance at every viewport.
+            go(cx, GoToSettings);
+            redraw(cx);
+            assert_within_width(
+                bounds_of(cx, "topbar"),
+                viewport,
+                &format!("{tag} settings topbar"),
+            );
+            assert_within_width(
+                bounds_of(cx, "settings.row.ui-density"),
+                viewport,
+                &format!("{tag} settings.row.ui-density"),
+            );
+            assert_within_width(
+                bounds_of(cx, "settings.row.text-size"),
+                viewport,
+                &format!("{tag} settings.row.text-size"),
+            );
+            if viewport.width >= px(2000.0) {
+                let appearance = bounds_of(cx, "settings.group.appearance");
+                assert!(
+                    appearance.size.width > px(820.0),
+                    "{tag}: wide-screen Settings container expands smoothly ({appearance:?})"
+                );
+            }
+        }
+    }
+
+    // 2. Terminal + Concurrent Right Dock (Monitor + AI) + Bottom Drawer across all 4 viewports.
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(Zoom::Regular, cx);
+            view.set_theme_choice_for_test(ThemeChoice::Dark, cx);
+            view.workspace_mut_for_test().set_locale(Locale::English);
+        });
+    });
+    go(cx, GoToLocalShells);
+    new_default_shell(cx);
+    redraw(cx);
+    click(cx, "session.monitor");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_slots_for_test()),
+        vec![DockTool::Monitor, DockTool::Ai]
+    );
+
+    for (viewport, zoom, label) in viewports {
+        for (theme_choice, locale) in themes_locales {
+            let tag = format!("terminal {label} {theme_choice:?} {locale:?}");
+            cx.simulate_resize(viewport);
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.set_theme_choice_for_test(theme_choice, cx);
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_zoom_for_test(zoom, cx);
+                });
+            });
+            redraw(cx);
+
+            assert_within_width(bounds_of(cx, "topbar"), viewport, &format!("{tag} topbar"));
+            let bar = bounds_of(cx, "terminal.bar");
+            assert_within_width(bar, viewport, &format!("{tag} terminal.bar"));
+            assert!(
+                bar.bottom() <= viewport.height + px(1.0),
+                "{tag}: unified bottom bar stays inside viewport height ({bar:?} in {viewport:?})"
+            );
+
+            let layout = cx.update(|_window, app| view.read(app).right_dock_layout_for_test());
+            if viewport.width >= px(1536.0) {
+                assert_eq!(
+                    layout,
+                    RightDockLayout::SideBySide,
+                    "{tag}: wide viewports show Monitor + AI SideBySide"
+                );
+                let term = bounds_of(cx, "workspace.terminal_slot");
+                let primary = bounds_of(cx, "right_dock.primary");
+                let secondary = bounds_of(cx, "right_dock.secondary");
+                let drawer = bounds_of(cx, "bottom_drawer");
+                assert_within_width(term, viewport, &format!("{tag} terminal_slot"));
+                assert_within_width(primary, viewport, &format!("{tag} primary"));
+                assert_within_width(secondary, viewport, &format!("{tag} secondary"));
+                assert_within_width(drawer, viewport, &format!("{tag} bottom_drawer"));
+                assert!(
+                    term.right() <= primary.left() + px(1.0)
+                        && primary.right() <= secondary.left() + px(1.0),
+                    "{tag}: terminal, primary dock, and secondary dock never overlap ({term:?}, {primary:?}, {secondary:?})"
+                );
+                assert!(
+                    drawer.bottom() <= bar.top() + px(1.0) && term.size.height > px(80.0),
+                    "{tag}: bottom drawer sits cleanly above terminal.bar while preserving terminal rows"
+                );
+            } else {
+                assert_eq!(
+                    layout,
+                    RightDockLayout::NarrowFull,
+                    "{tag}: 720x480 degrades concurrent right dock cleanly to NarrowFull"
+                );
+                assert_within_width(
+                    bounds_of(cx, "right_dock.narrow"),
+                    viewport,
+                    &format!("{tag} right_dock.narrow"),
+                );
+            }
+        }
+    }
+}
+
+/// T8 / T5-A2 P3 regression:
+/// 1. On narrow (<900px) Home, clicking `home.sidebar.groups` opens the floating overlay drawer,
+///    inline `activity_rail` is suppressed underneath to avoid duplicate selectors/focus handles,
+///    and choosing a Home section or Settings category closes the overlay automatically.
+/// 2. On narrow Terminal, opening the left overlay suppresses duplicate `nav.settings` in `top_bar`.
+/// 3. In Quick Host Tree, active IME marked text prevents `Enter`/`Up`/`Down` from hijacking
+///    composition confirmation.
+/// 4. In Right Dock on narrow (<760px) viewports, `narrow_hidden = true` is preserved when
+///    switching tabs back to a tab with Files open.
+#[gpui::test]
+async fn t8_p3_narrow_left_overlay_dedup_groups_button_ime_guard_and_right_dock_narrow_hidden(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::workbench::{DockTool, RightDockLayout, WorkbenchLeftMode};
+    use gpui::EntityInputHandler as _;
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+
+    // 1. Narrow Home: `home.sidebar.groups` opens the floating overlay drawer and closes on section pick.
+    cx.simulate_resize(size(px(760.0), px(600.0)));
+    go(cx, GoToHosts);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Rail
+    );
+    assert!(cx.debug_bounds("home.sidebar.folded").is_some());
+    click(cx, "home.sidebar.groups");
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
+        "clicking home.sidebar.groups on <900px Home opens the floating overlay drawer"
+    );
+    assert!(
+        cx.debug_bounds("workbench.sidebar.overlay").is_some(),
+        "floating overlay drawer renders on screen"
+    );
+    assert!(
+        cx.debug_bounds("workbench.sidebar.overlay_spacer")
+            .is_some(),
+        "inline rail yields to passive spacer while narrow Home overlay is open (no duplicate activity_rail)"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.show_home_section(HomeSection::Recent, cx);
+        });
+    });
+    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
+        "selecting a Home section dismisses the narrow overlay drawer"
+    );
+
+    // 2. Narrow Settings: opening overlay and selecting a category dismisses the overlay.
+    go(cx, GoToSettings);
+    redraw(cx);
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
+        "toggling sidebar on narrow Settings opens the overlay"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.settings_select_category_for_test("terminal", cx);
+        });
+    });
+    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
+        "selecting a Settings category dismisses the narrow overlay drawer"
+    );
+
+    // 3. Narrow Terminal: opening left overlay renders `nav.settings` in the overlay strip
+    //    (not duplicated at the topbar right edge) and Quick Host Tree IME marked text
+    //    blocks Enter/Down from launching/moving.
+    cx.simulate_resize(design_window());
+    go(cx, GoToHosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.show_home_section(HomeSection::All, cx);
+        });
+    });
+    redraw(cx);
+    let first = live_remote(cx, &view);
+    let second = live_remote_second(cx, &view, first);
+    let files = FileAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(first, "web", "deploy@10.0.0.5:22", Box::new(files), cx);
+        });
+    });
+    show_remote_terminal(cx, &view, first);
+    cx.simulate_resize(size(px(760.0), px(600.0)));
+    redraw(cx);
+    let nav_settings_topbar = bounds_of(cx, "nav.settings");
+    assert!(
+        nav_settings_topbar.origin.x > px(450.0),
+        "when narrow terminal sidebar is hidden, nav.settings lives in the trailing topbar ({nav_settings_topbar:?})"
+    );
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
+        "toggling sidebar on narrow Terminal opens Quick Host Tree overlay"
+    );
+    let overlay_sidebar = bounds_of(cx, "workbench.sidebar");
+    let nav_settings_overlay = bounds_of(cx, "nav.settings");
+    assert_inside_horizontally(
+        nav_settings_overlay,
+        overlay_sidebar,
+        "when narrow terminal overlay is open, nav.settings lives inside the overlay nav strip rather than topbar",
+    );
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+
+    cx.simulate_resize(size(px(1280.0), px(720.0)));
+    redraw(cx);
+    if cx.update(|_window, app| view.read(app).workbench_left_mode_for_test())
+        != WorkbenchLeftMode::Expanded
+    {
+        go(cx, crate::app::actions::ToggleSidebar);
+        redraw(cx);
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Expanded
+    );
+    let tabs_before_ime =
+        cx.update(|_window, app| view.read(app).workspace().layout().tabs().len());
+    let selected_before_ime =
+        cx.update(|_window, app| view.read(app).workbench_quick_selected_for_test());
+    let search_field = cx.update(|_window, app| view.read(app).workbench_quick_search_for_test());
+    cx.update(|window, app| {
+        search_field.update(app, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "zh", None, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_quick_selected_for_test()),
+        selected_before_ime,
+        "Down during active IME composition must not move Quick Host Tree selection"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().layout().tabs().len()),
+        tabs_before_ime,
+        "Enter during active IME composition must not launch a host from Quick Host Tree"
+    );
+    cx.update(|window, app| {
+        search_field.update(app, |field, cx| {
+            field.unmark_text(window, cx);
+        });
+    });
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+
+    // 4. Narrow (<760px) Right Dock preserves `narrow_hidden` when switching tabs back to a tab
+    //    whose Files panel is open outside `right_dock.slots()`.
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    redraw(cx);
+    click(cx, "session.files");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    redraw(cx);
+    click(cx, "session.monitor");
+    redraw(cx);
+    // Right dock holds 2 slots (AI + Monitor), while `first` still has Files open per-tab.
+    cx.simulate_resize(size(px(700.0), px(540.0)));
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::NarrowFull
+    );
+    click(cx, "right_dock.back_to_terminal");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::Hidden,
+        "back_to_terminal hides the narrow dock"
+    );
+    // Switch away to `second` and back to `first`: `narrow_hidden` must stay true even though
+    // `first` hydrates `DockTool::Files` in `right_dock_layout()`.
+    show_remote_terminal(cx, &view, second);
+    redraw(cx);
+    show_remote_terminal(cx, &view, first);
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).right_dock_slots_for_test())
+            .contains(&DockTool::Files),
+        "first tab still reports Files in effective right dock tools"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::Hidden,
+        "hydrating per-tab Files in right_dock_layout preserves narrow_hidden=true across tab switches"
+    );
+}
+
+/// T8 R11 verification guard: confirms the explicit non-goals and security boundaries remain
+/// strictly enforced (zero ACP protocol/dependencies, zero multi-host monitor overview,
+/// read-only zero-install remote monitor, and default-Ask external MCP policy).
+#[test]
+fn t8_r11_exclusions_and_security_boundaries_verified() {
+    use shellune_core::tool_policy::{ExternalMcpDecision, ExternalMcpGrant, ToolPolicy};
+
+    // 1. No ACP protocol crates or dependencies anywhere in workspace Cargo.toml manifests.
+    let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut manifests = vec![manifest_root.join("Cargo.toml")];
+    if let Ok(entries) = std::fs::read_dir(manifest_root.join("crates")) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("Cargo.toml");
+            if candidate.is_file() {
+                manifests.push(candidate);
+            }
+        }
+    }
+    for manifest in manifests {
+        let text = std::fs::read_to_string(&manifest)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", manifest.display()));
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            !lower.contains("agent-client-protocol") && !lower.contains("acp-client"),
+            "R11 violation: ACP dependency found in {}",
+            manifest.display()
+        );
+    }
+
+    // 2. External MCP tools default strictly to Ask and high-risk calls always require approval.
+    assert_eq!(ExternalMcpGrant::default(), ExternalMcpGrant::Ask);
+    let policy = ToolPolicy::default();
+    assert_eq!(
+        policy.decide_external_mcp(None, None, false),
+        ExternalMcpDecision::Ask,
+        "R11: default external MCP grant must require explicit approval"
+    );
+    assert_eq!(
+        policy.decide_external_mcp(Some(ExternalMcpGrant::Always), None, true),
+        ExternalMcpDecision::Ask,
+        "R11: high-risk external MCP calls must still require explicit approval even under Always"
+    );
+
+    // 3. Single-session monitor tabs only (no multi-host cluster overview tab or destination).
+    let tab_ids: Vec<&'static str> = crate::app::monitor::MonitorTab::ALL
+        .iter()
+        .map(|tab| tab.id())
+        .collect();
+    assert_eq!(
+        tab_ids,
+        vec!["resources", "processes", "ports", "containers", "services"],
+        "R11: MonitorTab remains strictly single-session without multi-host overview"
+    );
+
+    // 4. Remote SSH monitor probe source never installs or writes files/daemons to remote hosts.
+    let ssh_monitor_src = std::fs::read_to_string(manifest_root.join("crates/ssh/src/monitor.rs"))
+        .expect("read crates/ssh/src/monitor.rs");
+    for forbidden in ["chmod +x", "nohup ", "systemctl enable", "crontab -"] {
+        assert!(
+            !ssh_monitor_src.contains(forbidden),
+            "R11 violation: remote monitor probe must never persist/install agents ({forbidden})"
+        );
+    }
+}

@@ -92,7 +92,7 @@ impl Category {
     }
 }
 
-/// One shot of a scenario: a palette, a window size, a text size and a language.
+/// One shot of a scenario: a palette, a window size, a density preset, a text size and a language.
 #[derive(Clone, Copy, Debug)]
 pub struct Variant {
     /// Palette to draw in. Never [`theme::ThemeChoice::System`]: a shot must not depend
@@ -102,6 +102,8 @@ pub struct Variant {
     pub width: f32,
     /// Logical client height in pixels.
     pub height: f32,
+    /// Interface density preset (`Auto` adapts to viewport size).
+    pub density: theme::UiDensity,
     /// Text size the shot is drawn at.
     pub zoom: Zoom,
     /// Language of the strings the shot renders.
@@ -115,6 +117,7 @@ impl Variant {
             theme: theme::ThemeChoice::Dark,
             width: crate::app::DEFAULT_WINDOW_SIZE.0,
             height: crate::app::DEFAULT_WINDOW_SIZE.1,
+            density: theme::UiDensity::Auto,
             zoom: Zoom::Regular,
             locale: Locale::English,
         }
@@ -147,13 +150,19 @@ impl Variant {
         }
     }
 
+    /// Interface density identifier (`auto`, `compact`, `regular`, `comfortable`).
+    #[must_use]
+    pub fn density_name(self) -> &'static str {
+        self.density.id()
+    }
+
     /// Text size in percent, as the manifest and the file name spell it.
     #[must_use]
     pub fn zoom_percent(self) -> u32 {
         (self.zoom.factor() * 100.0).round() as u32
     }
 
-    /// Base file name of the PNG: scenario, size, theme, and the two modifiers only
+    /// Base file name of the PNG: scenario, size, theme, and the modifiers only
     /// when they are not the default.
     #[must_use]
     pub fn file_stem(self, scenario: &str) -> String {
@@ -163,6 +172,9 @@ impl Variant {
             self.height as u32,
             self.theme_name()
         );
+        if self.density != theme::UiDensity::Auto {
+            stem.push_str(&format!("-d{}", self.density_name()));
+        }
         if self.zoom != Zoom::Regular {
             stem.push_str(&format!("-z{}", self.zoom_percent()));
         }
@@ -241,6 +253,23 @@ impl Scenario {
             // stays inside the window instead of overflowing it.
             "desktop-toolbar-narrow" => (720.0, 480.0),
             "files-split" => (1680.0, 940.0),
+            // Multi-density IDE workbench verification matrix (R1-R10):
+            // 1920x1080@100%, 1536x864 (1080p@125%), 2560x1440, and 720x480 narrow.
+            "workbench-home-1080p" | "workbench-terminal-1080p" => (1920.0, 1080.0),
+            "workbench-home-compact-1080p" => {
+                variant.density = theme::UiDensity::Compact;
+                (1920.0, 1080.0)
+            }
+            "workbench-home-1536" | "workbench-terminal-1536" | "workbench-settings-1536" => {
+                (1536.0, 864.0)
+            }
+            "workbench-home-2560" | "workbench-terminal-2560" | "workbench-settings-2560" => {
+                (2560.0, 1440.0)
+            }
+            "workbench-home-narrow" | "workbench-terminal-narrow" => {
+                variant.zoom = Zoom::Comfortable;
+                (720.0, 480.0)
+            }
             _ => crate::app::DEFAULT_WINDOW_SIZE,
         };
         variant
@@ -2911,6 +2940,41 @@ fn show_ai_side(
 ) -> Result<(), String> {
     show_terminal(view, window, cx)?;
     view.capture_ai_state(crate::app::ai::AiCaptureState::Conversation, window, cx)
+}
+
+/// Shows the terminal with Monitor + AI concurrent right dock and bottom drawer at 1080p (R1-R3).
+fn show_workbench_terminal_1080p(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_monitor_state(crate::app::monitor::MonitorTab::Resources, false, cx)?;
+    view.capture_ai_state(crate::app::ai::AiCaptureState::Conversation, window, cx)?;
+    view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Blocks, cx);
+    Ok(())
+}
+
+/// Shows the terminal with Quick Host Tree and Monitor side panel at 1536x864 (1080p@125%, R1-R2).
+fn show_workbench_terminal_1536(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_workbench_left_mode(crate::app::workbench::WorkbenchLeftMode::Expanded, cx);
+    view.capture_monitor_state(crate::app::monitor::MonitorTab::Resources, false, cx)
+}
+
+/// Shows the terminal with Quick Host Tree, concurrent Monitor + AI right dock, and bottom drawer at 2560x1440 (R1-R3).
+fn show_workbench_terminal_2560(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_workbench_terminal_1080p(view, window, cx)?;
+    view.capture_workbench_left_mode(crate::app::workbench::WorkbenchLeftMode::Expanded, cx);
+    Ok(())
 }
 
 /// Shows the terminal with the Monitor beside it on its Resources tab (ADR-3).
@@ -6887,11 +6951,167 @@ pub const SCENARIOS: &[Scenario] = &[
         install: show_catalog,
         ready: catalog_ready,
     },
+    // Multi-density IDE workbench verification matrix (R1-R10).
+    Scenario {
+        id: "workbench-home-1080p",
+        title: "工作台 · 首页（1920×1080 @ 100%）",
+        category: Category::Home,
+        fixture: "24 saved hosts in nested groups at 1920x1080 with Auto density and unified left sidebar",
+        evidence: "shows single-sidebar Home layout with zero double-sidebar stacking at 1080p; no host was dialled",
+        start: || page(Destination::Hosts),
+        prepare: seed_home,
+        install: no_state,
+        ready: home_hosts_ready,
+    },
+    Scenario {
+        id: "workbench-home-compact-1080p",
+        title: "工作台 · 首页紧凑密度（1920×1080 @ 100% 字号）",
+        category: Category::Home,
+        fixture: "24 saved hosts at 1920x1080 with explicit Compact UI density and 100% text scale",
+        evidence: "shows tightened chrome/rows with unchanged body text size (R1); no host was dialled",
+        start: || page(Destination::Hosts),
+        prepare: seed_home,
+        install: no_state,
+        ready: home_hosts_ready,
+    },
+    Scenario {
+        id: "workbench-home-1536",
+        title: "工作台 · 首页（1536×864 模拟 1080p@125%）",
+        category: Category::Home,
+        fixture: "24 saved hosts at 1536x864 logical resolution (1080p @ 125% scale) with Auto density",
+        evidence: "shows adaptive density Home layout with unified sidebar and host list inside 1536x864",
+        start: || page(Destination::Hosts),
+        prepare: seed_home,
+        install: no_state,
+        ready: home_hosts_ready,
+    },
+    Scenario {
+        id: "workbench-home-2560",
+        title: "工作台 · 首页（2560×1440 宽屏）",
+        category: Category::Home,
+        fixture: "24 saved hosts at 2560x1440 logical resolution with Auto density",
+        evidence: "shows wide-screen Home layout utilizing horizontal space cleanly without awkward gutters",
+        start: || page(Destination::Hosts),
+        prepare: seed_home,
+        install: no_state,
+        ready: home_hosts_ready,
+    },
+    Scenario {
+        id: "workbench-home-narrow",
+        title: "工作台 · 首页（720×480 窄窗大字号）",
+        category: Category::Home,
+        fixture: "24 saved hosts at 720x480 and 115% text; left sidebar auto-collapses to 48px icon rail",
+        evidence: "shows narrow Home auto-collapsed to Rail without clipping or overlapping host rows",
+        start: || page(Destination::Hosts),
+        prepare: seed_home,
+        install: no_state,
+        ready: |view, cx| {
+            home_hosts_ready(view, cx)?;
+            view.capture_workbench_ready(
+                Some(crate::app::workbench::WorkbenchLeftMode::Rail),
+                0,
+                false,
+            )
+        },
+    },
+    Scenario {
+        id: "workbench-terminal-1080p",
+        title: "工作台 · 终端多面板并存与底部抽屉（1920×1080）",
+        category: Category::Terminal,
+        fixture: "display-only terminal with concurrent Monitor + AI right dock (SideBySide) and Blocks bottom drawer at 1920x1080; polling frozen",
+        evidence: "shows concurrent multi-panel right dock, non-blocking bottom drawer, and unified bottom status bar at 1080p; no PTY or network ran",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_history,
+        install: show_workbench_terminal_1080p,
+        ready: |view, cx| {
+            terminal_ready(view, cx)?;
+            view.capture_workbench_ready(None, 2, true)
+        },
+    },
+    Scenario {
+        id: "workbench-terminal-1536",
+        title: "工作台 · 终端快速主机树与监控（1536×864）",
+        category: Category::Terminal,
+        fixture: "display-only terminal with Quick Host Tree expanded and Monitor docked beside it at 1536x864; polling frozen",
+        evidence: "shows terminal Quick Host Tree beside Monitor and unified bottom bar at 1080p@125% logical viewport",
+        start: || page(Destination::LocalShells),
+        prepare: seed_home,
+        install: show_workbench_terminal_1536,
+        ready: |view, cx| {
+            terminal_ready(view, cx)?;
+            view.capture_workbench_ready(
+                Some(crate::app::workbench::WorkbenchLeftMode::Expanded),
+                1,
+                false,
+            )
+        },
+    },
+    Scenario {
+        id: "workbench-terminal-2560",
+        title: "工作台 · 终端全开工作台（2560×1440）",
+        category: Category::Terminal,
+        fixture: "display-only terminal with Quick Host Tree, concurrent Monitor + AI right dock, and Blocks bottom drawer at 2560x1440; polling frozen",
+        evidence: "shows full IDE workbench layout at 2560x1440 with zero overlap or clipping; no PTY or network ran",
+        start: || page(Destination::LocalShells),
+        prepare: |root| {
+            seed_home(root)?;
+            seed_ai_history(root)
+        },
+        install: show_workbench_terminal_2560,
+        ready: |view, cx| {
+            terminal_ready(view, cx)?;
+            view.capture_workbench_ready(
+                Some(crate::app::workbench::WorkbenchLeftMode::Expanded),
+                2,
+                true,
+            )
+        },
+    },
+    Scenario {
+        id: "workbench-terminal-narrow",
+        title: "工作台 · 终端（720×480 窄窗大字号）",
+        category: Category::Terminal,
+        fixture: "display-only terminal at 720x480 and 115% text with left sidebar auto-hidden and folded unified bottom bar",
+        evidence: "shows usable terminal grid and non-clipping bottom bar at minimum narrow viewport; no PTY ran",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal,
+        ready: |view, cx| {
+            terminal_ready(view, cx)?;
+            view.capture_workbench_ready(
+                Some(crate::app::workbench::WorkbenchLeftMode::Hidden),
+                0,
+                false,
+            )
+        },
+    },
+    Scenario {
+        id: "workbench-settings-1536",
+        title: "工作台 · 设置外观与密度（1536×864）",
+        category: Category::Settings,
+        fixture: "default preferences on Settings Appearance at 1536x864 with unified left sidebar",
+        evidence: "shows unified Settings sidebar and independent Interface Density + Text Size controls at 1080p@125%",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: no_state,
+        ready: settings_ready,
+    },
+    Scenario {
+        id: "workbench-settings-2560",
+        title: "工作台 · 设置宽屏容器（2560×1440）",
+        category: Category::Settings,
+        fixture: "default preferences on Settings Appearance at 2560x1440 with expanded wide-screen canvas",
+        evidence: "shows Settings canvas expanding cleanly on 2560x1440 without wasted gutters",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: no_state,
+        ready: settings_ready,
+    },
 ];
 
-/// Applies a shot's palette, language, text size and motion, then the scenario's own
-/// state, in that order: a scenario that opens a tool has to open it with the language
-/// the shot is drawn in.
+/// Applies a shot's palette, language, adaptive density, text size and motion, then the
+/// scenario's own state, in that order: a scenario that opens a tool has to open it with
+/// the language the shot is drawn in.
 pub fn install(
     scenario: &Scenario,
     variant: Variant,
@@ -6901,6 +7121,7 @@ pub fn install(
 ) -> Result<(), String> {
     view.set_capture_theme(variant.theme, cx);
     view.set_capture_locale(variant.locale, cx);
+    view.set_capture_density(variant.density, cx);
     view.set_capture_zoom(variant.zoom, cx);
     view.set_capture_motion(Motion::Reduced, cx);
     (scenario.install)(view, window, cx)
@@ -7833,5 +8054,107 @@ mod ai_mcp_notes_registry_tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), total);
+    }
+
+    #[test]
+    fn multi_density_workbench_scenarios_cover_all_target_viewports() {
+        let expected = [
+            (
+                "workbench-home-1080p",
+                Category::Home,
+                (1920.0, 1080.0),
+                theme::UiDensity::Auto,
+                Zoom::Regular,
+            ),
+            (
+                "workbench-home-compact-1080p",
+                Category::Home,
+                (1920.0, 1080.0),
+                theme::UiDensity::Compact,
+                Zoom::Regular,
+            ),
+            (
+                "workbench-home-1536",
+                Category::Home,
+                (1536.0, 864.0),
+                theme::UiDensity::Auto,
+                Zoom::Regular,
+            ),
+            (
+                "workbench-home-2560",
+                Category::Home,
+                (2560.0, 1440.0),
+                theme::UiDensity::Auto,
+                Zoom::Regular,
+            ),
+            (
+                "workbench-home-narrow",
+                Category::Home,
+                (720.0, 480.0),
+                theme::UiDensity::Auto,
+                Zoom::Comfortable,
+            ),
+            (
+                "workbench-terminal-1080p",
+                Category::Terminal,
+                (1920.0, 1080.0),
+                theme::UiDensity::Auto,
+                Zoom::Regular,
+            ),
+            (
+                "workbench-terminal-1536",
+                Category::Terminal,
+                (1536.0, 864.0),
+                theme::UiDensity::Auto,
+                Zoom::Regular,
+            ),
+            (
+                "workbench-terminal-2560",
+                Category::Terminal,
+                (2560.0, 1440.0),
+                theme::UiDensity::Auto,
+                Zoom::Regular,
+            ),
+            (
+                "workbench-terminal-narrow",
+                Category::Terminal,
+                (720.0, 480.0),
+                theme::UiDensity::Auto,
+                Zoom::Comfortable,
+            ),
+            (
+                "workbench-settings-1536",
+                Category::Settings,
+                (1536.0, 864.0),
+                theme::UiDensity::Auto,
+                Zoom::Regular,
+            ),
+            (
+                "workbench-settings-2560",
+                Category::Settings,
+                (2560.0, 1440.0),
+                theme::UiDensity::Auto,
+                Zoom::Regular,
+            ),
+        ];
+        for (id, category, dims, density, zoom) in expected {
+            let scenario = SCENARIOS
+                .iter()
+                .find(|scenario| scenario.id == id)
+                .unwrap_or_else(|| panic!("missing multi-density scenario {id}"));
+            assert_eq!(scenario.category, category, "{id}");
+            for base in [Variant::dark(), Variant::light()] {
+                for locale in [Locale::English, Locale::Chinese] {
+                    let mut variant = scenario.variant(base);
+                    variant.locale = locale;
+                    assert_eq!((variant.width, variant.height), dims, "{id}");
+                    assert_eq!(variant.density, density, "{id}");
+                    assert_eq!(variant.zoom, zoom, "{id}");
+                    assert!(!variant.file_stem(id).is_empty(), "{id}");
+                }
+            }
+            assert!(!scenario.fixture.is_empty(), "{id}");
+            assert!(!scenario.evidence.is_empty(), "{id}");
+        }
     }
 }

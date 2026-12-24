@@ -3,8 +3,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, DispatchPhase, Div, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, Window, div, px,
+    AnyElement, Context, DispatchPhase, Div, EntityInputHandler as _, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, Window, div, px,
 };
 use shellune_core::{HostId, SessionId, SplitAxis};
 
@@ -153,6 +153,18 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.workbench_left.set_mode(mode);
+        if mode == WorkbenchLeftMode::Expanded
+            && !self.focus_mode
+            && self.desktop_fullscreen.is_none()
+            && !self.is_fullscreen_tool_destination()
+            && WorkbenchLeftState::is_narrow(self.viewport_width, self.metrics())
+        {
+            self.workbench_left.overlay_open = true;
+            if self.shows_terminal(self.workspace.destination()) {
+                self.focus_quick_hosts_pending = true;
+                self.workbench_quick_selected = 0;
+            }
+        }
         self.sync_left_sidebar_prefs();
         self.persist_preferences();
         cx.notify();
@@ -183,6 +195,22 @@ impl ShelluneView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.workbench_left_overlay_drawn() {
+            // While the narrow floating overlay drawer is open over Home/Settings,
+            // keep the inline rail width reserved as a passive spacer so the underlying
+            // page does not shift and no duplicate `nav.*`/`home.local` selectors or
+            // `sidebar_place_focus` handles are mounted underneath.
+            let width = self.workbench_left_inline_width();
+            return (width > px(0.0)).then(|| {
+                div()
+                    .flex_none()
+                    .w(width)
+                    .h_full()
+                    .bg(theme::swatch(palette::CHROME))
+                    .debug_selector(|| "workbench.sidebar.overlay_spacer".to_owned())
+                    .into_any_element()
+            });
+        }
         let mode = self.workbench_left_effective_mode();
         let on_home = self.home_is_shown();
         match mode {
@@ -824,6 +852,13 @@ impl ShelluneView {
             .min_h_0()
             .debug_selector(|| "workbench.quick_hosts".to_owned())
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if this
+                    .workbench_quick_search
+                    .update(cx, |field, cx| field.marked_text_range(window, cx))
+                    .is_some()
+                {
+                    return;
+                }
                 let key = event.keystroke.key.as_str();
                 let modifiers = &event.keystroke.modifiers;
                 let mac = crate::app::nav::Platform::current() == crate::app::nav::Platform::MacOs;
@@ -1086,6 +1121,7 @@ impl ShelluneView {
                 effective_dock.open(*tool);
             }
         }
+        effective_dock.narrow_hidden = self.right_dock.narrow_hidden;
         effective_dock.layout_for(
             available_w,
             self.metrics(),

@@ -750,7 +750,7 @@ impl ShelluneView {
                 },
             )
             .child(self.palette_control(cx))
-            .when(!sidebar_hosts_nav, |row| {
+            .when(!sidebar_shows_nav, |row| {
                 row.child(self.settings_button(cx))
             });
 

@@ -534,3 +534,105 @@ fn the_redesign_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppCo
         }
     }
 }
+
+/// T8 multi-density workbench capture scenarios reach their real view states across
+/// `1920x1080`, `1536x864`, `2560x1440`, and `720x480` in both EN/Dark and ZH/Light
+/// variants without clipping or viewport overflow.
+#[cfg(feature = "ui-capture")]
+#[gpui::test]
+fn t8_multi_density_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppContext) {
+    let cases = [
+        (
+            "workbench-home-1080p",
+            crate::app::capture::scenarios::Variant::dark(),
+            Locale::English,
+        ),
+        (
+            "workbench-home-compact-1080p",
+            crate::app::capture::scenarios::Variant::light(),
+            Locale::Chinese,
+        ),
+        (
+            "workbench-home-1536",
+            crate::app::capture::scenarios::Variant::dark(),
+            Locale::Chinese,
+        ),
+        (
+            "workbench-home-2560",
+            crate::app::capture::scenarios::Variant::light(),
+            Locale::English,
+        ),
+        (
+            "workbench-home-narrow",
+            crate::app::capture::scenarios::Variant::dark(),
+            Locale::Chinese,
+        ),
+        (
+            "workbench-terminal-1080p",
+            crate::app::capture::scenarios::Variant::dark(),
+            Locale::English,
+        ),
+        (
+            "workbench-terminal-1536",
+            crate::app::capture::scenarios::Variant::light(),
+            Locale::Chinese,
+        ),
+        (
+            "workbench-terminal-2560",
+            crate::app::capture::scenarios::Variant::dark(),
+            Locale::English,
+        ),
+        (
+            "workbench-terminal-narrow",
+            crate::app::capture::scenarios::Variant::light(),
+            Locale::Chinese,
+        ),
+        (
+            "workbench-settings-1536",
+            crate::app::capture::scenarios::Variant::dark(),
+            Locale::English,
+        ),
+        (
+            "workbench-settings-2560",
+            crate::app::capture::scenarios::Variant::light(),
+            Locale::Chinese,
+        ),
+    ];
+
+    for (id, base, locale) in cases {
+        let scenario = crate::app::capture::scenarios::SCENARIOS
+            .iter()
+            .find(|scenario| scenario.id == id)
+            .unwrap_or_else(|| panic!("missing capture scenario {id}"));
+        let dir = TempDir::new(&format!("capture-t8-{id}"));
+        (scenario.prepare)(&dir.path()).unwrap_or_else(|error| panic!("{id}: {error}"));
+        let destination = (scenario.start)().destination();
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, vcx) = sync_window(cx, &dir, &secrets, destination);
+        let mut variant = scenario.variant(base);
+        variant.locale = locale;
+        vcx.simulate_resize(size(px(variant.width), px(variant.height)));
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            view.update(app, |view, cx| {
+                crate::app::capture::scenarios::install(scenario, variant, view, window, cx)
+                    .unwrap_or_else(|error| panic!("{id}: {error}"));
+            });
+        });
+        for _ in 0..3 {
+            vcx.update(|window, _app| window.refresh());
+            vcx.run_until_parked();
+        }
+        vcx.update(|_window, app| {
+            (scenario.ready)(view.read(app), app).unwrap_or_else(|error| panic!("{id}: {error}"));
+        });
+        let viewport = vcx.update(|window, _app| window.viewport_size());
+        assert_within_width(bounds_of(vcx, "topbar"), viewport, id);
+        if id.starts_with("workbench-terminal-") {
+            assert_within_width(bounds_of(vcx, "terminal.bar"), viewport, id);
+        } else if id.starts_with("workbench-settings-") {
+            assert_within_width(bounds_of(vcx, "settings.row.ui-density"), viewport, id);
+            assert_within_width(bounds_of(vcx, "settings.row.text-size"), viewport, id);
+        }
+    }
+}

@@ -6733,6 +6733,7 @@ impl ShelluneView {
         {
             return;
         }
+        self.workbench_left.close_overlay();
         self.security_reset_reveal();
         self.terminal_font_picker.close();
         let changed = category != self.settings_nav.category;
@@ -6774,6 +6775,7 @@ impl ShelluneView {
         index: usize,
         cx: &mut Context<Self>,
     ) {
+        self.workbench_left.close_overlay();
         self.security_reset_reveal();
         self.terminal_font_picker.close();
         let changed = category != self.settings_nav.category;

@@ -2600,6 +2600,67 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Chooses the adaptive UI density preset the capture draws (R1).
+    #[cfg(feature = "ui-capture")]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn set_capture_density(&mut self, density: theme::UiDensity, cx: &mut Context<Self>) {
+        self.workspace.set_ui_density(density);
+        cx.notify();
+    }
+
+    /// Opens the collapsible bottom drawer on `tab` for capture shots (R3).
+    #[cfg(feature = "ui-capture")]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn capture_open_bottom_drawer(
+        &mut self,
+        tab: crate::app::workbench::BottomDrawerTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.bottom_drawer.open_tab(tab);
+        cx.notify();
+    }
+
+    /// Sets the unified left workbench sidebar mode for capture shots (R2).
+    #[cfg(feature = "ui-capture")]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn capture_workbench_left_mode(
+        &mut self,
+        mode: crate::app::workbench::WorkbenchLeftMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench_left.set_mode(mode);
+        cx.notify();
+    }
+
+    /// Confirms that the workbench sidebar, right dock, and bottom drawer match a capture shot.
+    #[cfg(feature = "ui-capture")]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn capture_workbench_ready(
+        &self,
+        expected_left: Option<crate::app::workbench::WorkbenchLeftMode>,
+        min_dock_tools: usize,
+        expect_drawer: bool,
+    ) -> Result<(), String> {
+        if let Some(expected) = expected_left {
+            let actual = self.workbench_left_effective_mode();
+            if actual != expected {
+                return Err(format!(
+                    "expected left sidebar mode {expected:?}, got {actual:?}"
+                ));
+            }
+        }
+        let open_tools = self.effective_right_dock_tools().len();
+        if open_tools < min_dock_tools {
+            return Err(format!(
+                "expected at least {min_dock_tools} right-dock tool(s), got {open_tools}"
+            ));
+        }
+        if expect_drawer && !self.bottom_drawer_drawn() {
+            return Err("the bottom drawer is not drawn".to_owned());
+        }
+        Ok(())
+    }
+
     /// Stops short motion for the capture, so no frame is caught mid-animation.
     #[cfg(feature = "ui-capture")]
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -26078,6 +26139,12 @@ impl ShelluneView {
         self.workbench_left_effective_mode()
     }
 
+    /// Whether the narrow-window floating left sidebar overlay is drawn, for tests (R2).
+    #[cfg(test)]
+    pub fn workbench_left_overlay_drawn_for_test(&self) -> bool {
+        self.workbench_left_overlay_drawn()
+    }
+
     /// Currently open tools in the concurrent right dock, for tests (R3).
     #[cfg(test)]
     pub fn right_dock_slots_for_test(&self) -> Vec<crate::app::workbench::DockTool> {
@@ -26106,6 +26173,20 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn bottom_drawer_height_for_test(&self) -> f32 {
         self.bottom_drawer.height
+    }
+
+    /// Search text field of the Terminal Quick Host Tree, for IME & keyboard tests (R2).
+    #[cfg(test)]
+    pub fn workbench_quick_search_for_test(
+        &self,
+    ) -> gpui::Entity<crate::app::text_field::TextField> {
+        self.workbench_quick_search.clone()
+    }
+
+    /// Currently highlighted row index in the Terminal Quick Host Tree, for tests (R2).
+    #[cfg(test)]
+    pub fn workbench_quick_selected_for_test(&self) -> usize {
+        self.workbench_quick_selected
     }
 
     /// Whether this window has room to dock the files beside the terminal at all.
