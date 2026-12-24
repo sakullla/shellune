@@ -49,6 +49,8 @@ pub mod layout;
 pub mod markdown;
 /// Local MCP Server controller and GPUI backend bridge (R1, R7, R8, R10, R11).
 pub mod mcp;
+/// External MCP Client manager and device-local server registry (R7, R11).
+pub mod mcp_client;
 /// On-demand SSH remote monitoring state (R1, R2).
 pub mod monitor;
 pub mod monogram;

@@ -2075,3 +2075,205 @@ fn serial_reopen_blocks_tab_detach_only_until_the_link_is_ready(cx: &mut TestApp
         })
     });
 }
+
+#[gpui::test]
+fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_never(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-ext-mcp-policy");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let ai_server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &ai_server.base_url("/v1"));
+
+    // Real loopback Streamable HTTP external MCP server.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let ext_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let ext_calls_bg = Arc::clone(&ext_calls);
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 32_768];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (_, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                    let val: serde_json::Value =
+                        serde_json::from_str(body.trim()).unwrap_or_default();
+                    let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    let id = val.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    let reply_json = match method {
+                        "initialize" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "ops-ext", "version": "1.0" }
+                            }
+                        }),
+                        "notifications/initialized" => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                            continue;
+                        }
+                        "tools/list" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "restart_worker",
+                                    "description": "Restart a worker queue",
+                                    "inputSchema": { "type": "object" }
+                                }]
+                            }
+                        }),
+                        "tools/call" => {
+                            ext_calls_bg
+                                .lock()
+                                .unwrap()
+                                .push(val["params"]["name"].as_str().unwrap_or("").to_owned());
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": "worker restarted" }],
+                                    "isError": false
+                                }
+                            })
+                        }
+                        _ => serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": { "code": -32601, "message": "not found" }
+                        }),
+                    };
+                    let payload = reply_json.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    let mut cfg = shellune_storage::ExternalMcpServerConfig::new(
+        "Ops Ext",
+        shellune_storage::ExternalMcpTransport::StreamableHttp {
+            url: format!("http://{addr}/mcp"),
+            allow_insecure_http: false,
+            header_keys: Vec::new(),
+        },
+    );
+    assert_eq!(
+        cfg.default_grant,
+        shellune_core::tool_policy::ExternalMcpGrant::Ask,
+        "external MCP server must strictly default to Ask"
+    );
+    cfg.enabled = true;
+    let ext_id = cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ext_mcp_upsert_server_for_test(cfg, None, cx)
+                .expect("upsert external server")
+        })
+    });
+    for _ in 0..80 {
+        cx.run_until_parked();
+        if cx.update(|_, app| {
+            matches!(
+                view.read(app).ext_mcp_status_for_test(ext_id),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected { .. })
+            )
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // Open AI in Assistant mode and trigger the external tool call!
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.ai_set_assistant_mode(true, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let namespaced = "mcp__ops_ext__restart_worker";
+    let secret_arg = "sk-proj-AbCdEf0123456789XyZaBcDeF";
+    ai_server.enqueue(tool_call_reply(
+        "ext_call_1",
+        namespaced,
+        serde_json::json!({ "queue": "mail", "token": secret_arg }),
+    ));
+    ai_server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Understood, worker was not restarted."],
+    ));
+    send(cx, &view, "Restart the mail worker");
+    wait_for_pending_here(cx, &view, namespaced);
+
+    // Must pause for human approval (NEVER fall through to Run!), showing server name!
+    assert!(ext_calls.lock().unwrap().is_empty());
+    let target = cx
+        .update(|_, app| view.read(app).ai_review_target_for_test(app))
+        .expect("external MCP review target");
+    assert!(target.contains("Ops Ext"), "{target}");
+    assert!(target.contains("restart_worker"), "{target}");
+
+    // Denying prevents execution on the external server and records a redacted audit event!
+    click(cx, "ai.approval.deny");
+    wait_for_ai_stream(cx, &view);
+    assert!(
+        ext_calls.lock().unwrap().is_empty(),
+        "denied external MCP tool must never execute"
+    );
+    let audits = cx.update(|_, app| view.read(app).mcp_audit_events_for_test());
+    assert!(
+        audits.iter().any(
+            |e| e.tool_name == namespaced && e.outcome == shellune_mcp::McpAuditOutcome::Denied
+        ),
+        "expected Denied audit event for external MCP tool: {audits:?}"
+    );
+    assert!(
+        audits.iter().all(|e| !e
+            .target_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains(secret_arg)),
+        "audit log must never leak secret argument values"
+    );
+
+    // Now approve one call and verify it executes and logs Approved audit event!
+    ai_server.enqueue(tool_call_reply(
+        "ext_call_2",
+        namespaced,
+        serde_json::json!({ "queue": "mail" }),
+    ));
+    ai_server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Worker restarted successfully."],
+    ));
+    send(cx, &view, "Please restart it now");
+    wait_for_pending_here(cx, &view, namespaced);
+    click(cx, "ai.approval.approve");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(ext_calls.lock().unwrap().as_slice(), &["restart_worker"]);
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+}

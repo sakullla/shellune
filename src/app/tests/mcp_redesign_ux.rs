@@ -690,3 +690,416 @@ fn a_cancelled_clients_reason_is_not_sent_to_the_next_client(cx: &mut TestAppCon
     };
     assert!(!reason.unwrap_or_default().contains("private"));
 }
+
+/// Minimal real loopback Streamable HTTP external MCP server for R7 integration tests.
+struct LoopbackExternalMcpServer {
+    url: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl LoopbackExternalMcpServer {
+    fn start(expected_auth: String) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_bg = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 32_768];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (head, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                        let auth_ok = head.lines().any(|line| {
+                            line.to_ascii_lowercase().starts_with("authorization:")
+                                && line.contains(&expected_auth)
+                        });
+                        if !auth_ok {
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized";
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        let val: serde_json::Value =
+                            serde_json::from_str(body.trim()).unwrap_or_default();
+                        let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                        let id = val.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                        let reply_json = match method {
+                            "initialize" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "ext-http-test", "version": "1.0.0" }
+                                }
+                            }),
+                            "notifications/initialized" => {
+                                let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+                                let _ = stream.write_all(resp.as_bytes());
+                                continue;
+                            }
+                            "tools/list" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "query_incidents",
+                                        "description": "Query open production incidents",
+                                        "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }
+                                    }]
+                                }
+                            }),
+                            "tools/call" => {
+                                let name = val["params"]["name"].as_str().unwrap_or("").to_owned();
+                                calls_bg.lock().unwrap().push(name);
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": "INC-42 open" }],
+                                        "isError": false
+                                    }
+                                })
+                            }
+                            _ => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "method not found" }
+                            }),
+                        };
+                        let payload = reply_json.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: ext-sess-1\r\nContent-Length: {}\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url: format!("http://{addr}/mcp"),
+            stop,
+            calls,
+        }
+    }
+}
+
+impl Drop for LoopbackExternalMcpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[gpui::test]
+fn t7_monitor_read_only_mcp_tools_and_external_mcp_client_settings_and_isolation(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-monitor-and-ext-mcp");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let (view, cx) = running_mcp_settings(cx, &dir);
+    let session = live_remote(cx, &view);
+
+    // Seed monitor state with metrics, a process containing a secret token, and listening ports.
+    let proc_secret = "sk-proj-AbCdEf0123456789XyZaBcDeF";
+    cx.update(|_, app| {
+        view.update(app, |v, _cx| {
+            let st = v.monitor_state_mut_for_test(session);
+            st.apply_resource_snapshot(shellune_core::monitor::ResourceSnapshot {
+                captured_at_ms: 1_700_000_000_000,
+                host: shellune_core::monitor::HostSystemInfo {
+                    hostname: Some("prod-web-01".to_owned()),
+                    os_name: Some("Ubuntu 24.04".to_owned()),
+                    kernel: Some("Linux 6.8".to_owned()),
+                    arch: Some("x86_64".to_owned()),
+                    uptime_secs: Some(86_400),
+                    load_avg: Some([0.42, 0.35, 0.28]),
+                    cpu_cores: Some(4),
+                },
+                cpu_percent: Some(27.5),
+                cpu_breakdown: None,
+                memory: Some(shellune_core::monitor::MemoryUsage {
+                    total_bytes: 8_000_000_000,
+                    used_bytes: 3_200_000_000,
+                    available_bytes: 4_800_000_000,
+                    cached_bytes: None,
+                    usage_percent: 40.0,
+                }),
+                swap: None,
+                disks: Vec::new(),
+                net: Vec::new(),
+            });
+            st.apply_processes(vec![shellune_core::monitor::ProcessEntry {
+                pid: 901,
+                ppid: Some(1),
+                user: "root".to_owned(),
+                state: "S".to_owned(),
+                cpu_percent: Some(14.2),
+                mem_percent: Some(5.1),
+                rss_kib: Some(65_536),
+                elapsed: Some("00:30:00".to_owned()),
+                command: "api".to_owned(),
+                command_line: format!("api --token={proc_secret}"),
+            }]);
+            st.apply_ports(shellune_core::monitor::MonitorModuleStatus::available(
+                vec![shellune_core::monitor::NetworkPortEntry {
+                    protocol: shellune_core::monitor::SocketProtocol::Tcp,
+                    local_address: "0.0.0.0".to_owned(),
+                    local_port: 443,
+                    peer_address: None,
+                    peer_port: None,
+                    state: "LISTEN".to_owned(),
+                    pid: Some(901),
+                    process_name: Some("nginx".to_owned()),
+                }],
+            ));
+            st.apply_services(shellune_core::monitor::MonitorModuleStatus::unavailable(
+                "systemctl not found",
+            ));
+            st.apply_containers(shellune_core::monitor::ContainerOverview {
+                engine: shellune_core::monitor::ContainerEngine::Docker,
+                privilege: shellune_core::monitor::ContainerPrivilege::CurrentUser,
+                containers: vec![shellune_core::monitor::ContainerInfo {
+                    id: "c1234567890ab".to_owned(),
+                    name: "web-nginx".to_owned(),
+                    image: "nginx:alpine".to_owned(),
+                    state: "running".to_owned(),
+                    status: "Up 2 hours".to_owned(),
+                    ports: "0.0.0.0:443->443/tcp".to_owned(),
+                    created: "2 hours ago".to_owned(),
+                }],
+                images: Vec::new(),
+                networks: Vec::new(),
+                volumes: Vec::new(),
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Call all 3 read-only monitor tools via live loopback Shellune MCP Server (`GpuiMcpBackend`)!
+    let (port, token) = cx.update(|_, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().expect("port"),
+            v.mcp_token_for_test().expect("token"),
+        )
+    });
+    let mcp_sid = mcp_initialize_session(cx, port, &token);
+
+    let rx_metrics = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(mcp_sid.clone()),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "read_monitor_metrics", "arguments": { "session_id": session.to_string() } }
+        })
+        .to_string(),
+    );
+    let metrics_reply = pump_until_mcp_reply(cx, &rx_metrics).expect("metrics reply");
+    assert!(
+        metrics_reply.body.contains("prod-web-01"),
+        "{}",
+        metrics_reply.body
+    );
+    assert!(
+        metrics_reply.body.contains("27.5"),
+        "{}",
+        metrics_reply.body
+    );
+
+    let rx_procs = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(mcp_sid.clone()),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "list_monitor_processes", "arguments": { "session_id": session.to_string() } }
+        })
+        .to_string(),
+    );
+    let procs_reply = pump_until_mcp_reply(cx, &rx_procs).expect("procs reply");
+    assert!(procs_reply.body.contains("901"), "{}", procs_reply.body);
+    assert!(
+        !procs_reply.body.contains(proc_secret),
+        "process secret must be redacted in list_monitor_processes: {}",
+        procs_reply.body
+    );
+
+    let rx_runtime = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(mcp_sid),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": { "name": "list_monitor_runtime", "arguments": { "session_id": session.to_string() } }
+        })
+        .to_string(),
+    );
+    let runtime_reply = pump_until_mcp_reply(cx, &rx_runtime).expect("runtime reply");
+    assert!(
+        runtime_reply.body.contains("web-nginx"),
+        "{}",
+        runtime_reply.body
+    );
+    assert!(runtime_reply.body.contains("443"), "{}", runtime_reply.body);
+    assert!(
+        runtime_reply.body.contains("systemctl not found"),
+        "{}",
+        runtime_reply.body
+    );
+
+    // 2. Switch to the External MCP Servers settings tab and connect a real loopback
+    //    Streamable HTTP server with Vault v5 auth secret!
+    click(cx, "nav.settings");
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.mcp.tab.clients");
+    redraw(cx);
+    assert!(cx.debug_bounds("settings.ext_mcp.add").is_some());
+    assert!(cx.debug_bounds("settings.ext_mcp.empty").is_some());
+
+    let auth_token = "Bearer ext-vault-secret-99887766";
+    let ext_server = LoopbackExternalMcpServer::start(auth_token.to_owned());
+
+    let mut http_cfg = shellune_storage::ExternalMcpServerConfig::new(
+        "Ops HTTP",
+        shellune_storage::ExternalMcpTransport::StreamableHttp {
+            url: ext_server.url.clone(),
+            allow_insecure_http: false,
+            header_keys: vec!["Authorization".to_owned()],
+        },
+    );
+    http_cfg.enabled = true;
+    let mut secret_rec = shellune_storage::VaultMcpClientSecretRecord::default();
+    secret_rec.set_header(
+        "Authorization",
+        shellune_core::SecretString::new(auth_token),
+    );
+
+    let http_id = cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ext_mcp_upsert_server_for_test(http_cfg, Some(secret_rec), cx)
+                .expect("upsert http external server")
+        })
+    });
+
+    // Wait for Vault save + loopback HTTP handshake + tools/list discovery.
+    let mut connected = false;
+    for _ in 0..80 {
+        cx.run_until_parked();
+        if cx.update(|_, app| {
+            matches!(
+                view.read(app).ext_mcp_status_for_test(http_id),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected { .. })
+            )
+        }) {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        connected,
+        "Streamable HTTP external MCP server must connect using Vault v5 secret"
+    );
+
+    // Verify mcp_clients.json on disk contains key name ONLY and ZERO plaintext secret!
+    let clients_json =
+        std::fs::read_to_string(dir.path().join(shellune_storage::MCP_CLIENTS_FILE_NAME))
+            .expect("read mcp_clients.json");
+    assert!(clients_json.contains("Authorization"));
+    assert!(
+        !clients_json.contains("ext-vault-secret-99887766"),
+        "secret value must NEVER appear in mcp_clients.json"
+    );
+
+    // Verify Assistant mode exposes `mcp__ops_http__query_incidents` and Pure Chat exposes ZERO tools!
+    let tool_names = cx.update(|_, app| view.read(app).ext_mcp_active_tool_names_for_test());
+    assert_eq!(tool_names, vec!["mcp__ops_http__query_incidents"]);
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert!(v.ai_tool_specs_for_mode(false).is_empty());
+        assert!(
+            v.ai_tool_specs_for_mode(true)
+                .iter()
+                .any(|t| t.name == "mcp__ops_http__query_incidents")
+        );
+    });
+
+    // Disabling the server removes its tools from Assistant mode immediately!
+    click(cx, "settings.ext_mcp.server.0.enabled");
+    redraw(cx);
+    assert!(
+        cx.update(|_, app| view
+            .read(app)
+            .ext_mcp_active_tool_names_for_test()
+            .is_empty()),
+        "disabling external MCP server must hide its tools from Assistant mode"
+    );
+
+    // 3. Bad stdio command isolates failure cleanly to Error state with Reconnect button.
+    let mut bad_stdio = shellune_storage::ExternalMcpServerConfig::new(
+        "Broken Stdio",
+        shellune_storage::ExternalMcpTransport::Stdio {
+            command: "__shellune_nonexistent_mcp_binary_xyz__".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env_keys: Vec::new(),
+        },
+    );
+    bad_stdio.enabled = true;
+    let bad_id = cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ext_mcp_upsert_server_for_test(bad_stdio, None, cx)
+                .expect("upsert bad stdio")
+        })
+    });
+    let mut errored = false;
+    for _ in 0..80 {
+        cx.run_until_parked();
+        if cx.update(|_, app| {
+            matches!(
+                view.read(app).ext_mcp_status_for_test(bad_id),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Error { .. })
+            )
+        }) {
+            errored = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        errored,
+        "broken stdio server must transition to isolated Error state"
+    );
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.server.1.reconnect")
+            .is_some(),
+        "errored external MCP server must offer Reconnect action"
+    );
+    assert!(
+        cx.update(|_, app| view.read(app).mcp_running()),
+        "broken external MCP client must NOT affect Shellune's own MCP server or app"
+    );
+    assert!(ext_server.calls.lock().unwrap().is_empty());
+}

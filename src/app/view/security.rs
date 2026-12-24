@@ -27,8 +27,8 @@ use gpui::{
     Window, div, px,
 };
 use shellune_core::{
-    AiProviderId, ConnectionRecord, CredentialId, CredentialMeta, HostConfig, HostId, KeyId,
-    ManagedKeyMeta, SecretString, VaultRecordVersion,
+    AiProviderId, ConnectionRecord, CredentialId, CredentialMeta, ExternalMcpServerId, HostConfig,
+    HostId, KeyId, ManagedKeyMeta, SecretString, VaultRecordVersion,
 };
 use shellune_ssh::{keys as keys_api, ssh_randomart_from_fingerprint};
 #[cfg(target_os = "macos")]
@@ -37,8 +37,9 @@ use shellune_storage::{
     AiSecretState, AppSecret, BiometricAuthenticator, BiometricCapability, BiometricError,
     HostReference, HostSecretState, KdfParams, LocalMasterStore, LocalOnlyFallback, LockPolicy,
     PassphrasePurpose, SecretStore, SecuritySettings, SecurityStore, SystemAuthenticator,
-    TrustEntry, UnsealSource, VaultContent, VaultCredentialRecord, VaultKeyRecord, VaultStore,
-    VaultStoreError, VerificationPrompt, default_local_master_kdf, format_openssh_known_hosts,
+    TrustEntry, UnsealSource, VaultContent, VaultCredentialRecord, VaultKeyRecord,
+    VaultMcpClientSecretRecord, VaultStore, VaultStoreError, VerificationPrompt,
+    default_local_master_kdf, format_openssh_known_hosts,
 };
 
 use super::ShelluneView;
@@ -297,6 +298,12 @@ pub(crate) struct SecurityPage {
     ai_form_save: Option<AiProviderFormSave>,
     /// The AI API key vault job running now, when the running job is one.
     ai_job: Option<AiSecretsJob>,
+    /// External MCP client env/header secrets waiting to be sealed into the vault (R7, v5).
+    pending_mcp_client_secrets: BTreeMap<ExternalMcpServerId, PendingMcpClientSecret>,
+    /// The External MCP client form whose save waits for its secrets to reach the vault (R7).
+    mcp_client_form_save: Option<McpClientFormSave>,
+    /// The External MCP client secret vault job running now, when the running job is one.
+    mcp_client_job: Option<McpClientSecretsJob>,
     /// The host form whose save waits for its password to be in the vault
     /// (R1): its record is written only once the vault holds the password.
     host_form_save: Option<HostFormSave>,
@@ -364,6 +371,31 @@ struct AiSecretsJob {
     changes: BTreeMap<AiProviderId, PendingAiSecret>,
     /// Pending `ai_providers.json` commit waiting on this Vault write, if any.
     form: Option<AiProviderFormSave>,
+}
+
+/// One pending external MCP client secret change waiting for the next vault job (R7).
+#[derive(Clone)]
+enum PendingMcpClientSecret {
+    /// Save or replace the server's encrypted env/header secrets in `vault.json` v5.
+    Set(VaultMcpClientSecretRecord),
+    /// Remove the server's stored secrets from the vault.
+    Remove,
+}
+
+/// An External MCP server form save waiting for its encrypted secrets to seal into Vault v5 (R7).
+pub(crate) struct McpClientFormSave {
+    /// Server identifier whose env/header secrets are being set or removed.
+    pub(crate) id: ExternalMcpServerId,
+    /// Pre-validated next `ExternalMcpClientBook` to commit once the Vault write succeeds.
+    pub(crate) next_book: shellune_storage::ExternalMcpClientBook,
+    /// Whether the server should connect automatically after saving.
+    pub(crate) should_connect: bool,
+}
+
+/// What one in-flight external MCP client secret vault job carries.
+struct McpClientSecretsJob {
+    changes: BTreeMap<ExternalMcpServerId, PendingMcpClientSecret>,
+    form: Option<McpClientFormSave>,
 }
 
 /// The change a host or connection form saves.
@@ -496,6 +528,8 @@ pub(crate) enum SecurityPending {
     HostSecrets,
     /// Write pending AI provider API key changes once the vault unlocks (R5).
     AiSecrets,
+    /// Write or read external MCP client env/header secrets once the vault unlocks (R7).
+    McpClientSecrets,
     /// Start the confirmed batch run whose hosts remember their passwords (R2).
     Batch,
     BatchQuick(Box<shellune_core::BatchTask>),
@@ -514,6 +548,7 @@ impl PartialEq for SecurityPending {
             | (Self::DisableBiometric, Self::DisableBiometric)
             | (Self::HostSecrets, Self::HostSecrets)
             | (Self::AiSecrets, Self::AiSecrets)
+            | (Self::McpClientSecrets, Self::McpClientSecrets)
             | (Self::Batch, Self::Batch) => true,
             (Self::BatchQuick(a), Self::BatchQuick(b)) => a == b,
             (Self::Reveal(a), Self::Reveal(b)) | (Self::Copy(a), Self::Copy(b)) => a == b,
@@ -1086,6 +1121,9 @@ impl SecurityPage {
             pending_ai_secrets: BTreeMap::new(),
             ai_form_save: None,
             ai_job: None,
+            pending_mcp_client_secrets: BTreeMap::new(),
+            mcp_client_form_save: None,
+            mcp_client_job: None,
             host_form_save: None,
             host_job: None,
             legacy_forget: BTreeSet::new(),
@@ -1244,6 +1282,8 @@ pub(crate) enum SecurityReport {
     HostSecretsSaved,
     /// AI provider API key changes were sealed into the vault (R5).
     AiSecretsSaved,
+    /// External MCP client env/header secrets were sealed into the vault (R7, v5).
+    McpClientSecretsSaved,
 }
 
 /// How one edit wants the vault written.
@@ -5826,6 +5866,11 @@ impl ShelluneView {
             self.security_job_idle(cx);
             return;
         }
+        if let Some(job) = self.security.mcp_client_job.take() {
+            self.mcp_client_secrets_finished(job, result, cx);
+            self.security_job_idle(cx);
+            return;
+        }
         let strings = self.security_strings();
         match result {
             SecurityResult::Applied {
@@ -6345,10 +6390,12 @@ impl ShelluneView {
                 self.security.open_problem = Some(reason);
             }
         }
-        // Host passwords, AI keys, and local host-trust entries queued while
-        // the vault was closed/locked are flushed now that it is open (R3).
+        // Host passwords, AI keys, external MCP client secrets, and local host-trust entries
+        // queued while the vault was closed/locked are flushed now that it is open (R3, R7).
         self.host_secrets_flush(cx);
         self.ai_secrets_flush(cx);
+        self.mcp_client_secrets_flush(cx);
+        self.ext_mcp_on_vault_unlocked(cx);
         self.security_reconcile_trust(cx);
         cx.notify();
     }
@@ -6524,6 +6571,9 @@ impl ShelluneView {
                 }
                 SecurityPending::AiSecrets => {
                     self.ai_provider_form_save_failed(reason, cx);
+                }
+                SecurityPending::McpClientSecrets => {
+                    self.ext_mcp_form_save_failed(reason, cx);
                 }
                 _ => {}
             }
@@ -7562,6 +7612,7 @@ impl ShelluneView {
                     | SecurityPending::OpenAction(_)
                     | SecurityPending::HostSecrets
                     | SecurityPending::AiSecrets
+                    | SecurityPending::McpClientSecrets
                     | SecurityPending::Batch
                     | SecurityPending::BatchQuick(_)
                     | SecurityPending::BackupSecretsExport
@@ -7702,6 +7753,10 @@ impl ShelluneView {
                 }
                 SecurityPending::AiSecrets => {
                     self.ai_secrets_flush(cx);
+                }
+                SecurityPending::McpClientSecrets => {
+                    self.mcp_client_secrets_flush(cx);
+                    self.ext_mcp_on_vault_unlocked(cx);
                 }
                 SecurityPending::BatchQuick(task) => self.start_batch(Some(*task), cx),
                 SecurityPending::Batch => {
@@ -9222,6 +9277,8 @@ impl ShelluneView {
                     self.host_form_save_failed(&reason);
                 } else if step == SecurityPending::AiSecrets {
                     self.ai_provider_form_save_failed(&reason, cx);
+                } else if step == SecurityPending::McpClientSecrets {
+                    self.ext_mcp_form_save_failed(&reason, cx);
                 }
             }
             return waiting;
@@ -9721,6 +9778,203 @@ impl ShelluneView {
         cx.notify();
     }
 
+    // -----------------------------------------------------------------------
+    // External MCP Client Vault v5 Secrets (R7)
+    // -----------------------------------------------------------------------
+
+    /// Reads one external MCP server's encrypted env/header secrets from the Vault (R7).
+    ///
+    /// Checks queued changes and in-flight jobs before `self.security.content`,
+    /// and never exposes any secret while the Vault is locked.
+    pub(crate) fn mcp_client_secret(
+        &self,
+        server_id: ExternalMcpServerId,
+    ) -> Result<Option<VaultMcpClientSecretRecord>, crate::app::ai::AiVaultKeyError> {
+        if self.security.lock.locked {
+            return Err(crate::app::ai::AiVaultKeyError::Locked);
+        }
+        let waiting = self
+            .security
+            .pending_mcp_client_secrets
+            .get(&server_id)
+            .or_else(|| {
+                self.security
+                    .mcp_client_job
+                    .as_ref()
+                    .and_then(|job| job.changes.get(&server_id))
+            });
+        if let Some(pending) = waiting {
+            return Ok(match pending {
+                PendingMcpClientSecret::Set(record) => Some(record.clone()),
+                PendingMcpClientSecret::Remove => None,
+            });
+        }
+        if let Some(content) = self.security.content.as_ref() {
+            return Ok(content.mcp_client_secret(server_id).cloned());
+        }
+        if let Some(problem) = &self.security.open_problem {
+            return Err(crate::app::ai::AiVaultKeyError::Problem(problem.clone()));
+        }
+        if self.security.warming {
+            return Err(crate::app::ai::AiVaultKeyError::Opening);
+        }
+        if VaultStore::at(self.store.root()).exists() {
+            return Err(crate::app::ai::AiVaultKeyError::Opening);
+        }
+        Ok(None)
+    }
+
+    /// Seals an external MCP server's env/header secrets into the encrypted Vault v5
+    /// first, and commits `mcp_clients.json` only after the Vault write succeeds (R7).
+    pub(crate) fn begin_mcp_client_vault_save(
+        &mut self,
+        form: McpClientFormSave,
+        secret: Option<VaultMcpClientSecretRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        let change = match secret {
+            Some(record) if !record.is_empty() => PendingMcpClientSecret::Set(record),
+            _ => PendingMcpClientSecret::Remove,
+        };
+        self.security
+            .pending_mcp_client_secrets
+            .insert(form.id, change);
+        self.security.mcp_client_form_save = Some(form);
+        if self.security_wait_for_vault(SecurityPending::McpClientSecrets, cx) {
+            return;
+        }
+        self.mcp_client_secrets_flush(cx);
+        cx.notify();
+    }
+
+    /// Removes stored Vault secrets for a deleted external MCP server (R7).
+    pub(crate) fn mcp_client_secrets_forget(
+        &mut self,
+        server_id: ExternalMcpServerId,
+        cx: &mut Context<Self>,
+    ) {
+        let vault_known = self.security.content.is_some()
+            || self.security.lock.locked
+            || self.security.warming
+            || VaultStore::at(self.store.root()).exists();
+        let has_in_memory = self
+            .security
+            .content
+            .as_ref()
+            .is_some_and(|c| c.mcp_client_secret(server_id).is_some())
+            || self
+                .security
+                .pending_mcp_client_secrets
+                .contains_key(&server_id)
+            || self
+                .security
+                .mcp_client_job
+                .as_ref()
+                .is_some_and(|job| job.changes.contains_key(&server_id));
+        if has_in_memory || (self.security.content.is_none() && vault_known) {
+            self.security
+                .pending_mcp_client_secrets
+                .insert(server_id, PendingMcpClientSecret::Remove);
+            self.mcp_client_secrets_flush(cx);
+        }
+    }
+
+    /// Ends a pending external MCP form save that could not reach the Vault.
+    pub(crate) fn ext_mcp_form_save_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
+        if let Some(form) = self.security.mcp_client_form_save.take() {
+            self.security.pending_mcp_client_secrets.remove(&form.id);
+            self.report_ext_mcp_form_error(reason.to_owned(), cx);
+        }
+    }
+
+    /// Flushes queued external MCP client env/header secret changes into `vault.json` (v5).
+    pub(crate) fn mcp_client_secrets_flush(&mut self, cx: &mut Context<Self>) {
+        if self.security.mcp_client_job.is_some()
+            || self.security.busy()
+            || self.security.lock.locked
+        {
+            return;
+        }
+        if self.security.pending_mcp_client_secrets.is_empty()
+            && self.security.mcp_client_form_save.is_none()
+        {
+            return;
+        }
+        let form = self.security.mcp_client_form_save.take();
+        let mut changes = std::mem::take(&mut self.security.pending_mcp_client_secrets);
+        if !VaultStore::at(self.store.root()).exists() {
+            changes.retain(|_, change| matches!(change, PendingMcpClientSecret::Set(_)));
+            if changes.is_empty() {
+                if let Some(form) = form
+                    && let Err(message) = self.finish_ext_mcp_form_save(form, cx)
+                {
+                    self.report_ext_mcp_form_error(message, cx);
+                }
+                return;
+            }
+        }
+        let writes = changes.clone();
+        let edit: SecurityEdit = Box::new(move |content, _hosts, _connections| {
+            for (id, change) in writes {
+                match change {
+                    PendingMcpClientSecret::Set(record) => {
+                        content.set_mcp_client_secret(id, record);
+                    }
+                    PendingMcpClientSecret::Remove => {
+                        content.remove_mcp_client_secret(id);
+                    }
+                }
+            }
+            Ok(SecurityChange::Save {
+                report: SecurityReport::McpClientSecretsSaved,
+                records: Vec::new(),
+            })
+        });
+        self.security.mcp_client_job = Some(McpClientSecretsJob { changes, form });
+        self.security_run_quietly(edit, cx);
+    }
+
+    fn mcp_client_secrets_finished(
+        &mut self,
+        job: McpClientSecretsJob,
+        result: SecurityResult,
+        cx: &mut Context<Self>,
+    ) {
+        self.security.job_book = None;
+        let had_form = job.form.is_some();
+        match result {
+            SecurityResult::Applied {
+                content, previous, ..
+            } => {
+                if !self.security.lock.locked {
+                    self.security.content = Some(content);
+                }
+                let written = match job.form {
+                    Some(form) => self.finish_ext_mcp_form_save(form, cx),
+                    None => Ok(()),
+                };
+                match written {
+                    Ok(()) => {
+                        self.publish_hub_vault_state(cx);
+                    }
+                    Err(message) => {
+                        self.security_rollback(*previous, cx);
+                        self.report_ext_mcp_form_error(message, cx);
+                    }
+                }
+            }
+            SecurityResult::Refused(reason) | SecurityResult::Failed(reason) => {
+                if had_form {
+                    self.report_ext_mcp_form_error(reason, cx);
+                } else {
+                    let msg = format!("{}: {reason}", self.security_strings().vault_failed);
+                    self.toast(Tone::Danger, msg, None, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Starts the one job that writes every waiting host password change, when
     /// the vault is free and open. A busy vault takes them after its job, a
     /// locked one after its unlock.
@@ -9862,6 +10116,7 @@ impl ShelluneView {
         }
         self.host_secrets_flush(cx);
         self.ai_secrets_flush(cx);
+        self.mcp_client_secrets_flush(cx);
         if reconcile_trust {
             self.security_reconcile_trust(cx);
         }
@@ -9902,6 +10157,7 @@ impl ShelluneView {
         if !writing {
             self.host_secrets_flush(cx);
             self.ai_secrets_flush(cx);
+            self.mcp_client_secrets_flush(cx);
         }
     }
 
@@ -11063,7 +11319,8 @@ fn security_report_text(report: &SecurityReport, strings: &SecurityStrings) -> (
         // what the connection is saying, so it is drawn nowhere on its own.
         SecurityReport::TrustMirrored
         | SecurityReport::HostSecretsSaved
-        | SecurityReport::AiSecretsSaved => (Tone::Neutral, String::new()),
+        | SecurityReport::AiSecretsSaved
+        | SecurityReport::McpClientSecretsSaved => (Tone::Neutral, String::new()),
     }
 }
 

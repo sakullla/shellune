@@ -1,9 +1,9 @@
 //! Built-in AI Assistant state: provider library, device-local conversation
 //! history, explicit context chips, per-conversation isolated drafts, concurrent
-//! streaming + approval-gated internal troubleshooting tool loop, and provider
-//! editor state (R1, R2, R3, R4, R10, R11).
+//! streaming + approval-gated internal/external tool loop, multi-step execution
+//! plans, multi-file Diff review, and provider editor state (R1–R7, R10, R11).
 //!
-//! Deliberately contains zero external MCP Client state or configuration (R11).
+//! Deliberately contains zero ACP (Agent Client Protocol) state or configuration (R11).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,19 +17,20 @@ use uuid::Uuid;
 
 use shellune_ai::{
     AiTokenUsage, AiToolCall, ChatMessage, ContextChip, ExplicitContext, FinishReason,
+    assemble_user_prompt,
 };
 use shellune_core::{
     AiBookProblem, AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem,
-    AiReasoningEffort, HostId, MdBlock, SecretString, SessionId, check_ai_output_limit,
-    parse_markdown,
+    AiReasoningEffort, ExternalMcpServerId, HostId, MdBlock, SecretString, SessionId,
+    check_ai_output_limit, parse_markdown,
 };
 use shellune_mcp::{
     ApprovalContext, ApprovalOperation, ApprovalRiskAssessment, ApprovalRiskLevel,
     ExecuteCommandOptions, SftpWriteDiff, SftpWritePreview,
 };
 use shellune_storage::{
-    AiConversation, AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiMessageRole,
-    AiProviderStore, AiStoredToolRecord,
+    AiConversation, AiExecutionPlan, AiHistoryBook, AiHistoryMessage, AiHistoryStore,
+    AiMessageRole, AiPlanStep, AiPlanStepStatus, AiProviderStore, AiStoredToolRecord,
 };
 
 use crate::app::copy::{self, Locale};
@@ -906,7 +907,7 @@ impl AiProviderEditor {
     }
 }
 
-/// What a tool call awaiting approval would do (R3, R4).
+/// What a tool call awaiting approval would do (R3, R4, R7).
 pub enum AiPendingOperation {
     /// A write, exec, SFTP or connect operation.
     Write(ApprovalOperation),
@@ -922,6 +923,23 @@ pub enum AiPendingOperation {
         /// The parsed tool arguments, run as they are once approved.
         args: serde_json::Value,
     },
+    /// An external MCP client tool invocation (`mcp__<slug>__<tool>`, R7).
+    ExternalMcp {
+        /// Owning external MCP server identifier.
+        server_id: ExternalMcpServerId,
+        /// Display name of the external MCP server.
+        server_name: String,
+        /// Transport label (`"stdio"` or `"streamable_http"`).
+        transport_label: String,
+        /// Namespaced tool name (`mcp__<slug>__<tool>`).
+        namespaced_name: String,
+        /// Raw tool name advertised by the external server.
+        raw_tool_name: String,
+        /// Parsed JSON arguments passed to `tools/call`.
+        args: serde_json::Value,
+        /// Secret-redacted preview of `args` displayed on the approval card.
+        redacted_args: String,
+    },
 }
 
 impl AiPendingOperation {
@@ -931,6 +949,9 @@ impl AiPendingOperation {
         match self {
             Self::Write(operation) => operation.tool_name(),
             Self::Read { tool_name, .. } => tool_name,
+            Self::ExternalMcp {
+                namespaced_name, ..
+            } => namespaced_name,
         }
     }
 }
@@ -950,7 +971,66 @@ impl AiPendingOperation {
         match self {
             Self::Read { session_id, .. } => Some(session_id),
             Self::Write(op) => op.session_id(),
+            Self::ExternalMcp { .. } => None,
         }
+    }
+}
+
+/// One remote file write inside a unified Multi-File Diff Review approval batch (R6).
+pub struct AiMultiFileApprovalItem {
+    /// Original tool call requested by the model.
+    pub call: AiToolCall,
+    /// Structured `SftpWriteFile` operation.
+    pub operation: ApprovalOperation,
+    /// Target-pane approval context.
+    pub context: ApprovalContext,
+    /// Live risk assessment (re-evaluated whenever the user edits the content).
+    pub risk: ApprovalRiskAssessment,
+    /// Preflight diff preview + original baseline for live re-diff.
+    pub sftp_write_preview: SftpWritePreview,
+    /// Current structured SFTP write diff (recomputed live on edits).
+    pub sftp_write_diff: SftpWriteDiff,
+    /// Inline content editor for this file.
+    pub payload_editor: Entity<TextArea>,
+    /// Whether this file is selected for approval (`true`) or rejection (`false`).
+    pub approved: bool,
+    /// Exact high-risk edited content displayed for a second confirmation.
+    pub recheck: Option<String>,
+    /// Session generation tag captured at preflight.
+    pub session_tag: Option<shellune_core::EventTag>,
+}
+
+/// Unified Multi-File Diff Review batch grouping contiguous `sftp_write_file` calls (R6).
+pub struct AiMultiFileApprovalBatch {
+    /// Ordered files in this review batch.
+    pub items: Vec<AiMultiFileApprovalItem>,
+    /// Currently selected file index in the preview pane.
+    pub selected_index: usize,
+    /// Whether the selected file is currently being edited inline.
+    pub editing: bool,
+    /// Whether long diffs are expanded.
+    pub expanded: bool,
+    /// Focus handle for Escape handling inside the review card.
+    pub review_focus: FocusHandle,
+    /// Focus handle for the deny button.
+    pub deny_focus: FocusHandle,
+    /// Optional deny reason input shared when denying the batch.
+    pub deny_reason: Entity<TextField>,
+    /// Timestamp when the batch review opened.
+    pub started_at: Instant,
+}
+
+impl AiMultiFileApprovalBatch {
+    /// Number of files currently toggled as approved.
+    #[must_use]
+    pub fn approved_count(&self) -> usize {
+        self.items.iter().filter(|item| item.approved).count()
+    }
+
+    /// Currently selected file item.
+    #[must_use]
+    pub fn selected(&self) -> Option<&AiMultiFileApprovalItem> {
+        self.items.get(self.selected_index)
     }
 }
 
@@ -1026,6 +1106,14 @@ pub struct AiStreamState {
     pub pending_calls: VecDeque<AiToolCall>,
     /// Write/exec/SFTP/connect tool currently paused for human approval.
     pub current_approval: Option<AiPendingToolApproval>,
+    /// Contiguous multi-file `sftp_write_file` batch awaiting unified Diff review (R6).
+    pub current_multi_file_approval: Option<AiMultiFileApprovalBatch>,
+    /// Structured multi-step execution plan tracked across tool calls in this turn (R6).
+    pub plan: Option<AiExecutionPlan>,
+    /// Whether the live execution plan card is expanded.
+    pub plan_expanded: bool,
+    /// Whether the user requested cancelling remaining unexecuted plan steps (R6).
+    pub cancel_remaining_requested: bool,
     /// Name of an async internal tool currently executing (e.g. SFTP, command wait, connect_host).
     pub running_tool: Option<String>,
     /// Tool name currently streaming its JSON arguments from the model, if any.
@@ -1088,6 +1176,10 @@ impl AiStreamState {
             tool_cards_expanded: HashSet::new(),
             pending_calls: VecDeque::new(),
             current_approval: None,
+            current_multi_file_approval: None,
+            plan: None,
+            plan_expanded: true,
+            cancel_remaining_requested: false,
             running_tool: None,
             streaming_tool_name: None,
             streaming_tool_bytes: 0,
@@ -1144,6 +1236,99 @@ impl AiStreamState {
     /// Signals immediate cancellation of the in-flight streaming request.
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Release);
+    }
+
+    /// Appends one or more requested tool calls into the turn's tracked execution plan (R6).
+    pub fn record_plan_calls(&mut self, calls: &[AiToolCall]) {
+        if calls.is_empty() {
+            return;
+        }
+        let plan = self.plan.get_or_insert_with(AiExecutionPlan::default);
+        for call in calls {
+            plan.steps.push(AiPlanStep {
+                call_id: Some(call.id.clone()),
+                tool_name: call.name.clone(),
+                title: summarize_plan_step_title(call),
+                status: AiPlanStepStatus::Pending,
+                summary: None,
+            });
+        }
+    }
+
+    /// Updates the lifecycle status and optional redacted summary of one plan step by `call_id` (R6).
+    pub fn set_plan_step_status(
+        &mut self,
+        call_id: &str,
+        status: AiPlanStepStatus,
+        summary: Option<String>,
+    ) {
+        let Some(plan) = self.plan.as_mut() else {
+            return;
+        };
+        if let Some(step) = plan
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.call_id.as_deref() == Some(call_id))
+        {
+            step.status = status;
+            if let Some(text) = summary.filter(|s| !s.trim().is_empty()) {
+                step.summary = Some(text);
+            }
+        }
+    }
+
+    /// Marks all remaining `Pending` / `AwaitingApproval` plan steps as `Skipped`,
+    /// drains unexecuted `pending_calls`, and preserves all completed results (R6).
+    pub fn cancel_remaining_plan_steps(&mut self) -> Vec<AiToolCall> {
+        self.cancel_remaining_requested = true;
+        if let Some(plan) = self.plan.as_mut() {
+            plan.cancelled_remaining = true;
+            for step in &mut plan.steps {
+                if matches!(
+                    step.status,
+                    AiPlanStepStatus::Pending | AiPlanStepStatus::AwaitingApproval
+                ) {
+                    step.status = AiPlanStepStatus::Skipped;
+                }
+            }
+        }
+        self.pending_calls.drain(..).collect()
+    }
+}
+
+/// Concise human-readable step title derived from a tool call name and primary argument (R6).
+#[must_use]
+pub fn summarize_plan_step_title(call: &AiToolCall) -> String {
+    let args = call.parsed_arguments().ok();
+    let detail = args.as_ref().and_then(|val| {
+        for key in [
+            "path",
+            "remote_path",
+            "command",
+            "query",
+            "title",
+            "note_id",
+            "host_id",
+        ] {
+            if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
+                let first = s.lines().next().unwrap_or("").trim();
+                if !first.is_empty() {
+                    let truncated: String = if first.chars().count() > 48 {
+                        let head: String = first.chars().take(47).collect();
+                        format!("{head}…")
+                    } else {
+                        first.to_owned()
+                    };
+                    return Some(truncated);
+                }
+            }
+        }
+        None
+    });
+    match detail {
+        Some(arg) => format!("{} · {arg}", call.name),
+        None => call.name.clone(),
     }
 }
 
@@ -1405,6 +1590,8 @@ pub struct AiPanelState {
     pub prompt_slash_active: bool,
     /// Last observed `@` mention active state of `prompt` (R7).
     pub prompt_mention_active: bool,
+    /// Last observed rough token estimate of `prompt`, driving live context-budget updates (R5).
+    pub prompt_estimated_tokens: u64,
     /// Multi-line prompt composer (lazily created with GPUI context).
     pub prompt: Option<Entity<TextArea>>,
     /// Concurrent in-flight streaming requests, keyed by `conversation_id` (R4).
@@ -1457,6 +1644,8 @@ pub struct AiPanelState {
     pub thinking_expanded: HashMap<(String, u64), bool>,
     /// Expanded state of completed replies' inline tool call cards keyed by `(conv_id, message_id, tool_idx)`.
     pub tool_cards_expanded: HashMap<(String, u64, usize), bool>,
+    /// Expanded state of completed replies' execution plan cards keyed by `(conv_id, message_id)` (R6).
+    pub plan_cards_expanded: HashMap<(String, u64), bool>,
     /// Settings -> Global system rule editor (lazily created).
     pub settings_global_rule: Option<Entity<TextArea>>,
     /// Settings -> Per-host rule form: target host id when editing/adding.
@@ -1521,6 +1710,7 @@ impl AiPanelState {
             prompt_has_text: false,
             prompt_slash_active: false,
             prompt_mention_active: false,
+            prompt_estimated_tokens: 0,
             prompt: None,
             streams: HashMap::new(),
             next_request_id: 1,
@@ -1544,6 +1734,7 @@ impl AiPanelState {
             turn_thinking: HashMap::new(),
             thinking_expanded: HashMap::new(),
             tool_cards_expanded: HashMap::new(),
+            plan_cards_expanded: HashMap::new(),
             settings_global_rule: None,
             settings_host_rule_host: None,
             settings_host_rule_prompt: None,
@@ -1575,6 +1766,8 @@ impl AiPanelState {
             .retain(|(conv, mid), _| conv != conversation_id || *mid < from_message_id);
         self.tool_cards_expanded
             .retain(|(conv, mid, _), _| conv != conversation_id || *mid < from_message_id);
+        self.plan_cards_expanded
+            .retain(|(conv, mid), _| conv != conversation_id || *mid < from_message_id);
     }
 
     /// Attaches `chip` only if no semantically identical chip is already attached.
@@ -1979,7 +2172,86 @@ pub fn estimate_tokens(text: &str) -> u64 {
     }
 }
 
-/// Whether `tool_name` belongs to the read-only automatic internal tool set (R3).
+/// Live context-window budget estimate for the active AI conversation & composer (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AiContextBudget {
+    /// Estimated total tokens currently occupying the context window.
+    pub used_tokens: u64,
+    /// Effective context window capacity of the selected model/provider.
+    pub window_tokens: u64,
+    /// Whole-percent usage (`0..=999`).
+    pub percent: u64,
+}
+
+impl AiContextBudget {
+    /// Warning threshold (`>= 75%` of context window).
+    #[must_use]
+    pub const fn is_warning(self) -> bool {
+        self.percent >= 75
+    }
+
+    /// Danger / overflow threshold (`>= 90%` of context window).
+    #[must_use]
+    pub const fn is_danger(self) -> bool {
+        self.percent >= 90
+    }
+}
+
+/// Computes live context-window usage from persisted conversation messages,
+/// pending composer text, and attached context chips (R5).
+#[must_use]
+pub fn ai_context_budget_estimate(
+    conv: Option<&AiConversation>,
+    prompt_text: &str,
+    context: &ExplicitContext,
+    redact: bool,
+    window_tokens: u64,
+) -> AiContextBudget {
+    let history_tokens: u64 = conv.map_or(0, |c| {
+        let mut total = 0u64;
+        for msg in &c.messages {
+            total = total.saturating_add(estimate_tokens(&msg.content));
+            for rec in &msg.tool_records {
+                if let Some(input) = rec.input_summary.as_deref() {
+                    total = total.saturating_add(estimate_tokens(input));
+                }
+                if let Some(res) = rec.result_summary.as_deref() {
+                    total = total.saturating_add(estimate_tokens(res));
+                }
+            }
+        }
+        // If the most recent assistant message reported provider input+output tokens
+        // larger than our rough text estimate, use it as a more accurate floor.
+        if let Some(reported) = c
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| m.usage.map(|u| u.total_units))
+        {
+            total = total.max(reported);
+        }
+        total
+    });
+
+    let pending_prompt_tokens = estimate_tokens(prompt_text);
+    let pending_context_tokens = if context.is_empty() {
+        0
+    } else {
+        estimate_tokens(&assemble_user_prompt("", context, redact))
+    };
+    let used_tokens = history_tokens
+        .saturating_add(pending_prompt_tokens)
+        .saturating_add(pending_context_tokens);
+    let cap = window_tokens.max(1);
+    let percent = used_tokens.saturating_mul(100) / cap;
+    AiContextBudget {
+        used_tokens,
+        window_tokens: cap,
+        percent: percent.min(999),
+    }
+}
+
+/// Whether `tool_name` belongs to the read-only automatic internal tool set (R3, R5).
 #[must_use]
 pub fn ai_tool_is_read_only(tool_name: &str) -> bool {
     matches!(
@@ -1993,6 +2265,9 @@ pub fn ai_tool_is_read_only(tool_name: &str) -> bool {
             | "list_snippets"
             | "sftp_list_dir"
             | "sftp_read_file"
+            | "read_monitor_metrics"
+            | "list_monitor_processes"
+            | "list_monitor_runtime"
     )
 }
 
@@ -2118,6 +2393,16 @@ fn chips_same_identity(a: &ContextChip, b: &ContextChip) -> bool {
                 label: ly, text: y, ..
             },
         ) => lx == ly && x == y,
+        (ContextChip::File(x), ContextChip::File(y)) => {
+            x.source == y.source && x.path == y.path && x.session_label == y.session_label
+        }
+        (ContextChip::Monitor(x), ContextChip::Monitor(y)) => {
+            x.session_label == y.session_label
+                && x.scope == y.scope
+                && x.focus == y.focus
+                && x.summary == y.summary
+        }
+        (ContextChip::Snippet(x), ContextChip::Snippet(y)) => x.name == y.name && x.body == y.body,
         _ => false,
     }
 }
@@ -2364,5 +2649,107 @@ mod tests {
         assert_eq!(parse_ai_mention_token("@@double"), None);
         assert_eq!(parse_ai_mention_token("@a@b"), None);
         assert_eq!(parse_ai_mention_token("/explain"), None);
+    }
+
+    #[test]
+    fn t7_context_budget_monitor_tools_plan_cancel_and_chip_dedup() {
+        // 1. All 3 monitor tools are strictly read-only.
+        for tool in [
+            "read_monitor_metrics",
+            "list_monitor_processes",
+            "list_monitor_runtime",
+        ] {
+            assert!(ai_tool_is_read_only(tool), "{tool} must be read-only");
+        }
+
+        // 2. Live context budget updates cleanly as prompt/chips change and triggers warning/danger.
+        let mut ctx = ExplicitContext::new();
+        let empty_budget = ai_context_budget_estimate(None, "", &ctx, true, 1_000);
+        assert_eq!(empty_budget.used_tokens, 0);
+        assert!(!empty_budget.is_warning());
+
+        let file_chip = ContextChip::File(
+            shellune_ai::FileContext::from_text(
+                "/etc/nginx/nginx.conf",
+                shellune_ai::FileContextSource::Sftp,
+                Some("web".to_owned()),
+                &"worker_processes auto;\n".repeat(140),
+                None,
+                false,
+            )
+            .expect("file chip"),
+        );
+        ctx.push(file_chip.clone());
+        let with_chip = ai_context_budget_estimate(None, "diagnose 502", &ctx, true, 1_000);
+        assert!(with_chip.used_tokens > 750, "got {}", with_chip.used_tokens);
+        assert!(with_chip.is_warning());
+
+        // Removing the chip lowers the budget immediately.
+        ctx.remove(0);
+        let after_remove = ai_context_budget_estimate(None, "diagnose 502", &ctx, true, 1_000);
+        assert!(after_remove.used_tokens < with_chip.used_tokens);
+
+        // 3. Deduplication works for File, Monitor, and Snippet chips.
+        let mut panel = AiPanelState::new();
+        assert!(panel.push_context_chip_dedup(file_chip.clone()));
+        assert!(!panel.push_context_chip_dedup(file_chip));
+
+        let monitor_chip = ContextChip::Monitor(shellune_ai::MonitorContext {
+            session_label: "web".to_owned(),
+            scope: shellune_ai::MonitorContextKind::Overview,
+            focus: None,
+            captured_at_ms: Some(1_000),
+            summary: "CPU: 45%".to_owned(),
+            unredacted: false,
+        });
+        assert!(panel.push_context_chip_dedup(monitor_chip.clone()));
+        assert!(!panel.push_context_chip_dedup(monitor_chip));
+
+        let snippet_chip = ContextChip::Snippet(shellune_ai::SnippetContext {
+            name: "Check nginx".to_owned(),
+            folder: None,
+            tags: Vec::new(),
+            body: "nginx -t".to_owned(),
+        });
+        assert!(panel.push_context_chip_dedup(snippet_chip.clone()));
+        assert!(!panel.push_context_chip_dedup(snippet_chip));
+
+        // 4. Multi-step plan records calls and Cancel Remaining skips pending while preserving completed.
+        let provider = AiProviderConfig::new(
+            "Test",
+            AiProtocol::OpenAiCompatible,
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            false,
+            false,
+        )
+        .expect("provider");
+        let mut stream = AiStreamState::new(
+            1,
+            Arc::new(AtomicBool::new(false)),
+            "conv-plan".to_owned(),
+            "global".to_owned(),
+            None,
+            provider,
+            "gpt-4.1".to_owned(),
+            None,
+            true,
+            String::new(),
+            Vec::new(),
+        );
+        let c1 = AiToolCall::new("c1", "read_monitor_metrics", r#"{"session_id":"s1"}"#);
+        let c2 = AiToolCall::new("c2", "list_monitor_processes", r#"{"session_id":"s1"}"#);
+        let c3 = AiToolCall::new("c3", "execute_terminal_command", r#"{"command":"ls"}"#);
+        stream.record_plan_calls(&[c1.clone(), c2.clone(), c3.clone()]);
+        stream.pending_calls.push_back(c2);
+        stream.pending_calls.push_back(c3);
+        stream.set_plan_step_status("c1", AiPlanStepStatus::Completed, Some("ok".to_owned()));
+        let drained = stream.cancel_remaining_plan_steps();
+        assert_eq!(drained.len(), 2);
+        let plan = stream.plan.expect("plan");
+        assert!(plan.cancelled_remaining);
+        assert_eq!(plan.steps[0].status, AiPlanStepStatus::Completed);
+        assert_eq!(plan.steps[1].status, AiPlanStepStatus::Skipped);
+        assert_eq!(plan.steps[2].status, AiPlanStepStatus::Skipped);
     }
 }

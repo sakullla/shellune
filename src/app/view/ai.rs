@@ -1,6 +1,6 @@
-//! Built-in AI Assistant UI and Settings AI Provider management (R1, R3, R5, R6, R9, R11).
+//! Built-in AI Assistant UI and Settings AI Provider management (R1–R7, R9, R11).
 //!
-//! Deliberately contains zero external MCP Client UI or configuration (R9).
+//! Deliberately contains zero ACP (Agent Client Protocol) UI or configuration (R11).
 //! Never reads terminal scrollback implicitly: only user-attached chips in
 //! [`shellune_ai::ExplicitContext`] are ever sent to a model provider (R6).
 
@@ -20,23 +20,33 @@ use gpui::{
 
 use shellune_ai::{
     AiClient, AiError, AiToolCall, AiToolSpec, ChatMessage, ChatRequest, CommandBlockContext,
-    ContextChip, DEFAULT_SYSTEM_PROMPT, ExplicitContext, HostMetadataContext, InlineCommandContext,
-    MAX_CONTEXT_CHIP_CHARS, NoteContext, StreamEvent, StreamResponse, assemble_user_prompt,
+    ContextChip, DEFAULT_SYSTEM_PROMPT, ExplicitContext, FileContextSource, HostMetadataContext,
+    InlineCommandContext, MAX_CONTEXT_CHIP_CHARS, MonitorContext, MonitorContextKind, NoteContext,
+    SnippetContext, StreamEvent, StreamResponse, assemble_user_prompt,
     inline_command_system_prompt, parse_inline_command_response,
 };
+use shellune_core::tool_policy::{
+    Capability, DenyReason, ExternalMcpDecision, PolicyDecision, is_external_mcp_tool,
+};
 use shellune_core::{
-    AiProtocol, AiProviderConfig, AiProviderId, AiReasoningEffort, GroupPath, HostId, MdBlock,
-    NoteId, NoteScope, SecretString, SessionId, SessionKind,
-    ai_requires_insecure_http_confirmation,
+    AiProtocol, AiProviderConfig, AiProviderId, AiReasoningEffort,
+    DEFAULT_AI_CONTEXT_WINDOW_TOKENS, ExternalMcpServerId, FileKind, GroupPath, HostId, MdBlock,
+    NoteId, NoteScope, SecretString, SessionId, SessionKind, SnippetId,
+    ai_requires_insecure_http_confirmation, join_path,
 };
 use shellune_mcp::{
-    ApprovalContext, ApprovalOperation, CreateNoteInput, DEFAULT_COMMAND_BLOCKS_LIMIT,
-    DEFAULT_LIST_SNIPPETS_LIMIT, DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES,
+    ApprovalContext, ApprovalOperation, ApprovalRiskAssessment, ApprovalRiskLevel, CreateNoteInput,
+    DEFAULT_COMMAND_BLOCKS_LIMIT, DEFAULT_LIST_SNIPPETS_LIMIT, DEFAULT_MONITOR_PROCESSES_LIMIT,
+    DEFAULT_MONITOR_RUNTIME_LIMIT, DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES,
     DEFAULT_SEARCH_NOTES_LIMIT, DEFAULT_SFTP_LIST_LIMIT, DEFAULT_SFTP_READ_MAX_BYTES,
-    ExecuteCommandOptions, SearchNotesQuery, SftpWritePreview, UpdateNoteInput,
+    ExecuteCommandOptions, McpAuditEvent, McpAuditOutcome, McpMonitorProcessSort,
+    McpMonitorRuntimeQuery, SearchNotesQuery, SftpWritePreview, UpdateNoteInput,
     assess_approval_risk_with_context, redact_sensitive_text_with_secret, tool_catalog_for,
 };
-use shellune_storage::{AiHistoryMessage, AiMessageRole, AiStoredToolRecord, AiStoredUsage};
+use shellune_storage::{
+    AiExecutionPlan, AiHistoryMessage, AiMessageRole, AiPlanStepStatus, AiStoredToolRecord,
+    AiStoredUsage,
+};
 use shellune_terminal::{BlockStatus, CommandBlockId};
 
 use super::ShelluneView;
@@ -44,17 +54,19 @@ use super::notes::AI_MODAL_WIDTH;
 use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::ai::ai_read_approval_risk;
 use crate::app::ai::{
-    AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState, AiFailureKind, AiLastRequest,
-    AiModelsFetchState, AiPendingOperation, AiPendingToolApproval, AiProviderEditor,
-    AiProviderOriginal, AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState,
-    AiSurfaceMode, AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
-    ai_error_looks_like_unsupported_tools, ai_tool_is_read_only, default_base_url_for_protocol,
-    estimate_tokens, filter_model_candidates, format_compact_tokens, format_conversation_markdown,
-    is_protocol_default_base_url, new_draft_thread_id, parse_ai_mention_token,
-    parse_optional_output_limit, strip_ai_mention_token,
+    AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState, AiContextBudget, AiFailureKind,
+    AiLastRequest, AiModelsFetchState, AiMultiFileApprovalBatch, AiMultiFileApprovalItem,
+    AiPendingOperation, AiPendingToolApproval, AiProviderEditor, AiProviderOriginal,
+    AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState, AiSurfaceMode,
+    AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
+    ai_context_budget_estimate, ai_error_looks_like_unsupported_tools, ai_tool_is_read_only,
+    default_base_url_for_protocol, estimate_tokens, filter_model_candidates, format_compact_tokens,
+    format_conversation_markdown, is_protocol_default_base_url, new_draft_thread_id,
+    parse_ai_mention_token, parse_optional_output_limit, strip_ai_mention_token,
 };
 use crate::app::components::{self, ButtonSize, ControlState, Variant};
 use crate::app::copy;
+use crate::app::files::FileSource;
 use crate::app::icons::{self, Icon};
 use crate::app::layout::Node;
 use crate::app::markdown::{
@@ -67,7 +79,6 @@ use crate::app::terminal::TerminalPane;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Elevated as _, Elevation, Metrics, Tone, palette, radius, spacing};
-use shellune_core::tool_policy::{Capability, DenyReason, PolicyDecision};
 
 /// Maximum height of the AI prompt input box before scrolling, before zoom.
 const AI_PROMPT_MAX_HEIGHT: f32 = 120.0;
@@ -176,36 +187,71 @@ enum AiSlashKind {
 const AI_MENTION_MENU_MAX_HEIGHT: f32 = 240.0;
 
 /// Maximum number of candidates shown inside the `@` mention popover.
-const AI_MENTION_MAX_ITEMS: usize = 24;
+/// Maximum bytes read from a local or remote file when attaching via `@file` or `+ Attach` (R5).
+const AI_FILE_ATTACH_MAX_BYTES: u64 = 256 * 1024;
+/// Maximum file entries listed in one `@file` mention query.
+const AI_MENTION_FILE_LIMIT: usize = 16;
+/// Maximum scrollable height of the file list inside Multi-File Diff Review, before zoom.
+const AI_DIFF_REVIEW_FILE_LIST_MAX_HEIGHT: f32 = 120.0;
+/// Maximum height of the Execution Plan steps list, before zoom.
+const AI_PLAN_STEPS_MAX_HEIGHT: f32 = 180.0;
 
-/// Category grouping inside the `@` multi-context mention popover (R7).
+const AI_MENTION_MAX_ITEMS: usize = 36;
+
+/// Category grouping inside the `@` multi-context mention popover (R5, R7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AiMentionCategory {
     Session,
     CommandBlock,
     Note,
     Host,
+    File,
+    Monitor,
+    Snippet,
 }
 
 impl AiMentionCategory {
     fn heading(self, locale: copy::Locale) -> &'static str {
         let strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
         match self {
             Self::Session => strings.mention_group_sessions,
             Self::CommandBlock => strings.mention_group_blocks,
             Self::Note => strings.mention_group_notes,
             Self::Host => strings.mention_group_hosts,
+            Self::File => wb.ai_mention_file,
+            Self::Monitor => wb.ai_mention_monitor,
+            Self::Snippet => wb.ai_mention_snippet,
         }
     }
 }
 
-/// What selecting one `@` mention item attaches as a standard desensitized context chip (R7).
+/// Target backing one `@file` mention or `+ Attach` file item (R5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AiMentionFileTarget {
+    Local {
+        path: PathBuf,
+        session_label: Option<String>,
+    },
+    Sftp {
+        session_id: SessionId,
+        remote_path: String,
+    },
+}
+
+/// What selecting one `@` mention item attaches as a standard desensitized context chip (R5, R7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AiMentionKind {
     SessionOutput(SessionId),
     CommandBlock(CommandBlockId),
     Note(NoteId),
     HostMetadata(HostId),
+    File(AiMentionFileTarget),
+    Monitor {
+        session_id: Option<SessionId>,
+        scope: MonitorContextKind,
+    },
+    Snippet(SnippetId),
 }
 
 /// One searchable entry offered by the AI composer `@` mention popover (R7).
@@ -434,6 +480,9 @@ enum AiAttachAction {
     HostMetadata,
     CommandBlock(CommandBlockId),
     Note(NoteId),
+    File(AiMentionFileTarget),
+    Monitor(MonitorContextKind),
+    Snippet(SnippetId),
     Disabled,
 }
 
@@ -656,6 +705,7 @@ impl ShelluneView {
                 bound_to_session
                     && (stream.assistant_mode
                         || stream.current_approval.is_some()
+                        || stream.current_multi_file_approval.is_some()
                         || stream.running_tool.is_some())
             })
             .map(|(conv_id, _)| conv_id.clone())
@@ -1102,13 +1152,16 @@ impl ShelluneView {
         let conv_id = self.ai_conversation_id();
         // The window captures Escape before focused children. Leave the review
         // without closing the enclosing panel or answering the pending call.
-        if self
-            .ai_panel
-            .streams
-            .get(&conv_id)
-            .and_then(|stream| stream.current_approval.as_ref())
-            .is_some_and(|pending| pending.review_focus.contains_focused(window, cx))
-            && let Some(area) = self.ai_panel.prompt.as_ref()
+        if self.ai_panel.streams.get(&conv_id).is_some_and(|stream| {
+            stream
+                .current_approval
+                .as_ref()
+                .is_some_and(|pending| pending.review_focus.contains_focused(window, cx))
+                || stream
+                    .current_multi_file_approval
+                    .as_ref()
+                    .is_some_and(|batch| batch.review_focus.contains_focused(window, cx))
+        }) && let Some(area) = self.ai_panel.prompt.as_ref()
         {
             window.focus(area.read(cx).focus_handle());
             return true;
@@ -2215,10 +2268,13 @@ impl ShelluneView {
             let send_toggled = has_text != this.ai_panel.prompt_has_text;
             let slash_changed = slash_active || this.ai_panel.prompt_slash_active;
             let mention_changed = mention_active || this.ai_panel.prompt_mention_active;
+            let prompt_tokens = estimate_tokens(text);
+            let tokens_changed = prompt_tokens != this.ai_panel.prompt_estimated_tokens;
             this.ai_panel.prompt_has_text = has_text;
             this.ai_panel.prompt_slash_active = slash_active;
             this.ai_panel.prompt_mention_active = mention_active;
-            if send_toggled || slash_changed || mention_changed {
+            this.ai_panel.prompt_estimated_tokens = prompt_tokens;
+            if send_toggled || slash_changed || mention_changed || tokens_changed {
                 cx.notify();
             }
         })
@@ -2558,6 +2614,182 @@ impl ShelluneView {
             });
         }
 
+        // 5. `@file` candidates: files from the active session's SFTP/local browser or local cwd (R5).
+        let mut file_idx = 0usize;
+        if let Some(active_sid) = self.active {
+            let active_label = self
+                .workspace
+                .session(active_sid)
+                .map(|s| s.title().to_owned());
+            if let Some(browser) = self.files.browser_in(active_sid, FileSource::Remote)
+                && let Some(dir_path) = browser.path().map(str::to_owned)
+            {
+                for entry in self
+                    .files
+                    .rows(active_sid, FileSource::Remote)
+                    .into_iter()
+                    .filter(|e| e.kind() == FileKind::File)
+                    .take(AI_MENTION_FILE_LIMIT)
+                {
+                    let name = entry.name().to_owned();
+                    let remote_path = join_path(&dir_path, &name);
+                    let search_haystack =
+                        format!("file 文件 {name} {remote_path} sftp").to_lowercase();
+                    candidates.push(AiMentionItem {
+                        selector: format!("ai.mention.file.{file_idx}"),
+                        category: AiMentionCategory::File,
+                        icon: Icon::File,
+                        title: name,
+                        badge: Some(("SFTP".to_owned(), Tone::Accent)),
+                        detail: Some(remote_path.clone()),
+                        search_haystack,
+                        kind: AiMentionKind::File(AiMentionFileTarget::Sftp {
+                            session_id: active_sid,
+                            remote_path,
+                        }),
+                    });
+                    file_idx += 1;
+                }
+            } else if let Some(cwd_path) = self
+                .pane_for(active_sid)
+                .and_then(|pane| pane.read(cx).directory())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                && let Ok(read_dir) = std::fs::read_dir(&cwd_path)
+            {
+                let mut local_entries: Vec<(String, PathBuf)> = read_dir
+                    .flatten()
+                    .filter_map(|e| {
+                        let path = e.path();
+                        if !path.is_file() {
+                            return None;
+                        }
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.') && query.is_empty() {
+                            return None;
+                        }
+                        Some((name, path))
+                    })
+                    .collect();
+                local_entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (name, path) in local_entries.into_iter().take(AI_MENTION_FILE_LIMIT) {
+                    let path_text = path.to_string_lossy().into_owned();
+                    let search_haystack =
+                        format!("file 文件 {name} {path_text} local").to_lowercase();
+                    candidates.push(AiMentionItem {
+                        selector: format!("ai.mention.file.{file_idx}"),
+                        category: AiMentionCategory::File,
+                        icon: Icon::File,
+                        title: name,
+                        badge: Some(("LOCAL".to_owned(), Tone::Neutral)),
+                        detail: Some(path_text),
+                        search_haystack,
+                        kind: AiMentionKind::File(AiMentionFileTarget::Local {
+                            path,
+                            session_label: active_label.clone(),
+                        }),
+                    });
+                    file_idx += 1;
+                }
+            }
+        }
+
+        // 6. `@monitor` structured snapshot candidates for the active monitored session (R5).
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
+        let monitor_sid = self.active.filter(|sid| self.monitor_available_for(*sid));
+        let monitor_scopes: [(MonitorContextKind, &str, &str); 5] = [
+            (
+                MonitorContextKind::Overview,
+                "Overview",
+                "overview cpu mem disk 概览 资源",
+            ),
+            (
+                MonitorContextKind::Processes,
+                "Processes",
+                "processes pid 进程",
+            ),
+            (
+                MonitorContextKind::Ports,
+                "Ports",
+                "ports listen socket 端口",
+            ),
+            (
+                MonitorContextKind::Containers,
+                "Containers",
+                "containers docker podman 容器",
+            ),
+            (
+                MonitorContextKind::Services,
+                "Services",
+                "services systemd 服务",
+            ),
+        ];
+        if let Some(sid) = monitor_sid {
+            let target_label = self.tab_trusted_title(sid);
+            for (idx, (scope, label, kw)) in monitor_scopes.into_iter().enumerate() {
+                let search_haystack =
+                    format!("monitor 监控 {label} {kw} {target_label}").to_lowercase();
+                candidates.push(AiMentionItem {
+                    selector: format!("ai.mention.monitor.{idx}"),
+                    category: AiMentionCategory::Monitor,
+                    icon: Icon::Monitor,
+                    title: format!("{} · {label}", wb.ai_mention_monitor),
+                    badge: Some((target_label.clone(), Tone::Accent)),
+                    detail: None,
+                    search_haystack,
+                    kind: AiMentionKind::Monitor {
+                        session_id: Some(sid),
+                        scope,
+                    },
+                });
+            }
+        } else if !query.is_empty() && ("monitor 监控".contains(&query) || query.starts_with("mon"))
+        {
+            candidates.push(AiMentionItem {
+                selector: "ai.mention.monitor.0".to_owned(),
+                category: AiMentionCategory::Monitor,
+                icon: Icon::Monitor,
+                title: wb.ai_mention_monitor.to_owned(),
+                badge: Some((wb.ext_mcp_status_disconnected.to_owned(), Tone::Warning)),
+                detail: Some(wb.ai_monitor_unavailable.to_owned()),
+                search_haystack: "monitor 监控".to_owned(),
+                kind: AiMentionKind::Monitor {
+                    session_id: None,
+                    scope: MonitorContextKind::Overview,
+                },
+            });
+        }
+
+        // 7. `@snippet` candidates from saved command snippets (R5).
+        for (idx, snippet) in self.snippets.snippets().iter().enumerate() {
+            let folder = snippet.folder().map(ToString::to_string);
+            let first_line = snippet
+                .body()
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_owned();
+            let search_haystack = format!(
+                "snippet 片段 {} {} {} {}",
+                snippet.name(),
+                snippet.tags().join(" "),
+                folder.as_deref().unwrap_or(""),
+                first_line
+            )
+            .to_lowercase();
+            candidates.push(AiMentionItem {
+                selector: format!("ai.mention.snippet.{idx}"),
+                category: AiMentionCategory::Snippet,
+                icon: Icon::Terminal,
+                title: snippet.name().to_owned(),
+                badge: folder.map(|f| (f, Tone::Neutral)),
+                detail: (!first_line.is_empty()).then_some(first_line),
+                search_haystack,
+                kind: AiMentionKind::Snippet(snippet.id()),
+            });
+        }
+
         candidates
             .into_iter()
             .filter(|item| query.is_empty() || item.search_haystack.contains(&query))
@@ -2616,6 +2848,253 @@ impl ShelluneView {
             AiMentionKind::HostMetadata(host_id) => {
                 self.ai_attach_host_metadata_by_id(host_id, cx);
             }
+            AiMentionKind::File(target) => self.ai_attach_file_target(target, cx),
+            AiMentionKind::Monitor { session_id, scope } => {
+                self.ai_attach_monitor_snapshot(session_id, scope, cx);
+            }
+            AiMentionKind::Snippet(snippet_id) => self.ai_attach_snippet(snippet_id, cx),
+        }
+        cx.notify();
+    }
+
+    /// Attaches a local or remote SFTP file as a `ContextChip::File` with binary/size
+    /// validation and default redaction (R5).
+    fn ai_attach_file_target(&mut self, target: AiMentionFileTarget, cx: &mut Context<Self>) {
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        match target {
+            AiMentionFileTarget::Local {
+                path,
+                session_label,
+            } => {
+                let display = path.to_string_lossy().into_owned();
+                if let Ok(meta) = std::fs::metadata(&path)
+                    && meta.len() > AI_FILE_ATTACH_MAX_BYTES
+                {
+                    self.toast(Tone::Warning, wb.ai_file_too_large, Some(display), cx);
+                    return;
+                }
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        self.attach_file_bytes_to_ai(
+                            display,
+                            FileContextSource::Local,
+                            session_label,
+                            &bytes,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.toast(
+                            Tone::Danger,
+                            self.strings().failed_title,
+                            Some(err.to_string()),
+                            cx,
+                        );
+                    }
+                }
+            }
+            AiMentionFileTarget::Sftp {
+                session_id,
+                remote_path,
+            } => {
+                self.start_remote_ai_file_attach(
+                    session_id,
+                    remote_path,
+                    AI_FILE_ATTACH_MAX_BYTES,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Attaches a structured `@monitor` snapshot chip for `session_id` and `scope` (R5).
+    pub(crate) fn ai_attach_monitor_snapshot(
+        &mut self,
+        session_id: Option<SessionId>,
+        scope: MonitorContextKind,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let Some(sid) = session_id.filter(|id| self.monitor_available_for(*id)) else {
+            self.toast(Tone::Warning, wb.ai_monitor_unavailable, None, cx);
+            return;
+        };
+        let target = self.tab_trusted_title(sid);
+        let Some(summary_info) = self.build_monitor_context_summary(sid, &target, scope) else {
+            self.toast(Tone::Warning, wb.ai_monitor_unavailable, None, cx);
+            return;
+        };
+        let (summary, captured_at_ms) = summary_info;
+        let conv_id = self.ai_conversation_id();
+        self.ai_sync_composer_draft(&conv_id, cx);
+        let chip = ContextChip::Monitor(MonitorContext {
+            session_label: target,
+            scope,
+            focus: None,
+            captured_at_ms,
+            summary,
+            unredacted: false,
+        });
+        if !self.ai_panel.push_context_chip_dedup(chip) {
+            self.toast(
+                Tone::Info,
+                copy::ai_for(self.workspace.locale()).chip_already_attached,
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn build_monitor_context_summary(
+        &self,
+        session_id: SessionId,
+        target: &str,
+        scope: MonitorContextKind,
+    ) -> Option<(String, Option<u64>)> {
+        let st = self.monitor.get(session_id)?;
+        let captured = st.last_updated_ms;
+        match scope {
+            MonitorContextKind::Overview => {
+                let snap = st.latest_resource.as_ref()?;
+                let mut lines = vec![format!("Target: {target}")];
+                if let Some(cpu) = snap.cpu_percent {
+                    lines.push(format!("CPU: {cpu:.1}%"));
+                }
+                if let Some(mem) = snap.memory.as_ref() {
+                    lines.push(format!(
+                        "Memory: {:.1}% ({} / {})",
+                        mem.usage_percent,
+                        crate::app::monitor::format_bytes(mem.used_bytes),
+                        crate::app::monitor::format_bytes(mem.total_bytes),
+                    ));
+                }
+                if let Some(load) = snap.host.load_avg {
+                    lines.push(format!(
+                        "Load avg: {:.2} {:.2} {:.2}",
+                        load[0], load[1], load[2]
+                    ));
+                }
+                for disk in snap.disks.iter().take(6) {
+                    lines.push(format!(
+                        "Disk {}: {:.1}% ({} / {})",
+                        disk.mount_point,
+                        disk.usage_percent,
+                        crate::app::monitor::format_bytes(disk.used_bytes),
+                        crate::app::monitor::format_bytes(disk.total_bytes),
+                    ));
+                }
+                Some((lines.join("\n"), Some(snap.captured_at_ms)))
+            }
+            MonitorContextKind::Processes => {
+                if st.processes.is_empty() {
+                    return None;
+                }
+                let mut sorted: Vec<_> = st.processes.iter().collect();
+                sorted.sort_by(|a, b| {
+                    b.cpu_percent
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.cpu_percent.unwrap_or(-1.0))
+                });
+                let mut lines = vec![format!(
+                    "Target: {target} · Top processes ({} total):",
+                    st.processes.len()
+                )];
+                for p in sorted.into_iter().take(15) {
+                    lines.push(format!(
+                        "PID {} ({}) CPU={:.1}% MEM={:.1}% {}",
+                        p.pid,
+                        p.user,
+                        p.cpu_percent.unwrap_or(0.0),
+                        p.mem_percent.unwrap_or(0.0),
+                        p.command_line,
+                    ));
+                }
+                Some((lines.join("\n"), captured))
+            }
+            MonitorContextKind::Ports => {
+                let ports = st.ports.data()?;
+                let mut lines = vec![format!(
+                    "Target: {target} · Listening ports ({}):",
+                    ports.len()
+                )];
+                for p in ports.iter().take(25) {
+                    let proc_str = p
+                        .process_name
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "{} {}:{} [{}]{proc_str}",
+                        p.protocol.label(),
+                        p.local_address,
+                        p.local_port,
+                        p.state,
+                    ));
+                }
+                Some((lines.join("\n"), captured))
+            }
+            MonitorContextKind::Containers => {
+                let overview = st.container_overview.as_ref()?;
+                let mut lines = vec![format!(
+                    "Target: {target} · {} containers ({}):",
+                    overview.engine.cli_name(),
+                    overview.containers.len()
+                )];
+                for c in overview.containers.iter().take(20) {
+                    let stats = st
+                        .container_runtime
+                        .stats_for(&c.id)
+                        .map(|s| {
+                            format!(
+                                " · CPU={:.1}% MEM={}",
+                                s.cpu_percent.unwrap_or(0.0),
+                                s.mem_usage_text
+                            )
+                        })
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "{} ({}) [{}] {}{stats}",
+                        c.name, c.image, c.state, c.ports
+                    ));
+                }
+                Some((lines.join("\n"), captured))
+            }
+            MonitorContextKind::Services => {
+                let overview = st.services.data()?;
+                let mut lines = vec![format!(
+                    "Target: {target} · {} services ({}):",
+                    overview.manager.label(),
+                    overview.services.len()
+                )];
+                for svc in overview.services.iter().take(25) {
+                    lines.push(format!(
+                        "{} [{}] {}",
+                        svc.name,
+                        svc.state.label(),
+                        svc.description
+                    ));
+                }
+                Some((lines.join("\n"), captured))
+            }
+        }
+    }
+
+    /// Attaches one saved snippet as a `ContextChip::Snippet` (R5).
+    pub(crate) fn ai_attach_snippet(&mut self, snippet_id: SnippetId, cx: &mut Context<Self>) {
+        let Some(snippet) = self.snippets.get(snippet_id).cloned() else {
+            return;
+        };
+        let conv_id = self.ai_conversation_id();
+        self.ai_sync_composer_draft(&conv_id, cx);
+        let chip = ContextChip::Snippet(SnippetContext::from_snippet(&snippet));
+        if !self.ai_panel.push_context_chip_dedup(chip) {
+            self.toast(
+                Tone::Info,
+                copy::ai_for(self.workspace.locale()).chip_already_attached,
+                None,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -2740,6 +3219,9 @@ impl ShelluneView {
                 let mut msg = AiHistoryMessage::assistant(active.partial, now_unix(), true)
                     .with_model(active.model_name.clone())
                     .with_tool_records(active.tool_records);
+                if let Some(plan) = active.plan.filter(|p| p.steps.len() >= 2) {
+                    msg = msg.with_plan(plan);
+                }
                 if let Some(usage) = active.accumulated_usage {
                     msg = msg.with_usage(AiStoredUsage {
                         input_units: usage.input_tokens,
@@ -3130,16 +3612,37 @@ impl ShelluneView {
         sections.join("\n\n")
     }
 
-    /// Internal tool specifications exposed to the model: empty in Pure Chat (zero tools),
-    /// or the canonical `shellune_mcp::tool_catalog_for(notes_enabled)` in Assistant mode (R3, R11).
-    fn ai_tool_specs_for_mode(&self, assistant_mode: bool) -> Vec<AiToolSpec> {
+    /// Internal and External MCP tool specifications exposed to the model:
+    /// strictly empty in Pure Chat (zero tools), or the canonical built-in catalog
+    /// plus enabled & connected External MCP Client tools (`mcp__<slug>__<tool>`)
+    /// in Troubleshooting Assistant mode (R3, R5, R7, R11).
+    pub(crate) fn ai_tool_specs_for_mode(&self, assistant_mode: bool) -> Vec<AiToolSpec> {
         if !assistant_mode {
             return Vec::new();
         }
-        tool_catalog_for(self.notes_enabled)
+        let mut specs: Vec<AiToolSpec> = tool_catalog_for(self.notes_enabled)
             .into_iter()
             .map(|def| AiToolSpec::new(def.name, def.description, def.input_schema))
-            .collect()
+            .collect();
+        for route in self.ext_mcp.active_tool_routes() {
+            let desc = if route.tool.description.trim().is_empty() {
+                format!(
+                    "[External MCP: {}] Invoke tool '{}'.",
+                    route.server_name, route.raw_tool_name
+                )
+            } else {
+                format!(
+                    "[External MCP: {}] {}",
+                    route.server_name, route.tool.description
+                )
+            };
+            specs.push(AiToolSpec::new(
+                route.namespaced_name,
+                desc,
+                route.tool.input_schema,
+            ));
+        }
+        specs
     }
 
     /// Starts one turn of `conv_id` with `prompt_text` and `context`.
@@ -3701,6 +4204,7 @@ impl ShelluneView {
                         if !active.partial.is_empty() && !active.partial.ends_with('\n') {
                             active.partial.push_str("\n\n");
                         }
+                        active.record_plan_calls(&response.tool_calls);
                         for call in response.tool_calls {
                             active.pending_calls.push_back(call);
                         }
@@ -3760,6 +4264,9 @@ impl ShelluneView {
             if !finished.thinking.trim().is_empty() {
                 msg = msg.with_thinking(finished.thinking.clone());
             }
+            if let Some(plan) = finished.plan.filter(|p| p.steps.len() >= 2) {
+                msg = msg.with_plan(plan);
+            }
             self.ai_history.push_message_in_scope(
                 finished.conversation_id.clone(),
                 Some(finished.scope),
@@ -3794,9 +4301,29 @@ impl ShelluneView {
     // Built-in Troubleshooting Assistant Internal Tool Loop (R3, R11)
     // -----------------------------------------------------------------------
 
-    /// Pops and dispatches the next pending tool call for `conv_id`, or launches the
-    /// next LLM streaming round once all tool calls in this step have finished.
+    /// Pops and dispatches the next pending tool call (or contiguous multi-file
+    /// `sftp_write_file` review batch) for `conv_id`, or launches the next LLM
+    /// streaming round once all tool calls in this step have finished (R3, R6, R7).
     fn ai_process_next_tool_call(&mut self, conv_id: &str, cx: &mut Context<Self>) {
+        // If the user cancelled remaining steps while an earlier step was running,
+        // skip everything unexecuted and finalize the turn preserving completed results (R6).
+        let cancel_requested = self
+            .ai_panel
+            .streams
+            .get(conv_id)
+            .is_some_and(|s| s.cancel_remaining_requested);
+        if cancel_requested {
+            self.ai_drain_remaining_as_skipped(conv_id);
+            self.ai_finalize_stream(conv_id, false, cx);
+            return;
+        }
+
+        // Check for >=2 contiguous `sftp_write_file` calls to group into a unified
+        // Multi-File Diff Review batch (R6).
+        if self.ai_try_start_multi_file_diff_batch(conv_id, cx) {
+            return;
+        }
+
         let next_call = {
             let Some(stream) = self.ai_panel.streams.get_mut(conv_id) else {
                 return;
@@ -3813,6 +4340,10 @@ impl ShelluneView {
             cx.notify();
             return;
         };
+
+        if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+            stream.set_plan_step_status(&call.id, AiPlanStepStatus::Running, None);
+        }
 
         let args = match call.parsed_arguments() {
             Ok(val) => val,
@@ -3833,9 +4364,16 @@ impl ShelluneView {
             }
         };
 
+        // External MCP Client tools (`mcp__<slug>__<tool>`) NEVER fall through to
+        // built-in read-only auto-run; they strictly obey `ExternalMcpGrant` (default Ask) (R7).
+        if is_external_mcp_tool(&call.name) {
+            self.ai_prepare_external_mcp_tool(conv_id, call, args, cx);
+            return;
+        }
+
         if ai_tool_is_read_only(&call.name) {
             // Reads run unless the tool policy refuses them or wants each one
-            // approved (R4); unmapped reads (hosts, notes, SFTP reads) always run.
+            // approved (R4); unmapped reads (hosts, notes, monitor, SFTP reads) always run.
             match self.tool_policy().decide(&call.name, None, false) {
                 PolicyDecision::Run => self.ai_execute_read_only_tool(conv_id, call, args, cx),
                 PolicyDecision::Deny(reason) => {
@@ -3847,6 +4385,388 @@ impl ShelluneView {
         } else {
             self.ai_prepare_approval_tool(conv_id, call, args, cx);
         }
+    }
+
+    /// Cancels all unexecuted remaining steps in the active multi-step execution plan,
+    /// marking them `Skipped` while preserving every completed step & result (R6).
+    pub(crate) fn ai_cancel_remaining_plan(&mut self, conv_id: &str, cx: &mut Context<Self>) {
+        let mut had_pending_ui = false;
+        if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+            stream.cancel_remaining_requested = true;
+            if let Some(pending) = stream.current_approval.take() {
+                had_pending_ui = true;
+                stream.set_plan_step_status(
+                    &pending.call.id,
+                    AiPlanStepStatus::Skipped,
+                    Some("Cancelled remaining steps".to_owned()),
+                );
+                let target = Some(ai_pending_target_label(&pending.operation));
+                stream.tool_records.push(AiStoredToolRecord {
+                    tool_name: pending.call.name.clone(),
+                    target,
+                    status: "skipped".to_owned(),
+                    input_summary: None,
+                    result_summary: Some(
+                        "Cancelled by user (remaining plan steps skipped).".to_owned(),
+                    ),
+                    redacted: false,
+                    duration_ms: Some(0),
+                });
+                stream.wire_messages.push(ChatMessage::tool_result(
+                    pending.call.id,
+                    Some(pending.call.name),
+                    "Skipped: user cancelled remaining execution plan steps.".to_owned(),
+                    true,
+                ));
+            }
+            if let Some(batch) = stream.current_multi_file_approval.take() {
+                had_pending_ui = true;
+                for item in batch.items {
+                    stream.set_plan_step_status(
+                        &item.call.id,
+                        AiPlanStepStatus::Skipped,
+                        Some("Cancelled remaining steps".to_owned()),
+                    );
+                    stream.tool_records.push(AiStoredToolRecord {
+                        tool_name: item.call.name.clone(),
+                        target: Some(ai_operation_target_label(&item.operation)),
+                        status: "skipped".to_owned(),
+                        input_summary: None,
+                        result_summary: Some(
+                            "Cancelled by user (remaining plan steps skipped).".to_owned(),
+                        ),
+                        redacted: false,
+                        duration_ms: Some(0),
+                    });
+                    stream.wire_messages.push(ChatMessage::tool_result(
+                        item.call.id,
+                        Some(item.call.name),
+                        "Skipped: user cancelled remaining execution plan steps.".to_owned(),
+                        true,
+                    ));
+                }
+            }
+        }
+        self.ai_drain_remaining_as_skipped(conv_id);
+        let running = self
+            .ai_panel
+            .streams
+            .get(conv_id)
+            .and_then(|s| s.running_tool.as_ref())
+            .is_some();
+        if had_pending_ui || !running {
+            self.ai_finalize_stream(conv_id, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn ai_drain_remaining_as_skipped(&mut self, conv_id: &str) {
+        let Some(stream) = self.ai_panel.streams.get_mut(conv_id) else {
+            return;
+        };
+        let skipped_calls = stream.cancel_remaining_plan_steps();
+        for call in skipped_calls {
+            stream.tool_records.push(AiStoredToolRecord {
+                tool_name: call.name.clone(),
+                target: None,
+                status: "skipped".to_owned(),
+                input_summary: None,
+                result_summary: Some("Skipped because remaining steps were cancelled.".to_owned()),
+                redacted: false,
+                duration_ms: Some(0),
+            });
+            stream.wire_messages.push(ChatMessage::tool_result(
+                call.id,
+                Some(call.name),
+                "Skipped: user cancelled remaining execution plan steps.".to_owned(),
+                true,
+            ));
+        }
+    }
+
+    /// Evaluates policy and dispatches an External MCP Client tool (`mcp__<slug>__<tool>`) (R7).
+    ///
+    /// Security invariant: defaults strictly to [`ExternalMcpGrant::Ask`]; NEVER falls
+    /// through to `PolicyDecision::Run`; records redacted audit events in `mcp_audit.json`.
+    fn ai_prepare_external_mcp_tool(
+        &mut self,
+        conv_id: &str,
+        call: AiToolCall,
+        args: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let input_summary = self.ai_redacted_summary(&call.arguments);
+        let Some(route) = self.ext_mcp.resolve_tool_route(&call.name) else {
+            self.ai_finish_tool_call(
+                conv_id,
+                call,
+                None,
+                "error",
+                input_summary,
+                "External MCP server is disabled, disconnected, or tool is no longer available."
+                    .to_owned(),
+                false,
+                true,
+                0,
+                cx,
+            );
+            return;
+        };
+        let Some(server) = self.ext_mcp.library.get(route.server_id).cloned() else {
+            self.ai_finish_tool_call(
+                conv_id,
+                call,
+                Some(route.server_name),
+                "error",
+                input_summary,
+                "External MCP server configuration was removed.".to_owned(),
+                false,
+                true,
+                0,
+                cx,
+            );
+            return;
+        };
+        let per_tool_override = server
+            .tool_overrides
+            .iter()
+            .find(|o| o.tool_name == route.raw_tool_name)
+            .map(|o| o.grant);
+        let high_risk = crate::app::mcp_client::external_tool_is_high_risk(&route.tool, &args);
+        let decision = self.tool_policy().decide_external_mcp(
+            Some(server.default_grant),
+            per_tool_override,
+            high_risk,
+        );
+        let redacted_args = crate::app::mcp_client::redact_external_mcp_args(
+            &serde_json::to_string_pretty(&args).unwrap_or_else(|_| call.arguments.clone()),
+        );
+
+        match decision {
+            ExternalMcpDecision::Deny => {
+                self.ai_record_external_mcp_audit(
+                    &route.server_name,
+                    &call.name,
+                    &route.raw_tool_name,
+                    McpAuditOutcome::Denied,
+                    cx,
+                );
+                let message = format!(
+                    "Refused by external MCP policy for server '{}' tool '{}'.",
+                    route.server_name, route.raw_tool_name
+                );
+                self.ai_finish_tool_call(
+                    conv_id,
+                    call,
+                    Some(route.server_name),
+                    AI_TOOL_STATUS_POLICY_DENIED,
+                    input_summary,
+                    message,
+                    false,
+                    true,
+                    0,
+                    cx,
+                );
+            }
+            ExternalMcpDecision::Run => {
+                self.ai_execute_external_mcp_tool(
+                    conv_id,
+                    call,
+                    route.server_id,
+                    route.server_name,
+                    route.raw_tool_name,
+                    args,
+                    McpAuditOutcome::PolicyApproved,
+                    Instant::now(),
+                    cx,
+                );
+            }
+            ExternalMcpDecision::Ask => {
+                if !high_risk
+                    && self
+                        .ai_panel
+                        .is_tool_allowed_in_session(conv_id, &call.name)
+                {
+                    self.ai_execute_external_mcp_tool(
+                        conv_id,
+                        call,
+                        route.server_id,
+                        route.server_name,
+                        route.raw_tool_name,
+                        args,
+                        McpAuditOutcome::Approved,
+                        Instant::now(),
+                        cx,
+                    );
+                    return;
+                }
+                let risk = if high_risk {
+                    ApprovalRiskAssessment {
+                        level: ApprovalRiskLevel::High,
+                        reasons: vec![shellune_mcp::ApprovalRiskReason::DestructiveFilesystem],
+                    }
+                } else {
+                    ai_read_approval_risk()
+                };
+                let op = AiPendingOperation::ExternalMcp {
+                    server_id: route.server_id,
+                    server_name: route.server_name,
+                    transport_label: route.transport_label.to_owned(),
+                    namespaced_name: route.namespaced_name,
+                    raw_tool_name: route.raw_tool_name,
+                    args,
+                    redacted_args,
+                };
+                self.ai_present_approval(
+                    conv_id,
+                    call,
+                    op,
+                    ApprovalContext::default(),
+                    risk,
+                    None,
+                    None,
+                    None,
+                    cx,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ai_execute_external_mcp_tool(
+        &mut self,
+        conv_id: &str,
+        call: AiToolCall,
+        server_id: ExternalMcpServerId,
+        server_name: String,
+        raw_tool_name: String,
+        args: serde_json::Value,
+        ok_outcome: McpAuditOutcome,
+        started: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let input_summary = self.ai_redacted_summary(&call.arguments);
+        let rx = self.ext_mcp_call_tool(server_id, raw_tool_name.clone(), args, cx);
+        let expected_request_id = self.ai_panel.streams.get_mut(conv_id).map(|stream| {
+            stream.running_tool = Some(call.name.clone());
+            stream.set_plan_step_status(&call.id, AiPlanStepStatus::Running, None);
+            stream.request_id
+        });
+        let Some(expected_request_id) = expected_request_id else {
+            return;
+        };
+        let conv_owned = conv_id.to_owned();
+        let target = Some(format!("{server_name} · {raw_tool_name}"));
+        cx.spawn(async move |view, cx| {
+            let res = rx.await;
+            let _ = view.update(cx, |this, cx| {
+                if this.ai_panel.streams.get(&conv_owned).map(|s| s.request_id)
+                    != Some(expected_request_id)
+                {
+                    return;
+                }
+                let dur = started.elapsed().as_millis() as u64;
+                match res {
+                    Ok(Ok(tool_res)) => {
+                        let status = if tool_res.is_error { "error" } else { "ok" };
+                        let outcome = if tool_res.is_error {
+                            McpAuditOutcome::Failed
+                        } else {
+                            ok_outcome
+                        };
+                        this.ai_record_external_mcp_audit(
+                            &server_name,
+                            &call.name,
+                            &raw_tool_name,
+                            outcome,
+                            cx,
+                        );
+                        this.ai_finish_tool_call(
+                            &conv_owned,
+                            call,
+                            target,
+                            status,
+                            input_summary,
+                            tool_res.text,
+                            false,
+                            tool_res.is_error,
+                            dur,
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        this.ai_record_external_mcp_audit(
+                            &server_name,
+                            &call.name,
+                            &raw_tool_name,
+                            McpAuditOutcome::Failed,
+                            cx,
+                        );
+                        this.ai_finish_tool_call(
+                            &conv_owned,
+                            call,
+                            target,
+                            "error",
+                            input_summary,
+                            err.to_string(),
+                            false,
+                            true,
+                            dur,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        this.ai_record_external_mcp_audit(
+                            &server_name,
+                            &call.name,
+                            &raw_tool_name,
+                            McpAuditOutcome::Cancelled,
+                            cx,
+                        );
+                        this.ai_finish_tool_call(
+                            &conv_owned,
+                            call,
+                            target,
+                            "error",
+                            input_summary,
+                            "External MCP tool call was cancelled".to_owned(),
+                            false,
+                            true,
+                            dur,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn ai_record_external_mcp_audit(
+        &mut self,
+        server_name: &str,
+        namespaced_tool: &str,
+        raw_tool_name: &str,
+        outcome: McpAuditOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        let token = self.mcp.token();
+        let target_raw = format!("External MCP: {server_name} · {raw_tool_name}");
+        let target_summary = redact_sensitive_text_with_secret(&target_raw, token.as_ref()).text;
+        let event = McpAuditEvent {
+            id: uuid::Uuid::new_v4(),
+            timestamp_unix: now_unix(),
+            caller: format!("ai-assistant -> {server_name}"),
+            tool_name: namespaced_tool.to_owned(),
+            target_summary: Some(target_summary),
+            outcome,
+            duration_ms: 0,
+            error_summary: None,
+            high_risk: false,
+        };
+        self.mcp_record_external_audit(event, cx);
     }
 
     /// Answers a tool call the tool policy refuses: the reason goes back to the model
@@ -4365,6 +5285,137 @@ impl ShelluneView {
                 .detach();
                 cx.notify();
             }
+            "read_monitor_metrics" => {
+                let sid = match self.ai_resolve_tool_session_id(&args) {
+                    Ok(sid) => sid,
+                    Err(err) => {
+                        self.ai_finish_tool_call(
+                            conv_id,
+                            call,
+                            None,
+                            "error",
+                            input_summary,
+                            err,
+                            false,
+                            true,
+                            0,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let include_per_core = args
+                    .get("include_per_core")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let include_disk_io = args
+                    .get("include_disk_io")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let rx = self.internal_tool_read_monitor_metrics(
+                    &sid,
+                    include_per_core,
+                    include_disk_io,
+                    cx,
+                );
+                self.ai_await_async_tool(
+                    conv_id,
+                    call,
+                    Some(sid),
+                    input_summary,
+                    started,
+                    rx,
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
+                    cx,
+                );
+            }
+            "list_monitor_processes" => {
+                let sid = match self.ai_resolve_tool_session_id(&args) {
+                    Ok(sid) => sid,
+                    Err(err) => {
+                        self.ai_finish_tool_call(
+                            conv_id,
+                            call,
+                            None,
+                            "error",
+                            input_summary,
+                            err,
+                            false,
+                            true,
+                            0,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let query = json_opt_str(&args, "query");
+                let sort_by = match json_opt_str(&args, "sort_by").as_deref() {
+                    Some("memory") => McpMonitorProcessSort::Memory,
+                    Some("pid") => McpMonitorProcessSort::Pid,
+                    Some("name") => McpMonitorProcessSort::Name,
+                    _ => McpMonitorProcessSort::Cpu,
+                };
+                let limit =
+                    json_opt_usize(&args, "limit").unwrap_or(DEFAULT_MONITOR_PROCESSES_LIMIT);
+                let rx = self.internal_tool_list_monitor_processes(&sid, query, sort_by, limit, cx);
+                self.ai_await_async_tool(
+                    conv_id,
+                    call,
+                    Some(sid),
+                    input_summary,
+                    started,
+                    rx,
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
+                    cx,
+                );
+            }
+            "list_monitor_runtime" => {
+                let sid = match self.ai_resolve_tool_session_id(&args) {
+                    Ok(sid) => sid,
+                    Err(err) => {
+                        self.ai_finish_tool_call(
+                            conv_id,
+                            call,
+                            None,
+                            "error",
+                            input_summary,
+                            err,
+                            false,
+                            true,
+                            0,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let query = McpMonitorRuntimeQuery {
+                    include_containers: args
+                        .get("include_containers")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true),
+                    include_ports: args
+                        .get("include_ports")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true),
+                    include_services: args
+                        .get("include_services")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true),
+                    query: json_opt_str(&args, "query"),
+                    limit: json_opt_usize(&args, "limit").unwrap_or(DEFAULT_MONITOR_RUNTIME_LIMIT),
+                };
+                let rx = self.internal_tool_list_monitor_runtime(&sid, query, cx);
+                self.ai_await_async_tool(
+                    conv_id,
+                    call,
+                    Some(sid),
+                    input_summary,
+                    started,
+                    rx,
+                    |val| ai_serialized_tool_result(serde_json::to_string(&val), "ok"),
+                    cx,
+                );
+            }
             other => {
                 let err_msg = format!("Unknown internal tool: {other}");
                 self.ai_finish_tool_call(
@@ -4727,6 +5778,7 @@ impl ShelluneView {
         let session_tag = preflight.as_ref().and_then(|info| info.session_tag);
         let input_revision = preflight.map(|info| info.input_revision);
         if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+            stream.set_plan_step_status(&call.id, AiPlanStepStatus::AwaitingApproval, None);
             stream.current_approval = Some(AiPendingToolApproval {
                 input_revision,
                 session_tag,
@@ -5058,7 +6110,7 @@ impl ShelluneView {
             context.is_alternate_screen = current.is_alternate_screen;
         }
         let final_op = match &pending.operation {
-            AiPendingOperation::Read { .. } => None,
+            AiPendingOperation::Read { .. } | AiPendingOperation::ExternalMcp { .. } => None,
             AiPendingOperation::Write(operation) => {
                 let updated = match &pending.payload_editor {
                     Some(editor) => ai_apply_edited_payload(operation, editor.read(cx).text()),
@@ -5077,16 +6129,52 @@ impl ShelluneView {
             }
         };
         let tool = pending.operation.tool_name().to_owned();
-        let risk = final_op
-            .as_ref()
-            .map(|op| assess_approval_risk_with_context(op, context));
-        let decision = self.tool_policy().decide(
-            &tool,
+        let is_ext_mcp = matches!(pending.operation, AiPendingOperation::ExternalMcp { .. });
+        let risk = if is_ext_mcp {
+            Some(pending.risk.clone())
+        } else {
             final_op
                 .as_ref()
-                .and_then(ApprovalOperation::terminal_input),
-            risk.as_ref().is_some_and(|risk| risk.is_high()),
-        );
+                .map(|op| assess_approval_risk_with_context(op, context))
+        };
+        let decision = if is_ext_mcp {
+            if let AiPendingOperation::ExternalMcp {
+                server_id,
+                raw_tool_name,
+                ..
+            } = &pending.operation
+            {
+                let server = self.ext_mcp.library.get(*server_id);
+                let default_grant = server.map(|s| s.default_grant);
+                let tool_override = server.and_then(|s| {
+                    s.tool_overrides
+                        .iter()
+                        .find(|o| o.tool_name == *raw_tool_name)
+                        .map(|o| o.grant)
+                });
+                match self.tool_policy().decide_external_mcp(
+                    default_grant,
+                    tool_override,
+                    pending.risk.is_high(),
+                ) {
+                    ExternalMcpDecision::Deny => PolicyDecision::Deny(DenyReason::CapabilityNever(
+                        Capability::ExecuteCommand,
+                    )),
+                    ExternalMcpDecision::Run => PolicyDecision::Run,
+                    ExternalMcpDecision::Ask => PolicyDecision::Ask,
+                }
+            } else {
+                PolicyDecision::Ask
+            }
+        } else {
+            self.tool_policy().decide(
+                &tool,
+                final_op
+                    .as_ref()
+                    .and_then(ApprovalOperation::terminal_input),
+                risk.as_ref().is_some_and(|risk| risk.is_high()),
+            )
+        };
         if !matches!(decision, PolicyDecision::Deny(_))
             && let (Some(updated), Some(risk), AiPendingOperation::Write(original)) =
                 (&final_op, risk, &pending.operation)
@@ -5158,6 +6246,25 @@ impl ShelluneView {
             }
             args["session_id"] = serde_json::Value::String(session_id);
             self.ai_execute_read_only_tool(conv_id, pending.call, args, cx);
+        } else if let AiPendingOperation::ExternalMcp {
+            server_id,
+            server_name,
+            raw_tool_name,
+            args,
+            ..
+        } = pending.operation
+        {
+            self.ai_execute_external_mcp_tool(
+                conv_id,
+                pending.call,
+                server_id,
+                server_name,
+                raw_tool_name,
+                args,
+                McpAuditOutcome::Approved,
+                pending.started_at,
+                cx,
+            );
         }
     }
 
@@ -5192,6 +6299,20 @@ impl ShelluneView {
             format!("User denied this tool request. Reason: {reason}")
         };
         let dur = pending.started_at.elapsed().as_millis() as u64;
+        if let AiPendingOperation::ExternalMcp {
+            server_name,
+            raw_tool_name,
+            ..
+        } = &pending.operation
+        {
+            self.ai_record_external_mcp_audit(
+                server_name,
+                &pending.call.name,
+                raw_tool_name,
+                McpAuditOutcome::Denied,
+                cx,
+            );
+        }
         self.ai_finish_tool_call(
             conv_id,
             pending.call,
@@ -5673,6 +6794,13 @@ impl ShelluneView {
         let redacted = already_redacted || scrubbed_result.redacted;
         let result_summary = Some(truncate_tool_summary(&scrubbed_result.text));
         if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+            let plan_status = match status {
+                "ok" => AiPlanStepStatus::Completed,
+                "denied" | AI_TOOL_STATUS_POLICY_DENIED => AiPlanStepStatus::Denied,
+                "cancelled" | "skipped" => AiPlanStepStatus::Skipped,
+                _ => AiPlanStepStatus::Failed,
+            };
+            stream.set_plan_step_status(&call.id, plan_status, result_summary.clone());
             stream.running_tool = None;
             stream.tool_records.push(AiStoredToolRecord {
                 tool_name: call.name.clone(),
@@ -5694,6 +6822,546 @@ impl ShelluneView {
         }
         let conv_owned = conv_id.to_owned();
         self.ai_process_next_tool_call(&conv_owned, cx);
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified Multi-File Diff Approval Batch (R6)
+    // -----------------------------------------------------------------------
+
+    /// Groups `>= 2` contiguous `sftp_write_file` tool calls at the front of
+    /// `stream.pending_calls` into a unified Multi-File Diff Review batch when
+    /// at least two of them require interactive approval under `ToolPolicy` (R6).
+    fn ai_try_start_multi_file_diff_batch(
+        &mut self,
+        conv_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let contiguous_count = {
+            let Some(stream) = self.ai_panel.streams.get(conv_id) else {
+                return false;
+            };
+            stream
+                .pending_calls
+                .iter()
+                .take_while(|call| call.name == "sftp_write_file")
+                .count()
+        };
+        if contiguous_count < 2 {
+            return false;
+        }
+
+        // Peek and build operations for every contiguous sftp_write_file call.
+        let calls: Vec<AiToolCall> = {
+            let Some(stream) = self.ai_panel.streams.get(conv_id) else {
+                return false;
+            };
+            stream
+                .pending_calls
+                .iter()
+                .take(contiguous_count)
+                .cloned()
+                .collect()
+        };
+
+        let mut prepared = Vec::with_capacity(calls.len());
+        let mut ask_count = 0usize;
+        for call in &calls {
+            let Ok(args) = call.parsed_arguments() else {
+                return false;
+            };
+            let Ok((op, ctx, _)) = self.ai_build_approval_operation("sftp_write_file", &args, cx)
+            else {
+                return false;
+            };
+            if op.validate_terminal_input().is_err() {
+                return false;
+            }
+            let risk = assess_approval_risk_with_context(&op, ctx);
+            let requires_explicit = ai_approval_requires_explicit_gate(&risk);
+            let decision = self.tool_policy().decide(
+                "sftp_write_file",
+                op.terminal_input(),
+                requires_explicit,
+            );
+            match decision {
+                PolicyDecision::Deny(_) => return false,
+                PolicyDecision::Run => {
+                    // Only group when files actually need interactive review.
+                    return false;
+                }
+                PolicyDecision::Ask => {
+                    if !requires_explicit
+                        && self
+                            .ai_panel
+                            .is_tool_allowed_in_session(conv_id, "sftp_write_file")
+                    {
+                        return false;
+                    }
+                    ask_count += 1;
+                }
+            }
+            let session_tag = op
+                .session_id()
+                .and_then(|sid| self.internal_tool_preflight_terminal(sid, cx).ok())
+                .and_then(|info| info.session_tag);
+            prepared.push((call.clone(), op, ctx, risk, session_tag));
+        }
+
+        if ask_count < 2 {
+            return false;
+        }
+
+        // Pop the contiguous batch from `pending_calls` and preflight all diffs asynchronously.
+        let Some(request_id) = self.ai_panel.streams.get_mut(conv_id).map(|stream| {
+            for _ in 0..contiguous_count {
+                let _ = stream.pending_calls.pop_front();
+            }
+            for (call, _, _, _, _) in &prepared {
+                stream.set_plan_step_status(&call.id, AiPlanStepStatus::Running, None);
+            }
+            stream.running_tool = Some("sftp_write_file".to_owned());
+            stream.request_id
+        }) else {
+            return false;
+        };
+
+        let mut receivers = Vec::with_capacity(prepared.len());
+        for (call, op, ctx, risk, session_tag) in prepared {
+            let (session_id, remote_path, proposed) = match &op {
+                ApprovalOperation::SftpWriteFile {
+                    session_id,
+                    remote_path,
+                    content,
+                    ..
+                } => (session_id.clone(), remote_path.clone(), content.clone()),
+                _ => continue,
+            };
+            let rx = self.internal_tool_sftp_read_file_for_diff(
+                &session_id,
+                remote_path,
+                DEFAULT_SFTP_READ_MAX_BYTES,
+                cx,
+            );
+            receivers.push((call, op, ctx, risk, session_tag, proposed, rx));
+        }
+
+        let conv_owned = conv_id.to_owned();
+        cx.spawn(async move |view, cx| {
+            let mut results = Vec::with_capacity(receivers.len());
+            for (call, op, ctx, risk, session_tag, proposed, rx) in receivers {
+                let read_res = rx.await;
+                let preview = match read_res {
+                    Ok(res) => SftpWritePreview::from_read_result(
+                        res,
+                        &proposed,
+                        DEFAULT_SFTP_READ_MAX_BYTES,
+                    ),
+                    Err(_) => SftpWritePreview::read_failed("preflight diff read was cancelled"),
+                };
+                results.push((call, op, ctx, risk, session_tag, preview));
+            }
+            let _ = view.update(cx, |this, cx| {
+                let still_active = this.ai_panel.streams.get(&conv_owned).is_some_and(|s| {
+                    s.request_id == request_id
+                        && !s.cancel.load(std::sync::atomic::Ordering::Acquire)
+                });
+                if !still_active {
+                    return;
+                }
+                if let Some(stream) = this.ai_panel.streams.get_mut(&conv_owned) {
+                    stream.running_tool = None;
+                }
+                let token = this.mcp.token();
+                let items_in: Vec<_> = results
+                    .into_iter()
+                    .map(|(call, op, ctx, risk, session_tag, preview)| {
+                        let preview =
+                            super::mcp::redact_sftp_write_preview_error(preview, token.as_ref());
+                        (call, op, ctx, risk, session_tag, preview)
+                    })
+                    .collect();
+                this.ai_present_multi_file_batch(&conv_owned, items_in, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    /// Builds and displays an [`AiMultiFileApprovalBatch`] with per-file live diff
+    /// & risk editors (R6).
+    fn ai_present_multi_file_batch(
+        &mut self,
+        conv_id: &str,
+        entries: Vec<(
+            AiToolCall,
+            ApprovalOperation,
+            ApprovalContext,
+            ApprovalRiskAssessment,
+            Option<shellune_core::EventTag>,
+            SftpWritePreview,
+        )>,
+        cx: &mut Context<Self>,
+    ) {
+        let metrics = self.metrics();
+        let mut items = Vec::with_capacity(entries.len());
+        for (idx, (call, operation, context, risk, session_tag, preview)) in
+            entries.into_iter().enumerate()
+        {
+            let initial = ai_editable_payload_text(&operation).unwrap_or_default();
+            let diff = preview.diff().clone();
+            let conv_obs = conv_id.to_owned();
+            let editor = cx.new(|cx| {
+                TextArea::new(initial, metrics.scale(AI_APPROVAL_PAYLOAD_MAX_HEIGHT), cx)
+            });
+            cx.observe(&editor, move |this, area, cx| {
+                let updated_text = area.read(cx).text().to_owned();
+                if let Some(stream) = this.ai_panel.streams.get_mut(&conv_obs)
+                    && let Some(batch) = stream.current_multi_file_approval.as_mut()
+                    && let Some(item) = batch.items.get_mut(idx)
+                    && item.payload_editor.entity_id() == area.entity_id()
+                {
+                    if item
+                        .recheck
+                        .as_ref()
+                        .is_some_and(|text| text != &updated_text)
+                    {
+                        item.recheck = None;
+                    }
+                    let preview_op = ai_apply_edited_payload(&item.operation, &updated_text);
+                    item.risk = assess_approval_risk_with_context(&preview_op, item.context);
+                    item.sftp_write_diff = item.sftp_write_preview.recompute(&updated_text);
+                    cx.notify();
+                }
+            })
+            .detach();
+            items.push(AiMultiFileApprovalItem {
+                call,
+                operation,
+                context,
+                risk,
+                sftp_write_preview: preview,
+                sftp_write_diff: diff,
+                payload_editor: editor,
+                approved: true,
+                recheck: None,
+                session_tag,
+            });
+        }
+        let deny_placeholder =
+            copy::ai_for(self.workspace.locale()).approval_deny_reason_placeholder;
+        let deny_reason = cx.new(|cx| TextField::new(deny_placeholder, cx));
+        if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+            for item in &items {
+                stream.set_plan_step_status(
+                    &item.call.id,
+                    AiPlanStepStatus::AwaitingApproval,
+                    None,
+                );
+            }
+            stream.current_multi_file_approval = Some(AiMultiFileApprovalBatch {
+                items,
+                selected_index: 0,
+                editing: false,
+                expanded: false,
+                review_focus: cx.focus_handle().tab_stop(false),
+                deny_focus: cx.focus_handle().tab_stop(true),
+                deny_reason,
+                started_at: Instant::now(),
+            });
+        }
+        if conv_id == self.ai_conversation_id() {
+            let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+            self.ai_panel.sync_transcript(conv_id, slack);
+            let _ = self.ai_panel.new_content();
+        }
+        cx.notify();
+    }
+
+    /// Applies selected files in [`AiMultiFileApprovalBatch`] and rejects unchecked files,
+    /// enforcing `ToolPolicy` and high-risk edit recheck per file (R6, R11).
+    pub(crate) fn ai_apply_multi_file_batch(&mut self, conv_id: &str, cx: &mut Context<Self>) {
+        let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
+        // First pass: validate every approved item and run high-risk edit recheck before taking batch.
+        let mut recheck_needed: Option<(usize, ApprovalRiskAssessment, String)> = None;
+        let mut evaluated: Vec<(bool, ApprovalOperation, PolicyDecision)> = Vec::new();
+        {
+            let Some(batch) = self
+                .ai_panel
+                .streams
+                .get(conv_id)
+                .and_then(|s| s.current_multi_file_approval.as_ref())
+            else {
+                return;
+            };
+            for (idx, item) in batch.items.iter().enumerate() {
+                if item.approved
+                    && let Some(sid) = item.operation.session_id()
+                {
+                    let still_same_session = self
+                        .internal_tool_preflight_terminal(sid, cx)
+                        .ok()
+                        .is_some_and(|info| {
+                            info.session_tag.is_some() && info.session_tag == item.session_tag
+                        });
+                    if !still_same_session {
+                        self.toast(Tone::Warning, words.approval_stale, None, cx);
+                        self.ai_deny_multi_file_batch(conv_id, cx);
+                        return;
+                    }
+                }
+                let updated =
+                    ai_apply_edited_payload(&item.operation, item.payload_editor.read(cx).text());
+                let risk = assess_approval_risk_with_context(&updated, item.context);
+                let decision = self.tool_policy().decide(
+                    "sftp_write_file",
+                    updated.terminal_input(),
+                    risk.is_high(),
+                );
+                if item.approved
+                    && !matches!(decision, PolicyDecision::Deny(_))
+                    && risk.is_high()
+                    && updated != item.operation
+                    && item.recheck.as_deref() != Some(updated.full_content())
+                {
+                    recheck_needed = Some((idx, risk, updated.full_content().to_owned()));
+                    break;
+                }
+                evaluated.push((item.approved, updated, decision));
+            }
+        }
+        if let Some((idx, risk, content)) = recheck_needed {
+            if let Some(batch) = self
+                .ai_panel
+                .streams
+                .get_mut(conv_id)
+                .and_then(|s| s.current_multi_file_approval.as_mut())
+            {
+                batch.selected_index = idx;
+                batch.editing = false;
+                batch.expanded = true;
+                if let Some(item) = batch.items.get_mut(idx) {
+                    item.risk = risk;
+                    item.recheck = Some(content);
+                }
+            }
+            self.toast(Tone::Warning, words.approval_changed, None, cx);
+            cx.notify();
+            return;
+        }
+
+        let Some(batch) = self
+            .ai_panel
+            .streams
+            .get_mut(conv_id)
+            .and_then(|s| s.current_multi_file_approval.take())
+        else {
+            return;
+        };
+        let dur = batch.started_at.elapsed().as_millis() as u64;
+        let mut to_execute: Vec<(AiToolCall, ApprovalOperation, Option<String>)> = Vec::new();
+
+        for (item, (approved, final_op, decision)) in batch.items.into_iter().zip(evaluated) {
+            let target = Some(ai_operation_target_label(&final_op));
+            let input_summary = self.ai_redacted_summary(&item.call.arguments);
+            if !approved {
+                if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+                    stream.set_plan_step_status(
+                        &item.call.id,
+                        AiPlanStepStatus::Denied,
+                        Some("Rejected in multi-file Diff review".to_owned()),
+                    );
+                    stream.tool_records.push(AiStoredToolRecord {
+                        tool_name: item.call.name.clone(),
+                        target,
+                        status: "denied".to_owned(),
+                        input_summary,
+                        result_summary: Some("User rejected this file change.".to_owned()),
+                        redacted: false,
+                        duration_ms: Some(dur),
+                    });
+                    stream.wire_messages.push(ChatMessage::tool_result(
+                        item.call.id,
+                        Some(item.call.name),
+                        "User rejected this file change in multi-file Diff review.".to_owned(),
+                        true,
+                    ));
+                }
+                continue;
+            }
+            if let PolicyDecision::Deny(reason) = decision {
+                let message = format!(
+                    "Refused by the Shellune tool policy: {reason}. The user decides this in Settings; do not retry the same call."
+                );
+                if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+                    stream.set_plan_step_status(
+                        &item.call.id,
+                        AiPlanStepStatus::Denied,
+                        Some(message.clone()),
+                    );
+                    stream.tool_records.push(AiStoredToolRecord {
+                        tool_name: item.call.name.clone(),
+                        target,
+                        status: AI_TOOL_STATUS_POLICY_DENIED.to_owned(),
+                        input_summary,
+                        result_summary: Some(message.clone()),
+                        redacted: false,
+                        duration_ms: Some(dur),
+                    });
+                    stream.wire_messages.push(ChatMessage::tool_result(
+                        item.call.id,
+                        Some(item.call.name),
+                        message,
+                        true,
+                    ));
+                }
+                continue;
+            }
+            to_execute.push((item.call, final_op, input_summary));
+        }
+
+        if to_execute.is_empty() {
+            self.ai_process_next_tool_call(conv_id, cx);
+            cx.notify();
+            return;
+        }
+        self.ai_execute_multi_file_queue(conv_id.to_owned(), to_execute.into(), cx);
+    }
+
+    fn ai_execute_multi_file_queue(
+        &mut self,
+        conv_id: String,
+        mut queue: VecDeque<(AiToolCall, ApprovalOperation, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((call, op, input_summary)) = queue.pop_front() else {
+            self.ai_process_next_tool_call(&conv_id, cx);
+            cx.notify();
+            return;
+        };
+        let started = Instant::now();
+        let target = Some(ai_operation_target_label(&op));
+        let (session_id, remote_path, content) = match op {
+            ApprovalOperation::SftpWriteFile {
+                session_id,
+                remote_path,
+                content,
+                ..
+            } => (session_id, remote_path, content),
+            _ => {
+                self.ai_execute_multi_file_queue(conv_id, queue, cx);
+                return;
+            }
+        };
+        let expected_request_id = self.ai_panel.streams.get_mut(&conv_id).map(|stream| {
+            stream.running_tool = Some(call.name.clone());
+            stream.set_plan_step_status(&call.id, AiPlanStepStatus::Running, None);
+            stream.request_id
+        });
+        let Some(expected_request_id) = expected_request_id else {
+            return;
+        };
+        let rx = self.internal_tool_sftp_write_file(&session_id, remote_path, content, cx);
+        cx.spawn(async move |view, cx| {
+            let res = rx.await;
+            let _ = view.update(cx, |this, cx| {
+                if this.ai_panel.streams.get(&conv_id).map(|s| s.request_id)
+                    != Some(expected_request_id)
+                {
+                    return;
+                }
+                let dur = started.elapsed().as_millis() as u64;
+                let (status, result_text, is_error) = match res {
+                    Ok(Ok(val)) => {
+                        let (json, st) =
+                            ai_serialized_tool_result(serde_json::to_string(&val), "ok");
+                        (st, json, st == "error")
+                    }
+                    Ok(Err(err)) => ("error", err.to_string(), true),
+                    Err(_) => ("error", "SFTP write cancelled".to_owned(), true),
+                };
+                let token = this.mcp.token();
+                let scrubbed = redact_sensitive_text_with_secret(&result_text, token.as_ref());
+                let summary = Some(truncate_tool_summary(&scrubbed.text));
+                if let Some(stream) = this.ai_panel.streams.get_mut(&conv_id) {
+                    stream.running_tool = None;
+                    stream.set_plan_step_status(
+                        &call.id,
+                        if is_error {
+                            AiPlanStepStatus::Failed
+                        } else {
+                            AiPlanStepStatus::Completed
+                        },
+                        summary.clone(),
+                    );
+                    stream.tool_records.push(AiStoredToolRecord {
+                        tool_name: call.name.clone(),
+                        target,
+                        status: status.to_owned(),
+                        input_summary,
+                        result_summary: summary,
+                        redacted: scrubbed.redacted,
+                        duration_ms: Some(dur),
+                    });
+                    stream.wire_messages.push(ChatMessage::tool_result(
+                        call.id,
+                        Some(call.name),
+                        scrubbed.text,
+                        is_error,
+                    ));
+                }
+                this.ai_execute_multi_file_queue(conv_id, queue, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Denies every file in the active [`AiMultiFileApprovalBatch`] with zero writes (R6).
+    pub(crate) fn ai_deny_multi_file_batch(&mut self, conv_id: &str, cx: &mut Context<Self>) {
+        let Some(batch) = self
+            .ai_panel
+            .streams
+            .get_mut(conv_id)
+            .and_then(|s| s.current_multi_file_approval.take())
+        else {
+            return;
+        };
+        let reason = batch.deny_reason.read(cx).text().trim().to_owned();
+        let feedback = if reason.is_empty() {
+            "User denied all file changes in multi-file Diff review.".to_owned()
+        } else {
+            format!("User denied all file changes. Reason: {reason}")
+        };
+        let dur = batch.started_at.elapsed().as_millis() as u64;
+        for item in batch.items {
+            let target = Some(ai_operation_target_label(&item.operation));
+            let input_summary = self.ai_redacted_summary(&item.call.arguments);
+            if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+                stream.set_plan_step_status(
+                    &item.call.id,
+                    AiPlanStepStatus::Denied,
+                    Some(feedback.clone()),
+                );
+                stream.tool_records.push(AiStoredToolRecord {
+                    tool_name: item.call.name.clone(),
+                    target,
+                    status: "denied".to_owned(),
+                    input_summary,
+                    result_summary: Some(feedback.clone()),
+                    redacted: false,
+                    duration_ms: Some(dur),
+                });
+                stream.wire_messages.push(ChatMessage::tool_result(
+                    item.call.id,
+                    Some(item.call.name),
+                    feedback.clone(),
+                    true,
+                ));
+            }
+        }
+        self.ai_process_next_tool_call(conv_id, cx);
         cx.notify();
     }
 
@@ -7187,9 +8855,16 @@ impl ShelluneView {
             );
         }
 
-        // Sticky human approval card pinned directly above the composer outside the
-        // scrollable transcript so streaming or long history can never push it away (R11).
-        if let Some(pending) = self
+        // Sticky human approval card (single tool OR unified Multi-File Diff Review) pinned
+        // directly above the composer outside the scrollable transcript (R6, R7, R11).
+        if let Some(batch) = self
+            .ai_panel
+            .streams
+            .get(&conv_id)
+            .and_then(|stream| stream.current_multi_file_approval.as_ref())
+        {
+            dock_items.push(self.ai_multi_file_approval_card(&conv_id, batch, cx));
+        } else if let Some(pending) = self
             .ai_panel
             .streams
             .get(&conv_id)
@@ -7844,8 +9519,38 @@ impl ShelluneView {
         // icon (its tooltip names the mode) and the token count moves into the model's
         // tooltip (R4).
         let compact = self.ai_composer_compact(mode);
-        // Compact token usage summary beside Send/Stop with exact breakdown in tooltip.
+        // Compact token usage & live context-window budget meter beside Send/Stop (R5).
         let usage_indicator = self.ai_usage_indicator(conversation);
+        let budget = self.ai_context_budget_for(conversation, cx);
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
+        let budget_label = format!(
+            "{} / {} ({}%)",
+            format_compact_tokens(budget.used_tokens, true),
+            format_compact_tokens(budget.window_tokens, false),
+            budget.percent,
+        );
+        let budget_tooltip = if budget.is_warning() {
+            copy::fill(
+                wb.ai_context_usage_warn,
+                &[("pct", &budget.percent.to_string())],
+            )
+        } else {
+            copy::fill(
+                wb.ai_context_usage,
+                &[
+                    ("used", &format_compact_tokens(budget.used_tokens, false)),
+                    ("limit", &format_compact_tokens(budget.window_tokens, false)),
+                    ("pct", &budget.percent.to_string()),
+                ],
+            )
+        };
+        let budget_color = if budget.is_danger() {
+            palette::DANGER
+        } else if budget.is_warning() {
+            palette::WARNING
+        } else {
+            palette::TEXT_MUTED
+        };
 
         let mode_button = {
             let icon = if assistant_mode {
@@ -8063,23 +9768,54 @@ impl ShelluneView {
                     )),
             );
         }
-        // The usage and Send sit at the far end, pushed there by an auto margin rather
-        // than a spacer: a spacer costs the row one more gap, and a short row needs
-        // every point of it for the model's name (R10).
+        // Unified usage + live context-window budget meter at the far end beside Send (R5, R10).
+        // Rendering one combined pill (compact in narrow side panels, full `used / limit (pct%)`
+        // in wide/fullscreen views) keeps Send inside the 340px panel bounds.
         let usage_indicator = usage_indicator.filter(|_| !compact);
-        let usage_shown = usage_indicator.is_some();
-        if let Some((count, detail)) = usage_indicator {
+        let show_meter = !compact && (usage_indicator.is_some() || budget.used_tokens > 0);
+        if show_meter {
+            let (display_text, tooltip_text) = match usage_indicator.as_ref() {
+                Some((count, detail)) => {
+                    let text = if mode.is_fullscreen() {
+                        budget_label
+                    } else if budget.is_warning() {
+                        format!("{count} ({}%)", budget.percent)
+                    } else {
+                        count.clone()
+                    };
+                    (text, format!("{budget_tooltip} · {detail}"))
+                }
+                None => {
+                    let text = if mode.is_fullscreen() {
+                        budget_label
+                    } else {
+                        format!(
+                            "{} ({}%)",
+                            format_compact_tokens(budget.used_tokens, true),
+                            budget.percent
+                        )
+                    };
+                    (text, budget_tooltip)
+                }
+            };
+            let has_thread_usage = usage_indicator.is_some();
             bar = bar.child(
                 div()
-                    .id("ai.thread.usage")
-                    .debug_selector(|| "ai.thread.usage".to_owned())
+                    .id("ai.context.budget")
+                    .debug_selector(|| "ai.context.budget".to_owned())
                     .flex_none()
                     .ml_auto()
                     .px(metrics.scale(spacing::HAIRLINE))
                     .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .tooltip(components::tooltip(detail))
-                    .child(SharedString::from(count)),
+                    .text_color(theme::swatch(budget_color))
+                    .tooltip(components::tooltip(tooltip_text))
+                    .child(
+                        div()
+                            .when(has_thread_usage, |el| {
+                                el.debug_selector(|| "ai.thread.usage".to_owned())
+                            })
+                            .child(SharedString::from(display_text)),
+                    ),
             );
         }
         bar.child(
@@ -8087,8 +9823,34 @@ impl ShelluneView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .when(!usage_shown, |send| send.ml_auto())
+                .when(!show_meter, |send| send.ml_auto())
                 .child(action_button),
+        )
+    }
+
+    /// Computes live context-window budget (history + pending composer prompt +
+    /// attached chips) against the selected provider/model window capacity (R5).
+    pub(crate) fn ai_context_budget_for(&self, conversation: &str, cx: &App) -> AiContextBudget {
+        let prompt_text = self
+            .ai_panel
+            .prompt
+            .as_ref()
+            .map(|area| area.read(cx).text())
+            .unwrap_or("");
+        let window_tokens = self.ai_resolve_model_for(conversation).map_or(
+            DEFAULT_AI_CONTEXT_WINDOW_TOKENS,
+            |resolved| {
+                resolved
+                    .provider
+                    .effective_context_window_tokens(Some(&resolved.model))
+            },
+        );
+        ai_context_budget_estimate(
+            self.ai_history.get(conversation),
+            prompt_text,
+            &self.ai_panel.context,
+            self.ai_redact_context(),
+            window_tokens,
         )
     }
 
@@ -8826,9 +10588,22 @@ impl ShelluneView {
         let id = pending.deny_reason.entity_id();
         let high = pending.risk.is_high();
         let capability = Capability::for_tool(pending.operation.tool_name());
-        let action = match &pending.operation {
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
+        let action_owned;
+        let action: &str = match &pending.operation {
             AiPendingOperation::Read { .. } => words.capability_read_terminal,
             AiPendingOperation::Write(op) => super::mcp::mcp_operation_label(shared, op),
+            AiPendingOperation::ExternalMcp {
+                server_name,
+                raw_tool_name,
+                ..
+            } => {
+                action_owned = format!(
+                    "{} · {raw_tool_name}",
+                    copy::fill(wb.ext_mcp_source_server, &[("server", server_name)])
+                );
+                &action_owned
+            }
         };
         let target = self.ai_review_target(pending, cx);
         let target = copy::fill(strings.approval_target, &[("target", &target)]);
@@ -8839,6 +10614,7 @@ impl ShelluneView {
                 Some(editor) => editor.read(cx).text().to_owned(),
                 None => ai_operation_payload_preview(operation),
             }),
+            AiPendingOperation::ExternalMcp { redacted_args, .. } => Some(redacted_args.clone()),
         };
         let risk_text = if high {
             pending
@@ -9317,7 +11093,8 @@ impl ShelluneView {
         let thinking_only = !stream.thinking.trim().is_empty() && stream.partial.trim().is_empty();
         let status_label = if let Some(ref tool) = stream.running_tool {
             copy::fill(strings.tool_running, &[("tool", tool.as_str())])
-        } else if stream.current_approval.is_some() {
+        } else if stream.current_approval.is_some() || stream.current_multi_file_approval.is_some()
+        {
             strings.approval_title.to_owned()
         } else if let Some(ref tool) = stream.streaming_tool_name {
             let size = crate::app::monitor::format_bytes(stream.streaming_tool_bytes as u64);
@@ -9361,9 +11138,11 @@ impl ShelluneView {
                                 .debug_selector(|| "ai.streaming.step".to_owned()),
                         )
                     })
-                    .when(stream.current_approval.is_none(), |row| {
-                        row.child(components::loading_indicator(metrics))
-                    }),
+                    .when(
+                        stream.current_approval.is_none()
+                            && stream.current_multi_file_approval.is_none(),
+                        |row| row.child(components::loading_indicator(metrics)),
+                    ),
             );
         if !stream.thinking.trim().is_empty() {
             let expanded = stream.is_thinking_expanded();
@@ -9426,6 +11205,35 @@ impl ShelluneView {
             }
             bubble = bubble.child(disclosure);
         }
+        // Live collapsible Execution Plan & Progress Card when >= 2 steps exist (R6).
+        if let Some(plan) = stream.plan.as_ref().filter(|p| p.steps.len() >= 2) {
+            let conv_toggle = stream.conversation_id.clone();
+            let conv_cancel = stream.conversation_id.clone();
+            let has_unexecuted = !stream.cancel_remaining_requested
+                && plan.steps.iter().any(|s| {
+                    matches!(
+                        s.status,
+                        AiPlanStepStatus::Pending | AiPlanStepStatus::AwaitingApproval
+                    )
+                });
+            bubble = bubble.child(self.ai_render_execution_plan_card(
+                "ai.plan".to_owned(),
+                plan,
+                stream.plan_expanded,
+                has_unexecuted,
+                move |this, cx| {
+                    if let Some(active) = this.ai_panel.streams.get_mut(&conv_toggle) {
+                        active.plan_expanded = !active.plan_expanded;
+                        cx.notify();
+                    }
+                },
+                move |this, cx| {
+                    this.ai_cancel_remaining_plan(&conv_cancel, cx);
+                },
+                cx,
+            ));
+        }
+
         // Live collapsible internal tool call cards executed so far in this turn (R3).
         for (tidx, record) in stream.tool_records.iter().enumerate() {
             let expanded = stream.tool_cards_expanded.contains(&tidx);
@@ -9825,7 +11633,7 @@ impl ShelluneView {
         redact: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if !self.ai_enabled || !redact || !chip.is_terminal_text() {
+        if !self.ai_enabled || !redact || !chip.is_redactable() {
             return None;
         }
         let count = chip.redaction_count();
@@ -10274,6 +12082,69 @@ impl ShelluneView {
             }
         }
 
+        // Group 4: System Monitor snapshot (when active session supports monitor, R5)
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let has_monitor = self
+            .active
+            .is_some_and(|sid| self.monitor_available_for(sid));
+        let mut monitor_item = PickerItem::new("ai.attach.monitor", wb.ai_mention_monitor)
+            .group(wb.ai_mention_monitor)
+            .icon(Icon::Monitor)
+            .enabled(has_monitor);
+        if !has_monitor {
+            monitor_item = monitor_item.tooltip(wb.ai_monitor_unavailable);
+        }
+        items.push(monitor_item);
+        actions.push(if has_monitor {
+            AiAttachAction::Monitor(MonitorContextKind::Overview)
+        } else {
+            AiAttachAction::Disabled
+        });
+
+        // Group 5: Saved Snippets (R5)
+        if !self.snippets.snippets().is_empty() {
+            for (s_idx, snippet) in self.snippets.snippets().iter().take(8).enumerate() {
+                let mut item = PickerItem::new(
+                    format!("ai.attach.snippet.{s_idx}"),
+                    snippet.name().to_owned(),
+                )
+                .group(wb.ai_mention_snippet)
+                .icon(Icon::Terminal);
+                if let Some(folder) = snippet.folder() {
+                    item = item.badge(folder.to_string(), Tone::Neutral);
+                }
+                items.push(item);
+                actions.push(AiAttachAction::Snippet(snippet.id()));
+            }
+        }
+
+        // Group 6: Active SFTP / local files (R5)
+        if let Some(active_sid) = self.active
+            && let Some(browser) = self.files.browser_in(active_sid, FileSource::Remote)
+            && let Some(dir_path) = browser.path().map(str::to_owned)
+        {
+            for (f_idx, entry) in self
+                .files
+                .rows(active_sid, FileSource::Remote)
+                .into_iter()
+                .filter(|e| e.kind() == FileKind::File)
+                .take(6)
+                .enumerate()
+            {
+                let name = entry.name().to_owned();
+                let remote_path = join_path(&dir_path, &name);
+                let item = PickerItem::new(format!("ai.attach.file.{f_idx}"), name)
+                    .group(wb.ai_mention_file)
+                    .icon(Icon::File)
+                    .detail(remote_path.clone());
+                items.push(item);
+                actions.push(AiAttachAction::File(AiMentionFileTarget::Sftp {
+                    session_id: active_sid,
+                    remote_path,
+                }));
+            }
+        }
+
         (items, actions)
     }
 
@@ -10310,6 +12181,12 @@ impl ShelluneView {
                 }
             }
             AiAttachAction::Note(note_id) => self.ai_attach_note_inline(note_id, cx),
+            AiAttachAction::File(target) => self.ai_attach_file_target(target, cx),
+            AiAttachAction::Monitor(scope) => {
+                let sid = self.active;
+                self.ai_attach_monitor_snapshot(sid, scope, cx);
+            }
+            AiAttachAction::Snippet(snippet_id) => self.ai_attach_snippet(snippet_id, cx),
             AiAttachAction::Disabled => {}
         }
     }
@@ -11177,6 +13054,35 @@ impl ShelluneView {
                 );
             }
             bubble = bubble.child(disclosure);
+        }
+
+        // Persisted collapsible Execution Plan & Progress Card when >= 2 steps exist (R6).
+        if let Some(plan) = msg.plan.as_ref().filter(|p| p.steps.len() >= 2) {
+            let expanded = self
+                .ai_panel
+                .plan_cards_expanded
+                .get(&(conv_id.clone(), msg_id))
+                .copied()
+                .unwrap_or(false);
+            let toggle_conv = conv_id.clone();
+            bubble = bubble.child(self.ai_render_execution_plan_card(
+                format!("ai.msg.{idx}.plan"),
+                plan,
+                expanded,
+                false,
+                move |this, cx| {
+                    let key = (toggle_conv.clone(), msg_id);
+                    let entry = this
+                        .ai_panel
+                        .plan_cards_expanded
+                        .entry(key)
+                        .or_insert(false);
+                    *entry = !*entry;
+                    cx.notify();
+                },
+                |_this, _cx| {},
+                cx,
+            ));
         }
 
         // Persisted collapsible redacted tool call cards executed during this reply (R3, R4).
@@ -16488,6 +18394,562 @@ impl ShelluneView {
         self.ai_panel.context.chips().len()
     }
 
+    /// Renders the collapsible Execution Plan & Progress Card for multi-step assistant turns (R6).
+    #[allow(clippy::too_many_arguments)]
+    fn ai_render_execution_plan_card(
+        &self,
+        id_prefix: String,
+        plan: &AiExecutionPlan,
+        expanded: bool,
+        can_cancel_remaining: bool,
+        on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on_cancel_remaining: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
+        let done = plan
+            .steps
+            .iter()
+            .filter(|s| s.status == AiPlanStepStatus::Completed)
+            .count();
+        let total = plan.steps.len();
+        let progress = copy::fill(
+            wb.ai_plan_progress,
+            &[("done", &done.to_string()), ("total", &total.to_string())],
+        );
+        let chevron = if expanded {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        let toggle_id = format!("{id_prefix}.toggle");
+        let card_sel = format!("{id_prefix}.card");
+
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .id(SharedString::from(toggle_id.clone()))
+                    .debug_selector(move || toggle_id.clone())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
+                    .child(
+                        icons::icon(
+                            chevron,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        )
+                        .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(
+                                plan.title
+                                    .clone()
+                                    .unwrap_or_else(|| wb.ai_plan_title.to_owned()),
+                            ),
+                    )
+                    .child(components::chip(progress, Tone::Neutral, metrics)),
+            );
+
+        if can_cancel_remaining {
+            let cancel_sel = format!("{id_prefix}.cancel_remaining");
+            header = header.child(
+                components::compact_button(
+                    wb.ai_plan_cancel_remaining,
+                    Variant::Secondary,
+                    metrics,
+                )
+                .flex_none()
+                .id(SharedString::from(cancel_sel.clone()))
+                .debug_selector(move || cancel_sel.clone())
+                .on_click(cx.listener(move |this, _, _, cx| on_cancel_remaining(this, cx))),
+            );
+        }
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HALF))
+            .p(metrics.scale(spacing::HALF))
+            .rounded(px(radius::SMALL))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::RAISED))
+            .debug_selector(move || card_sel.clone())
+            .child(header);
+
+        if expanded {
+            let mut list = div()
+                .id(SharedString::from(format!("{id_prefix}.steps")))
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .max_h(metrics.scale(AI_PLAN_STEPS_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .gap(metrics.scale(spacing::HAIRLINE));
+            for (sidx, step) in plan.steps.iter().enumerate() {
+                let (st_label, st_tone) = match step.status {
+                    AiPlanStepStatus::Pending => (wb.ai_plan_step_pending, Tone::Neutral),
+                    AiPlanStepStatus::Running => (wb.ai_plan_step_running, Tone::Accent),
+                    AiPlanStepStatus::AwaitingApproval => (wb.ai_plan_step_awaiting, Tone::Warning),
+                    AiPlanStepStatus::Completed => (wb.ai_plan_step_completed, Tone::Positive),
+                    AiPlanStepStatus::Denied => (wb.ai_plan_step_failed, Tone::Danger),
+                    AiPlanStepStatus::Failed => (wb.ai_plan_step_failed, Tone::Danger),
+                    AiPlanStepStatus::Skipped => (wb.ai_plan_step_skipped, Tone::Neutral),
+                };
+                let step_sel = format!("{id_prefix}.step.{sidx}");
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .debug_selector(move || step_sel.clone())
+                        .child(components::status_dot(st_tone, metrics))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(format!("{}. {}", sidx + 1, step.title))),
+                        )
+                        .child(components::chip(st_label, st_tone, metrics)),
+                );
+            }
+            card = card.child(list);
+        }
+        card
+    }
+
+    /// Sticky Multi-File Diff Review approval card pinned above the composer (R6).
+    fn ai_multi_file_approval_card(
+        &self,
+        conv_id: &str,
+        batch: &AiMultiFileApprovalBatch,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
+        let shared = copy::mcp_for(locale);
+        let strings = copy::ai_for(locale);
+        let words = copy::tool_policy_ux::tool_policy_for(locale);
+        let approved_count = batch.approved_count();
+        let total_files = batch.items.len();
+        let files_badge = copy::fill(
+            wb.ai_diff_files_count,
+            &[("count", &total_files.to_string())],
+        );
+        let any_high_risk = batch.items.iter().any(|i| i.risk.is_high());
+
+        let conv_edit = conv_id.to_owned();
+        let conv_expand = conv_id.to_owned();
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(icons::icon(
+                if any_high_risk {
+                    Icon::AlertTriangle
+                } else {
+                    Icon::File
+                },
+                metrics.small_icon_size(),
+                theme::swatch(if any_high_risk {
+                    palette::DANGER
+                } else {
+                    palette::ACCENT
+                }),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "ai.diff_review.title".to_owned())
+                    .child(wb.ai_diff_review_title),
+            )
+            .child(components::chip(files_badge, Tone::Accent, metrics))
+            .child(
+                components::icon_only_button(
+                    if batch.editing {
+                        Icon::Check
+                    } else {
+                        Icon::Pencil
+                    },
+                    metrics,
+                )
+                .id("ai.diff_review.edit")
+                .debug_selector(|| "ai.diff_review.edit".to_owned())
+                .tooltip(components::tooltip(wb.ai_diff_edit_content))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(b) = this
+                        .ai_panel
+                        .streams
+                        .get_mut(&conv_edit)
+                        .and_then(|s| s.current_multi_file_approval.as_mut())
+                    {
+                        b.editing = !b.editing;
+                        b.expanded = true;
+                        if b.editing
+                            && let Some(item) = b.selected()
+                        {
+                            window.focus(item.payload_editor.read(cx).focus_handle());
+                        }
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(
+                components::icon_only_button(
+                    if batch.expanded {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    metrics,
+                )
+                .id("ai.diff_review.expand")
+                .debug_selector(|| "ai.diff_review.expand".to_owned())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(b) = this
+                        .ai_panel
+                        .streams
+                        .get_mut(&conv_expand)
+                        .and_then(|s| s.current_multi_file_approval.as_mut())
+                    {
+                        b.expanded = !b.expanded;
+                        cx.notify();
+                    }
+                })),
+            );
+
+        // File selector list with per-file Approve/Reject toggle + diff stats + high-risk badge
+        let mut file_list = div()
+            .id("ai.diff_review.files")
+            .debug_selector(|| "ai.diff_review.files".to_owned())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .when(batch.items.len() > 4, |el| {
+                el.max_h(metrics.scale(AI_DIFF_REVIEW_FILE_LIST_MAX_HEIGHT))
+                    .overflow_y_scroll()
+            })
+            .gap(metrics.scale(spacing::HAIRLINE));
+        for (idx, item) in batch.items.iter().enumerate() {
+            let selected = batch.selected_index == idx;
+            let path = match &item.operation {
+                ApprovalOperation::SftpWriteFile { remote_path, .. } => remote_path.clone(),
+                _ => ai_operation_target_label(&item.operation),
+            };
+            let stat_text = match &item.sftp_write_diff {
+                shellune_mcp::SftpWriteDiff::Modified(diff) => {
+                    format!("+{} -{}", diff.added, diff.removed)
+                }
+                shellune_mcp::SftpWriteDiff::NewFile { lines, .. } => format!("+{lines} (new)"),
+                shellune_mcp::SftpWriteDiff::BinaryOrTooLarge { .. } => "binary/large".to_owned(),
+                shellune_mcp::SftpWriteDiff::ReadFailed { .. } => "diff unavailable".to_owned(),
+            };
+            let conv_sel = conv_id.to_owned();
+            let conv_tog = conv_id.to_owned();
+            let approved = item.approved;
+            file_list = file_list.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .px(metrics.scale(spacing::HALF))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .bg(theme::swatch(if selected {
+                        palette::ACCENT_TINT
+                    } else {
+                        palette::RAISED
+                    }))
+                    .child(
+                        div()
+                            .id(("ai.diff_review.file", idx))
+                            .debug_selector(move || format!("ai.diff_review.file.{idx}"))
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(b) = this
+                                    .ai_panel
+                                    .streams
+                                    .get_mut(&conv_sel)
+                                    .and_then(|s| s.current_multi_file_approval.as_mut())
+                                {
+                                    b.selected_index = idx;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(crate::app::terminal::monospace_family())
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .child(SharedString::from(path)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(SharedString::from(stat_text)),
+                            )
+                            .when(item.risk.is_high(), |el| {
+                                el.child(components::chip(
+                                    shared.approval_high_risk,
+                                    Tone::Danger,
+                                    metrics,
+                                ))
+                            }),
+                    )
+                    .child(
+                        components::compact_button(
+                            if approved {
+                                wb.ai_diff_approve_file
+                            } else {
+                                wb.ai_diff_reject_file
+                            },
+                            if approved {
+                                Variant::Secondary
+                            } else {
+                                Variant::Ghost
+                            },
+                            metrics,
+                        )
+                        .flex_none()
+                        .id(("ai.diff_review.toggle", idx))
+                        .debug_selector(move || format!("ai.diff_review.toggle.{idx}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(b) = this
+                                .ai_panel
+                                .streams
+                                .get_mut(&conv_tog)
+                                .and_then(|s| s.current_multi_file_approval.as_mut())
+                                && let Some(entry) = b.items.get_mut(idx)
+                            {
+                                entry.approved = !entry.approved;
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            );
+        }
+
+        // Selected file preview / inline editor body
+        let mut body = div()
+            .id("ai.diff_review.body")
+            .debug_selector(|| "ai.diff_review.body".to_owned())
+            .flex()
+            .flex_col()
+            .flex_shrink()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .max_h(
+                (self.viewport_height - metrics.scale(AI_APPROVAL_CHROME_HEIGHT)).clamp(
+                    metrics.scale(AI_APPROVAL_BODY_MIN_HEIGHT),
+                    metrics.scale(AI_APPROVAL_BODY_MAX_HEIGHT),
+                ),
+            )
+            .overflow_y_scroll()
+            .gap(metrics.scale(spacing::HALF));
+
+        if let Some(item) = batch.selected() {
+            if item.recheck.is_some() {
+                body = body.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::DANGER))
+                        .whitespace_normal()
+                        .debug_selector(|| "ai.diff_review.recheck".to_owned())
+                        .child(words.approval_changed),
+                );
+            }
+            if item.risk.is_high() {
+                let risk_text = item
+                    .risk
+                    .reasons
+                    .iter()
+                    .map(|reason| super::mcp::mcp_risk_reason_label(shared, *reason))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                body = body.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::DANGER))
+                        .whitespace_normal()
+                        .debug_selector(|| "ai.diff_review.risk".to_owned())
+                        .child(SharedString::from(risk_text)),
+                );
+            }
+            if batch.editing {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .debug_selector(|| "ai.diff_review.editor".to_owned())
+                        .child(item.payload_editor.clone()),
+                );
+            }
+            body = body.child(super::mcp::render_sftp_write_diff_preview(
+                "ai.diff_review",
+                &item.sftp_write_diff,
+                batch.expanded,
+                batch.editing,
+                metrics,
+                locale,
+            ));
+        }
+
+        // Bottom actions bar
+        let conv_all_ok = conv_id.to_owned();
+        let conv_all_no = conv_id.to_owned();
+        let conv_deny = conv_id.to_owned();
+        let conv_apply = conv_id.to_owned();
+        let apply_label = copy::fill(
+            wb.ai_diff_apply_selected,
+            &[("count", &approved_count.to_string())],
+        );
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(
+                components::compact_button(wb.ai_diff_approve_all, Variant::Ghost, metrics)
+                    .id("ai.diff_review.approve_all")
+                    .debug_selector(|| "ai.diff_review.approve_all".to_owned())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(b) = this
+                            .ai_panel
+                            .streams
+                            .get_mut(&conv_all_ok)
+                            .and_then(|s| s.current_multi_file_approval.as_mut())
+                        {
+                            for item in &mut b.items {
+                                item.approved = true;
+                            }
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                components::compact_button(wb.ai_diff_reject_all, Variant::Ghost, metrics)
+                    .id("ai.diff_review.reject_all")
+                    .debug_selector(|| "ai.diff_review.reject_all".to_owned())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(b) = this
+                            .ai_panel
+                            .streams
+                            .get_mut(&conv_all_no)
+                            .and_then(|s| s.current_multi_file_approval.as_mut())
+                        {
+                            for item in &mut b.items {
+                                item.approved = false;
+                            }
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                components::compact_button(strings.approval_deny, Variant::Secondary, metrics)
+                    .id("ai.diff_review.deny_all")
+                    .debug_selector(|| "ai.diff_review.deny_all".to_owned())
+                    .track_focus(&batch.deny_focus)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ai_deny_multi_file_batch(&conv_deny, cx);
+                    })),
+            )
+            .child(
+                components::compact_button(
+                    apply_label,
+                    if any_high_risk {
+                        Variant::Danger
+                    } else {
+                        Variant::Primary
+                    },
+                    metrics,
+                )
+                .id("ai.diff_review.apply_selected")
+                .debug_selector(|| "ai.diff_review.apply_selected".to_owned())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ai_apply_multi_file_batch(&conv_apply, cx);
+                })),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .p(metrics.scale(spacing::SNUG))
+            .rounded(px(radius::MEDIUM))
+            .border_1()
+            .border_color(theme::swatch(if any_high_risk {
+                palette::DANGER
+            } else {
+                palette::ACCENT
+            }))
+            .bg(theme::swatch(palette::SURFACE))
+            .track_focus(&batch.review_focus)
+            .debug_selector(|| "ai.diff_review.card".to_owned())
+            .child(header)
+            .child(file_list)
+            .child(body)
+            .child(actions)
+    }
+
     fn ai_review_target(&self, pending: &AiPendingToolApproval, cx: &gpui::App) -> String {
         match &pending.operation {
             AiPendingOperation::Write(op) => {
@@ -16502,6 +18964,12 @@ impl ShelluneView {
                 let label = endpoint.as_deref().unwrap_or(session_label);
                 format!("{label} · {session_id}")
             }
+            AiPendingOperation::ExternalMcp {
+                server_name,
+                transport_label,
+                raw_tool_name,
+                ..
+            } => format!("{server_name} ({transport_label}) · {raw_tool_name}"),
         }
     }
 
@@ -17036,6 +19504,203 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn ai_present_multi_file_approval_for_test(
+        &mut self,
+        session_id: SessionId,
+        files: Vec<(String, String, SftpWritePreview)>,
+        cx: &mut Context<Self>,
+    ) {
+        let conv_id = self.ai_conversation_id();
+        let scope = self.ai_scope_key();
+        let provider = self
+            .ai_providers
+            .default_provider()
+            .cloned()
+            .unwrap_or_else(|| {
+                AiProviderConfig::new(
+                    "Test",
+                    AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:1/v1",
+                    "test-model",
+                    false,
+                    true,
+                )
+                .expect("test provider")
+            });
+        let model = provider.model().to_owned();
+        if !self.ai_panel.streams.contains_key(&conv_id) {
+            let request_id = self.ai_panel.next_request_id;
+            self.ai_panel.next_request_id += 1;
+            self.ai_panel.streams.insert(
+                conv_id.clone(),
+                AiStreamState::new(
+                    request_id,
+                    Arc::new(AtomicBool::new(false)),
+                    conv_id.clone(),
+                    scope,
+                    Some(session_id),
+                    provider,
+                    model,
+                    None,
+                    true,
+                    String::new(),
+                    Vec::new(),
+                ),
+            );
+        }
+        let session_label = self.tab_trusted_title(session_id);
+        let session_tag = self
+            .internal_tool_preflight_terminal(&session_id.to_string(), cx)
+            .ok()
+            .and_then(|info| info.session_tag);
+        let mut calls = Vec::with_capacity(files.len());
+        let mut entries = Vec::with_capacity(files.len());
+        for (idx, (remote_path, content, preview)) in files.into_iter().enumerate() {
+            let op = ApprovalOperation::SftpWriteFile {
+                session_id: session_id.to_string(),
+                session_label: session_label.clone(),
+                remote_path: remote_path.clone(),
+                content: content.clone(),
+            };
+            let risk = assess_approval_risk_with_context(&op, ApprovalContext::default());
+            let call = AiToolCall::new(
+                format!("call_multi_sftp_{idx}"),
+                "sftp_write_file",
+                serde_json::json!({
+                    "session_id": session_id.to_string(),
+                    "path": remote_path,
+                    "content": content,
+                })
+                .to_string(),
+            );
+            calls.push(call.clone());
+            entries.push((
+                call,
+                op,
+                ApprovalContext::default(),
+                risk,
+                session_tag,
+                preview,
+            ));
+        }
+        if let Some(stream) = self.ai_panel.streams.get_mut(&conv_id) {
+            stream.record_plan_calls(&calls);
+        }
+        self.ai_present_multi_file_batch(&conv_id, entries, cx);
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn ai_multi_file_batch_summary_for_test(
+        &self,
+    ) -> Option<(usize, Vec<(bool, bool, shellune_mcp::SftpWriteDiff)>)> {
+        let conv_id = self.ai_conversation_id();
+        let batch = self
+            .ai_panel
+            .streams
+            .get(&conv_id)?
+            .current_multi_file_approval
+            .as_ref()?;
+        let items = batch
+            .items
+            .iter()
+            .map(|i| (i.approved, i.risk.is_high(), i.sftp_write_diff.clone()))
+            .collect();
+        Some((batch.selected_index, items))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_multi_file_editor_for_test(&self) -> Option<Entity<TextArea>> {
+        let conv_id = self.ai_conversation_id();
+        self.ai_panel
+            .streams
+            .get(&conv_id)?
+            .current_multi_file_approval
+            .as_ref()?
+            .selected()
+            .map(|i| i.payload_editor.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_present_plan_stream_for_test(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let conv_id = self.ai_conversation_id();
+        let scope = self.ai_scope_key();
+        let provider = self
+            .ai_providers
+            .default_provider()
+            .cloned()
+            .unwrap_or_else(|| {
+                AiProviderConfig::new(
+                    "Test",
+                    AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:1/v1",
+                    "test-model",
+                    false,
+                    true,
+                )
+                .expect("test provider")
+            });
+        let model = provider.model().to_owned();
+        let request_id = self.ai_panel.next_request_id;
+        self.ai_panel.next_request_id += 1;
+        let mut stream = AiStreamState::new(
+            request_id,
+            Arc::new(AtomicBool::new(false)),
+            conv_id.clone(),
+            scope,
+            Some(session_id),
+            provider,
+            model,
+            None,
+            true,
+            String::new(),
+            Vec::new(),
+        );
+        let c1 = AiToolCall::new("plan_c1", "read_monitor_metrics", r#"{"session_id":"s"}"#);
+        let c2 = AiToolCall::new("plan_c2", "list_monitor_processes", r#"{"session_id":"s"}"#);
+        let c3 = AiToolCall::new(
+            "plan_c3",
+            "execute_terminal_command",
+            r#"{"command":"systemctl restart nginx"}"#,
+        );
+        stream.record_plan_calls(&[c1.clone(), c2.clone(), c3.clone()]);
+        stream.set_plan_step_status(
+            "plan_c1",
+            AiPlanStepStatus::Completed,
+            Some("CPU 12.4%".to_owned()),
+        );
+        stream.tool_records.push(AiStoredToolRecord {
+            tool_name: c1.name,
+            target: Some(session_id.to_string()),
+            status: "ok".to_owned(),
+            input_summary: None,
+            result_summary: Some("CPU 12.4%".to_owned()),
+            redacted: false,
+            duration_ms: Some(15),
+        });
+        stream.set_plan_step_status("plan_c2", AiPlanStepStatus::AwaitingApproval, None);
+        stream.pending_calls.push_back(c3);
+        self.ai_panel.streams.insert(conv_id, stream);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_attach_file_bytes_for_test(
+        &mut self,
+        path: String,
+        source: FileContextSource,
+        session_label: Option<String>,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_file_bytes_to_ai(path, source, session_label, bytes, cx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn ai_slash_cmd_for_test(&self, cx: &App) -> Option<String> {
         self.ai_panel.settings_slash_editing.as_ref()?;
         self.ai_panel
@@ -17259,6 +19924,11 @@ fn ai_pending_target_label(op: &AiPendingOperation) -> String {
     match op {
         AiPendingOperation::Write(operation) => ai_operation_target_label(operation),
         AiPendingOperation::Read { session_label, .. } => session_label.clone(),
+        AiPendingOperation::ExternalMcp {
+            server_name,
+            raw_tool_name,
+            ..
+        } => format!("{server_name} · {raw_tool_name}"),
     }
 }
 

@@ -116,8 +116,12 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 (Item::TerminalLinkage, Locale::English) => {
                     "terminal linkage failed command explain fix redact secrets privacy ai"
                 }
-                (Item::McpServer, Locale::Chinese) => "mcp 本地服务 令牌 端口 stdio 审计",
-                (Item::McpServer, Locale::English) => "mcp server stdio http token port audit",
+                (Item::McpServer, Locale::Chinese) => {
+                    "mcp 本地服务 外部 mcp 客户端 令牌 端口 stdio http 审计"
+                }
+                (Item::McpServer, Locale::English) => {
+                    "mcp server external mcp client stdio streamable http token port audit"
+                }
                 (Item::Sync, Locale::Chinese) => "同步 webdav 云同步",
                 (Item::Sync, Locale::English) => "sync webdav cloud",
                 _ => "",

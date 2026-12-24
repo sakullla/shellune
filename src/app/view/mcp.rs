@@ -13,24 +13,35 @@ use gpui::{
     SharedString, Stateful, Window, div, px, relative,
 };
 use shellune_core::diff::{DiffLineKind, TextDiff};
+use shellune_core::monitor::{
+    ContainerOverview, ContainerRuntimeDetails, CpuCoreUsage, DiskIoRate, MonitorModuleStatus,
+    NetworkPortEntry, ProcessEntry, ResourceSampler, ResourceSnapshot, SystemServiceOverview,
+    now_unix_ms, parse_container_ports,
+};
 use shellune_core::{HostId, NoteId, SecretString, SessionId, SessionKind, SessionState};
 use shellune_mcp::{
     APPROVAL_GATED_TOOL_NAMES, ActiveMcpSession, AppendNoteResult, ApprovalOperation,
     ApprovalRiskReason, CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
     DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, EXPOSED_TOOL_NAMES, EditedApprovalPayload,
     ExecuteCommandOptions, ExecuteCommandResult, InsertTerminalResult,
-    MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT, McpAuditEvent, McpAuditObserver,
-    McpAuditOutcome, McpBackendError, McpClientPreset, McpCommandBlock, McpCommandBlocksResponse,
-    McpHostSummary, McpNoteDetail, McpNoteSearchResponse, McpNoteSummary, McpProbeError, McpServer,
-    McpServerConfig, McpServerError, McpSessionSummary, McpSftpDeleteResult, McpSftpListDirResult,
+    MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT, MAX_MONITOR_PROCESSES_LIMIT,
+    MAX_MONITOR_RUNTIME_LIMIT, McpAuditEvent, McpAuditObserver, McpAuditOutcome, McpBackendError,
+    McpClientPreset, McpCommandBlock, McpCommandBlocksResponse, McpCpuCoreMetric, McpDiskIoMetric,
+    McpDiskMountMetric, McpHostSummary, McpMemoryMetric, McpMonitorContainerEntry,
+    McpMonitorContainerPort, McpMonitorMetricsResult, McpMonitorPortEntry, McpMonitorProcessEntry,
+    McpMonitorProcessSort, McpMonitorProcessesResult, McpMonitorRuntimeQuery,
+    McpMonitorRuntimeResult, McpMonitorServiceEntry, McpNetInterfaceMetric, McpNoteDetail,
+    McpNoteSearchResponse, McpNoteSummary, McpProbeError, McpServer, McpServerConfig,
+    McpServerError, McpSessionSummary, McpSftpDeleteResult, McpSftpListDirResult,
     McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult, McpSftpWriteFileResult,
-    McpSnippetListResponse, McpSnippetSummary, McpTerminalOutput, ReadableTerminalOutput,
-    SearchNotesQuery, SftpWriteDiff, SftpWritePreview, TerminalSessionPreflight, TokenEmbedMode,
-    UpdateNoteInput, approval_channel, assess_approval_risk_with_context,
-    enforce_bounded_terminal_text, generate_token, probe_local_mcp_endpoint,
-    redact_sensitive_text_with_secret, truncate_tail_utf8,
+    McpSnippetListResponse, McpSnippetSummary, McpSwapMetric, McpTerminalOutput,
+    ReadableTerminalOutput, SearchNotesQuery, SftpWriteDiff, SftpWritePreview,
+    TerminalSessionPreflight, TokenEmbedMode, UpdateNoteInput, approval_channel,
+    assess_approval_risk_with_context, enforce_bounded_terminal_text, generate_token,
+    probe_local_mcp_endpoint, redact_sensitive_text_with_secret, truncate_tail_utf8,
 };
-use shellune_ssh::SharedSshTransport;
+use shellune_ssh::monitor::{ContainerEnginePreference, ContainerPrivilege};
+use shellune_ssh::{Cancel, SharedSshTransport};
 use shellune_storage::{
     AppSecret, DEFAULT_MCP_APPROVAL_TIMEOUT_SECS, MAX_MCP_APPROVAL_TIMEOUT_SECS,
     MIN_MCP_APPROVAL_TIMEOUT_SECS, McpSettings,
@@ -2935,6 +2946,71 @@ impl ShelluneView {
         self.mcp_resolve_sftp_transport(session_id, cx)
     }
 
+    pub(crate) fn mcp_read_monitor_metrics_for_hub(
+        &mut self,
+        session_id: &str,
+        include_per_core: bool,
+        include_disk_io: bool,
+        reply: oneshot::Sender<Result<McpMonitorMetricsResult, McpBackendError>>,
+        cx: &Context<Self>,
+    ) {
+        let rx = self.internal_tool_read_monitor_metrics(
+            session_id,
+            include_per_core,
+            include_disk_io,
+            cx,
+        );
+        cx.spawn(async move |_view, _cx| {
+            let result = rx.await.unwrap_or_else(|_| {
+                Err(McpBackendError::Internal {
+                    reason: "Monitor metrics probe was cancelled".to_owned(),
+                })
+            });
+            let _ = reply.send(result);
+        })
+        .detach();
+    }
+
+    pub(crate) fn mcp_list_monitor_processes_for_hub(
+        &mut self,
+        session_id: &str,
+        query: Option<String>,
+        sort_by: McpMonitorProcessSort,
+        limit: usize,
+        reply: oneshot::Sender<Result<McpMonitorProcessesResult, McpBackendError>>,
+        cx: &Context<Self>,
+    ) {
+        let rx = self.internal_tool_list_monitor_processes(session_id, query, sort_by, limit, cx);
+        cx.spawn(async move |_view, _cx| {
+            let result = rx.await.unwrap_or_else(|_| {
+                Err(McpBackendError::Internal {
+                    reason: "Monitor process probe was cancelled".to_owned(),
+                })
+            });
+            let _ = reply.send(result);
+        })
+        .detach();
+    }
+
+    pub(crate) fn mcp_list_monitor_runtime_for_hub(
+        &mut self,
+        session_id: &str,
+        query: McpMonitorRuntimeQuery,
+        reply: oneshot::Sender<Result<McpMonitorRuntimeResult, McpBackendError>>,
+        cx: &Context<Self>,
+    ) {
+        let rx = self.internal_tool_list_monitor_runtime(session_id, query, cx);
+        cx.spawn(async move |_view, _cx| {
+            let result = rx.await.unwrap_or_else(|_| {
+                Err(McpBackendError::Internal {
+                    reason: "Monitor runtime probe was cancelled".to_owned(),
+                })
+            });
+            let _ = reply.send(result);
+        })
+        .detach();
+    }
+
     pub(crate) fn handle_mcp_backend_call_for_hub(
         &mut self,
         call: McpBackendCall,
@@ -3065,6 +3141,43 @@ impl ShelluneView {
                     return;
                 }
                 self.mcp_connect_host_async(&reviewed.id, reply, cx);
+            }
+            McpBackendCall::ReadMonitorMetrics {
+                session_id,
+                include_per_core,
+                include_disk_io,
+                reply,
+            } => {
+                self.mcp_read_monitor_metrics_for_hub(
+                    &session_id,
+                    include_per_core,
+                    include_disk_io,
+                    reply,
+                    cx,
+                );
+            }
+            McpBackendCall::ListMonitorProcesses {
+                session_id,
+                query,
+                sort_by,
+                limit,
+                reply,
+            } => {
+                self.mcp_list_monitor_processes_for_hub(
+                    &session_id,
+                    query,
+                    sort_by,
+                    limit,
+                    reply,
+                    cx,
+                );
+            }
+            McpBackendCall::ListMonitorRuntime {
+                session_id,
+                query,
+                reply,
+            } => {
+                self.mcp_list_monitor_runtime_for_hub(&session_id, query, reply, cx);
             }
         }
     }
@@ -4399,6 +4512,530 @@ impl ShelluneView {
                 rx
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-Only System Monitor Tools (R5, R9)
+    // Shared between `GpuiMcpBackend` (Shellune MCP Server) and built-in AI.
+    // Strictly zero remote writes; redacts sensitive text before returning.
+    // -----------------------------------------------------------------------
+
+    fn resolve_monitor_tool_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionId, crate::app::monitor::MonitorSourceKind), McpBackendError> {
+        let sid = parse_session_id(session_id).ok_or_else(|| McpBackendError::SessionNotFound {
+            session_id: session_id.to_owned(),
+        })?;
+        if self.workspace.session(sid).is_none() || self.is_closed(sid) {
+            return Err(McpBackendError::SessionNotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        let kind = self
+            .monitor_source_kind(sid)
+            .ok_or_else(|| McpBackendError::InvalidInput {
+                reason: format!(
+                    "session '{session_id}' does not support system monitoring (only local and SSH sessions are supported)"
+                ),
+            })?;
+        Ok((sid, kind))
+    }
+
+    /// Reads zero-invasive system monitor resource metrics for `session_id` (R5, R9).
+    ///
+    /// Uses cached snapshot data when available, or triggers a single bounded
+    /// read-only probe when the session is connected and has no cached sample yet.
+    pub(super) fn internal_tool_read_monitor_metrics(
+        &mut self,
+        session_id: &str,
+        include_per_core: bool,
+        include_disk_io: bool,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpMonitorMetricsResult, McpBackendError>> {
+        let (sid, kind) = match self.resolve_monitor_tool_session(session_id) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                return rx;
+            }
+        };
+
+        if let Some(state) = self.monitor.get(sid)
+            && let Some(snap) = state.latest_resource.as_ref()
+        {
+            let result = convert_monitor_metrics(
+                session_id.to_owned(),
+                snap,
+                &state.latest_cpu_cores,
+                &state.latest_disk_io,
+                include_per_core,
+                include_disk_io,
+            );
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(result));
+            return rx;
+        }
+
+        let sid_owned = session_id.to_owned();
+        match kind {
+            crate::app::monitor::MonitorSourceKind::Ssh => {
+                let Some(transport) = self
+                    .pane_for(sid)
+                    .and_then(|pane| pane.read(cx).shared_ssh_transport())
+                else {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = tx.send(Err(McpBackendError::SessionClosed {
+                        session_id: sid_owned,
+                    }));
+                    return rx;
+                };
+                spawn_sftp_operation(async move {
+                    let cancel = Cancel::new();
+                    let sample = shellune_ssh::monitor::probe_resources_extended(
+                        &transport,
+                        Duration::from_secs(10),
+                        Some(&cancel),
+                    )
+                    .await
+                    .map_err(|err| McpBackendError::Internal {
+                        reason: format!("monitor metrics probe failed: {err}"),
+                    })?;
+                    let mut sampler = ResourceSampler::default();
+                    let extended = sampler.record_extended_sample(sample);
+                    Ok(convert_monitor_metrics(
+                        sid_owned,
+                        &extended.base,
+                        &extended.cpu_cores,
+                        &extended.disk_io,
+                        include_per_core,
+                        include_disk_io,
+                    ))
+                })
+            }
+            crate::app::monitor::MonitorSourceKind::Local => {
+                let local = self.monitor.local_monitor();
+                spawn_sftp_operation(async move {
+                    let extended =
+                        tokio::task::spawn_blocking(move || local.sample_resources_extended())
+                            .await
+                            .map_err(|err| McpBackendError::Internal {
+                                reason: format!("local monitor task failed: {err}"),
+                            })?
+                            .map_err(|err| McpBackendError::Internal {
+                                reason: format!("local monitor probe failed: {err}"),
+                            })?;
+                    Ok(convert_monitor_metrics(
+                        sid_owned,
+                        &extended.base,
+                        &extended.cpu_cores,
+                        &extended.disk_io,
+                        include_per_core,
+                        include_disk_io,
+                    ))
+                })
+            }
+        }
+    }
+
+    /// Lists bounded, secret-redacted running processes for `session_id` (R5, R9).
+    pub(super) fn internal_tool_list_monitor_processes(
+        &mut self,
+        session_id: &str,
+        query: Option<String>,
+        sort_by: McpMonitorProcessSort,
+        limit: usize,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpMonitorProcessesResult, McpBackendError>> {
+        let (sid, kind) = match self.resolve_monitor_tool_session(session_id) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                return rx;
+            }
+        };
+        let active_token = self.mcp.token();
+
+        if let Some(state) = self.monitor.get(sid)
+            && !state.processes.is_empty()
+        {
+            let captured_at_ms = state.last_updated_ms.unwrap_or_else(now_unix_ms);
+            let result = convert_monitor_processes(
+                session_id.to_owned(),
+                captured_at_ms,
+                &state.processes,
+                query.as_deref(),
+                sort_by,
+                limit,
+                active_token.as_ref(),
+            );
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(result));
+            return rx;
+        }
+
+        let sid_owned = session_id.to_owned();
+        match kind {
+            crate::app::monitor::MonitorSourceKind::Ssh => {
+                let Some(transport) = self
+                    .pane_for(sid)
+                    .and_then(|pane| pane.read(cx).shared_ssh_transport())
+                else {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = tx.send(Err(McpBackendError::SessionClosed {
+                        session_id: sid_owned,
+                    }));
+                    return rx;
+                };
+                spawn_sftp_operation(async move {
+                    let cancel = Cancel::new();
+                    let processes = shellune_ssh::monitor::probe_processes(
+                        &transport,
+                        Duration::from_secs(10),
+                        Some(&cancel),
+                    )
+                    .await
+                    .map_err(|err| McpBackendError::Internal {
+                        reason: format!("monitor process probe failed: {err}"),
+                    })?;
+                    Ok(convert_monitor_processes(
+                        sid_owned,
+                        now_unix_ms(),
+                        &processes,
+                        query.as_deref(),
+                        sort_by,
+                        limit,
+                        active_token.as_ref(),
+                    ))
+                })
+            }
+            crate::app::monitor::MonitorSourceKind::Local => {
+                let local = self.monitor.local_monitor();
+                spawn_sftp_operation(async move {
+                    let processes = tokio::task::spawn_blocking(move || local.sample_processes())
+                        .await
+                        .map_err(|err| McpBackendError::Internal {
+                            reason: format!("local process monitor task failed: {err}"),
+                        })?
+                        .map_err(|err| McpBackendError::Internal {
+                            reason: format!("local process monitor failed: {err}"),
+                        })?;
+                    Ok(convert_monitor_processes(
+                        sid_owned,
+                        now_unix_ms(),
+                        &processes,
+                        query.as_deref(),
+                        sort_by,
+                        limit,
+                        active_token.as_ref(),
+                    ))
+                })
+            }
+        }
+    }
+
+    /// Reads containers, listening ports, and system services for `session_id` with
+    /// per-module graceful degradation and secret redaction (R5, R9).
+    pub(super) fn internal_tool_list_monitor_runtime(
+        &mut self,
+        session_id: &str,
+        query: McpMonitorRuntimeQuery,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpMonitorRuntimeResult, McpBackendError>> {
+        let (sid, kind) = match self.resolve_monitor_tool_session(session_id) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                return rx;
+            }
+        };
+        let active_token = self.mcp.token();
+
+        if let Some(state) = self.monitor.get(sid) {
+            let has_cached_containers =
+                !query.include_containers || state.container_overview.is_some();
+            let has_cached_ports =
+                !query.include_ports || !matches!(state.ports, MonitorModuleStatus::NotProbed);
+            let has_cached_services = !query.include_services
+                || !matches!(state.services, MonitorModuleStatus::NotProbed);
+            let any_cached = state.container_overview.is_some()
+                || !matches!(state.ports, MonitorModuleStatus::NotProbed)
+                || !matches!(state.services, MonitorModuleStatus::NotProbed);
+            if any_cached && has_cached_containers && has_cached_ports && has_cached_services {
+                let captured_at_ms = state.last_updated_ms.unwrap_or_else(now_unix_ms);
+                let result = convert_monitor_runtime(
+                    session_id.to_owned(),
+                    captured_at_ms,
+                    &query,
+                    state.container_overview.as_ref(),
+                    Some(&state.container_runtime),
+                    &state.ports,
+                    &state.services,
+                    active_token.as_ref(),
+                );
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Ok(result));
+                return rx;
+            }
+        }
+
+        let sid_owned = session_id.to_owned();
+        let cached_containers = self
+            .monitor
+            .get(sid)
+            .and_then(|st| st.container_overview.clone());
+        let cached_runtime = self
+            .monitor
+            .get(sid)
+            .map(|st| st.container_runtime.clone())
+            .unwrap_or_default();
+        let cached_ports = self
+            .monitor
+            .get(sid)
+            .map(|st| st.ports.clone())
+            .unwrap_or(MonitorModuleStatus::NotProbed);
+        let cached_services = self
+            .monitor
+            .get(sid)
+            .map(|st| st.services.clone())
+            .unwrap_or(MonitorModuleStatus::NotProbed);
+
+        match kind {
+            crate::app::monitor::MonitorSourceKind::Ssh => {
+                let Some(transport) = self
+                    .pane_for(sid)
+                    .and_then(|pane| pane.read(cx).shared_ssh_transport())
+                else {
+                    if cached_containers.is_some()
+                        || !matches!(cached_ports, MonitorModuleStatus::NotProbed)
+                        || !matches!(cached_services, MonitorModuleStatus::NotProbed)
+                    {
+                        let captured_at_ms = self
+                            .monitor
+                            .get(sid)
+                            .and_then(|st| st.last_updated_ms)
+                            .unwrap_or_else(now_unix_ms);
+                        let result = convert_monitor_runtime(
+                            sid_owned,
+                            captured_at_ms,
+                            &query,
+                            cached_containers.as_ref(),
+                            Some(&cached_runtime),
+                            &cached_ports,
+                            &cached_services,
+                            active_token.as_ref(),
+                        );
+                        let (tx, rx) = oneshot::channel();
+                        let _ = tx.send(Ok(result));
+                        return rx;
+                    }
+                    let (tx, rx) = oneshot::channel();
+                    let _ = tx.send(Err(McpBackendError::SessionClosed {
+                        session_id: sid_owned,
+                    }));
+                    return rx;
+                };
+                spawn_sftp_operation(async move {
+                    let cancel = Cancel::new();
+                    let timeout = Duration::from_secs(10);
+                    let mut containers = cached_containers;
+                    let mut runtime = cached_runtime;
+                    let mut containers_err: Option<String> = None;
+                    if query.include_containers && containers.is_none() {
+                        match shellune_ssh::monitor::probe_containers(
+                            &transport,
+                            ContainerEnginePreference::Auto,
+                            ContainerPrivilege::CurrentUser,
+                            timeout,
+                            Some(&cancel),
+                        )
+                        .await
+                        {
+                            Ok(overview) => {
+                                let running_ids: Vec<String> = overview
+                                    .containers
+                                    .iter()
+                                    .filter(|c| c.state.eq_ignore_ascii_case("running"))
+                                    .map(|c| c.id.clone())
+                                    .collect();
+                                let id_refs: Vec<&str> =
+                                    running_ids.iter().map(String::as_str).collect();
+                                if let Ok(rt) =
+                                    shellune_ssh::monitor::probe_container_runtime_details(
+                                        &transport,
+                                        overview.engine,
+                                        overview.privilege,
+                                        &id_refs,
+                                        timeout,
+                                        Some(&cancel),
+                                    )
+                                    .await
+                                {
+                                    runtime = rt;
+                                }
+                                containers = Some(overview);
+                            }
+                            Err(err) => {
+                                containers_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                    let ports = if query.include_ports
+                        && matches!(cached_ports, MonitorModuleStatus::NotProbed)
+                    {
+                        match shellune_ssh::monitor::probe_ports(&transport, timeout, Some(&cancel))
+                            .await
+                        {
+                            Ok(st) => st,
+                            Err(err) => MonitorModuleStatus::from_monitor_error(&err),
+                        }
+                    } else {
+                        cached_ports
+                    };
+                    let services = if query.include_services
+                        && matches!(cached_services, MonitorModuleStatus::NotProbed)
+                    {
+                        match shellune_ssh::monitor::probe_services(
+                            &transport,
+                            timeout,
+                            Some(&cancel),
+                        )
+                        .await
+                        {
+                            Ok(st) => st,
+                            Err(err) => MonitorModuleStatus::from_monitor_error(&err),
+                        }
+                    } else {
+                        cached_services
+                    };
+                    let mut result = convert_monitor_runtime(
+                        sid_owned,
+                        now_unix_ms(),
+                        &query,
+                        containers.as_ref(),
+                        Some(&runtime),
+                        &ports,
+                        &services,
+                        active_token.as_ref(),
+                    );
+                    if let Some(reason) = containers_err
+                        && query.include_containers
+                    {
+                        result.containers_status = "unavailable".to_owned();
+                        result.containers_reason = Some(reason);
+                    }
+                    Ok(result)
+                })
+            }
+            crate::app::monitor::MonitorSourceKind::Local => {
+                let local = self.monitor.local_monitor();
+                spawn_sftp_operation(async move {
+                    let timeout = Duration::from_secs(10);
+                    let mut containers = cached_containers;
+                    let mut runtime = cached_runtime;
+                    let mut containers_err: Option<String> = None;
+                    if query.include_containers && containers.is_none() {
+                        match shellune_terminal::probe_local_containers(
+                            ContainerEnginePreference::Auto,
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok(overview) => {
+                                let running_ids: Vec<String> = overview
+                                    .containers
+                                    .iter()
+                                    .filter(|c| c.state.eq_ignore_ascii_case("running"))
+                                    .map(|c| c.id.clone())
+                                    .collect();
+                                let id_refs: Vec<&str> =
+                                    running_ids.iter().map(String::as_str).collect();
+                                runtime = shellune_terminal::sysmon::probe_local_container_runtime_details(
+                                    ContainerEnginePreference::Auto,
+                                    &id_refs,
+                                    timeout,
+                                )
+                                .await;
+                                containers = Some(overview);
+                            }
+                            Err(err) => {
+                                containers_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                    let ports = if query.include_ports
+                        && matches!(cached_ports, MonitorModuleStatus::NotProbed)
+                    {
+                        local.probe_ports(timeout).await
+                    } else {
+                        cached_ports
+                    };
+                    let services = if query.include_services
+                        && matches!(cached_services, MonitorModuleStatus::NotProbed)
+                    {
+                        shellune_terminal::sysmon::probe_local_services(timeout).await
+                    } else {
+                        cached_services
+                    };
+                    let mut result = convert_monitor_runtime(
+                        sid_owned,
+                        now_unix_ms(),
+                        &query,
+                        containers.as_ref(),
+                        Some(&runtime),
+                        &ports,
+                        &services,
+                        active_token.as_ref(),
+                    );
+                    if let Some(reason) = containers_err
+                        && query.include_containers
+                    {
+                        result.containers_status = "unavailable".to_owned();
+                        result.containers_reason = Some(reason);
+                    }
+                    Ok(result)
+                })
+            }
+        }
+    }
+
+    /// Records a redacted audit event (e.g. from External MCP Client dispatch) into both
+    /// the in-memory Recent Activity buffer and device-local `mcp_audit.json` (R7).
+    pub(super) fn mcp_record_external_audit(
+        &mut self,
+        event: McpAuditEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let record = audit_event_to_record(&event);
+        let skip_disk_write = {
+            let mut shared = self.mcp.shared.borrow_mut();
+            shared.push_audit_event(event);
+            shared.audit_read_problem.is_some()
+        };
+        if !skip_disk_write {
+            let store = self.mcp.audit_store.clone();
+            let shared = Rc::clone(&self.mcp.shared);
+            cx.spawn(async move |view, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { store.append(record) })
+                    .await;
+                let _ = view.update(cx, |_this, cx| {
+                    let next_warning = res.err().map(|e| e.to_string());
+                    let mut guard = shared.borrow_mut();
+                    if guard.audit_write_warning != next_warning {
+                        guard.audit_write_warning = next_warning;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.broadcast_hub(HubBroadcast::McpUpdated, cx);
+        cx.notify();
     }
 
     // -----------------------------------------------------------------------
@@ -7064,7 +7701,68 @@ impl ShelluneView {
     pub(super) fn settings_mcp_server_page(&self, cx: &mut Context<Self>) -> Div {
         let locale = self.workspace.locale();
         let strings = copy::mcp_for(locale);
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
         let metrics = self.metrics();
+        let active_tab = self.ext_mcp.settings_tab;
+        let is_server_tab = active_tab == crate::app::mcp_client::McpSettingsTab::Server;
+        let tab_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::HALF))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .debug_selector(|| "settings.mcp.tabs".to_owned())
+            .child(
+                components::compact_button(
+                    strings.settings_item,
+                    if is_server_tab {
+                        Variant::Primary
+                    } else {
+                        Variant::Ghost
+                    },
+                    metrics,
+                )
+                .id("settings.mcp.tab.server")
+                .debug_selector(|| "settings.mcp.tab.server".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ext_mcp.settings_tab = crate::app::mcp_client::McpSettingsTab::Server;
+                    cx.notify();
+                })),
+            )
+            .child(
+                components::compact_button(
+                    wb.ext_mcp_title,
+                    if !is_server_tab {
+                        Variant::Primary
+                    } else {
+                        Variant::Ghost
+                    },
+                    metrics,
+                )
+                .id("settings.mcp.tab.clients")
+                .debug_selector(|| "settings.mcp.tab.clients".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ext_mcp.settings_tab =
+                        crate::app::mcp_client::McpSettingsTab::ExternalClients;
+                    cx.notify();
+                })),
+            );
+
+        if !is_server_tab {
+            let mut card = self
+                .settings_surface_card("mcp-server")
+                .p(px(0.0))
+                .gap(px(0.0))
+                .overflow_hidden();
+            card = card.child(tab_bar);
+            return card.child(self.settings_ext_mcp_clients_page(cx));
+        }
+
         self.mcp_wire_settings_inputs(cx);
 
         let running = self.mcp_running();
@@ -7076,6 +7774,7 @@ impl ShelluneView {
             .gap(px(0.0))
             .overflow_hidden();
 
+        card = card.child(tab_bar);
         card = card.child(self.mcp_status_section(running, has_error, cx));
 
         // Start and settings failures sit right under the state they explain.
@@ -9668,6 +10367,412 @@ impl ShelluneView {
         id: SessionId,
     ) -> Option<&gpui::Entity<crate::app::terminal::TerminalPane>> {
         self.pane_for(id)
+    }
+}
+
+fn monitor_module_status_label<T>(
+    status: &MonitorModuleStatus<T>,
+) -> (&'static str, Option<String>) {
+    match status {
+        MonitorModuleStatus::Available(_) => ("available", None),
+        MonitorModuleStatus::Unavailable { reason } => ("unavailable", Some(reason.clone())),
+        MonitorModuleStatus::Error { detail } => ("error", Some(detail.clone())),
+        MonitorModuleStatus::NotProbed => ("unavailable", Some("not yet probed".to_owned())),
+    }
+}
+
+fn convert_monitor_metrics(
+    session_id: String,
+    snap: &ResourceSnapshot,
+    cpu_cores: &MonitorModuleStatus<Vec<CpuCoreUsage>>,
+    disk_io: &MonitorModuleStatus<Vec<DiskIoRate>>,
+    include_per_core: bool,
+    include_disk_io: bool,
+) -> McpMonitorMetricsResult {
+    let (per_core_cpu, per_core_status) = if include_per_core {
+        match cpu_cores {
+            MonitorModuleStatus::Available(cores) => (
+                cores
+                    .iter()
+                    .map(|c| McpCpuCoreMetric {
+                        core_index: c.core_index,
+                        label: c.label.clone(),
+                        usage_percent: c.usage_percent,
+                    })
+                    .collect(),
+                None,
+            ),
+            MonitorModuleStatus::Unavailable { reason } => (Vec::new(), Some(reason.clone())),
+            MonitorModuleStatus::Error { detail } => (Vec::new(), Some(detail.clone())),
+            MonitorModuleStatus::NotProbed => (Vec::new(), None),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
+    let (disk_io_rows, disk_io_status) = if include_disk_io {
+        match disk_io {
+            MonitorModuleStatus::Available(rates) => (
+                rates
+                    .iter()
+                    .map(|r| McpDiskIoMetric {
+                        device: r.device.clone(),
+                        read_bytes_per_sec: r.read_bytes_per_sec,
+                        write_bytes_per_sec: r.write_bytes_per_sec,
+                        busy_percent: r.busy_percent,
+                        active: r.active,
+                    })
+                    .collect(),
+                None,
+            ),
+            MonitorModuleStatus::Unavailable { reason } => (Vec::new(), Some(reason.clone())),
+            MonitorModuleStatus::Error { detail } => (Vec::new(), Some(detail.clone())),
+            MonitorModuleStatus::NotProbed => (Vec::new(), None),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
+    McpMonitorMetricsResult {
+        session_id,
+        captured_at_ms: snap.captured_at_ms,
+        hostname: snap.host.hostname.clone(),
+        os_name: snap.host.os_name.clone(),
+        kernel: snap.host.kernel.clone(),
+        arch: snap.host.arch.clone(),
+        uptime_secs: snap.host.uptime_secs,
+        load_avg: snap.host.load_avg,
+        cpu_cores: snap.host.cpu_cores,
+        cpu_percent: snap.cpu_percent,
+        per_core_cpu,
+        per_core_status,
+        memory: snap.memory.as_ref().map(|m| McpMemoryMetric {
+            total_bytes: m.total_bytes,
+            used_bytes: m.used_bytes,
+            available_bytes: m.available_bytes,
+            cached_bytes: m.cached_bytes,
+            usage_percent: m.usage_percent,
+        }),
+        swap: snap.swap.as_ref().map(|s| McpSwapMetric {
+            total_bytes: s.total_bytes,
+            used_bytes: s.used_bytes,
+            usage_percent: s.usage_percent,
+        }),
+        disks: snap
+            .disks
+            .iter()
+            .map(|d| McpDiskMountMetric {
+                filesystem: d.filesystem.clone(),
+                mount_point: d.mount_point.clone(),
+                total_bytes: d.total_bytes,
+                used_bytes: d.used_bytes,
+                available_bytes: d.available_bytes,
+                usage_percent: d.usage_percent,
+            })
+            .collect(),
+        disk_io: disk_io_rows,
+        disk_io_status,
+        network: snap
+            .net
+            .iter()
+            .map(|n| McpNetInterfaceMetric {
+                name: n.name.clone(),
+                rx_bytes_total: n.rx_bytes_total,
+                tx_bytes_total: n.tx_bytes_total,
+                rx_bytes_per_sec: n.rx_bytes_per_sec,
+                tx_bytes_per_sec: n.tx_bytes_per_sec,
+            })
+            .collect(),
+    }
+}
+
+fn convert_monitor_processes(
+    session_id: String,
+    captured_at_ms: u64,
+    processes: &[ProcessEntry],
+    query: Option<&str>,
+    sort_by: McpMonitorProcessSort,
+    limit: usize,
+    active_token: Option<&SecretString>,
+) -> McpMonitorProcessesResult {
+    let needle = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let mut matched: Vec<&ProcessEntry> = processes
+        .iter()
+        .filter(|p| {
+            needle.as_ref().is_none_or(|q| {
+                p.command.to_lowercase().contains(q)
+                    || p.command_line.to_lowercase().contains(q)
+                    || p.user.to_lowercase().contains(q)
+                    || p.pid.to_string().contains(q)
+            })
+        })
+        .collect();
+
+    matched.sort_by(|a, b| match sort_by {
+        McpMonitorProcessSort::Cpu => b
+            .cpu_percent
+            .unwrap_or(-1.0)
+            .total_cmp(&a.cpu_percent.unwrap_or(-1.0))
+            .then_with(|| a.pid.cmp(&b.pid)),
+        McpMonitorProcessSort::Memory => b
+            .mem_percent
+            .unwrap_or(-1.0)
+            .total_cmp(&a.mem_percent.unwrap_or(-1.0))
+            .then_with(|| b.rss_kib.unwrap_or(0).cmp(&a.rss_kib.unwrap_or(0)))
+            .then_with(|| a.pid.cmp(&b.pid)),
+        McpMonitorProcessSort::Pid => a.pid.cmp(&b.pid),
+        McpMonitorProcessSort::Name => a
+            .command
+            .to_lowercase()
+            .cmp(&b.command.to_lowercase())
+            .then_with(|| a.pid.cmp(&b.pid)),
+    });
+
+    let total_matched = matched.len();
+    let bounded = limit.clamp(1, MAX_MONITOR_PROCESSES_LIMIT);
+    let truncated = total_matched > bounded;
+    let mut redacted = false;
+
+    let rows = matched
+        .into_iter()
+        .take(bounded)
+        .map(|p| {
+            let cmd = redact_sensitive_text_with_secret(&p.command, active_token);
+            let cmdline = redact_sensitive_text_with_secret(&p.command_line, active_token);
+            redacted |= cmd.redacted || cmdline.redacted;
+            McpMonitorProcessEntry {
+                pid: p.pid,
+                ppid: p.ppid,
+                user: p.user.clone(),
+                state: p.state.clone(),
+                cpu_percent: p.cpu_percent,
+                mem_percent: p.mem_percent,
+                rss_kib: p.rss_kib,
+                elapsed: p.elapsed.clone(),
+                command: cmd.text,
+                command_line: cmdline.text,
+            }
+        })
+        .collect();
+
+    McpMonitorProcessesResult {
+        session_id,
+        captured_at_ms,
+        processes: rows,
+        total_matched,
+        truncated,
+        redacted,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_monitor_runtime(
+    session_id: String,
+    captured_at_ms: u64,
+    query: &McpMonitorRuntimeQuery,
+    container_overview: Option<&ContainerOverview>,
+    container_runtime: Option<&ContainerRuntimeDetails>,
+    ports_status: &MonitorModuleStatus<Vec<NetworkPortEntry>>,
+    services_status: &MonitorModuleStatus<SystemServiceOverview>,
+    active_token: Option<&SecretString>,
+) -> McpMonitorRuntimeResult {
+    let needle = query
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let bounded = query.limit.clamp(1, MAX_MONITOR_RUNTIME_LIMIT);
+    let mut truncated = false;
+    let mut redacted = false;
+
+    let (containers_status, containers_reason, containers_engine, containers) = if !query
+        .include_containers
+    {
+        ("skipped".to_owned(), None, None, Vec::new())
+    } else if let Some(overview) = container_overview {
+        let matched: Vec<_> = overview
+            .containers
+            .iter()
+            .filter(|c| {
+                needle.as_ref().is_none_or(|q| {
+                    c.name.to_lowercase().contains(q)
+                        || c.image.to_lowercase().contains(q)
+                        || c.state.to_lowercase().contains(q)
+                        || c.ports.to_lowercase().contains(q)
+                        || c.id.to_lowercase().contains(q)
+                })
+            })
+            .collect();
+        if matched.len() > bounded {
+            truncated = true;
+        }
+        let items = matched
+            .into_iter()
+            .take(bounded)
+            .map(|c| {
+                let name = redact_sensitive_text_with_secret(&c.name, active_token);
+                let image = redact_sensitive_text_with_secret(&c.image, active_token);
+                let status = redact_sensitive_text_with_secret(&c.status, active_token);
+                let ports = redact_sensitive_text_with_secret(&c.ports, active_token);
+                redacted |= name.redacted || image.redacted || status.redacted || ports.redacted;
+                let live = container_runtime.and_then(|rt| rt.stats_for(&c.id));
+                let port_mappings = parse_container_ports(&c.ports)
+                    .into_iter()
+                    .map(|m| McpMonitorContainerPort {
+                        host_ip: m.host_ip,
+                        host_port: m.host_port,
+                        container_port: m.container_port,
+                        protocol: m.protocol,
+                    })
+                    .collect();
+                McpMonitorContainerEntry {
+                    id: c.id.clone(),
+                    name: name.text,
+                    image: image.text,
+                    state: c.state.clone(),
+                    status: status.text,
+                    ports: ports.text,
+                    port_mappings,
+                    cpu_percent: live.and_then(|s| s.cpu_percent),
+                    mem_percent: live.and_then(|s| s.mem_percent),
+                    mem_usage_text: live.map(|s| s.mem_usage_text.clone()),
+                    net_io_text: live.map(|s| s.net_io_text.clone()),
+                    block_io_text: live.map(|s| s.block_io_text.clone()),
+                }
+            })
+            .collect();
+        (
+            "available".to_owned(),
+            None,
+            Some(overview.engine.cli_name().to_owned()),
+            items,
+        )
+    } else {
+        (
+            "unavailable".to_owned(),
+            Some("no container runtime detected or containers not probed".to_owned()),
+            None,
+            Vec::new(),
+        )
+    };
+
+    let (ports_st, ports_reason, ports) = if !query.include_ports {
+        ("skipped".to_owned(), None, Vec::new())
+    } else {
+        let (st, reason) = monitor_module_status_label(ports_status);
+        let items = if let Some(list) = ports_status.data() {
+            let matched: Vec<_> = list
+                .iter()
+                .filter(|p| {
+                    needle.as_ref().is_none_or(|q| {
+                        p.local_port.to_string().contains(q)
+                            || p.local_address.to_lowercase().contains(q)
+                            || p.protocol.label().to_lowercase().contains(q)
+                            || p.state.to_lowercase().contains(q)
+                            || p.process_name
+                                .as_deref()
+                                .is_some_and(|n| n.to_lowercase().contains(q))
+                    })
+                })
+                .collect();
+            if matched.len() > bounded {
+                truncated = true;
+            }
+            matched
+                .into_iter()
+                .take(bounded)
+                .map(|p| {
+                    let proc_name = p.process_name.as_deref().map(|n| {
+                        let s = redact_sensitive_text_with_secret(n, active_token);
+                        redacted |= s.redacted;
+                        s.text
+                    });
+                    McpMonitorPortEntry {
+                        protocol: p.protocol.label().to_owned(),
+                        local_address: p.local_address.clone(),
+                        local_port: p.local_port,
+                        peer_address: p.peer_address.clone(),
+                        peer_port: p.peer_port,
+                        state: p.state.clone(),
+                        pid: p.pid,
+                        process_name: proc_name,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (st.to_owned(), reason, items)
+    };
+
+    let (services_st, services_reason, services_manager, services) = if !query.include_services {
+        ("skipped".to_owned(), None, None, Vec::new())
+    } else {
+        let (st, reason) = monitor_module_status_label(services_status);
+        if let Some(overview) = services_status.data() {
+            let matched: Vec<_> = overview
+                .services
+                .iter()
+                .filter(|svc| {
+                    needle.as_ref().is_none_or(|q| {
+                        svc.name.to_lowercase().contains(q)
+                            || svc.description.to_lowercase().contains(q)
+                            || svc.state.label().to_lowercase().contains(q)
+                            || svc.sub_state.to_lowercase().contains(q)
+                    })
+                })
+                .collect();
+            if matched.len() > bounded {
+                truncated = true;
+            }
+            let items = matched
+                .into_iter()
+                .take(bounded)
+                .map(|svc| {
+                    let name = redact_sensitive_text_with_secret(&svc.name, active_token);
+                    let desc = redact_sensitive_text_with_secret(&svc.description, active_token);
+                    redacted |= name.redacted || desc.redacted;
+                    McpMonitorServiceEntry {
+                        name: name.text,
+                        state: svc.state.label().to_owned(),
+                        sub_state: svc.sub_state.clone(),
+                        load_state: svc.load_state.clone(),
+                        description: desc.text,
+                        pid: svc.pid,
+                    }
+                })
+                .collect();
+            (
+                st.to_owned(),
+                reason,
+                Some(overview.manager.label().to_owned()),
+                items,
+            )
+        } else {
+            (st.to_owned(), reason, None, Vec::new())
+        }
+    };
+
+    McpMonitorRuntimeResult {
+        session_id,
+        captured_at_ms,
+        containers_status,
+        containers_reason,
+        containers_engine,
+        containers,
+        ports_status: ports_st,
+        ports_reason,
+        ports,
+        services_status: services_st,
+        services_reason,
+        services_manager,
+        services,
+        truncated,
+        redacted,
     }
 }
 

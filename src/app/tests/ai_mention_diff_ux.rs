@@ -1176,3 +1176,323 @@ fn diff_text_sanitization_and_r10_dependency_exclusions_hold() {
         );
     }
 }
+
+#[gpui::test]
+fn t7_ai_mentions_file_monitor_snippet_redaction_and_live_context_budget(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t7-ai-mentions-budget");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let host = stored_host("prod-web", "10.0.1.10", 22, "deploy", Some("prod"));
+    seed(&dir.store(), vec![host]);
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    // Seed one saved Snippet for @snippet mention.
+    let mut snip_book = shellune_core::SnippetBook::new();
+    let snip_id = snip_book
+        .create(
+            "Reload Nginx",
+            "sudo nginx -t && sudo systemctl reload nginx",
+        )
+        .expect("create snippet");
+    shellune_storage::SnippetStore::at(dir.path())
+        .save(&snip_book)
+        .expect("save snippet store");
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    let session = connect_host_index(cx, &view, 0, b"prod-web ready\r\n");
+
+    // Seed live monitor data containing a secret token in a process command line.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(session);
+            st.apply_processes(vec![shellune_core::monitor::ProcessEntry {
+                pid: 412,
+                ppid: Some(1),
+                user: "www-data".to_owned(),
+                state: "S".to_owned(),
+                cpu_percent: Some(38.5),
+                mem_percent: Some(12.2),
+                rss_kib: Some(131_072),
+                elapsed: Some("01:22:00".to_owned()),
+                command: "worker".to_owned(),
+                command_line: format!("worker --api-key={MENTION_SECRET}"),
+            }]);
+            v.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Verify Pure Chat exposes ZERO tools while Assistant exposes built-in + 3 monitor tools.
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert!(
+            v.ai_tool_specs_for_mode(false).is_empty(),
+            "Pure Chat must expose zero tools"
+        );
+        let assistant_tools: Vec<String> = v
+            .ai_tool_specs_for_mode(true)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        for mon_tool in [
+            "read_monitor_metrics",
+            "list_monitor_processes",
+            "list_monitor_runtime",
+        ] {
+            assert!(
+                assistant_tools.iter().any(|n| n == mon_tool),
+                "Assistant mode missing monitor tool {mon_tool}"
+            );
+        }
+    });
+
+    // @snippet mention filters to the seeded snippet and attaches it.
+    set_ai_prompt_text(cx, &view, "@snippet");
+    let snippet_items = cx.update(|_, app| view.read(app).ai_mention_items_for_test(app));
+    assert!(
+        snippet_items
+            .iter()
+            .any(|(sel, title)| sel.starts_with("ai.mention.snippet.") && title == "Reload Nginx"),
+        "expected @snippet candidate: {snippet_items:?}"
+    );
+    cx.update(|_, app| {
+        view.update(app, |v, cx| v.ai_attach_snippet(snip_id, cx));
+    });
+    redraw(cx);
+
+    // @monitor mention offers Processes snapshot and attaches a ContextChip::Monitor with redaction!
+    set_ai_prompt_text(cx, &view, "@monitor");
+    let monitor_items = cx.update(|_, app| view.read(app).ai_mention_items_for_test(app));
+    assert!(
+        monitor_items
+            .iter()
+            .any(|(sel, _)| sel.starts_with("ai.mention.monitor.")),
+        "expected @monitor candidates: {monitor_items:?}"
+    );
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_attach_monitor_snapshot(
+                Some(session),
+                shellune_ai::MonitorContextKind::Processes,
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+
+    // Attach a @file chip with a secret AND verify binary payloads are rejected cleanly.
+    let binary_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let text_with_secret = format!("upstream_key={MENTION_SECRET}\nserver_name prod.example;");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let before = v.ai_context_len_for_test();
+            v.ai_attach_file_bytes_for_test(
+                "/tmp/logo.png".to_owned(),
+                shellune_ai::FileContextSource::Sftp,
+                Some("prod-web".to_owned()),
+                binary_bytes,
+                cx,
+            );
+            assert_eq!(
+                v.ai_context_len_for_test(),
+                before,
+                "binary @file must be rejected"
+            );
+            v.ai_attach_file_bytes_for_test(
+                "/etc/nginx/conf.d/app.conf".to_owned(),
+                shellune_ai::FileContextSource::Sftp,
+                Some("prod-web".to_owned()),
+                text_with_secret.as_bytes(),
+                cx,
+            );
+            assert_eq!(v.ai_context_len_for_test(), before + 1);
+        });
+    });
+    redraw(cx);
+
+    // Verify ContextChip::is_redactable() powers redaction preview on BOTH @monitor (chip 1)
+    // and @file (chip 2) chips!
+    for sel in ["ai.chip.1", "ai.chip.2"] {
+        click(cx, sel);
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("ai.chip.preview.redacted").is_some(),
+            "redactable chip {sel} must render redaction count row via ContextChip::is_redactable()"
+        );
+        assert!(
+            cx.debug_bounds("ai.chip.preview.unredact").is_some(),
+            "redactable chip {sel} must render unredact toggle"
+        );
+    }
+
+    // Verify live context-window usage meter renders and drops when removing a chip.
+    set_ai_prompt_text(cx, &view, "Analyze the attached config and processes");
+    assert!(
+        cx.debug_bounds("ai.context.budget").is_some(),
+        "live context budget meter must render in composer"
+    );
+    let used_before = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_context_budget_for(&conv, app).used_tokens
+    });
+    click(cx, "ai.chip.remove.2");
+    redraw(cx);
+    let used_after = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_context_budget_for(&conv, app).used_tokens
+    });
+    assert!(
+        used_after < used_before,
+        "removing a chip must lower live context budget ({used_after} < {used_before})"
+    );
+}
+
+#[gpui::test]
+fn t7_execution_plan_cancel_remaining_and_multi_file_diff_review_flow(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t7-plan-multifile-diff");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let host = stored_host("prod-web", "10.0.1.10", 22, "deploy", Some("prod"));
+    seed(&dir.store(), vec![host]);
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    let session = connect_host_index(cx, &view, 0, b"prod-web ready\r\n");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.ai_present_plan_stream_for_test(session, cx);
+        });
+    });
+    redraw(cx);
+
+    // Execution Plan card with >= 2 steps renders live steps and Cancel Remaining action.
+    assert!(cx.debug_bounds("ai.plan.card").is_some());
+    assert!(cx.debug_bounds("ai.plan.step.0").is_some());
+    assert!(cx.debug_bounds("ai.plan.step.1").is_some());
+    assert!(cx.debug_bounds("ai.plan.step.2").is_some());
+    assert!(cx.debug_bounds("ai.plan.cancel_remaining").is_some());
+
+    click(cx, "ai.plan.cancel_remaining");
+    redraw(cx);
+
+    // Persisted assistant message retains completed step 0 and marks unexecuted steps Skipped!
+    let msgs = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_history_messages_for_test(&conv)
+    });
+    let plan = msgs
+        .last()
+        .and_then(|m| m.plan.as_ref())
+        .expect("persisted plan on assistant message");
+    assert!(plan.cancelled_remaining);
+    assert_eq!(
+        plan.steps[0].status,
+        shellune_storage::AiPlanStepStatus::Completed
+    );
+    assert_eq!(
+        plan.steps[1].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(
+        plan.steps[2].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+
+    // Multi-File Diff Review card groups >= 2 contiguous sftp_write_file calls.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_present_multi_file_approval_for_test(
+                session,
+                vec![
+                    (
+                        "/tmp/app.conf".to_owned(),
+                        "port=8080\nworkers=4\n".to_owned(),
+                        SftpWritePreview::modified(
+                            "port=8080\nworkers=2\n".to_owned(),
+                            "port=8080\nworkers=4\n",
+                        ),
+                    ),
+                    (
+                        "/etc/nginx/nginx.conf".to_owned(),
+                        "worker_processes auto;\n".to_owned(),
+                        SftpWritePreview::modified(
+                            "worker_processes 1;\n".to_owned(),
+                            "worker_processes auto;\n",
+                        ),
+                    ),
+                ],
+                cx,
+            );
+        });
+    });
+    redraw(cx);
+
+    assert!(cx.debug_bounds("ai.diff_review.card").is_some());
+    assert!(cx.debug_bounds("ai.diff_review.file.0").is_some());
+    assert!(cx.debug_bounds("ai.diff_review.file.1").is_some());
+
+    // Toggle file 0 rejected while keeping file 1 approved, then switch to file 1 and edit inline.
+    click(cx, "ai.diff_review.toggle.0");
+    click(cx, "ai.diff_review.file.1");
+    redraw(cx);
+
+    let (selected, summary) = cx
+        .update(|_, app| view.read(app).ai_multi_file_batch_summary_for_test())
+        .expect("multi-file batch");
+    assert_eq!(selected, 1);
+    assert!(!summary[0].0, "file 0 toggled rejected");
+    assert!(summary[1].0, "file 1 remains approved");
+    assert!(
+        summary[1].1,
+        "/etc/nginx/nginx.conf must be flagged high-risk"
+    );
+
+    // Inline edit recomputes diff live!
+    click(cx, "ai.diff_review.edit");
+    redraw(cx);
+    let editor = cx
+        .update(|_, app| view.read(app).ai_multi_file_editor_for_test())
+        .expect("multi-file editor");
+    cx.update(|_, app| {
+        editor.update(app, |area, cx| {
+            area.replace_all("worker_processes 8;\nkeepalive_timeout 65;\n", cx);
+        });
+    });
+    redraw(cx);
+    let (_, after_edit) = cx
+        .update(|_, app| view.read(app).ai_multi_file_batch_summary_for_test())
+        .expect("batch after edit");
+    match &after_edit[1].2 {
+        SftpWriteDiff::Modified(diff) => {
+            assert_eq!(diff.added, 2, "live re-diff must reflect edited lines");
+        }
+        other => panic!("expected Modified diff after edit, got {other:?}"),
+    }
+
+    // Applying a modified high-risk file triggers the mandatory second confirmation (recheck)!
+    click(cx, "ai.diff_review.apply_selected");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("ai.diff_review.recheck").is_some(),
+        "edited high-risk file in multi-file batch must trigger recheck before writing"
+    );
+
+    // Deny all clears the batch cleanly with zero writes.
+    click(cx, "ai.diff_review.deny_all");
+    redraw(cx);
+    assert!(cx.update(|_, app| {
+        view.read(app)
+            .ai_multi_file_batch_summary_for_test()
+            .is_none()
+    }));
+}

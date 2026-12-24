@@ -32,12 +32,13 @@ use shellune_mcp::{
     ActiveMcpSession, AppendNoteResult, BoxFuture, CreateNoteInput, ExecuteCommandOptions,
     ExecuteCommandResult, InsertTerminalResult, MAX_SFTP_LIST_LIMIT, MAX_SFTP_READ_MAX_BYTES,
     McpAuditEvent, McpAuditOutcome, McpBackend, McpBackendError, McpClientPreset,
-    McpCommandBlocksResponse, McpHostSummary, McpNoteDetail, McpNoteSearchResponse,
-    McpSessionSummary, McpSftpDeleteResult, McpSftpEntry, McpSftpListDirResult,
-    McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult, McpSftpWriteFileResult,
-    McpSnippetListResponse, McpWriteRequest, PendingApproval, ReadableTerminalOutput,
-    SearchNotesQuery, TerminalSessionPreflight, TokenEmbedMode, UpdateNoteInput,
-    redact_sensitive_text_with_secret,
+    McpCommandBlocksResponse, McpHostSummary, McpMonitorMetricsResult, McpMonitorProcessSort,
+    McpMonitorProcessesResult, McpMonitorRuntimeQuery, McpMonitorRuntimeResult, McpNoteDetail,
+    McpNoteSearchResponse, McpSessionSummary, McpSftpDeleteResult, McpSftpEntry,
+    McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult,
+    McpSftpWriteFileResult, McpSnippetListResponse, McpWriteRequest, PendingApproval,
+    ReadableTerminalOutput, SearchNotesQuery, TerminalSessionPreflight, TokenEmbedMode,
+    UpdateNoteInput, redact_sensitive_text_with_secret,
 };
 use shellune_ssh::SharedSshTransport;
 use shellune_storage::{
@@ -270,6 +271,24 @@ pub enum McpBackendCall {
     ConnectHost {
         reviewed: McpHostSummary,
         reply: oneshot::Sender<Result<McpSessionSummary, McpBackendError>>,
+    },
+    ReadMonitorMetrics {
+        session_id: String,
+        include_per_core: bool,
+        include_disk_io: bool,
+        reply: oneshot::Sender<Result<McpMonitorMetricsResult, McpBackendError>>,
+    },
+    ListMonitorProcesses {
+        session_id: String,
+        query: Option<String>,
+        sort_by: McpMonitorProcessSort,
+        limit: usize,
+        reply: oneshot::Sender<Result<McpMonitorProcessesResult, McpBackendError>>,
+    },
+    ListMonitorRuntime {
+        session_id: String,
+        query: McpMonitorRuntimeQuery,
+        reply: oneshot::Sender<Result<McpMonitorRuntimeResult, McpBackendError>>,
     },
 }
 
@@ -1080,6 +1099,57 @@ impl McpBackend for GpuiMcpBackend {
         Box::pin(Self::call(queue, |reply| McpBackendCall::ConnectHost {
             reviewed,
             reply,
+        }))
+    }
+
+    fn read_monitor_metrics(
+        &self,
+        session_id: String,
+        include_per_core: bool,
+        include_disk_io: bool,
+    ) -> BoxFuture<'_, Result<McpMonitorMetricsResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, move |reply| {
+            McpBackendCall::ReadMonitorMetrics {
+                session_id,
+                include_per_core,
+                include_disk_io,
+                reply,
+            }
+        }))
+    }
+
+    fn list_monitor_processes(
+        &self,
+        session_id: String,
+        query: Option<String>,
+        sort_by: McpMonitorProcessSort,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<McpMonitorProcessesResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, move |reply| {
+            McpBackendCall::ListMonitorProcesses {
+                session_id,
+                query,
+                sort_by,
+                limit,
+                reply,
+            }
+        }))
+    }
+
+    fn list_monitor_runtime(
+        &self,
+        session_id: String,
+        query: McpMonitorRuntimeQuery,
+    ) -> BoxFuture<'_, Result<McpMonitorRuntimeResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, move |reply| {
+            McpBackendCall::ListMonitorRuntime {
+                session_id,
+                query,
+                reply,
+            }
         }))
     }
 }

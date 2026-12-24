@@ -124,6 +124,7 @@ mod host_dialog;
 mod import;
 mod inband;
 mod mcp;
+mod mcp_client;
 mod monitor;
 mod notes;
 mod overlays;
@@ -1478,6 +1479,8 @@ pub struct ShelluneView {
     last_side_panel: SessionSidePanel,
     /// Device-local loopback MCP Server controller and approval queue (R1, R7, R8, R11).
     mcp: McpController,
+    /// Device-local External MCP Client manager for built-in AI Assistant mode (R7, R11).
+    ext_mcp: crate::app::mcp_client::ExternalMcpManager,
     /// The field of the command editor that takes the keyboard on the next draw.
     ///
     /// The dialog is opened from a button or the palette, neither of which has a window to
@@ -4279,6 +4282,9 @@ impl ShelluneView {
         let hub_sync = AppHub::sync_shared(&data_root, cx);
         let hub_transfers = AppHub::transfers_shared(&data_root, cx);
         let hub_workspaces = AppHub::workspaces_shared(&data_root, cx);
+        let ext_mcp = crate::app::mcp_client::ExternalMcpManager::load(
+            shellune_storage::ExternalMcpClientStore::at(&data_root),
+        );
         let mcp_controller = McpController::load(
             mcp_store,
             hub_mcp,
@@ -4562,6 +4568,7 @@ impl ShelluneView {
             session_side_panel: None,
             last_side_panel: SessionSidePanel::Ai,
             mcp: mcp_controller,
+            ext_mcp,
             snippet_focus_pending: None,
             field_focus_pending: None,
             ai_inline_focus_pending: None,

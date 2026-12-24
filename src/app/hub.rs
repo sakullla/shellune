@@ -1239,6 +1239,61 @@ impl AppHub {
                     .unwrap_or_else(|_| Err(mcp_window_closed_error()));
                 let _ = reply.send(result);
             }
+            McpBackendCall::ReadMonitorMetrics {
+                session_id,
+                include_per_core,
+                include_disk_io,
+                reply,
+            } => {
+                let owner = find_session_owner(&windows, &session_id, cx).unwrap_or(primary);
+                let dispatched = owner.update(cx, |view, _window, cx| {
+                    view.mcp_read_monitor_metrics_for_hub(
+                        &session_id,
+                        include_per_core,
+                        include_disk_io,
+                        reply,
+                        cx,
+                    );
+                });
+                if dispatched.is_err() {
+                    // `reply` moved into closure; dropping reports window-closed error.
+                }
+            }
+            McpBackendCall::ListMonitorProcesses {
+                session_id,
+                query,
+                sort_by,
+                limit,
+                reply,
+            } => {
+                let owner = find_session_owner(&windows, &session_id, cx).unwrap_or(primary);
+                let dispatched = owner.update(cx, |view, _window, cx| {
+                    view.mcp_list_monitor_processes_for_hub(
+                        &session_id,
+                        query,
+                        sort_by,
+                        limit,
+                        reply,
+                        cx,
+                    );
+                });
+                if dispatched.is_err() {
+                    // `reply` moved into closure; dropping reports window-closed error.
+                }
+            }
+            McpBackendCall::ListMonitorRuntime {
+                session_id,
+                query,
+                reply,
+            } => {
+                let owner = find_session_owner(&windows, &session_id, cx).unwrap_or(primary);
+                let dispatched = owner.update(cx, |view, _window, cx| {
+                    view.mcp_list_monitor_runtime_for_hub(&session_id, query, reply, cx);
+                });
+                if dispatched.is_err() {
+                    // `reply` moved into closure; dropping reports window-closed error.
+                }
+            }
             other => {
                 let _ = primary.update(cx, |view, _window, cx| {
                     view.handle_mcp_backend_call_for_hub(other, cx);
@@ -1334,6 +1389,15 @@ pub(super) fn reply_mcp_error(call: McpBackendCall, err: McpBackendError) {
             let _ = reply.send(Err(err));
         }
         McpBackendCall::ConnectHost { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        McpBackendCall::ReadMonitorMetrics { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        McpBackendCall::ListMonitorProcesses { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        McpBackendCall::ListMonitorRuntime { reply, .. } => {
             let _ = reply.send(Err(err));
         }
     }
