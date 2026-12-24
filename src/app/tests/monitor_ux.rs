@@ -729,6 +729,7 @@ async fn the_monitor_fits_every_window_language_and_text_size(cx: &mut TestAppCo
                     view.update(app, |v, cx| {
                         let st = v.monitor_state_mut_for_test(id);
                         st.apply_resource_snapshot(snapshot(1_000));
+                        st.apply_resource_snapshot(snapshot(4_000));
                         st.apply_processes(vec![
                             process(4242, "a-process-with-a-rather-long-name", Some(99.0)),
                             process(1, "launchd", None),
@@ -751,6 +752,20 @@ async fn the_monitor_fits_every_window_language_and_text_size(cx: &mut TestAppCo
                             bounds.left() >= panel.left() - px(0.5)
                                 && bounds.right() <= panel.right() + px(0.5),
                             "{what} {tab}: {part} {bounds:?} leaves the panel {panel:?}"
+                        );
+                    }
+                    if tab == "monitor.tab.resources" {
+                        let y_top = bounds_of(vcx, "monitor.chart.cpu.yaxis.top");
+                        let y_bot = bounds_of(vcx, "monitor.chart.cpu.yaxis.bottom");
+                        assert!(
+                            y_top.bottom() <= y_bot.top() + px(0.5),
+                            "{what}: CPU chart Y-axis ticks must not overlap ({y_top:?} vs {y_bot:?})"
+                        );
+                        let net_y = bounds_of(vcx, "monitor.chart.network.yaxis");
+                        assert!(
+                            net_y.left() >= panel.left() - px(0.5)
+                                && net_y.right() <= panel.right() + px(0.5),
+                            "{what}: Network chart Y-axis stays inside panel ({net_y:?} in {panel:?})"
                         );
                     }
                 }
@@ -1691,16 +1706,25 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
         });
     });
     redraw(vcx);
-    assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
+    assert!(
+        !vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()),
+        "hidden telemetry pill on narrow viewport must not activate background polling"
+    );
     assert!(
         vcx.debug_bounds("terminal.bar.telemetry_pill").is_none(),
         "narrow width hides the telemetry pill to protect core controls"
+    );
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
+        None,
+        "hidden telemetry pill schedules no background polling timer"
     );
 
     // Medium width shows CPU/MEM pill while folding secondary network rates.
     vcx.simulate_resize(size(px(760.0), px(720.0)));
     vcx.run_until_parked();
     redraw(vcx);
+    assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
     assert!(vcx.debug_bounds("terminal.bar.telemetry_pill").is_some());
     assert!(
         vcx.debug_bounds("terminal.bar.telemetry_pill.net")
@@ -1785,21 +1809,38 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
         "None gap marker is preserved in window series"
     );
 
-    // Hovering over the CPU chart canvas updates chart_hover and renders the tooltip bar.
-    let canvas_bounds = bounds_of(vcx, "monitor.chart.cpu.canvas");
-    vcx.simulate_mouse_move(canvas_bounds.center(), None, gpui::Modifiers::none());
-    redraw(vcx);
+    // Continuous multi-point horizontal hover sweep across the CPU chart canvas:
+    // plot origin.y must NEVER shift (no vertical jitter) and distinct X positions track
+    // distinct sample indices while keeping the tooltip visible.
+    let canvas_before = bounds_of(vcx, "monitor.chart.cpu.canvas");
+    let hover_y = canvas_before.center().y;
+    let mut seen_indices = Vec::new();
+    for frac in [0.1_f32, 0.5_f32, 0.9_f32] {
+        let hover_x = canvas_before.origin.x + canvas_before.size.width * frac;
+        vcx.simulate_mouse_move(point(hover_x, hover_y), None, gpui::Modifiers::none());
+        redraw(vcx);
+        let canvas_after = bounds_of(vcx, "monitor.chart.cpu.canvas");
+        assert_eq!(
+            canvas_after.origin.y, canvas_before.origin.y,
+            "hover tooltip must never shift chart canvas vertically at frac={frac}"
+        );
+        let idx = vcx
+            .update(|_w, app| {
+                view.read(app)
+                    .monitor_state_for_test(local)
+                    .and_then(|st| st.chart_hover)
+                    .map(|(_, i)| i)
+            })
+            .expect("hovering chart canvas keeps chart_hover active across sweep");
+        seen_indices.push(idx);
+        assert!(
+            vcx.debug_bounds("monitor.chart.cpu.tooltip").is_some(),
+            "hovering chart canvas renders timestamp/value tooltip at frac={frac}"
+        );
+    }
     assert!(
-        vcx.update(|_w, app| view
-            .read(app)
-            .monitor_state_for_test(local)
-            .and_then(|st| st.chart_hover)
-            .is_some()),
-        "hovering chart canvas sets chart_hover"
-    );
-    assert!(
-        vcx.debug_bounds("monitor.chart.cpu.tooltip").is_some(),
-        "hovering chart canvas renders timestamp/value tooltip"
+        seen_indices.first() < seen_indices.last(),
+        "horizontal sweep advances hovered sample index: {seen_indices:?}"
     );
     vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, gpui::Modifiers::none());
     redraw(vcx);
@@ -1811,6 +1852,32 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
             .is_none()),
         "leaving chart canvas clears chart_hover"
     );
+
+    // Inline chart Y-axis ticks do not overlap vertically and auto-size for rate units.
+    let inline_top = bounds_of(vcx, "monitor.chart.cpu.yaxis.top");
+    let inline_bot = bounds_of(vcx, "monitor.chart.cpu.yaxis.bottom");
+    assert!(
+        inline_top.bottom() <= inline_bot.top() + px(0.5),
+        "inline Y-axis ticks must not overlap ({inline_top:?} vs {inline_bot:?})"
+    );
+    let net_yaxis = bounds_of(vcx, "monitor.chart.network.yaxis");
+    assert!(
+        net_yaxis.size.width > px(44.0),
+        "rate Y-axis auto-expands beyond 44px so units like KiB/s never truncate: {net_yaxis:?}"
+    );
+
+    // Full-screen tall chart renders 3 non-overlapping Y-axis ticks (top / mid / bottom).
+    click(vcx, "monitor.side.expand");
+    redraw(vcx);
+    let fs_top = bounds_of(vcx, "monitor.chart.cpu.yaxis.top");
+    let fs_mid = bounds_of(vcx, "monitor.chart.cpu.yaxis.mid");
+    let fs_bot = bounds_of(vcx, "monitor.chart.cpu.yaxis.bottom");
+    assert!(
+        fs_top.bottom() <= fs_mid.top() + px(0.5) && fs_mid.bottom() <= fs_bot.top() + px(0.5),
+        "fullscreen 3-tick Y-axis labels must not overlap ({fs_top:?}, {fs_mid:?}, {fs_bot:?})"
+    );
+    click(vcx, "monitor.fullscreen.dock");
+    redraw(vcx);
 
     // Coalesced polling: in-flight guard prevents duplicate dispatches, and disabling the
     // telemetry pill stops background polling once Monitor is closed.
@@ -2305,6 +2372,49 @@ async fn cross_module_linkage_ai_keepalive_sftp_mount_and_ssh_port_forwarding(
         .expect("container port forward editor open");
     assert_eq!(ctr_fields.1, "127.0.0.1");
     assert_eq!(ctr_fields.4, "9090");
+    click(vcx, "drawer.close");
+    redraw(vcx);
+
+    // 4b) Triggering Open in SFTP and Forward Port from Full-Screen Monitor exits fullscreen
+    // back to the terminal workspace so SFTP and the Forwards drawer are immediately visible.
+    click(vcx, "monitor.tab.resources");
+    redraw(vcx);
+    click(vcx, "monitor.side.expand");
+    redraw(vcx);
+    assert!(fullscreen(vcx, &view));
+    sftp_remote.0.lock().expect("lock").sent.clear();
+    click(vcx, "monitor.disk.open_sftp");
+    redraw(vcx);
+    assert!(
+        !fullscreen(vcx, &view),
+        "Open in SFTP from fullscreen Monitor exits fullscreen"
+    );
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert!(vcx.update(|_w, app| {
+        view.read(app)
+            .right_dock_slots_for_test()
+            .contains(&crate::app::workbench::DockTool::Files)
+    }));
+    click(vcx, "files.close");
+    redraw(vcx);
+
+    click(vcx, "monitor.side.expand");
+    redraw(vcx);
+    assert!(fullscreen(vcx, &view));
+    click(vcx, "monitor.tab.ports");
+    redraw(vcx);
+    click(vcx, "monitor.port.forward.0");
+    redraw(vcx);
+    assert!(
+        !fullscreen(vcx, &view),
+        "Forward Port from fullscreen Monitor exits fullscreen"
+    );
+    assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Forwards),
+        "Forwards bottom drawer is immediately visible after leaving fullscreen Monitor"
+    );
     click(vcx, "drawer.close");
     redraw(vcx);
 

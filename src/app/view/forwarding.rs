@@ -150,6 +150,7 @@ impl ShelluneView {
             None => format!("{target_host}:{remote_port}"),
         };
 
+        self.monitor_exit_fullscreen_to_terminal(cx);
         self.forwards.begin_new(host);
         self.forward_host_picker = None;
         self.fill_forward_fields(

@@ -164,6 +164,7 @@ locale_table! {
         monitor_ports_filter_placeholder: "Filter port, address, or process…", "筛选端口、地址或进程…";
         monitor_ports_empty: "No listening ports matched", "未匹配到监听端口";
         monitor_ports_unavailable: "Port inspection is unavailable on this target.", "当前目标不支持或无权限采集监听端口。";
+        monitor_services_filter_placeholder: "Filter service name, status, or description…", "筛选服务名称、状态或描述…";
         monitor_services_filter_all: "All", "全部";
         monitor_services_filter_active: "Active", "运行中";
         monitor_services_filter_failed: "Failed", "异常";

@@ -26035,6 +26035,7 @@ impl ShelluneView {
         {
             return false;
         }
+        self.monitor_exit_fullscreen_to_terminal(cx);
         let was_open = self.files.is_open(id);
         let sent = self.files.open_at(id, path);
         if !was_open {

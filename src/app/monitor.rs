@@ -831,23 +831,68 @@ impl SessionMonitorState {
     }
 
     /// Applies an isolated listening-ports probe result (R9).
+    ///
+    /// `Unavailable` stops auto-polling immediately without polluting `last_error`;
+    /// `Error` counts toward [`MAX_CONSECUTIVE_FAILURES`] before stopping auto-retries.
     pub fn apply_ports(&mut self, status: MonitorModuleStatus<Vec<NetworkPortEntry>>) {
-        self.mark_success(None);
+        let outcome = module_status_poll_outcome(&status);
         self.ports = status;
+        self.apply_module_status_outcome(outcome);
     }
 
     /// Applies an isolated system-services probe result (R9).
+    ///
+    /// `Unavailable` stops auto-polling immediately without polluting `last_error`;
+    /// `Error` counts toward [`MAX_CONSECUTIVE_FAILURES`] before stopping auto-retries.
     pub fn apply_services(&mut self, status: MonitorModuleStatus<SystemServiceOverview>) {
-        self.mark_success(None);
+        let outcome = module_status_poll_outcome(&status);
         self.services = status;
+        self.apply_module_status_outcome(outcome);
     }
 
-    /// Records a probe failure, appending a trend gap on the Resources tab and stopping
-    /// auto-polling immediately for deterministic failures or after [`MAX_CONSECUTIVE_FAILURES`].
-    pub fn apply_failure(&mut self, failure: MonitorFailure, now_ms: u64) {
+    fn apply_module_status_outcome(&mut self, outcome: ModulePollOutcome) {
         self.in_flight = false;
         self.cancel = None;
-        if self.active_tab == MonitorTab::Resources {
+        match outcome {
+            ModulePollOutcome::Available => {
+                self.mark_success(None);
+            }
+            ModulePollOutcome::Unavailable => {
+                self.consecutive_failures = MAX_CONSECUTIVE_FAILURES;
+                self.polling_stopped = true;
+                self.last_error = None;
+                self.last_updated_ms = Some(shellune_core::monitor::now_unix_ms());
+            }
+            ModulePollOutcome::Error => {
+                self.last_error = None;
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                    self.polling_stopped = true;
+                }
+            }
+            ModulePollOutcome::NotProbed => {}
+        }
+    }
+
+    /// Records a probe failure for the currently active tab.
+    #[cfg(test)]
+    pub fn apply_failure(&mut self, failure: MonitorFailure, now_ms: u64) {
+        self.apply_failure_for_tab(self.active_tab, failure, now_ms);
+    }
+
+    /// Records a probe failure for `probed_tab`, appending a trend gap whenever
+    /// `probed_tab == MonitorTab::Resources` (including background telemetry/keepalive
+    /// probes while another sub-tab is selected) and stopping auto-polling immediately
+    /// for deterministic failures or after [`MAX_CONSECUTIVE_FAILURES`].
+    pub fn apply_failure_for_tab(
+        &mut self,
+        probed_tab: MonitorTab,
+        failure: MonitorFailure,
+        now_ms: u64,
+    ) {
+        self.in_flight = false;
+        self.cancel = None;
+        if probed_tab == MonitorTab::Resources {
             self.sampler.record_gap(now_ms);
         }
         if failure.stops_polling_immediately() {
@@ -1394,6 +1439,23 @@ impl MonitorCenter {
         for state in self.sessions.values_mut() {
             state.reconcile_tab(prefs);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModulePollOutcome {
+    NotProbed,
+    Available,
+    Unavailable,
+    Error,
+}
+
+const fn module_status_poll_outcome<T>(status: &MonitorModuleStatus<T>) -> ModulePollOutcome {
+    match status {
+        MonitorModuleStatus::NotProbed => ModulePollOutcome::NotProbed,
+        MonitorModuleStatus::Available(_) => ModulePollOutcome::Available,
+        MonitorModuleStatus::Unavailable { .. } => ModulePollOutcome::Unavailable,
+        MonitorModuleStatus::Error { .. } => ModulePollOutcome::Error,
     }
 }
 
@@ -2522,5 +2584,65 @@ mod tests {
         assert_eq!(failed[0].name, "redis.service");
 
         assert_eq!(format_sample_clock(3_661_000), "01:01:01");
+    }
+
+    #[test]
+    fn ports_and_services_unavailable_and_errors_stop_polling_without_polluting_last_error() {
+        let mut state = SessionMonitorState::new(MonitorTab::Ports);
+        state.apply_ports(MonitorModuleStatus::unavailable("no ss/netstat"));
+        assert!(state.polling_stopped);
+        assert_eq!(state.consecutive_failures, MAX_CONSECUTIVE_FAILURES);
+        assert!(!state.should_poll());
+        assert!(state.last_error.is_none());
+
+        // Manual retry re-enables polling.
+        state.retry();
+        assert!(state.should_poll());
+        assert!(!state.polling_stopped);
+
+        // Transient module Error counts up to MAX_CONSECUTIVE_FAILURES before stopping.
+        state.apply_ports(MonitorModuleStatus::error("timed out 1"));
+        assert_eq!(state.consecutive_failures, 1);
+        assert!(state.should_poll());
+        assert!(state.last_error.is_none());
+        state.apply_ports(MonitorModuleStatus::error("timed out 2"));
+        assert_eq!(state.consecutive_failures, 2);
+        assert!(state.should_poll());
+        state.apply_ports(MonitorModuleStatus::error("timed out 3"));
+        assert_eq!(state.consecutive_failures, MAX_CONSECUTIVE_FAILURES);
+        assert!(state.polling_stopped);
+        assert!(!state.should_poll());
+
+        // Switching to Services resets polling state; Services Unavailable stops polling cleanly.
+        state.select_tab(MonitorTab::Services);
+        assert!(state.should_poll());
+        state.apply_services(MonitorModuleStatus::unavailable("systemd absent"));
+        assert!(state.polling_stopped);
+        assert!(!state.should_poll());
+        assert!(state.last_error.is_none());
+    }
+
+    #[test]
+    fn background_resource_failure_records_gap_even_when_other_tab_is_active() {
+        let mut state = SessionMonitorState::new(MonitorTab::Resources);
+        state.apply_resource_sample(sample(1_000, 1000, 800));
+        state.apply_resource_sample(sample(2_000, 2000, 1400));
+        assert!(state.cpu_trend().last().copied().flatten().is_some());
+
+        // Switch UI sub-tab to Processes, then simulate a failed background Resources probe.
+        state.select_tab(MonitorTab::Processes);
+        state.apply_failure_for_tab(
+            MonitorTab::Resources,
+            MonitorFailure::Transient("background timeout".to_owned()),
+            3_000,
+        );
+        assert_eq!(
+            state.cpu_trend().last(),
+            Some(&None),
+            "background resource failure must record a None gap regardless of active_tab"
+        );
+        // The next recovered resource sample starts a fresh delta baseline (warming = true).
+        state.apply_resource_sample(sample(4_000, 3000, 2000));
+        assert!(state.cpu_is_warming());
     }
 }

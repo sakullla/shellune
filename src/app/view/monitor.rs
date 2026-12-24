@@ -142,6 +142,9 @@ fn now_unix_ms() -> u64 {
 /// Refresh intervals offered by the toolbar dropdown, in seconds (R3).
 pub(super) const MONITOR_INTERVAL_PRESETS: &[u16] = &[1, 2, 3, 5, 10, 15, 30, 60];
 
+/// Unit scale constant for converting logical viewport width into scaled metrics units.
+const MONITOR_SCALE_UNIT: f32 = 1.0;
+
 /// Minimum logical workspace width to show full CPU/MEM/NET telemetry pill in the bottom bar (R8).
 const TELEMETRY_PILL_WIDE_MIN_WIDTH: f32 = 960.0;
 
@@ -154,8 +157,9 @@ const MONITOR_AI_KEEPALIVE_MS: u64 = 10 * 60 * 1_000;
 /// Maximum containers whose mount summaries are inspected per refresh cycle (R9).
 const MAX_CONTAINER_MOUNT_INSPECT: usize = 32;
 
-/// Width reserved for Y-axis scale/unit labels beside interactive trend charts (R8).
-const CHART_YAXIS_WIDTH: f32 = 44.0;
+/// Reserved single-line footer height below interactive trend charts so hover tooltips never
+/// shift the chart canvas vertically (R8).
+const CHART_FOOTER_HEIGHT: f32 = 22.0;
 
 /// Inner padding of interactive trend chart canvases (R8).
 const CHART_PAD: f32 = 4.0;
@@ -322,10 +326,19 @@ impl ShelluneView {
         self.monitor_available_for_active() && self.can_dock_to_side_panel()
     }
 
+    /// Whether the current terminal workspace width has enough room to render the
+    /// bottom-bar live telemetry pill (avoiding wasted background probes when folded, R8).
+    fn monitor_telemetry_pill_fits(&self) -> bool {
+        let available_w = f32::from(self.viewport_width - self.workbench_left_inline_width());
+        let scale = f32::from(self.metrics().scale(MONITOR_SCALE_UNIT)).max(0.5);
+        (available_w / scale) >= TELEMETRY_PILL_MIN_WIDTH
+    }
+
     /// Whether the bottom-bar live telemetry pill is active for the current terminal session (R8).
     ///
     /// Shown only for SSH and local terminal tabs when Monitor is closed, the pill toggle
-    /// is enabled, and no blocking tool modal / focus mode / fullscreen remote desktop is active.
+    /// is enabled, viewport width fits the pill, and no blocking tool modal / focus mode /
+    /// fullscreen remote desktop is active.
     pub(super) fn monitor_telemetry_pill_active(&self) -> bool {
         if self.focus_mode
             || self.desktop_fullscreen.is_some()
@@ -335,6 +348,7 @@ impl ShelluneView {
             || !self.monitor_prefs.is_enabled()
             || !self.monitor_prefs.resources_enabled()
             || !self.monitor_prefs.status_pill_enabled()
+            || !self.monitor_telemetry_pill_fits()
         {
             return false;
         }
@@ -692,7 +706,7 @@ impl ShelluneView {
         }
         if self.monitor_services_filter_field.is_none() {
             let field = cx.new(|cx| {
-                let mut field = TextField::new(ux.process_filter_placeholder, cx);
+                let mut field = TextField::new(wb.monitor_services_filter_placeholder, cx);
                 field.set_leading_icon(Icon::Search, cx);
                 field.set_clearable(true, cx);
                 field
@@ -1074,10 +1088,15 @@ impl ShelluneView {
                         state.cancel = None;
                     }
                     Ok(Err(error)) => {
-                        state.apply_failure(MonitorFailure::from_error(&error), now_unix_ms());
+                        state.apply_failure_for_tab(
+                            tab,
+                            MonitorFailure::from_error(&error),
+                            now_unix_ms(),
+                        );
                     }
                     Err(_) => {
-                        state.apply_failure(
+                        state.apply_failure_for_tab(
+                            tab,
                             MonitorFailure::Transient("probe channel closed".to_owned()),
                             now_unix_ms(),
                         );
@@ -1107,7 +1126,8 @@ impl ShelluneView {
                                 && view.active == Some(session_id)
                                 && view.monitor.get(session_id).is_some_and(|st| {
                                     st.generation == prime_gen
-                                        && st.active_tab == MonitorTab::Resources
+                                        && (st.active_tab == MonitorTab::Resources
+                                            || !view.monitor_drawn())
                                         && st.should_poll()
                                         && !st.in_flight
                                 });
@@ -1799,6 +1819,27 @@ impl ShelluneView {
         }
     }
 
+    /// Leaves full-screen Monitor back to the terminal workspace while docking Monitor
+    /// beside the terminal when the viewport allows (R8, R10).
+    pub(super) fn monitor_exit_fullscreen_to_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.destination() != Destination::Monitor {
+            return;
+        }
+        if self.side_panel_dock_capable() {
+            self.right_dock
+                .open(crate::app::workbench::DockTool::Monitor);
+        } else {
+            self.right_dock
+                .close(crate::app::workbench::DockTool::Monitor);
+        }
+        self.sync_session_side_panel_from_dock();
+        self.workspace.select(Destination::LocalShells);
+        self.workspace
+            .set_context(shellune_core::PanelSection::None);
+        self.monitor_settle_fullscreen(cx);
+        self.monitor_follow_surface(cx);
+    }
+
     fn monitor_send_terminal_command(
         &mut self,
         session_id: SessionId,
@@ -1810,19 +1851,7 @@ impl ShelluneView {
         };
         let sent = pane.update(cx, |pane, cx| pane.write_block_draft(&command, true, cx));
         if sent {
-            if self.workspace.destination() == Destination::Monitor {
-                // The command runs in the terminal the full screen hides: show it.
-                if self.side_panel_dock_capable() {
-                    self.right_dock
-                        .open(crate::app::workbench::DockTool::Monitor);
-                } else {
-                    self.right_dock
-                        .close(crate::app::workbench::DockTool::Monitor);
-                }
-                self.sync_session_side_panel_from_dock();
-                self.workspace.select(Destination::LocalShells);
-                self.monitor_follow_surface(cx);
-            }
+            self.monitor_exit_fullscreen_to_terminal(cx);
             self.pane_focus_pending = Some(session_id);
             let ux = monitor_ux_for(self.workspace.locale());
             if let Some(state) = self.monitor.get_mut(session_id) {
@@ -2101,7 +2130,7 @@ impl ShelluneView {
         }
         if let Some(field) = self.monitor_services_filter_field.as_ref() {
             field.update(cx, |field, cx| {
-                field.set_placeholder(ux.process_filter_placeholder, cx);
+                field.set_placeholder(wb.monitor_services_filter_placeholder, cx);
             });
         }
 
@@ -2433,6 +2462,7 @@ impl ShelluneView {
             st.background_keepalive_until_ms =
                 Some(now_unix_ms().saturating_add(MONITOR_AI_KEEPALIVE_MS));
         }
+        self.monitor_exit_fullscreen_to_terminal(cx);
         self.open_ai_panel(cx);
         let conv_id = self.ai_conversation_id();
         self.ai_sync_composer_draft(&conv_id, cx);
@@ -4669,32 +4699,71 @@ impl ShelluneView {
                 .size_full(),
             );
 
-        let yaxis_col = div()
+        let show_mid_tick = height >= MONITOR_SPARKLINE_HEIGHT;
+        let mut yaxis_col = div()
             .flex()
             .flex_col()
             .flex_none()
             .justify_between()
-            .w(metrics.scale(CHART_YAXIS_WIDTH))
             .h(metrics.scale(height))
+            .pr(metrics.scale(spacing::HAIRLINE))
             .text_right()
+            .whitespace_nowrap()
             .font_family(crate::app::terminal::monospace_family())
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_MUTED))
             .debug_selector(move || format!("monitor.chart.{kind_id}.yaxis"))
-            .child(div().truncate().child(yaxis.0))
-            .child(div().truncate().child(yaxis.1))
-            .child(div().truncate().child(yaxis.2));
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .debug_selector(move || format!("monitor.chart.{kind_id}.yaxis.top"))
+                    .child(yaxis.0),
+            );
+        if show_mid_tick {
+            yaxis_col = yaxis_col.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .debug_selector(move || format!("monitor.chart.{kind_id}.yaxis.mid"))
+                    .child(yaxis.1),
+            );
+        }
+        yaxis_col = yaxis_col.child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .debug_selector(move || format!("monitor.chart.{kind_id}.yaxis.bottom"))
+                .child(yaxis.2),
+        );
 
-        div()
+        let footer = div()
+            .relative()
             .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(move || format!("monitor.chart.{kind_id}"))
-            .when_some(tooltip_line, |col, tip| {
-                col.child(
+            .flex_none()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .h(metrics.scale(CHART_FOOTER_HEIGHT))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(crate::app::terminal::monospace_family())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(move || format!("monitor.chart.{kind_id}.stats"))
+                    .child(stats_line),
+            )
+            .when_some(tooltip_line, |slot, tip| {
+                slot.child(
                     div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
                         .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HAIRLINE))
                         .rounded(px(radius::SMALL))
                         .border_1()
                         .border_color(theme::swatch(palette::ACCENT))
@@ -4702,10 +4771,17 @@ impl ShelluneView {
                         .font_family(crate::app::terminal::monospace_family())
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                        .truncate()
                         .debug_selector(move || format!("monitor.chart.{kind_id}.tooltip"))
                         .child(tip),
                 )
-            })
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .debug_selector(move || format!("monitor.chart.{kind_id}"))
             .child(
                 div()
                     .flex()
@@ -4716,16 +4792,7 @@ impl ShelluneView {
                     .child(yaxis_col)
                     .child(plot),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(crate::app::terminal::monospace_family())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(move || format!("monitor.chart.{kind_id}.stats"))
-                    .child(stats_line),
-            )
+            .child(footer)
     }
 
     // -----------------------------------------------------------------------
@@ -7067,7 +7134,16 @@ fn monitor_status(
             Some(MonitorFailure::EngineNotFound(_)) => ux.reason_engine_missing,
             Some(MonitorFailure::DaemonUnavailable { .. }) => ux.reason_daemon,
             Some(MonitorFailure::PermissionDenied { .. }) => ux.reason_permission,
-            Some(MonitorFailure::Transient(_)) | None => ux.reason_errors,
+            Some(MonitorFailure::Transient(_)) => ux.reason_errors,
+            None => {
+                if (state.active_tab == MonitorTab::Ports && state.ports.is_unavailable())
+                    || (state.active_tab == MonitorTab::Services && state.services.is_unavailable())
+                {
+                    ux.reason_unsupported
+                } else {
+                    ux.reason_errors
+                }
+            }
         };
         return (Tone::Warning, stopped(reason));
     }
@@ -7602,8 +7678,8 @@ fn monitor_host_card(
     card
 }
 
-const MONITOR_SPARKLINE_HEIGHT: f32 = 64.0;
-const MONITOR_INLINE_SPARKLINE_HEIGHT: f32 = 34.0;
+const MONITOR_SPARKLINE_HEIGHT: f32 = 72.0;
+const MONITOR_INLINE_SPARKLINE_HEIGHT: f32 = 48.0;
 const MONITOR_SPARKLINE_GRID_STROKE: f32 = 1.0;
 const MONITOR_SPARKLINE_LINE_STROKE: f32 = 1.75;
 const MONITOR_SPARKLINE_DOT_STROKE: f32 = 2.5;
