@@ -649,7 +649,7 @@ impl ShelluneView {
                 // A compact row keeps a narrow blank lead, which still drags the window,
                 // and gives the mark's room and the rest of the lead to the current tab
                 // (R2, R9): see [`COMPACT_ROW_LEAD`].
-                .pl(metrics.scale(if compact {
+                .pl(metrics.space(if compact {
                     COMPACT_ROW_LEAD
                 } else {
                     spacing::SNUG
@@ -1800,7 +1800,7 @@ impl ShelluneView {
             // Apart from the list of every tab beside it; a compact row keeps the
             // two pointer targets only just apart, for the current tab's room (R2).
             .when(has_tabs, |row| {
-                row.ml(metrics.scale(if compact {
+                row.ml(metrics.space(if compact {
                     spacing::HALF
                 } else {
                     spacing::HAIRLINE
@@ -2272,7 +2272,7 @@ impl ShelluneView {
             .pl(metrics.space(spacing::LOOSE))
             .pr(metrics.space(spacing::BASE))
             .pt(metrics.space(spacing::BASE))
-            .pb(metrics.scale(if has_subtitle {
+            .pb(metrics.space(if has_subtitle {
                 spacing::HAIRLINE
             } else {
                 spacing::TIGHT
@@ -5141,7 +5141,7 @@ impl ShelluneView {
                                 .debug_selector(move || format!("picker.group.{row}"))
                                 .flex_none()
                                 .px(metrics.space(spacing::TIGHT))
-                                .pt(metrics.scale(if row == 0 {
+                                .pt(metrics.space(if row == 0 {
                                     spacing::HALF
                                 } else {
                                     spacing::TIGHT

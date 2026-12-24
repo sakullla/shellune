@@ -24562,7 +24562,7 @@ impl ShelluneView {
                 // Top padding keeps the title's glyphs inside the strip. The bottom
                 // padding is smaller so the failure and its Retry still fit the scroller
                 // at 720×480 and 200% text (R4).
-                .pt(metrics.scale(if compact {
+                .pt(metrics.space(if compact {
                     spacing::HAIRLINE
                 } else {
                     spacing::TIGHT
@@ -31382,18 +31382,18 @@ impl ShelluneView {
             .flex_1()
             .min_w_0()
             .when(listing, |content| content.min_h_0())
-            .gap(metrics.scale(if compact {
+            .gap(metrics.space(if compact {
                 spacing::HAIRLINE
             } else {
                 spacing::TIGHT
             }))
             .px(metrics.space(spacing::SNUG))
-            .pt(metrics.scale(if compact {
+            .pt(metrics.space(if compact {
                 spacing::HAIRLINE
             } else {
                 spacing::TIGHT
             }))
-            .pb(metrics.scale(if compact {
+            .pb(metrics.space(if compact {
                 spacing::HAIRLINE
             } else {
                 spacing::SNUG
@@ -35858,7 +35858,7 @@ impl ShelluneView {
             .flex_col()
             .gap(metrics.space(spacing::TIGHT))
             .p(metrics.space(spacing::SNUG))
-            .rounded(metrics.scale(radius::MEDIUM))
+            .rounded(metrics.radius_medium())
             .bg(theme::swatch(palette::OVERLAY))
             .border_1()
             .border_color(theme::swatch(palette::BORDER_STRONG))

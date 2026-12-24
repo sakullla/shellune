@@ -1825,13 +1825,25 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
 fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
     cx: &mut gpui::TestAppContext,
 ) {
-    let (view, vcx) = chrome_window(
-        cx,
-        size(px(1280.0), px(800.0)),
-        Locale::English,
-        Zoom::Regular,
-    );
+    let dir = TempDir::new("shell-chrome-t1");
+    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    host.set_group_path(Some(
+        shellune_core::GroupPath::parse("Prod/Web").expect("valid path"),
+    ));
+    seed(&dir.store(), vec![host]);
+    let mut workspace = Workspace::new();
+    workspace.set_locale(Locale::English);
+    workspace.set_zoom(Zoom::Regular);
+    workspace.select(Destination::Hosts);
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, vcx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, workspace, store, trust)
+    });
+    vcx.simulate_resize(size(px(1280.0), px(800.0)));
+    vcx.run_until_parked();
     redraw(vcx);
+    std::mem::forget(dir);
 
     // 1. Home card uses unified inset-sheet framing (home.card + sheet.corners).
     assert!(
@@ -1843,7 +1855,8 @@ fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
         "home.card must use unified workspace_inset_sheet framing with sheet.corners"
     );
 
-    // 2. At Zoom::Compact (90%) + UiDensity::Compact, every Home card tool button
+    // 2. At Zoom::Compact (90%) + UiDensity::Compact, every Home card tool button,
+    //    List-view favorite star / more button, and Group-tree toggle / more button
     //    stays >= 24px (HIT_TARGET) in both dimensions.
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
@@ -1858,6 +1871,10 @@ fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
         "hosts.edit.0",
         "hosts.duplicate.0",
         "hosts.delete.0",
+        "hosts.favorite.0",
+        "hosts.more.0",
+        "hosts.tree.0.toggle",
+        "hosts.tree.0.more",
     ] {
         let bounds = bounds_of(vcx, selector);
         assert!(
@@ -1865,6 +1882,27 @@ fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
             "{selector} dropped below 24px floor at 90% Compact: {bounds:?}"
         );
     }
+    let grid_star_bounds = bounds_of(vcx, "hosts.favorite.0");
+    click(vcx, "hosts.layout");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).hosts_grid_columns()),
+        None,
+        "Home must switch to List view after clicking hosts.layout"
+    );
+    let list_star_bounds = bounds_of(vcx, "hosts.favorite.0");
+    assert_ne!(
+        list_star_bounds.origin, grid_star_bounds.origin,
+        "hosts.favorite.0 bounds must reflect freshly rendered List view"
+    );
+    for selector in ["hosts.favorite.0", "hosts.more.0", "hosts.connect.0"] {
+        let bounds = bounds_of(vcx, selector);
+        assert!(
+            bounds.size.height >= floor && bounds.size.width >= floor,
+            "List-view {selector} dropped below 24px floor at 90% Compact: {bounds:?}"
+        );
+    }
+    click(vcx, "hosts.layout");
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
             v.set_zoom_for_test(theme::Zoom::Regular, cx);

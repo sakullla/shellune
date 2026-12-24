@@ -60,9 +60,6 @@ const GROUP_LOCATOR_FROM: usize = 8;
 /// How far one level of the group tree is indented, before zoom.
 const GROUP_INDENT: f32 = 12.0;
 
-/// The edge of a group's open/close chevron, before zoom.
-const CHEVRON_SIZE: f32 = 18.0;
-
 /// The hover group of a sidebar group row, which reveals the row's "⋯".
 const GROUP_ROW: &str = "hosts-tree-row";
 
@@ -2520,7 +2517,7 @@ impl ShelluneView {
                         .child(div().flex_none().w(metrics.small_icon_size()))
                         .child(div().flex_none().w(metrics.scale(ROW_ACTION_WIDTH))),
                 )
-                .child(div().flex_none().w(metrics.scale(STAR_TARGET_SIZE)))
+                .child(div().flex_none().w(metrics.hit_target()))
                 .child(div().flex_none().w(metrics.hit_target()));
         }
         heading
@@ -4788,7 +4785,6 @@ fn group_tree_row_element(
     let menu_weak = weak.clone();
     let ring = theme::swatch(palette::FOCUS_RING);
     let more = components::icon_only_button(Icon::More, metrics)
-        .size(metrics.scale(CHEVRON_SIZE))
         .invisible()
         .group_hover(GROUP_ROW, |style| style.visible())
         .id(SharedString::from(format!("hosts.tree.{number}.more")))
@@ -4805,7 +4801,6 @@ fn group_tree_row_element(
         });
     let toggle = if group.has_children {
         components::icon_only_button(chevron, metrics)
-            .size(metrics.scale(CHEVRON_SIZE))
             .id(SharedString::from(format!("hosts.tree.{number}.toggle")))
             .debug_selector(move || format!("hosts.tree.{number}.toggle"))
             .on_click(move |_event, _window, cx| {
@@ -4823,7 +4818,7 @@ fn group_tree_row_element(
         Some(
             div()
                 .flex_none()
-                .size(metrics.scale(CHEVRON_SIZE))
+                .size(metrics.hit_target())
                 .into_any_element(),
         )
     } else {
@@ -5515,7 +5510,6 @@ fn host_row_element(
         .clone()
         .map(|last| (last, host.last_exact.clone().unwrap_or_default()));
 
-    let card_tool_size = metrics.hit_target();
     let connect_button = record_action(
         id,
         format!("hosts.connect.{number}"),
@@ -5580,10 +5574,8 @@ fn host_row_element(
         id,
         weak,
         metrics,
-    )
-    .when(card, |btn| btn.size(card_tool_size));
-    let more = record_more_button(format!("hosts.more.{number}"), id, weak, metrics)
-        .when(card, |btn| btn.size(card_tool_size));
+    );
+    let more = record_more_button(format!("hosts.more.{number}"), id, weak, metrics);
     if card {
         let tools = card_tools(
             id,
@@ -5753,7 +5745,6 @@ fn connection_row_element(
         }
         badges.into_any_element()
     });
-    let card_tool_size = metrics.hit_target();
     let connect_button = record_action(
         id,
         format!("hosts.connection.connect.{number}"),
@@ -5862,10 +5853,8 @@ fn connection_row_element(
         id,
         weak,
         metrics,
-    )
-    .when(card, |btn| btn.size(card_tool_size));
-    let more = record_more_button(format!("hosts.connection.more.{number}"), id, weak, metrics)
-        .when(card, |btn| btn.size(card_tool_size));
+    );
+    let more = record_more_button(format!("hosts.connection.more.{number}"), id, weak, metrics);
     if card {
         let tools = card_tools(
             id,
@@ -6275,9 +6264,6 @@ fn enter_keycap(selector: String, metrics: Metrics, ux: &'static UxStrings) -> S
         .child(components::kbd(ux.home_quick_enter, metrics))
 }
 
-/// The edge of a row's favourite star target, before zoom.
-const STAR_TARGET_SIZE: f32 = 26.0;
-
 /// The favourite mark of a row: a filled star that stays in view on a favourite, an
 /// outline that appears with the pointer or the keyboard cursor on any other (R1).
 ///
@@ -6299,7 +6285,7 @@ fn favorite_star(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(metrics.scale(STAR_TARGET_SIZE))
+        .size(metrics.hit_target())
         .rounded(metrics.radius_small())
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
