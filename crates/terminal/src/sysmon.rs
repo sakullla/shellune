@@ -1287,6 +1287,12 @@ enum ArgvOutcome {
     Success(CapturedOutput),
     NotFound,
     PermissionDenied(String),
+    Exited {
+        code: Option<i32>,
+        output: CapturedOutput,
+        stderr_empty: bool,
+        detail: String,
+    },
     Failed(String),
     TimedOut,
 }
@@ -1357,11 +1363,21 @@ async fn run_readonly_argv(
     {
         ArgvOutcome::PermissionDenied(diag)
     } else {
-        ArgvOutcome::Failed(if diag.is_empty() {
+        let stderr_empty = stderr.iter().all(u8::is_ascii_whitespace);
+        let detail = if diag.is_empty() {
             format!("exited with {status}")
         } else {
             diag
-        })
+        };
+        ArgvOutcome::Exited {
+            code: status.code(),
+            output: CapturedOutput {
+                stdout,
+                stdout_truncated,
+            },
+            stderr_empty,
+            detail,
+        }
     }
 }
 
@@ -1416,12 +1432,13 @@ pub async fn probe_local_ports(timeout: Duration) -> MonitorModuleStatus<Vec<Net
         let Some(program) = find_system_tool("lsof", &["/usr/sbin", "/usr/bin"]) else {
             return MonitorModuleStatus::unavailable("lsof was not found on this macOS machine");
         };
-        probe_ports_with_argv(
+        probe_ports_with_argv_inner(
             &program,
             &["-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP"],
             &[("LC_ALL", "C")],
             timeout,
             parse_lsof_ports,
+            true,
         )
         .await
     }
@@ -1472,12 +1489,13 @@ pub async fn probe_local_ports(timeout: Duration) -> MonitorModuleStatus<Vec<Net
             .await;
         }
         if let Some(lsof) = find_system_tool("lsof", UNIX_DIRS) {
-            return probe_ports_with_argv(
+            return probe_ports_with_argv_inner(
                 &lsof,
                 &["-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP"],
                 &[("LC_ALL", "C")],
                 timeout,
                 parse_lsof_ports,
+                true,
             )
             .await;
         }
@@ -1502,11 +1520,43 @@ async fn probe_ports_with_argv(
     timeout: Duration,
     parser: fn(&str) -> Vec<NetworkPortEntry>,
 ) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
-    match run_readonly_argv(program, args, envs, timeout, DEFAULT_PORTS_MAX_BYTES).await {
+    probe_ports_with_argv_inner(program, args, envs, timeout, parser, false).await
+}
+
+fn interpret_ports_outcome(
+    program: &Path,
+    timeout: Duration,
+    outcome: ArgvOutcome,
+    parser: fn(&str) -> Vec<NetworkPortEntry>,
+    allow_lsof_partial_exit_1: bool,
+) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
+    match outcome {
         ArgvOutcome::Success(mut output) => {
             trim_truncated_line(&mut output);
             let text = String::from_utf8_lossy(&output.stdout);
             MonitorModuleStatus::Available(parser(&text))
+        }
+        ArgvOutcome::Exited {
+            code: Some(1),
+            mut output,
+            stderr_empty,
+            detail,
+        } if allow_lsof_partial_exit_1 => {
+            // `lsof` exits with status 1 when any `-i` filter matches zero sockets
+            // (for example, an unprivileged macOS user with UDP sockets but zero
+            // TCP LISTEN sockets, or zero matching sockets altogether) even though
+            // stdout contains a valid `COMMAND ...` table or clean empty result.
+            trim_truncated_line(&mut output);
+            let text = String::from_utf8_lossy(&output.stdout);
+            let valid_table = text
+                .lines()
+                .next()
+                .is_some_and(|line| line.trim_start().starts_with("COMMAND"));
+            if valid_table || (stderr_empty && text.trim().is_empty()) {
+                MonitorModuleStatus::Available(parser(&text))
+            } else {
+                MonitorModuleStatus::error(format!("{} failed: {detail}", program.display()))
+            }
         }
         ArgvOutcome::NotFound => MonitorModuleStatus::unavailable(format!(
             "{} is not installed on this machine",
@@ -1521,10 +1571,22 @@ async fn probe_ports_with_argv(
             program.display(),
             timeout.as_millis()
         )),
-        ArgvOutcome::Failed(detail) => {
+        ArgvOutcome::Exited { detail, .. } | ArgvOutcome::Failed(detail) => {
             MonitorModuleStatus::error(format!("{} failed: {detail}", program.display()))
         }
     }
+}
+
+async fn probe_ports_with_argv_inner(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    parser: fn(&str) -> Vec<NetworkPortEntry>,
+    allow_lsof_partial_exit_1: bool,
+) -> MonitorModuleStatus<Vec<NetworkPortEntry>> {
+    let outcome = run_readonly_argv(program, args, envs, timeout, DEFAULT_PORTS_MAX_BYTES).await;
+    interpret_ports_outcome(program, timeout, outcome, parser, allow_lsof_partial_exit_1)
 }
 
 /// Probes local system services using direct-argv read-only OS tools (`sc.exe` on Windows,
@@ -1638,7 +1700,7 @@ async fn probe_services_with_argv(
             program.display(),
             timeout.as_millis()
         )),
-        ArgvOutcome::Failed(detail) => {
+        ArgvOutcome::Exited { detail, .. } | ArgvOutcome::Failed(detail) => {
             MonitorModuleStatus::error(format!("{} failed: {detail}", program.display()))
         }
     }
@@ -2316,5 +2378,66 @@ esac"#,
         };
         trim_truncated_line(&mut complete);
         assert_eq!(complete.stdout, b"line1\nline2-without-final-nl");
+    }
+
+    #[test]
+    fn lsof_partial_or_empty_exit_1_is_available_while_real_error_stays_error() {
+        let lsof_path = Path::new("/usr/sbin/lsof");
+        let timeout = Duration::from_secs(5);
+
+        let partial = interpret_ports_outcome(
+            lsof_path,
+            timeout,
+            ArgvOutcome::Exited {
+                code: Some(1),
+                output: CapturedOutput {
+                    stdout: b"COMMAND     PID   USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\nreplicato 42104 runner    8u  IPv6 0x1234      0t0  UDP *:63556\n".to_vec(),
+                    stdout_truncated: false,
+                },
+                stderr_empty: true,
+                detail: "COMMAND ...".to_owned(),
+            },
+            shellune_core::monitor::parse_lsof_ports,
+            true,
+        );
+        let entries = partial
+            .data()
+            .expect("partial lsof table must be Available");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].local_port, 63556);
+
+        let empty = interpret_ports_outcome(
+            lsof_path,
+            timeout,
+            ArgvOutcome::Exited {
+                code: Some(1),
+                output: CapturedOutput {
+                    stdout: Vec::new(),
+                    stdout_truncated: false,
+                },
+                stderr_empty: true,
+                detail: "exited with 1".to_owned(),
+            },
+            shellune_core::monitor::parse_lsof_ports,
+            true,
+        );
+        assert_eq!(empty.data().map(Vec::len), Some(0));
+
+        let real_err = interpret_ports_outcome(
+            lsof_path,
+            timeout,
+            ArgvOutcome::Exited {
+                code: Some(1),
+                output: CapturedOutput {
+                    stdout: Vec::new(),
+                    stdout_truncated: false,
+                },
+                stderr_empty: false,
+                detail: "lsof: illegal option".to_owned(),
+            },
+            shellune_core::monitor::parse_lsof_ports,
+            true,
+        );
+        assert!(matches!(real_err, MonitorModuleStatus::Error { .. }));
     }
 }

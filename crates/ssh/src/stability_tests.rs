@@ -1269,12 +1269,20 @@ fn sftp_file_ops_and_transfer_pause_resume_against_real_sftp_server() {
             });
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 32 * 1024];
+                let mut sent_since_pace = 0usize;
                 loop {
                     match stdout.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if handle.data(channel, buf[..n].to_vec()).await.is_err() {
                                 break;
+                            }
+                            // Pace large server-to-client transfers so PROGRESS_INTERVAL (80ms)
+                            // reliably fires mid-download before EOF on fast runners.
+                            sent_since_pace += n;
+                            if sent_since_pace >= 256 * 1024 {
+                                sent_since_pace = 0;
+                                tokio::time::sleep(Duration::from_millis(12)).await;
                             }
                         }
                     }
@@ -1591,15 +1599,15 @@ fn sftp_file_ops_and_transfer_pause_resume_against_real_sftp_server() {
     }
     assert_eq!(std::fs::read(&remote_dst).unwrap(), payload);
 
-    // Also verify Pause -> Resume on Download with a 16 MiB payload, pausing after
+    // Also verify Pause -> Resume on Download with a 4 MiB paced payload, pausing after
     // bytes have already been transferred so Pause persists a non-zero ResumeHint
     // checkpoint and Resume continues from that verified offset.
-    let big_payload: Vec<u8> = (0..(16 * 1024 * 1024))
+    let big_payload: Vec<u8> = (0..(4 * 1024 * 1024))
         .map(|i| ((i * 17 + 3) % 251) as u8)
         .collect();
-    let remote_big = format!("{remote_dir_str}/download-16mb.bin");
+    let remote_big = format!("{remote_dir_str}/download-4mb.bin");
     std::fs::write(&remote_big, &big_payload).unwrap();
-    let local_dst = local_dir.join("download-16mb.bin");
+    let local_dst = local_dir.join("download-4mb.bin");
     let download_id = TransferId::new();
     assert!(transfers.send(TransferCommand::Start(TransferRequest {
         transfer: download_id,
@@ -1636,6 +1644,9 @@ fn sftp_file_ops_and_transfer_pause_resume_against_real_sftp_server() {
                     paused_offset = Some(transferred);
                     paused_resume_hint = resume;
                     break;
+                }
+                TransferUpdate::Completed { bytes } => {
+                    panic!("download completed ({bytes} bytes) before pause fired");
                 }
                 TransferUpdate::Failed { failure, .. } => panic!("download failed: {failure}"),
                 _ => {}
@@ -1804,12 +1815,20 @@ fn shared_ssh_transport_survives_dropping_streaming_primary_with_clone_or_queued
             });
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 32 * 1024];
+                let mut sent_since_pace = 0usize;
                 loop {
                     match stdout.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if handle.data(channel, buf[..n].to_vec()).await.is_err() {
                                 break;
+                            }
+                            // Pace large server-to-client transfers so PROGRESS_INTERVAL (80ms)
+                            // reliably fires mid-download before EOF on fast runners.
+                            sent_since_pace += n;
+                            if sent_since_pace >= 256 * 1024 {
+                                sent_since_pace = 0;
+                                tokio::time::sleep(Duration::from_millis(12)).await;
                             }
                         }
                     }
