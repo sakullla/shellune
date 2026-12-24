@@ -1535,3 +1535,340 @@ fn t8_r11_exclusions_and_security_boundaries_verified() {
         );
     }
 }
+
+/// R3 acceptance #4: pure keyboard `F6` / `Shift+F6` cycles focus forward and backward
+/// across all open terminal workbench regions (Left Sidebar, Center Terminal, Right Dock
+/// concurrent & single-slot panels, and Bottom Drawer) without closing any panel, while
+/// strictly preserving top priority and safety semantics for pending MCP approval banners.
+#[gpui::test]
+async fn r3_keyboard_f6_cycles_workbench_regions_without_closing_panels(cx: &mut TestAppContext) {
+    use crate::app::mcp::McpStop;
+    use crate::app::workbench::{
+        BottomDrawerTab, DockTool, RightDockLayout, WorkbenchLeftMode, WorkbenchRegion,
+    };
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("live remote pane");
+    let files = FileAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(files), cx);
+            view.set_monitor_ssh_connected_for_test();
+        });
+    });
+
+    // Open all 4 workbench regions on a wide viewport:
+    // Left Sidebar (Expanded) + Center Terminal + Right Dock (Files + AI SideBySide) + Bottom Drawer.
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    go(cx, crate::app::actions::ToggleSidebar);
+    click(cx, "session.files");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    redraw(cx);
+
+    let assert_all_four_open = |cx: &mut VisualTestContext, view: &Entity<ShelluneView>| {
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+            WorkbenchLeftMode::Expanded,
+            "left sidebar must stay Expanded during F6/Shift+F6 cycling"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).right_dock_slots_for_test()),
+            vec![DockTool::Files, DockTool::Ai],
+            "concurrent right dock slots (Files + AI) must remain open"
+        );
+        assert!(
+            cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()),
+            "bottom drawer must remain open during F6/Shift+F6 cycling"
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).active_session()),
+            Some(id),
+            "central terminal session must stay active"
+        );
+    };
+    assert_all_four_open(cx, &view);
+    assert_eq!(
+        cx.update(|window, app| view.read(app).workbench_visible_regions_for_test(window)),
+        vec![
+            WorkbenchRegion::LeftSidebar,
+            WorkbenchRegion::CenterTerminal,
+            WorkbenchRegion::RightDock(DockTool::Files),
+            WorkbenchRegion::RightDock(DockTool::Ai),
+            WorkbenchRegion::BottomDrawer,
+        ]
+    );
+
+    // Place initial keyboard focus in the central terminal pane.
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    redraw(cx);
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .workbench_focused_region_for_test(window, app)),
+        Some(WorkbenchRegion::CenterTerminal)
+    );
+
+    // 1. Forward F6 full cycle across all 5 visible stops (4 workbench areas, 2 concurrent right slots).
+    let expected_forward = [
+        WorkbenchRegion::RightDock(DockTool::Files),
+        WorkbenchRegion::RightDock(DockTool::Ai),
+        WorkbenchRegion::BottomDrawer,
+        WorkbenchRegion::LeftSidebar,
+        WorkbenchRegion::CenterTerminal,
+    ];
+    for expected in expected_forward {
+        cx.simulate_keystrokes("f6");
+        cx.run_until_parked();
+        redraw(cx);
+        assert_all_four_open(cx, &view);
+        assert_eq!(
+            cx.update(|window, app| view
+                .read(app)
+                .workbench_focused_region_for_test(window, app)),
+            Some(expected),
+            "F6 should advance focus to {expected:?}"
+        );
+        match expected {
+            WorkbenchRegion::LeftSidebar => {
+                let search =
+                    cx.update(|_window, app| view.read(app).workbench_quick_search_for_test());
+                assert!(
+                    cx.update(|window, app| search.read(app).focus_handle().is_focused(window)),
+                    "LeftSidebar focus lands on Quick Host Tree search input"
+                );
+            }
+            WorkbenchRegion::CenterTerminal => {
+                assert!(
+                    cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+                    "CenterTerminal focus lands on the active terminal pane"
+                );
+            }
+            WorkbenchRegion::RightDock(DockTool::Files) => {
+                assert!(
+                    cx.update(|window, app| {
+                        view.read(app)
+                            .files_container_focus_for_test()
+                            .contains_focused(window, app)
+                    }),
+                    "Files right dock focus resides inside files_container_focus"
+                );
+            }
+            WorkbenchRegion::RightDock(DockTool::Ai) => {
+                assert!(
+                    cx.update(|window, app| {
+                        view.read(app)
+                            .destination_focus(Destination::Ai)
+                            .contains_focused(window, app)
+                    }),
+                    "AI right dock focus resides inside Destination::Ai focus tree"
+                );
+            }
+            WorkbenchRegion::BottomDrawer => {
+                assert!(
+                    cx.update(|window, app| {
+                        view.read(app)
+                            .bottom_drawer_focus_for_test()
+                            .contains_focused(window, app)
+                    }),
+                    "BottomDrawer focus resides inside bottom_drawer_focus"
+                );
+            }
+            WorkbenchRegion::RightDock(DockTool::Notes | DockTool::Monitor) => unreachable!(),
+        }
+    }
+
+    // 2. Backward Shift+F6 full reverse cycle with all panels kept open.
+    let expected_backward = [
+        WorkbenchRegion::LeftSidebar,
+        WorkbenchRegion::BottomDrawer,
+        WorkbenchRegion::RightDock(DockTool::Ai),
+        WorkbenchRegion::RightDock(DockTool::Files),
+        WorkbenchRegion::CenterTerminal,
+    ];
+    for expected in expected_backward {
+        cx.simulate_keystrokes("shift-f6");
+        cx.run_until_parked();
+        redraw(cx);
+        assert_all_four_open(cx, &view);
+        assert_eq!(
+            cx.update(|window, app| view
+                .read(app)
+                .workbench_focused_region_for_test(window, app)),
+            Some(expected),
+            "Shift+F6 should step focus back to {expected:?}"
+        );
+    }
+
+    // 3. Bottom drawer with an active TextField (Command History): F6 enters it and leaves it cleanly.
+    click(cx, "drawer.tab.history");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::History)
+    );
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .workbench_focused_region_for_test(window, app)),
+        Some(WorkbenchRegion::BottomDrawer),
+        "opening History drawer focuses its search input inside BottomDrawer"
+    );
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .workbench_focused_region_for_test(window, app)),
+        Some(WorkbenchRegion::LeftSidebar),
+        "pressing F6 from the History search TextField moves to LeftSidebar without closing drawer"
+    );
+    assert!(cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+
+    // 4. Right Dock with Monitor + Notes (concurrent SideBySide, then degraded SingleTabbed).
+    click(cx, "session.files"); // close Files -> [Ai]
+    click(cx, "session.monitor"); // open Monitor -> [Ai, Monitor]
+    go(cx, crate::app::keymap::AiTogglePanel); // close Ai -> [Monitor]
+    go(cx, crate::app::keymap::NotesTogglePanel); // open Notes -> [Monitor, Notes]
+    redraw(cx);
+    let slots = cx.update(|_window, app| view.read(app).right_dock_slots_for_test());
+    assert!(
+        slots.contains(&DockTool::Monitor) && slots.contains(&DockTool::Notes),
+        "Monitor and Notes coexist concurrently in the right dock: {slots:?}"
+    );
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    redraw(cx);
+    // Step into both Right Dock slots and verify real focus handles inside Monitor and Notes.
+    let mut visited_right = Vec::new();
+    for _ in 0..2 {
+        cx.simulate_keystrokes("f6");
+        cx.run_until_parked();
+        redraw(cx);
+        let region = cx.update(|window, app| {
+            view.read(app)
+                .workbench_focused_region_for_test(window, app)
+        });
+        visited_right.push(region);
+    }
+    assert!(
+        visited_right.contains(&Some(WorkbenchRegion::RightDock(DockTool::Monitor)))
+            && visited_right.contains(&Some(WorkbenchRegion::RightDock(DockTool::Notes))),
+        "F6 visits both Monitor and Notes when open concurrently: {visited_right:?}"
+    );
+
+    // Resize to SingleTabbed width (820x640, left sidebar auto-hidden): F6 cycles Terminal -> active dock -> Drawer.
+    cx.simulate_resize(size(px(820.0), px(640.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SingleTabbed
+    );
+    let single_visible =
+        cx.update(|window, app| view.read(app).workbench_visible_regions_for_test(window));
+    assert_eq!(
+        single_visible.len(),
+        3,
+        "SingleTabbed layout exposes [CenterTerminal, RightDock(active), BottomDrawer]: {single_visible:?}"
+    );
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    redraw(cx);
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .workbench_focused_region_for_test(window, app)),
+        Some(single_visible[1])
+    );
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .workbench_focused_region_for_test(window, app)),
+        Some(WorkbenchRegion::BottomDrawer)
+    );
+    assert!(cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+
+    // 5. Pending MCP approval banner keeps strict top priority over workbench cycling on F6/Shift+F6.
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    let (approval, mut approval_call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: id.to_string(),
+            session_label: "web".to_owned(),
+            command: "pwd".to_owned(),
+        },
+        120,
+    );
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+        view.update(app, |v, cx| v.mcp_push_approval_for_test(approval, cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, app| view.update(app, |v, cx| v.mcp_focused_stop_for_test(window, cx))),
+        Some(McpStop::ApprovalDeny),
+        "when an MCP approval is waiting, F6 must still focus the approval banner's Reject control"
+    );
+    assert!(mcp_injected_decision(&mut approval_call).is_none());
+    cx.simulate_keystrokes("shift-f6");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, app| view.update(app, |v, cx| v.mcp_focused_stop_for_test(window, cx))),
+        None,
+        "Shift+F6 leaves the MCP approval banner back to the prior work focus"
+    );
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .workbench_focused_region_for_test(window, app)),
+        Some(WorkbenchRegion::CenterTerminal)
+    );
+    // Reject the pending MCP request and confirm F6 resumes workbench cycling cleanly.
+    click(cx, "mcp.approval.deny");
+    assert!(matches!(
+        mcp_injected_decision(&mut approval_call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+    cx.run_until_parked();
+    redraw(cx);
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        matches!(
+            cx.update(|window, app| view
+                .read(app)
+                .workbench_focused_region_for_test(window, app)),
+            Some(WorkbenchRegion::RightDock(_))
+        ),
+        "once no MCP approval is waiting, F6 resumes cycling workbench regions"
+    );
+}

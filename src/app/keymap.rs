@@ -716,15 +716,15 @@ pub const ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         id: "mcp.approval_focus",
         context: Context::Shell,
-        name_en: "Focus MCP approval banner",
-        name_zh: "焦点移至 MCP 审批横幅",
+        name_en: "Focus next region / MCP approval",
+        name_zh: "下一工作台区域 / MCP 审批",
         defaults: &[DefaultKey::Literal("f6")],
     },
     ActionSpec {
         id: "mcp.approval_focus_prev",
         context: Context::Shell,
-        name_en: "Return from MCP approval banner",
-        name_zh: "从 MCP 审批横幅反向切回焦点",
+        name_en: "Focus previous region / MCP approval",
+        name_zh: "上一工作台区域 / MCP 审批",
         defaults: &[DefaultKey::Literal("shift-f6")],
     },
     ActionSpec {

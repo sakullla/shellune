@@ -1438,6 +1438,12 @@ pub struct ShelluneView {
     bottom_drawer_blocks_scroll: gpui::ScrollHandle,
     /// Focus handle for keyboard navigation inside the bottom drawer (R3).
     bottom_drawer_focus: FocusHandle,
+    /// Container focus handle for the expanded unified left workbench sidebar (R3).
+    workbench_left_focus: FocusHandle,
+    /// Container focus handle for the central terminal workspace slot (R3).
+    terminal_slot_focus: FocusHandle,
+    /// Container focus handle for the SFTP / local files panel inside the right dock (R3).
+    files_container_focus: FocusHandle,
     /// Count of trailing right controls folded out of the unified bottom bar on narrow viewports (R4).
     unified_bar_hidden: std::cell::Cell<usize>,
     /// The allow and deny list fields of the AI action permissions page (R4).
@@ -4576,7 +4582,10 @@ impl ShelluneView {
             bottom_drawer: BottomDrawerState::new(),
             bottom_drawer_drag: None,
             bottom_drawer_blocks_scroll: gpui::ScrollHandle::new(),
-            bottom_drawer_focus: cx.focus_handle(),
+            bottom_drawer_focus: cx.focus_handle().tab_stop(true),
+            workbench_left_focus: cx.focus_handle(),
+            terminal_slot_focus: cx.focus_handle(),
+            files_container_focus: cx.focus_handle(),
             unified_bar_hidden: std::cell::Cell::new(0),
             tool_policy_fields,
             #[cfg(test)]
@@ -24462,6 +24471,7 @@ impl ShelluneView {
         div()
             .id("files.panes")
             .debug_selector(|| "files.panes".to_owned())
+            .track_focus(&self.files_container_focus)
             .flex()
             .flex_col()
             .flex_1()
@@ -37318,12 +37328,16 @@ impl Render for ShelluneView {
                 }),
             )
             .on_action(cx.listener(|this, _: &McpApprovalFocus, window, cx| {
-                if !this.mcp_region_step(window, cx) {
+                if !this.mcp_region_step(window, cx)
+                    && !this.workbench_region_step(true, window, cx)
+                {
                     cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &McpApprovalFocusPrev, window, cx| {
-                if !this.mcp_region_step(window, cx) {
+                if !this.mcp_region_step(window, cx)
+                    && !this.workbench_region_step(false, window, cx)
+                {
                     cx.propagate();
                 }
             }))

@@ -671,6 +671,41 @@ impl BottomDrawerState {
     }
 }
 
+/// Focusable top-level region of the terminal workbench (R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkbenchRegion {
+    /// Unified collapsible left sidebar (when Expanded or shown as a narrow overlay).
+    LeftSidebar,
+    /// Central terminal / desktop workspace slot.
+    CenterTerminal,
+    /// One visibly mounted tool slot in the right workbench dock.
+    RightDock(DockTool),
+    /// Collapsible bottom workbench drawer (when expanded with positive rendered height).
+    BottomDrawer,
+}
+
+/// Computes the next or previous workbench region in `visible` relative to `current`.
+///
+/// Returns `None` when fewer than two regions are visible so the keystroke propagates
+/// untouched to the focused surface (for example, `F6` inside a terminal program).
+#[must_use]
+pub fn step_workbench_region(
+    visible: &[WorkbenchRegion],
+    current: Option<WorkbenchRegion>,
+    forward: bool,
+) -> Option<WorkbenchRegion> {
+    if visible.len() < 2 {
+        return None;
+    }
+    let next_idx = match current.and_then(|c| visible.iter().position(|r| *r == c)) {
+        Some(idx) if forward => (idx + 1) % visible.len(),
+        Some(idx) => (idx + visible.len() - 1) % visible.len(),
+        None if forward => 0,
+        None => visible.len() - 1,
+    };
+    Some(visible[next_idx])
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::px;
@@ -845,5 +880,67 @@ mod tests {
         assert!(!drawer.open);
         assert!(!drawer.maximized);
         assert_eq!(drawer.tab, BottomDrawerTab::History);
+    }
+
+    #[test]
+    fn workbench_region_step_cycles_forward_backward_and_ignores_single_region() {
+        let single = [WorkbenchRegion::CenterTerminal];
+        assert_eq!(
+            step_workbench_region(&single, Some(WorkbenchRegion::CenterTerminal), true),
+            None
+        );
+        assert_eq!(step_workbench_region(&single, None, false), None);
+
+        let all = [
+            WorkbenchRegion::LeftSidebar,
+            WorkbenchRegion::CenterTerminal,
+            WorkbenchRegion::RightDock(DockTool::Files),
+            WorkbenchRegion::RightDock(DockTool::Ai),
+            WorkbenchRegion::BottomDrawer,
+        ];
+        // Unfocused starts at first (forward) or last (backward).
+        assert_eq!(
+            step_workbench_region(&all, None, true),
+            Some(WorkbenchRegion::LeftSidebar)
+        );
+        assert_eq!(
+            step_workbench_region(&all, None, false),
+            Some(WorkbenchRegion::BottomDrawer)
+        );
+
+        // Forward full wrap-around.
+        let mut cursor = Some(WorkbenchRegion::CenterTerminal);
+        let mut visited_fwd = Vec::new();
+        for _ in 0..all.len() {
+            cursor = step_workbench_region(&all, cursor, true);
+            visited_fwd.push(cursor.unwrap());
+        }
+        assert_eq!(
+            visited_fwd,
+            vec![
+                WorkbenchRegion::RightDock(DockTool::Files),
+                WorkbenchRegion::RightDock(DockTool::Ai),
+                WorkbenchRegion::BottomDrawer,
+                WorkbenchRegion::LeftSidebar,
+                WorkbenchRegion::CenterTerminal,
+            ]
+        );
+
+        // Backward full wrap-around.
+        let mut visited_back = Vec::new();
+        for _ in 0..all.len() {
+            cursor = step_workbench_region(&all, cursor, false);
+            visited_back.push(cursor.unwrap());
+        }
+        assert_eq!(
+            visited_back,
+            vec![
+                WorkbenchRegion::LeftSidebar,
+                WorkbenchRegion::BottomDrawer,
+                WorkbenchRegion::RightDock(DockTool::Ai),
+                WorkbenchRegion::RightDock(DockTool::Files),
+                WorkbenchRegion::CenterTerminal,
+            ]
+        );
     }
 }

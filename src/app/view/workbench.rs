@@ -19,7 +19,7 @@ use crate::app::terminal::SHELL_BAR_HEIGHT;
 use crate::app::theme::{self, Elevated as _, Tone, palette, spacing};
 use crate::app::workbench::{
     BottomDrawerTab, DockTool, RightDockLayout, RightDockState, WorkbenchLeftMode,
-    WorkbenchLeftState,
+    WorkbenchLeftState, WorkbenchRegion, step_workbench_region,
 };
 
 /// Unit scale constant for computing the active metrics scale factor.
@@ -337,6 +337,7 @@ impl ShelluneView {
                     "workbench.sidebar".to_owned()
                 }
             })
+            .track_focus(&self.workbench_left_focus)
             .flex()
             .flex_col()
             .flex_none()
@@ -1393,6 +1394,7 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .h_full()
+                    .track_focus(&self.terminal_slot_focus)
                     .debug_selector(|| "workspace.terminal_slot".to_owned())
                     .child(tree),
             )
@@ -2084,5 +2086,297 @@ impl ShelluneView {
                     this.toggle_workbench_left(cx);
                 })),
         )
+    }
+
+    // -----------------------------------------------------------------------
+    // Pure-Keyboard Workbench Region Focus Cycling (R3)
+    // -----------------------------------------------------------------------
+
+    /// Returns the currently visible terminal workbench regions in reading order:
+    /// Left Sidebar -> Center Terminal -> Right Dock visible slot(s) -> Bottom Drawer (R3).
+    pub(super) fn workbench_visible_regions(&self, window: &Window) -> Vec<WorkbenchRegion> {
+        if !self.shows_terminal(self.workspace.destination())
+            || self.focus_mode
+            || self.desktop_fullscreen.is_some()
+        {
+            return Vec::new();
+        }
+        let mut regions = Vec::with_capacity(5);
+        if self.workbench_left_effective_mode() == WorkbenchLeftMode::Expanded
+            || self.workbench_left_overlay_drawn()
+        {
+            regions.push(WorkbenchRegion::LeftSidebar);
+        }
+        let dock_layout = self.right_dock_layout();
+        if dock_layout != RightDockLayout::NarrowFull {
+            regions.push(WorkbenchRegion::CenterTerminal);
+        }
+        let dock_tools = self.effective_right_dock_tools();
+        match dock_layout {
+            RightDockLayout::Hidden => {}
+            RightDockLayout::SideBySide | RightDockLayout::Stacked => {
+                for tool in dock_tools.into_iter().take(2) {
+                    let region = WorkbenchRegion::RightDock(tool);
+                    if !regions.contains(&region) {
+                        regions.push(region);
+                    }
+                }
+            }
+            RightDockLayout::SingleTabbed | RightDockLayout::NarrowFull => {
+                let active = self
+                    .right_dock
+                    .active()
+                    .filter(|t| dock_tools.contains(t))
+                    .or_else(|| dock_tools.last().copied());
+                if let Some(tool) = active {
+                    regions.push(WorkbenchRegion::RightDock(tool));
+                }
+            }
+        }
+        if dock_layout != RightDockLayout::NarrowFull
+            && self.bottom_drawer_rendered_height(window) > px(0.0)
+        {
+            regions.push(WorkbenchRegion::BottomDrawer);
+        }
+        regions
+    }
+
+    /// Whether keyboard focus currently resides within `region`.
+    fn workbench_region_contains_focus(
+        &self,
+        region: WorkbenchRegion,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        match region {
+            WorkbenchRegion::LeftSidebar => {
+                self.workbench_left_focus.contains_focused(window, cx)
+                    || self
+                        .workbench_quick_search
+                        .read(cx)
+                        .focus_handle()
+                        .is_focused(window)
+            }
+            WorkbenchRegion::CenterTerminal => {
+                self.terminal_slot_focus.contains_focused(window, cx)
+                    || self
+                        .active_work_focus(cx)
+                        .is_some_and(|handle| handle.contains_focused(window, cx))
+                    || self
+                        .panes
+                        .iter()
+                        .any(|open| open.focus.contains_focused(window, cx))
+            }
+            WorkbenchRegion::RightDock(DockTool::Files) => {
+                self.files_container_focus.contains_focused(window, cx)
+                    || self.files_remote_focus.is_focused(window)
+                    || self.files_local_focus.is_focused(window)
+                    || self.files_transfer_focus.is_focused(window)
+                    || self.active.is_some_and(|id| {
+                        self.files_search_inputs
+                            .get(&id)
+                            .is_some_and(|field| field.read(cx).focus_handle().is_focused(window))
+                    })
+            }
+            WorkbenchRegion::RightDock(DockTool::Ai) => {
+                self.destination_focus(Destination::Ai)
+                    .contains_focused(window, cx)
+                    || self
+                        .ai_panel
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|area| area.read(cx).focus_handle().is_focused(window))
+            }
+            WorkbenchRegion::RightDock(DockTool::Notes) => {
+                self.destination_focus(Destination::Notes)
+                    .contains_focused(window, cx)
+                    || self
+                        .notes_panel
+                        .focus
+                        .as_ref()
+                        .is_some_and(|focus| focus.is_focused(window))
+                    || self.notes_panel.editor.as_ref().is_some_and(|editor| {
+                        editor.title.read(cx).focus_handle().is_focused(window)
+                            || editor.tags.read(cx).focus_handle().is_focused(window)
+                            || editor.body.read(cx).focus_handle().is_focused(window)
+                    })
+            }
+            WorkbenchRegion::RightDock(DockTool::Monitor) => self
+                .destination_focus(Destination::Monitor)
+                .contains_focused(window, cx),
+            WorkbenchRegion::BottomDrawer => {
+                self.bottom_drawer_focus.contains_focused(window, cx)
+                    || self.transfer_inspection.center_focus.is_focused(window)
+                    || (self.bottom_drawer.tab == BottomDrawerTab::History
+                        && self.command_history_modal.as_ref().is_some_and(|modal| {
+                            modal.search.read(cx).focus_handle().is_focused(window)
+                        }))
+                    || (self.bottom_drawer.tab == BottomDrawerTab::Forwards
+                        && (self
+                            .forward_label
+                            .read(cx)
+                            .focus_handle()
+                            .is_focused(window)
+                            || self
+                                .forward_search
+                                .read(cx)
+                                .focus_handle()
+                                .is_focused(window)))
+            }
+        }
+    }
+
+    /// Resolves the concrete mounted `FocusHandle` to receive focus when stepping into `region`.
+    fn workbench_region_focus_target(
+        &self,
+        region: WorkbenchRegion,
+        cx: &gpui::App,
+    ) -> gpui::FocusHandle {
+        match region {
+            WorkbenchRegion::LeftSidebar => {
+                self.workbench_quick_search.read(cx).focus_handle().clone()
+            }
+            WorkbenchRegion::CenterTerminal => self
+                .active_work_focus(cx)
+                .unwrap_or_else(|| self.terminal_slot_focus.clone()),
+            WorkbenchRegion::RightDock(DockTool::Files) => {
+                if let Some(id) = self.active.filter(|id| self.files.is_open(*id)) {
+                    let wide = self.files_side_by_side();
+                    let shown = self.files.shown(id).unwrap_or(super::FileSource::Remote);
+                    let preferred = if wide || shown == super::FileSource::Remote {
+                        super::FileSource::Remote
+                    } else {
+                        super::FileSource::Local
+                    };
+                    if preferred == super::FileSource::Remote
+                        && self.files.search(id).is_some()
+                        && let Some(input) = self.files_search_inputs.get(&id)
+                    {
+                        return input.read(cx).focus_handle().clone();
+                    }
+                    if self.files.browser_in(id, preferred).is_some() {
+                        return self.files_panel_focus(preferred).clone();
+                    }
+                    let other = match preferred {
+                        super::FileSource::Remote => super::FileSource::Local,
+                        super::FileSource::Local => super::FileSource::Remote,
+                    };
+                    if self.files.browser_in(id, other).is_some() {
+                        return self.files_panel_focus(other).clone();
+                    }
+                }
+                self.files_container_focus.clone()
+            }
+            WorkbenchRegion::RightDock(DockTool::Ai) => self
+                .ai_panel
+                .prompt
+                .as_ref()
+                .map(|area| area.read(cx).focus_handle().clone())
+                .unwrap_or_else(|| self.destination_focus(Destination::Ai).clone()),
+            WorkbenchRegion::RightDock(DockTool::Notes) => {
+                if let Some(editor) = self.notes_panel.editor.as_ref() {
+                    editor.title.read(cx).focus_handle().clone()
+                } else if let Some(focus) = self.notes_panel.focus.as_ref() {
+                    focus.clone()
+                } else {
+                    self.destination_focus(Destination::Notes).clone()
+                }
+            }
+            WorkbenchRegion::RightDock(DockTool::Monitor) => {
+                self.destination_focus(Destination::Monitor).clone()
+            }
+            WorkbenchRegion::BottomDrawer => match self.bottom_drawer.tab {
+                BottomDrawerTab::Transfers => {
+                    if self.workspace.state(Destination::Transfers)
+                        == crate::app::workspace::SectionState::Populated
+                    {
+                        self.transfer_inspection.center_focus.clone()
+                    } else {
+                        self.bottom_drawer_focus.clone()
+                    }
+                }
+                BottomDrawerTab::Forwards => {
+                    if self.forwards.editor().is_some() {
+                        self.forward_label.read(cx).focus_handle().clone()
+                    } else if !self.forwards.book().rules().is_empty() {
+                        self.forward_search.read(cx).focus_handle().clone()
+                    } else {
+                        self.bottom_drawer_focus.clone()
+                    }
+                }
+                BottomDrawerTab::Blocks => self.bottom_drawer_focus.clone(),
+                BottomDrawerTab::History => self
+                    .command_history_modal
+                    .as_ref()
+                    .map(|modal| modal.search.read(cx).focus_handle().clone())
+                    .unwrap_or_else(|| self.bottom_drawer_focus.clone()),
+            },
+        }
+    }
+
+    /// Cycles keyboard focus forward (`F6`) or backward (`Shift+F6`) across currently
+    /// visible terminal workbench regions without closing any open panel (R3).
+    ///
+    /// Invoked only after [`Self::mcp_region_step`] returns `false`, preserving top
+    /// priority and unchanged safety semantics for pending MCP approval banners.
+    pub(super) fn workbench_region_step(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.key_capture.is_some() || self.palette.is_some() || self.has_blocking_modal(cx) {
+            return false;
+        }
+        let visible = self.workbench_visible_regions(window);
+        let current = visible
+            .iter()
+            .copied()
+            .find(|region| self.workbench_region_contains_focus(*region, window, cx));
+        let Some(target_region) = step_workbench_region(&visible, current, forward) else {
+            return false;
+        };
+        if let WorkbenchRegion::RightDock(tool) = target_region {
+            self.right_dock.focus(tool);
+            self.sync_session_side_panel_from_dock();
+        }
+        self.pane_focus_pending = None;
+        self.focus_quick_hosts_pending = false;
+        self.focus_ai_prompt_pending = false;
+        self.notes_panel.list_focus_pending = false;
+        let handle = self.workbench_region_focus_target(target_region, cx);
+        window.focus(&handle);
+        cx.notify();
+        true
+    }
+
+    /// Visible terminal workbench regions in F6 cycling order, for tests.
+    #[cfg(test)]
+    pub fn workbench_visible_regions_for_test(&self, window: &Window) -> Vec<WorkbenchRegion> {
+        self.workbench_visible_regions(window)
+    }
+
+    /// Which visible terminal workbench region currently holds keyboard focus, for tests.
+    #[cfg(test)]
+    pub fn workbench_focused_region_for_test(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<WorkbenchRegion> {
+        self.workbench_visible_regions(window)
+            .into_iter()
+            .find(|region| self.workbench_region_contains_focus(*region, window, cx))
+    }
+
+    /// Bottom drawer container focus handle, for tests.
+    #[cfg(test)]
+    pub fn bottom_drawer_focus_for_test(&self) -> gpui::FocusHandle {
+        self.bottom_drawer_focus.clone()
+    }
+
+    /// Files right-dock container focus handle, for tests.
+    #[cfg(test)]
+    pub fn files_container_focus_for_test(&self) -> gpui::FocusHandle {
+        self.files_container_focus.clone()
     }
 }
