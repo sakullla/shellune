@@ -2244,18 +2244,29 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
         "denied external MCP tool must never execute"
     );
     let audits = cx.update(|_, app| view.read(app).mcp_audit_events_for_test());
+    let denied_audit = audits
+        .iter()
+        .find(|e| e.tool_name == namespaced && e.outcome == shellune_mcp::McpAuditOutcome::Denied)
+        .unwrap_or_else(|| panic!("expected Denied audit event for external MCP tool: {audits:?}"));
     assert!(
-        audits.iter().any(
-            |e| e.tool_name == namespaced && e.outcome == shellune_mcp::McpAuditOutcome::Denied
-        ),
-        "expected Denied audit event for external MCP tool: {audits:?}"
+        denied_audit
+            .error_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("denied")),
+        "denied external MCP audit event must record error_summary: {denied_audit:?}"
     );
     assert!(
-        audits.iter().all(|e| !e
-            .target_summary
-            .as_deref()
-            .unwrap_or("")
-            .contains(secret_arg)),
+        audits.iter().all(|e| {
+            !e.target_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains(secret_arg)
+                && !e
+                    .error_summary
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(secret_arg)
+        }),
         "audit log must never leak secret argument values"
     );
 

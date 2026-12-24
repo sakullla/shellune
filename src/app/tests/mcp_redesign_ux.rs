@@ -717,10 +717,11 @@ impl LoopbackExternalMcpServer {
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
                         let (head, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
-                        let auth_ok = head.lines().any(|line| {
-                            line.to_ascii_lowercase().starts_with("authorization:")
-                                && line.contains(&expected_auth)
-                        });
+                        let auth_ok = expected_auth.is_empty()
+                            || head.lines().any(|line| {
+                                line.to_ascii_lowercase().starts_with("authorization:")
+                                    && line.contains(&expected_auth)
+                            });
                         if !auth_ok {
                             let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized";
                             let _ = stream.write_all(resp.as_bytes());
@@ -1102,4 +1103,150 @@ fn t7_monitor_read_only_mcp_tools_and_external_mcp_client_settings_and_isolation
         "broken external MCP client must NOT affect Shellune's own MCP server or app"
     );
     assert!(ext_server.calls.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn t7_enabled_external_mcp_server_auto_reconnects_on_startup_and_vault_locked_shows_warning(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-ext-mcp-startup-autoreconnect");
+    let ext_server = LoopbackExternalMcpServer::start(String::new());
+
+    // Pre-persist 3 servers on disk before opening a new window (simulating app restart):
+    // 1) Enabled HTTP server without Vault secrets -> must auto-connect on startup!
+    // 2) Enabled HTTP server requiring Vault secrets while Vault is locked -> must show
+    //    VaultLocked warning status & callout (NOT generic Error) and NOT pop unlock dialog!
+    // 3) Disabled HTTP server -> must remain Disabled!
+    let mut auto_cfg = shellune_storage::ExternalMcpServerConfig::new(
+        "Auto HTTP",
+        shellune_storage::ExternalMcpTransport::StreamableHttp {
+            url: ext_server.url.clone(),
+            allow_insecure_http: false,
+            header_keys: Vec::new(),
+        },
+    );
+    auto_cfg.enabled = true;
+    let auto_id = auto_cfg.id;
+
+    let mut vault_cfg = shellune_storage::ExternalMcpServerConfig::new(
+        "Vault HTTP",
+        shellune_storage::ExternalMcpTransport::StreamableHttp {
+            url: ext_server.url.clone(),
+            allow_insecure_http: false,
+            header_keys: vec!["Authorization".to_owned()],
+        },
+    );
+    vault_cfg.enabled = true;
+    let vault_id = vault_cfg.id;
+
+    let mut disabled_cfg = shellune_storage::ExternalMcpServerConfig::new(
+        "Disabled HTTP",
+        shellune_storage::ExternalMcpTransport::StreamableHttp {
+            url: ext_server.url.clone(),
+            allow_insecure_http: false,
+            header_keys: Vec::new(),
+        },
+    );
+    disabled_cfg.enabled = false;
+    let disabled_id = disabled_cfg.id;
+
+    let client_store = shellune_storage::ExternalMcpClientStore::at(dir.path());
+    let mut book = shellune_storage::ExternalMcpClientBook::new();
+    book.upsert(auto_cfg).expect("upsert auto_cfg");
+    book.upsert(vault_cfg).expect("upsert vault_cfg");
+    book.upsert(disabled_cfg).expect("upsert disabled_cfg");
+    client_store.save(&book).expect("persist mcp_clients.json");
+
+    // Seed a real passphrase-locked Shellune Vault (`vault.json` + `vault-local-master.json`)
+    // so the fresh window starts locked!
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let vault_store = shellune_storage::VaultStore::at(dir.path());
+    let mut vault_content = shellune_storage::VaultContent::default();
+    let mut sec = shellune_storage::VaultMcpClientSecretRecord::default();
+    sec.set_header(
+        "Authorization",
+        shellune_core::SecretString::new("Bearer locked-secret"),
+    );
+    vault_content.set_mcp_client_secret(vault_id, sec);
+    let kdf = shellune_storage::KdfParams::new(64, 1, 1).expect("valid kdf");
+    vault_store
+        .save(
+            &vault_content,
+            &[],
+            &[shellune_storage::UnsealSource::LocalMachine],
+            kdf,
+            secrets.as_ref(),
+        )
+        .expect("seal vault");
+    vault_store
+        .local_master()
+        .enable(
+            &shellune_core::SecretString::new("correct-horse-battery-staple"),
+            kdf,
+            secrets.as_ref(),
+        )
+        .expect("enable local master passphrase");
+
+    // Open a fresh online window (which executes `start_work` -> `ext_mcp_connect_enabled_servers`).
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    // Wait for `Auto HTTP` to connect automatically without any manual user click!
+    let mut auto_connected = false;
+    for _ in 0..80 {
+        cx.run_until_parked();
+        if cx.update(|_, app| {
+            matches!(
+                view.read(app).ext_mcp_status_for_test(auto_id),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected { .. })
+            )
+        }) {
+            auto_connected = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        auto_connected,
+        "enabled external MCP server must auto-connect on startup"
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ext_mcp_active_tool_names_for_test()),
+        vec!["mcp__auto_http__query_incidents"]
+    );
+    assert!(
+        cx.update(|_, app| {
+            matches!(
+                view.read(app).ext_mcp_status_for_test(vault_id),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::VaultLocked)
+            )
+        }),
+        "Vault-backed enabled external MCP server must enter VaultLocked when Vault is locked"
+    );
+    assert!(
+        cx.update(|_, app| {
+            matches!(
+                view.read(app).ext_mcp_status_for_test(disabled_id),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Disabled)
+            )
+        }),
+        "disabled external MCP server must remain Disabled on startup"
+    );
+
+    // Navigate to External MCP Servers settings tab and verify VaultLocked renders a
+    // dedicated warning callout (not generic Error)!
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.mcp.tab.clients");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.server.vault_locked")
+            .is_some(),
+        "VaultLocked external MCP server must display dedicated vault-locked warning callout"
+    );
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.server.error").is_none(),
+        "VaultLocked external MCP server must NOT render generic Error callout"
+    );
 }

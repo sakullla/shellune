@@ -524,7 +524,14 @@ pub fn parse_stdio_args(raw: &str) -> Vec<String> {
             }
             (Some('"'), '\\') => {
                 if let Some(next) = chars.next() {
-                    current.push(next);
+                    if matches!(next, '"' | '\\') {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                        current.push(next);
+                    }
+                } else {
+                    current.push('\\');
                 }
                 in_token = true;
             }
@@ -649,6 +656,26 @@ mod tests {
         );
         let formatted = format_stdio_args(&parsed);
         assert_eq!(parse_stdio_args(&formatted), parsed);
+    }
+
+    #[test]
+    fn parse_stdio_args_preserves_windows_double_quoted_backslashes_and_escapes() {
+        let parsed =
+            parse_stdio_args(r#"--script "C:\Program Files\mcp\server.js" "say \"hi\"" "a\\b""#);
+        assert_eq!(
+            parsed,
+            vec![
+                "--script",
+                r"C:\Program Files\mcp\server.js",
+                r#"say "hi""#,
+                r"a\b",
+            ]
+        );
+        // Round-tripping through format_stdio_args must preserve the Windows path losslessly.
+        let formatted = format_stdio_args(&parsed);
+        assert_eq!(parse_stdio_args(&formatted), parsed);
+        // Trailing backslash at EOF inside double quotes is preserved rather than dropped.
+        assert_eq!(parse_stdio_args(r#""trailing\"#), vec![r"trailing\"]);
     }
 
     #[test]

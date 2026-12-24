@@ -127,7 +127,9 @@ locale_table! {
         ext_mcp_status_connected: "Connected", "已连接";
         ext_mcp_status_connecting: "Connecting", "连接中";
         ext_mcp_status_disconnected: "Disconnected", "未连接";
+        ext_mcp_status_vault_locked: "Vault locked", "保险库已锁定";
         ext_mcp_status_error: "Error", "异常";
+        ext_mcp_vault_locked_detail: "Unlock the Vault to load encrypted credentials and connect automatically.", "解锁保险库后将自动读取加密凭据并重新连接。";
         ext_mcp_tools_count: "{count} tools", "{count} 个工具";
         ext_mcp_policy_label: "Approval policy", "审批策略";
         ext_mcp_policy_ask: "Ask every time", "每次询问";

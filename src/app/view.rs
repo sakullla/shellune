@@ -4024,6 +4024,7 @@ impl ShelluneView {
         // a listener; the server starts only when explicitly enabled in `mcp.json` (R1, R7).
         self.mcp_hydrate_token();
         self.mcp_start_if_enabled(cx);
+        self.ext_mcp_connect_enabled_servers(cx);
     }
 
     /// The shell's fields, its text fields and their bindings, with nothing read from

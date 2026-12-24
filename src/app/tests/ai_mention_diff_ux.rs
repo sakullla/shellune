@@ -1496,3 +1496,147 @@ fn t7_execution_plan_cancel_remaining_and_multi_file_diff_review_flow(cx: &mut T
             .is_none()
     }));
 }
+
+#[gpui::test]
+fn t7_rejecting_one_step_in_multi_step_plan_aborts_remaining_as_skipped(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t7-reject-step-aborts-plan");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let host = stored_host("prod-web", "10.0.1.10", 22, "deploy", Some("prod"));
+    seed(&dir.store(), vec![host]);
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let session = connect_host_index(cx, &view, 0, b"prod-web ready\r\n");
+
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.ai_seed_multi_step_rejection_for_test(session, cx);
+        });
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.approval.deny").is_some());
+
+    // Explicitly rejecting step 2 must immediately abort step 3 as Skipped while
+    // preserving completed step 1!
+    click(cx, "ai.approval.deny");
+    redraw(cx);
+
+    let msgs = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_history_messages_for_test(&conv)
+    });
+    let msg = msgs.last().expect("persisted assistant message");
+    let plan = msg
+        .plan
+        .as_ref()
+        .expect("persisted multi-step execution plan");
+    assert_eq!(plan.steps.len(), 3);
+    assert_eq!(
+        plan.steps[0].status,
+        shellune_storage::AiPlanStepStatus::Completed
+    );
+    assert_eq!(
+        plan.steps[1].status,
+        shellune_storage::AiPlanStepStatus::Denied
+    );
+    assert_eq!(
+        plan.steps[2].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(msg.tool_records.len(), 3);
+    assert_eq!(msg.tool_records[0].status, "ok");
+    assert_eq!(msg.tool_records[1].status, "denied");
+    assert_eq!(msg.tool_records[2].status, "skipped");
+}
+
+#[gpui::test]
+fn t7_multi_file_queue_cancel_remaining_skips_unwritten_files_and_stops_preflight(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-multi-file-cancel-remaining");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let host = stored_host("prod-web", "10.0.1.10", 22, "deploy", Some("prod"));
+    seed(&dir.store(), vec![host]);
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let session = connect_host_index(cx, &view, 0, b"prod-web ready\r\n");
+
+    // 1. Mid-batch queue cancellation skips all remaining unwritten files without writing them.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.ai_run_cancelled_multi_file_queue_for_test(session, cx);
+        });
+    });
+    redraw(cx);
+
+    let msgs = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_history_messages_for_test(&conv)
+    });
+    let msg = msgs.last().expect("persisted message after queue cancel");
+    let plan = msg.plan.as_ref().expect("persisted plan");
+    assert_eq!(
+        plan.steps[0].status,
+        shellune_storage::AiPlanStepStatus::Completed
+    );
+    assert_eq!(
+        plan.steps[1].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(
+        plan.steps[2].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(msg.tool_records[0].status, "ok");
+    assert_eq!(msg.tool_records[1].status, "skipped");
+    assert_eq!(msg.tool_records[2].status, "skipped");
+
+    // 2. Cancelling remaining steps while multi-file diff preflight is in flight must NEVER
+    //    pop up the Multi-File Diff Review card over skipped steps.
+    let started = cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_start_and_cancel_multi_file_preflight_for_test(session, cx)
+        })
+    });
+    assert!(
+        started,
+        "contiguous sftp_write_file batch must start preflight"
+    );
+    cx.run_until_parked();
+    redraw(cx);
+
+    assert!(
+        cx.update(|_, app| {
+            view.read(app)
+                .ai_multi_file_batch_summary_for_test()
+                .is_none()
+        }),
+        "cancelled preflight must not present Multi-File Diff Review card"
+    );
+    let msgs_after = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_history_messages_for_test(&conv)
+    });
+    let plan_after = msgs_after
+        .last()
+        .and_then(|m| m.plan.as_ref())
+        .expect("persisted plan after preflight cancel");
+    assert_eq!(
+        plan_after.steps[0].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(
+        plan_after.steps[1].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+}

@@ -305,6 +305,34 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Connects all enabled external MCP servers that are currently disconnected
+    /// during startup, without prompting interactively for Vault unlock (R7).
+    ///
+    /// Servers requiring Vault secrets transition to [`ExternalMcpServerStatus::VaultLocked`]
+    /// and reconnect automatically once the Vault unlocks via [`Self::ext_mcp_on_vault_unlocked`].
+    pub(super) fn ext_mcp_connect_enabled_servers(&mut self, cx: &mut Context<Self>) {
+        if !self.mcp.online {
+            return;
+        }
+        let to_connect: Vec<ExternalMcpServerId> = self
+            .ext_mcp
+            .library
+            .servers()
+            .iter()
+            .filter(|s| {
+                s.enabled
+                    && matches!(
+                        self.ext_mcp.runtime(s.id).map(|rt| &rt.status),
+                        None | Some(ExternalMcpServerStatus::Disconnected)
+                    )
+            })
+            .map(|s| s.id)
+            .collect();
+        for id in to_connect {
+            self.ext_mcp_connect_server(id, false, cx);
+        }
+    }
+
     /// Reconnects any enabled external MCP servers that were waiting for Vault unlock.
     pub(super) fn ext_mcp_on_vault_unlocked(&mut self, cx: &mut Context<Self>) {
         let waiting: Vec<ExternalMcpServerId> = self
@@ -762,6 +790,11 @@ impl ShelluneView {
                 return Err(
                     "Every environment variable or header secret requires a key name".to_owned(),
                 );
+            }
+            if !row.has_stored_value && val.is_empty() {
+                return Err(format!(
+                    "Secret value for '{key}' cannot be empty (enter a value or remove the row)"
+                ));
             }
             raw_rows.push((key, val, row.has_stored_value));
         }
@@ -1634,7 +1667,9 @@ impl ShelluneView {
                 (Tone::Accent, wb.ext_mcp_status_connecting)
             }
             Some(ExternalMcpServerStatus::Error { .. }) => (Tone::Danger, wb.ext_mcp_status_error),
-            Some(ExternalMcpServerStatus::VaultLocked) => (Tone::Warning, wb.ext_mcp_status_error),
+            Some(ExternalMcpServerStatus::VaultLocked) => {
+                (Tone::Warning, wb.ext_mcp_status_vault_locked)
+            }
             _ => (Tone::Neutral, wb.ext_mcp_status_disconnected),
         };
         let tools = status
@@ -1895,6 +1930,22 @@ impl ShelluneView {
                 );
             }
             row = row.child(err_card);
+        } else if matches!(status, Some(ExternalMcpServerStatus::VaultLocked)) {
+            row = row.child(
+                components::callout_frame(
+                    Tone::Warning,
+                    "settings.ext_mcp.server.vault_locked",
+                    metrics,
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .child(wb.ext_mcp_vault_locked_detail),
+                ),
+            );
         }
 
         // Expanded discovered tools list with per-tool grant override
