@@ -1640,3 +1640,154 @@ fn t7_multi_file_queue_cancel_remaining_skips_unwritten_files_and_stops_prefligh
         shellune_storage::AiPlanStepStatus::Skipped
     );
 }
+
+#[gpui::test]
+fn t7_denying_multi_file_batch_aborts_pending_calls_as_skipped(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t7-deny-multi-file-aborts-pending");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let host = stored_host("prod-web", "10.0.1.10", 22, "deploy", Some("prod"));
+    seed(&dir.store(), vec![host]);
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let session = connect_host_index(cx, &view, 0, b"prod-web ready\r\n");
+
+    // 1. Clicking `Deny` on a Multi-File Diff Review batch inside a multi-step plan
+    //    must abort queued subsequent `pending_calls` as `Skipped` (never running them!).
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.ai_seed_multi_file_batch_with_followup_for_test(session, cx);
+        });
+    });
+    redraw(cx);
+    click(cx, "ai.diff_review.deny_all");
+    redraw(cx);
+
+    let msgs = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_history_messages_for_test(&conv)
+    });
+    let msg = msgs.last().expect("persisted message after deny_all");
+    let plan = msg.plan.as_ref().expect("persisted plan after deny_all");
+    assert_eq!(plan.steps.len(), 4);
+    assert_eq!(
+        plan.steps[0].status,
+        shellune_storage::AiPlanStepStatus::Completed
+    );
+    assert_eq!(
+        plan.steps[1].status,
+        shellune_storage::AiPlanStepStatus::Denied
+    );
+    assert_eq!(
+        plan.steps[2].status,
+        shellune_storage::AiPlanStepStatus::Denied
+    );
+    assert_eq!(
+        plan.steps[3].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(msg.tool_records[3].status, "skipped");
+    assert!(
+        cx.debug_bounds("ai.approval.card").is_none(),
+        "subsequent execute_command must NOT open an approval card after batch denial"
+    );
+
+    // 2. Rejecting all files individually and clicking `Apply selected (0)` must also abort
+    //    remaining `pending_calls` as `Skipped`!
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_seed_multi_file_batch_with_followup_for_test(session, cx);
+        });
+    });
+    redraw(cx);
+    click(cx, "ai.diff_review.reject_all");
+    click(cx, "ai.diff_review.apply_selected");
+    redraw(cx);
+
+    let msgs2 = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_history_messages_for_test(&conv)
+    });
+    let msg2 = msgs2
+        .last()
+        .expect("persisted message after all-rejected apply");
+    let plan2 = msg2.plan.as_ref().expect("persisted plan after reject_all");
+    assert_eq!(
+        plan2.steps[0].status,
+        shellune_storage::AiPlanStepStatus::Completed
+    );
+    assert_eq!(
+        plan2.steps[1].status,
+        shellune_storage::AiPlanStepStatus::Denied
+    );
+    assert_eq!(
+        plan2.steps[2].status,
+        shellune_storage::AiPlanStepStatus::Denied
+    );
+    assert_eq!(
+        plan2.steps[3].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(msg2.tool_records[3].status, "skipped");
+}
+
+#[gpui::test]
+fn t7_single_file_sftp_preflight_cancel_remaining_never_presents_approval_card(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-single-preflight-cancel");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let host = stored_host("prod-web", "10.0.1.10", 22, "deploy", Some("prod"));
+    seed(&dir.store(), vec![host]);
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let session = connect_host_index(cx, &view, 0, b"prod-web ready\r\n");
+
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.ai_start_and_cancel_single_sftp_preflight_for_test(session, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+
+    assert!(
+        cx.update(|_, app| view.read(app).ai_pending_sftp_diff_for_test().is_none()),
+        "cancelled single-file SFTP preflight must NOT present an approval card"
+    );
+    assert!(cx.debug_bounds("ai.approval.approve").is_none());
+
+    let msgs = cx.update(|_, app| {
+        let v = view.read(app);
+        let conv = v.ai_conversation_id_for_test();
+        v.ai_history_messages_for_test(&conv)
+    });
+    let msg = msgs
+        .last()
+        .expect("persisted message after single preflight cancel");
+    let plan = msg
+        .plan
+        .as_ref()
+        .expect("persisted plan after single preflight cancel");
+    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(
+        plan.steps[0].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(
+        plan.steps[1].status,
+        shellune_storage::AiPlanStepStatus::Skipped
+    );
+    assert_eq!(msg.tool_records.len(), 2);
+    assert_eq!(msg.tool_records[0].status, "skipped");
+    assert_eq!(msg.tool_records[1].status, "skipped");
+}

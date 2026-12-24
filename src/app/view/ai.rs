@@ -5657,48 +5657,19 @@ impl ShelluneView {
                 DEFAULT_SFTP_READ_MAX_BYTES,
                 cx,
             );
-            let conv_owned = conv_id.to_owned();
             let proposed = content.clone();
-            cx.spawn(async move |view, cx| {
-                let read_res = rx.await;
-                let _ = view.update(cx, |this, cx| {
-                    let still_active = this.ai_panel.streams.get(&conv_owned).is_some_and(|s| {
-                        s.request_id == request_id
-                            && !s.cancel.load(std::sync::atomic::Ordering::Acquire)
-                    });
-                    if !still_active {
-                        return;
-                    }
-                    if let Some(stream) = this.ai_panel.streams.get_mut(&conv_owned) {
-                        stream.running_tool = None;
-                    }
-                    let preview = match read_res {
-                        Ok(res) => SftpWritePreview::from_read_result(
-                            res,
-                            &proposed,
-                            DEFAULT_SFTP_READ_MAX_BYTES,
-                        ),
-                        Err(_) => {
-                            SftpWritePreview::read_failed("preflight diff read was cancelled")
-                        }
-                    };
-                    let token = this.mcp.token();
-                    let preview =
-                        super::mcp::redact_sftp_write_preview_error(preview, token.as_ref());
-                    this.ai_present_write_approval(
-                        &conv_owned,
-                        call,
-                        operation,
-                        approval_ctx,
-                        risk,
-                        execute_options,
-                        Some(preview),
-                        cx,
-                    );
-                });
-            })
-            .detach();
-            cx.notify();
+            self.ai_spawn_single_sftp_preflight(
+                conv_id.to_owned(),
+                request_id,
+                call,
+                operation,
+                approval_ctx,
+                risk,
+                execute_options,
+                proposed,
+                rx,
+                cx,
+            );
             return;
         }
 
@@ -5712,6 +5683,97 @@ impl ShelluneView {
             None,
             cx,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ai_spawn_single_sftp_preflight(
+        &mut self,
+        conv_owned: String,
+        request_id: u64,
+        call: AiToolCall,
+        operation: ApprovalOperation,
+        approval_ctx: ApprovalContext,
+        risk: ApprovalRiskAssessment,
+        execute_options: Option<ExecuteCommandOptions>,
+        proposed: String,
+        rx: oneshot::Receiver<
+            Result<shellune_mcp::McpSftpReadFileResult, shellune_mcp::McpBackendError>,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |view, cx| {
+            let read_res = rx.await;
+            let _ = view.update(cx, |this, cx| {
+                let Some((same_request, cancelled, cancel_remaining)) =
+                    this.ai_panel.streams.get(&conv_owned).map(|s| {
+                        (
+                            s.request_id == request_id,
+                            s.cancel.load(std::sync::atomic::Ordering::Acquire),
+                            s.cancel_remaining_requested,
+                        )
+                    })
+                else {
+                    return;
+                };
+                if !same_request || cancelled {
+                    return;
+                }
+                if let Some(stream) = this.ai_panel.streams.get_mut(&conv_owned) {
+                    stream.running_tool = None;
+                }
+                if cancel_remaining {
+                    if let Some(stream) = this.ai_panel.streams.get_mut(&conv_owned) {
+                        stream.set_plan_step_status(
+                            &call.id,
+                            AiPlanStepStatus::Skipped,
+                            Some("Cancelled remaining steps".to_owned()),
+                        );
+                        stream.tool_records.push(AiStoredToolRecord {
+                            tool_name: call.name.clone(),
+                            target: Some(ai_operation_target_label(&operation)),
+                            status: "skipped".to_owned(),
+                            input_summary: None,
+                            result_summary: Some(
+                                "Skipped because remaining steps were cancelled.".to_owned(),
+                            ),
+                            redacted: false,
+                            duration_ms: Some(0),
+                        });
+                        stream.wire_messages.push(ChatMessage::tool_result(
+                            call.id,
+                            Some(call.name),
+                            "Skipped: user cancelled remaining execution plan steps.".to_owned(),
+                            true,
+                        ));
+                    }
+                    this.ai_drain_remaining_as_skipped(&conv_owned);
+                    this.ai_finalize_stream(&conv_owned, false, cx);
+                    return;
+                }
+                let preview = match read_res {
+                    Ok(res) => SftpWritePreview::from_read_result(
+                        res,
+                        &proposed,
+                        DEFAULT_SFTP_READ_MAX_BYTES,
+                    ),
+                    Err(_) => SftpWritePreview::read_failed("preflight diff read was cancelled"),
+                };
+                let token = this.mcp.token();
+                let preview = super::mcp::redact_sftp_write_preview_error(preview, token.as_ref());
+                this.ai_present_write_approval(
+                    &conv_owned,
+                    call,
+                    operation,
+                    approval_ctx,
+                    risk,
+                    execute_options,
+                    Some(preview),
+                    cx,
+                );
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Constructs the inline payload editor (with live risk + SFTP diff recomputation)
@@ -7258,6 +7320,7 @@ impl ShelluneView {
             return;
         };
         let dur = batch.started_at.elapsed().as_millis() as u64;
+        let all_user_rejected = !batch.items.is_empty() && batch.items.iter().all(|i| !i.approved);
         let mut to_execute: Vec<(AiToolCall, ApprovalOperation, Option<String>)> = Vec::new();
 
         for (item, (approved, final_op, decision)) in batch.items.into_iter().zip(evaluated) {
@@ -7320,6 +7383,14 @@ impl ShelluneView {
         }
 
         if to_execute.is_empty() {
+            let abort_remaining_plan = all_user_rejected
+                && self.ai_panel.streams.get(conv_id).is_some_and(|s| {
+                    s.plan.as_ref().is_some_and(|p| p.steps.len() >= 2)
+                        && !s.pending_calls.is_empty()
+                });
+            if abort_remaining_plan && let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+                stream.cancel_remaining_requested = true;
+            }
             self.ai_process_next_tool_call(conv_id, cx);
             cx.notify();
             return;
@@ -7494,6 +7565,12 @@ impl ShelluneView {
                     true,
                 ));
             }
+        }
+        let abort_remaining_plan = self.ai_panel.streams.get(conv_id).is_some_and(|s| {
+            s.plan.as_ref().is_some_and(|p| p.steps.len() >= 2) && !s.pending_calls.is_empty()
+        });
+        if abort_remaining_plan && let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
+            stream.cancel_remaining_requested = true;
         }
         self.ai_process_next_tool_call(conv_id, cx);
         cx.notify();
@@ -20073,6 +20150,225 @@ impl ShelluneView {
             }));
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_seed_multi_file_batch_with_followup_for_test(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let conv_id = self.ai_conversation_id();
+        let scope = self.ai_scope_key();
+        let provider = self
+            .ai_providers
+            .default_provider()
+            .cloned()
+            .unwrap_or_else(|| {
+                AiProviderConfig::new(
+                    "Test",
+                    AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:1/v1",
+                    "test-model",
+                    false,
+                    true,
+                )
+                .expect("test provider")
+            });
+        let model = provider.model().to_owned();
+        let request_id = self.ai_panel.next_request_id;
+        self.ai_panel.next_request_id += 1;
+        let mut stream = AiStreamState::new(
+            request_id,
+            Arc::new(AtomicBool::new(false)),
+            conv_id.clone(),
+            scope,
+            Some(session_id),
+            provider,
+            model,
+            None,
+            true,
+            String::new(),
+            Vec::new(),
+        );
+        let call0 = AiToolCall::new(
+            "mf_deny_0",
+            "read_monitor_metrics",
+            serde_json::json!({ "session_id": session_id.to_string() }).to_string(),
+        );
+        let call1 = AiToolCall::new(
+            "mf_deny_1",
+            "sftp_write_file",
+            serde_json::json!({
+                "session_id": session_id.to_string(),
+                "path": "/tmp/a.conf",
+                "content": "a=2\n",
+            })
+            .to_string(),
+        );
+        let call2 = AiToolCall::new(
+            "mf_deny_2",
+            "sftp_write_file",
+            serde_json::json!({
+                "session_id": session_id.to_string(),
+                "path": "/tmp/b.conf",
+                "content": "b=2\n",
+            })
+            .to_string(),
+        );
+        let call3 = AiToolCall::new(
+            "mf_deny_3",
+            "execute_command",
+            serde_json::json!({
+                "session_id": session_id.to_string(),
+                "command": "systemctl reload nginx",
+            })
+            .to_string(),
+        );
+        stream.record_plan_calls(&[call0.clone(), call1.clone(), call2.clone(), call3.clone()]);
+        stream.set_plan_step_status(
+            &call0.id,
+            AiPlanStepStatus::Completed,
+            Some("CPU 10%".to_owned()),
+        );
+        stream.tool_records.push(AiStoredToolRecord {
+            tool_name: call0.name,
+            target: Some(session_id.to_string()),
+            status: "ok".to_owned(),
+            input_summary: None,
+            result_summary: Some("CPU 10%".to_owned()),
+            redacted: false,
+            duration_ms: Some(10),
+        });
+        stream.pending_calls.push_back(call3);
+        self.ai_panel.streams.insert(conv_id.clone(), stream);
+
+        let session_label = self.tab_trusted_title(session_id);
+        let session_tag = self
+            .internal_tool_preflight_terminal(&session_id.to_string(), cx)
+            .ok()
+            .and_then(|info| info.session_tag);
+        let entries = [
+            (call1, "/tmp/a.conf", "a=1\n", "a=2\n"),
+            (call2, "/tmp/b.conf", "b=1\n", "b=2\n"),
+        ]
+        .into_iter()
+        .map(|(call, path, old, new)| {
+            let op = ApprovalOperation::SftpWriteFile {
+                session_id: session_id.to_string(),
+                session_label: session_label.clone(),
+                remote_path: path.to_owned(),
+                content: new.to_owned(),
+            };
+            let risk = assess_approval_risk_with_context(&op, ApprovalContext::default());
+            (
+                call,
+                op,
+                ApprovalContext::default(),
+                risk,
+                session_tag,
+                SftpWritePreview::modified(old.to_owned(), new),
+            )
+        })
+        .collect();
+        self.ai_present_multi_file_batch(&conv_id, entries, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_start_and_cancel_single_sftp_preflight_for_test(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let conv_id = self.ai_conversation_id();
+        let scope = self.ai_scope_key();
+        let provider = self
+            .ai_providers
+            .default_provider()
+            .cloned()
+            .unwrap_or_else(|| {
+                AiProviderConfig::new(
+                    "Test",
+                    AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:1/v1",
+                    "test-model",
+                    false,
+                    true,
+                )
+                .expect("test provider")
+            });
+        let model = provider.model().to_owned();
+        let request_id = self.ai_panel.next_request_id;
+        self.ai_panel.next_request_id += 1;
+        let mut stream = AiStreamState::new(
+            request_id,
+            Arc::new(AtomicBool::new(false)),
+            conv_id.clone(),
+            scope,
+            Some(session_id),
+            provider,
+            model,
+            None,
+            true,
+            String::new(),
+            Vec::new(),
+        );
+        let call0 = AiToolCall::new(
+            "single_pf_0",
+            "sftp_write_file",
+            serde_json::json!({
+                "session_id": session_id.to_string(),
+                "path": "/tmp/single.conf",
+                "content": "v=2\n",
+            })
+            .to_string(),
+        );
+        let call1 = AiToolCall::new(
+            "single_pf_1",
+            "execute_command",
+            serde_json::json!({
+                "session_id": session_id.to_string(),
+                "command": "echo done",
+            })
+            .to_string(),
+        );
+        stream.record_plan_calls(&[call0.clone(), call1.clone()]);
+        stream.set_plan_step_status(&call0.id, AiPlanStepStatus::Running, None);
+        stream.running_tool = Some("sftp_write_file".to_owned());
+        stream.pending_calls.push_back(call1);
+        self.ai_panel.streams.insert(conv_id.clone(), stream);
+
+        let session_label = self.tab_trusted_title(session_id);
+        let op = ApprovalOperation::SftpWriteFile {
+            session_id: session_id.to_string(),
+            session_label,
+            remote_path: "/tmp/single.conf".to_owned(),
+            content: "v=2\n".to_owned(),
+        };
+        let risk = assess_approval_risk_with_context(&op, ApprovalContext::default());
+        let (tx, rx) = oneshot::channel();
+        self.ai_spawn_single_sftp_preflight(
+            conv_id.clone(),
+            request_id,
+            call0,
+            op,
+            ApprovalContext::default(),
+            risk,
+            None,
+            "v=2\n".to_owned(),
+            rx,
+            cx,
+        );
+        self.ai_cancel_remaining_plan(&conv_id, cx);
+        let _ = tx.send(Ok(shellune_mcp::McpSftpReadFileResult {
+            session_id: session_id.to_string(),
+            path: "/tmp/single.conf".to_owned(),
+            content: "v=1\n".to_owned(),
+            bytes_read: 4,
+            total_bytes: 4,
+            truncated: false,
+            redacted: false,
+        }));
     }
 
     #[cfg(test)]
