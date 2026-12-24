@@ -1161,8 +1161,9 @@ impl ShelluneView {
             }
         }
         effective_dock.narrow_hidden = self.right_dock.narrow_hidden;
-        effective_dock.layout_for(
+        effective_dock.layout_for_size(
             available_w,
+            self.viewport_height,
             self.metrics(),
             self.files_focused(),
             self.files_dock_capable(),

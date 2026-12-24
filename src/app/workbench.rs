@@ -319,6 +319,9 @@ impl RightDockState {
     /// Minimum available width (before scaling) to stack 2 right-dock panels vertically
     /// while preserving usable terminal width.
     pub const STACKED_MIN: f32 = 920.0;
+    /// Minimum viewport height (before scaling) to stack 2 right-dock panels vertically
+    /// without cramping either panel's header, content, or composer.
+    pub const STACKED_MIN_HEIGHT: f32 = 820.0;
     /// Minimum available width (before scaling) to dock a single right panel beside the terminal.
     pub const SINGLE_DOCK_MIN: f32 = 760.0;
     /// Minimum horizontal room kept for the terminal pane in docked layouts (before scaling).
@@ -454,11 +457,32 @@ impl RightDockState {
         }
     }
 
-    /// Resolves the responsive layout for the open tools at `available_w`.
+    /// Resolves the responsive layout for the open tools at `available_w` assuming
+    /// sufficient vertical room for stacking.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn layout_for(
         &self,
         available_w: Pixels,
+        metrics: Metrics,
+        files_focused: bool,
+        files_dock_capable: bool,
+    ) -> RightDockLayout {
+        self.layout_for_size(
+            available_w,
+            metrics.scale(Self::STACKED_MIN_HEIGHT),
+            metrics,
+            files_focused,
+            files_dock_capable,
+        )
+    }
+
+    /// Resolves the responsive layout for the open tools at `(available_w, available_h)`.
+    #[must_use]
+    pub fn layout_for_size(
+        &self,
+        available_w: Pixels,
+        available_h: Pixels,
         metrics: Metrics,
         files_focused: bool,
         files_dock_capable: bool,
@@ -479,12 +503,13 @@ impl RightDockState {
         } else {
             let wide_min = metrics.scale(Self::WIDE_SIDE_BY_SIDE_MIN);
             let stacked_min = metrics.scale(Self::STACKED_MIN);
+            let stacked_min_h = metrics.scale(Self::STACKED_MIN_HEIGHT);
             let single_min = metrics.scale(Self::SINGLE_DOCK_MIN);
 
             if self.slots.len() >= 2 {
                 if available_w >= wide_min {
                     RightDockLayout::SideBySide
-                } else if available_w >= stacked_min {
+                } else if available_w >= stacked_min && available_h >= stacked_min_h {
                     RightDockLayout::Stacked
                 } else if available_w >= single_min {
                     RightDockLayout::SingleTabbed
@@ -843,11 +868,18 @@ mod tests {
         assert!(dock.is_visible(DockTool::Files, wide));
         assert!(dock.is_visible(DockTool::Ai, wide));
 
-        // Medium-wide -> Stacked (both visible vertically).
-        let stacked = dock.layout_for(px(1020.0), metrics, false, true);
+        // Medium-wide & tall -> Stacked (both visible vertically).
+        let stacked = dock.layout_for_size(px(1020.0), px(860.0), metrics, false, true);
         assert_eq!(stacked, RightDockLayout::Stacked);
         assert!(dock.is_visible(DockTool::Files, stacked));
         assert!(dock.is_visible(DockTool::Ai, stacked));
+
+        // Medium-wide but short (e.g. 1080p@150% DPI = 1122x726) -> SingleTabbed so
+        // neither stacked panel gets vertically crushed or clips its bottom controls.
+        let short_medium = dock.layout_for_size(px(1122.0), px(726.0), metrics, false, true);
+        assert_eq!(short_medium, RightDockLayout::SingleTabbed);
+        assert!(dock.is_visible(DockTool::Ai, short_medium));
+        assert!(dock.contains(DockTool::Files));
 
         // Narrower -> SingleTabbed (active tool visible, partner preserved in slots).
         let tabbed = dock.layout_for(px(820.0), metrics, false, true);

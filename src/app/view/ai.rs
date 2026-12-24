@@ -12106,9 +12106,11 @@ impl ShelluneView {
                 )
                 .child(
                     div()
+                        .id("ai.privacy_hint.text")
                         .flex_1()
                         .min_w_0()
-                        .whitespace_normal()
+                        .truncate()
+                        .tooltip(components::tooltip(strings.context_privacy_hint))
                         .child(strings.context_privacy_hint),
                 ),
         );
@@ -12713,7 +12715,8 @@ impl ShelluneView {
         let mut card = div()
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_shrink()
+            .min_h_0()
             .w_full()
             .min_w_0()
             .rounded(px(radius::XLARGE))
@@ -12735,15 +12738,17 @@ impl ShelluneView {
         if let Some(area) = self.ai_panel.prompt.as_ref() {
             card = card.child(
                 div()
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::HAIRLINE))
-                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .flex_shrink()
                     .min_h(metrics.scale(if mode.is_fullscreen() {
                         AI_COMPOSER_FULL_MIN_HEIGHT
                     } else {
                         AI_COMPOSER_MIN_HEIGHT
                     }))
+                    .overflow_hidden()
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::HAIRLINE))
+                    .pt(metrics.scale(spacing::HAIRLINE))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, window, cx| {
@@ -12756,13 +12761,17 @@ impl ShelluneView {
                     .child(area.clone()),
             );
         }
-        card = card.child(self.ai_composer_bar(conversation, mode, action_button, cx));
+        card = card.child(
+            self.ai_composer_bar(conversation, mode, action_button, cx)
+                .flex_none(),
+        );
 
         div()
             .relative()
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_shrink()
+            .min_h_0()
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HALF))

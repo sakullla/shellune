@@ -417,8 +417,8 @@ async fn r3_concurrent_right_dock_degrades_responsively_and_preserves_state(
         Some("check nginx reload logs".to_owned())
     );
 
-    // 2. Medium (1020x720): degrades cleanly to Stacked while preserving both panels & draft.
-    cx.simulate_resize(size(px(1020.0), px(720.0)));
+    // 2. Medium & tall (1020x860): degrades cleanly to Stacked while preserving both panels & draft.
+    cx.simulate_resize(size(px(1020.0), px(860.0)));
     cx.run_until_parked();
     redraw(cx);
     assert_eq!(
@@ -426,10 +426,32 @@ async fn r3_concurrent_right_dock_degrades_responsively_and_preserves_state(
         RightDockLayout::Stacked
     );
     assert!(cx.debug_bounds("right_dock.stacked").is_some());
+    let ai_panel_stacked = bounds_of(cx, "ai.side_panel");
+    let ai_send_stacked = bounds_of(cx, "ai.send");
+    assert!(
+        ai_send_stacked.bottom() <= ai_panel_stacked.bottom() + px(0.5),
+        "AI send button must stay completely visible inside stacked AI panel: send={ai_send_stacked:?} panel={ai_panel_stacked:?}"
+    );
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
         Some("check nginx reload logs".to_owned()),
         "AI draft survives SideBySide -> Stacked degradation"
+    );
+
+    // 2b. Medium-wide but short (1122x726, e.g. 1080p@150% DPI): degrades to SingleTabbed
+    // instead of vertically crushing both panels and clipping the AI composer.
+    cx.simulate_resize(size(px(1122.0), px(726.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SingleTabbed
+    );
+    let ai_panel_short = bounds_of(cx, "ai.side_panel");
+    let ai_send_short = bounds_of(cx, "ai.send");
+    assert!(
+        ai_send_short.bottom() <= ai_panel_short.bottom() + px(0.5),
+        "AI send button stays completely visible at 1122x726: send={ai_send_short:?} panel={ai_panel_short:?}"
     );
 
     // 3. Narrow-dock (820x640): degrades to SingleTabbed with compact tool switcher.
