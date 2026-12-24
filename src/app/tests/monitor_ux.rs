@@ -1720,10 +1720,12 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
         "hidden telemetry pill schedules no background polling timer"
     );
 
-    // Medium width shows CPU/MEM pill while folding secondary network rates.
+    // Medium width shows CPU/MEM pill while folding secondary network rates, and restarts
+    // background polling automatically once the pill fits again.
     vcx.simulate_resize(size(px(760.0), px(720.0)));
     vcx.run_until_parked();
     redraw(vcx);
+    vcx.run_until_parked();
     assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
     assert!(vcx.debug_bounds("terminal.bar.telemetry_pill").is_some());
     assert!(
@@ -1731,11 +1733,17 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
             .is_none(),
         "medium width folds network rate out of the telemetry pill"
     );
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
+        Some(local),
+        "widening from narrow to medium restarts background telemetry polling"
+    );
 
-    // Wide width displays full CPU/MEM/NET telemetry pill.
+    // Wide width displays full CPU/MEM/NET telemetry pill with polling active.
     vcx.simulate_resize(size(px(1440.0), px(900.0)));
     vcx.run_until_parked();
     redraw(vcx);
+    vcx.run_until_parked();
     assert!(
         vcx.debug_bounds("terminal.bar.telemetry_pill").is_some(),
         "telemetry pill renders in the unified bottom bar when Monitor is closed"
@@ -1744,6 +1752,36 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
         vcx.debug_bounds("terminal.bar.telemetry_pill.net")
             .is_some(),
         "wide terminal includes network rates inside the telemetry pill"
+    );
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
+        Some(local),
+        "wide terminal keeps background telemetry polling active"
+    );
+
+    // Shrinking back to narrow stops background polling immediately; widening again restarts it.
+    vcx.simulate_resize(size(px(560.0), px(640.0)));
+    vcx.run_until_parked();
+    redraw(vcx);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()),
+        "shrinking back to narrow hides the telemetry pill again"
+    );
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
+        None,
+        "shrinking back to narrow stops background telemetry polling"
+    );
+    vcx.simulate_resize(size(px(1440.0), px(900.0)));
+    vcx.run_until_parked();
+    redraw(vcx);
+    vcx.run_until_parked();
+    assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
+        Some(local),
+        "widening back from narrow restarts background telemetry polling"
     );
 
     // Serial tabs never activate the telemetry pill or background polling.

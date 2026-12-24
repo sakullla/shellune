@@ -328,7 +328,7 @@ impl ShelluneView {
 
     /// Whether the current terminal workspace width has enough room to render the
     /// bottom-bar live telemetry pill (avoiding wasted background probes when folded, R8).
-    fn monitor_telemetry_pill_fits(&self) -> bool {
+    pub(super) fn monitor_telemetry_pill_fits(&self) -> bool {
         let available_w = f32::from(self.viewport_width - self.workbench_left_inline_width());
         let scale = f32::from(self.metrics().scale(MONITOR_SCALE_UNIT)).max(0.5);
         (available_w / scale) >= TELEMETRY_PILL_MIN_WIDTH

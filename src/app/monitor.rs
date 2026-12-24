@@ -1329,6 +1329,8 @@ pub struct MonitorCenter {
     pub poll_timer_session: Option<SessionId>,
     /// Prevents queueing duplicate render-time poll sync callbacks in one frame.
     pub poll_reconcile_pending: bool,
+    /// Last rendered value of whether the bottom-bar telemetry pill fits in the viewport.
+    last_telemetry_pill_fits: Option<bool>,
     /// Whether the window is in the background; no probe runs until it comes back (R2).
     pub window_inactive: bool,
     /// The session the full-screen page was opened for, while that page is open (R8).
@@ -1355,6 +1357,14 @@ impl MonitorCenter {
         self.local
             .get_or_insert_with(|| Arc::new(LocalMonitor::new()))
             .clone()
+    }
+
+    /// Records whether the bottom-bar telemetry pill currently fits in the viewport,
+    /// returning `true` only when the value changed relative to the previous frame.
+    pub fn note_telemetry_pill_fits(&mut self, fits: bool) -> bool {
+        let changed = self.last_telemetry_pill_fits != Some(fits);
+        self.last_telemetry_pill_fits = Some(fits);
+        changed
     }
 
     /// Returns the state for `session`, if already initialized.
@@ -2644,5 +2654,15 @@ mod tests {
         // The next recovered resource sample starts a fresh delta baseline (warming = true).
         state.apply_resource_sample(sample(4_000, 3000, 2000));
         assert!(state.cpu_is_warming());
+    }
+
+    #[test]
+    fn monitor_center_notes_telemetry_pill_fit_transitions_only() {
+        let mut center = MonitorCenter::default();
+        assert!(center.note_telemetry_pill_fits(false));
+        assert!(!center.note_telemetry_pill_fits(false));
+        assert!(center.note_telemetry_pill_fits(true));
+        assert!(!center.note_telemetry_pill_fits(true));
+        assert!(center.note_telemetry_pill_fits(false));
     }
 }

@@ -36657,7 +36657,6 @@ impl Render for ShelluneView {
         self.sync_preferences_on_render(cx);
         self.notes_settle_editor(cx);
         self.monitor_settle_fullscreen(cx);
-        self.monitor_reconcile_on_render(window, cx);
         if let Some(adjust) = self.transfer_scroll_tracker.pending_center_adjust.take() {
             let handle = self.transfer_inspection.center_scroll.clone();
             window.on_next_frame(move |_window, _cx| {
@@ -36720,6 +36719,15 @@ impl Render for ShelluneView {
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;
         self.last_scale_factor = window.scale_factor();
+        let fits = self.monitor_telemetry_pill_fits();
+        if self.monitor.note_telemetry_pill_fits(fits) && !self.monitor.poll_reconcile_pending {
+            self.monitor.poll_reconcile_pending = true;
+            cx.defer_in(window, |view, _window, cx| {
+                view.monitor.poll_reconcile_pending = false;
+                view.monitor_follow_surface(cx);
+            });
+        }
+        self.monitor_reconcile_on_render(window, cx);
         // The system's window list, Dock and Mission Control name the tab on screen,
         // always followed by the product, so a program's title cannot pass for
         // another application's window (R2).
