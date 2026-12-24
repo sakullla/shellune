@@ -1513,6 +1513,7 @@ pub async fn probe_local_ports(timeout: Duration) -> MonitorModuleStatus<Vec<Net
     }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 async fn probe_ports_with_argv(
     program: &Path,
     args: &[&str],
